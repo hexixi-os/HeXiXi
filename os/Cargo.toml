@@ -12,6 +12,8 @@ buddy_system_allocator = "0.6"
 bitflags = "1.2.1"
 log = "=0.4.17"
 easy-fs = { path = "../easy-fs" }
+hx-abi = { path = "../crates/hx-abi" }
+hx-sync = { path = "../crates/hx-sync" }
 virtio-pci = { package = "virtio-drivers", version = "=0.7.0" }
 smoltcp = { version = "=0.8.2", default-features = false, features = [
     "alloc",
@@ -33,6 +35,3 @@ elf_startup_stats = []
 sched_switch_stats = []
 page_cache_none = []
 page_cache_adaptive = []
-
-[profile.release]
-debug = true

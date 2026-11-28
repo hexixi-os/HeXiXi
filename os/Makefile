@@ -1,9 +1,9 @@
 # Building (QEMU RISC-V64)
 TARGET := riscv64gc-unknown-none-elf
 MODE := release
-KERNEL_ELF := target/$(TARGET)/$(MODE)/os
+KERNEL_ELF := ../target/$(TARGET)/$(MODE)/os
 KERNEL_BIN := $(KERNEL_ELF).bin
-DISASM_TMP := target/$(TARGET)/$(MODE)/asm
+DISASM_TMP := ../target/$(TARGET)/$(MODE)/asm
 FS_IMG := ../user/target/$(TARGET)/$(MODE)/fs.img
 APPS := ../user/src/bin/*
 
@@ -59,9 +59,7 @@ fs-img: $(APPS)
 $(APPS):
 
 kernel:
-	@cp src/linker-qemu.ld src/linker.ld
 	@cargo build --release --features "$(FEATURES)"
-	@rm src/linker.ld
 
 clean:
 	@cargo clean

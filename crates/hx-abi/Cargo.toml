@@ -1,0 +1,7 @@
+[package]
+name = "hx-abi"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 0 unified Linux Errno, SysResult, and C-ABI contracts"
+
+[dependencies]

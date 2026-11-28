@@ -64,6 +64,21 @@ pub fn block_current_and_run_next() {
     schedule(task_cx_ptr);
 }
 
+pub(crate) fn park_current_unless_permitted() -> bool {
+    let task = current_task().unwrap();
+    let mut task_inner = task.inner_exclusive_access();
+    if task.wake_permit.swap(false, core::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let _ = take_current_task();
+    let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
+    task_inner.task_status = TaskStatus::Blocking;
+    drop(task_inner);
+    drop(task);
+    schedule(task_cx_ptr);
+    true
+}
+
 pub fn exit_current_and_run_next(exit_code: i32) {
     exit_current_with_status(exit_code, exit_code << 8, false);
 }
@@ -112,6 +127,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     // however, if this is the main thread of current process
     // the process should terminate at once
     if group || last_thread || (tid == 0 && legacy_exit) {
+        process.flush_tty();
         let pid = process.getpid();
         if pid == IDLE_PID {
             #[cfg(feature = "sched_switch_stats")]

@@ -1,0 +1,9 @@
+[package]
+name = "hx-sync"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 1 synchronization primitives, PerCpu, and callback-based WaitQueue"
+
+[dependencies]
+bitflags = "1.2.1"
+hx-abi = { path = "../hx-abi" }

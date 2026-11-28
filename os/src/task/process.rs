@@ -99,6 +99,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) signal_info: crate::syscall::signal::PendingInfo,
     pub legacy_thread_exit: bool,
     pub(crate) resource_limits: [[usize; 2]; 16],
+    pub(crate) tty_line_buf: Vec<u8>,
     #[cfg(feature = "elf_startup_stats")]
     pub(crate) pending_exec: Option<crate::exec_stats::PendingExec>,
 }
@@ -233,6 +234,16 @@ impl ProcessControlBlock {
         self.inner.try_exclusive_access()
     }
 
+    pub(crate) fn flush_tty(&self) {
+        let bytes = match self.try_inner_exclusive_access() {
+            Some(mut inner) if !inner.tty_line_buf.is_empty() => {
+                core::mem::take(&mut inner.tty_line_buf)
+            }
+            _ => return,
+        };
+        crate::console::write_bytes(&bytes);
+    }
+
     pub fn new(source: Executable, executable: Option<&str>) -> Arc<Self> {
         let (mut memory_set, elf) = MemorySet::from_elf(source).expect("invalid initial executable");
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
@@ -310,6 +321,7 @@ impl ProcessControlBlock {
                     signal_info: Default::default(),
                     legacy_thread_exit: true,
                     resource_limits: DEFAULT_LIMITS,
+                    tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
                 })
@@ -419,6 +431,7 @@ impl ProcessControlBlock {
             return Err(-7); // E2BIG
         }
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
+        self.flush_tty();
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
         let old_attachments = core::mem::take(&mut self.inner_exclusive_access().shm_attachments);
         for attachment in old_attachments {
@@ -597,6 +610,7 @@ impl ProcessControlBlock {
     ) -> Result<usize, isize> {
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
+        self.flush_tty();
         let mut parent = self.inner_exclusive_access();
         if parent.tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
@@ -674,6 +688,7 @@ impl ProcessControlBlock {
                     signal_info: Default::default(),
                     legacy_thread_exit: parent.legacy_thread_exit,
                     resource_limits: parent.resource_limits,
+                    tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
                 })

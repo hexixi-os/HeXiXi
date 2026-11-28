@@ -1,7 +1,9 @@
 .*/*
+!.cargo/*
 !.github/*
 !.vscode/settings.json
 .idea/*
+target/*
 os/target/*
 os/.idea/*
 os/src/link_app.S

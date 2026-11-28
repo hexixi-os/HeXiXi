@@ -33,6 +33,7 @@ SUITE=~/testsuits-pre-20250615 tools/oscomp/run_official_basic.sh ~/sdcard-rv.im
 ## 目录结构
 
 ```
+crates/         核心基座 crate（hx-abi、hx-sync）
 os/             内核源码（arch/、boards/、drivers/、fs/、mm/、net/、sync/、syscall/、task/、trap/）
 user/           用户态库、回归测试程序与 oscomp_runner
 easy-fs/        EasyFS 文件系统库（教学盘 / usertests / 持久化数据盘）
@@ -45,6 +46,8 @@ docs/           项目文档
 
 | 文档 | 内容 |
 |---|---|
+| [架构与基座规范](docs/ARCHITECTURE.md) | 轻量基座 Workspace 分层、核心 Trait 契约、全局锁序约束与模块设计文档模板 |
+| [并发与事件基座设计](docs/design/sync.md) | `hx-abi`、`hx-sync` 契约、全局锁序与双核控制台串行化设计 |
 | [构建与运行](docs/BUILD.md) | 环境安装、RISC-V64 / LoongArch64 / SMP 构建、usertests、持久化数据盘与常见问题 |
 | [开发与测试指南](docs/DEVELOPMENT.md) | 内核模块、启动流程、调试方法、本地模拟盘与专项回归 |
 | [对接官方评测](docs/oscomp-evaluation.md) | 评测机契约、官方原盘回归与 24 项评测矩阵 |

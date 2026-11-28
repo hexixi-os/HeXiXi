@@ -6,7 +6,7 @@
 #   tools/oscomp/run_group.sh ~/oscomp-work/local/disk.img            # 默认 256M / 300s
 #   tools/oscomp/run_group.sh ~/oscomp-work/lmbench/disk.img 1G 900
 #
-# 环境变量：KERNEL（默认 os/target/.../release/os.bin，改了内核先 `make -C os build`）
+# 环境变量：KERNEL（默认 target/.../release/os.bin，改了内核先 `make -C os build`）
 #          GDB=1   加 -s -S，QEMU 停在第一条指令等 gdb（另开终端 make -C os gdbclient）
 #
 # 内存要求（来自作者的记录）：lmbench 需要 1G；libcbench 用 256M；其余 256M 即可。
@@ -17,7 +17,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 IMG=${1:-}; MEM=${2:-256M}; TMO=${3:-300}
 [ -f "$IMG" ] || die "用法: $0 <disk.img> [内存] [超时秒] [日志]"
 LOG=${4:-"$(dirname "$IMG")/run-$(date +%m%d-%H%M%S).log"}
-KERNEL=${KERNEL:-$REPO/os/target/riscv64gc-unknown-none-elf/release/os.bin}
+KERNEL=${KERNEL:-$REPO/target/riscv64gc-unknown-none-elf/release/os.bin}
 [ -f "$KERNEL" ] || die "找不到内核 $KERNEL，请先 make -C os build"
 
 extra=()

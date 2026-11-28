@@ -5,11 +5,21 @@ mod mutex;
 mod semaphore;
 mod up;
 
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::Ordering;
+use hx_abi::{Errno, SysResult};
+use hx_sync::{ArchHooks, TaskHooks};
+
 pub use condvar::Condvar;
+#[allow(unused_imports)]
+pub use hx_sync::{
+    current_irq_depth, CachePadded, IrqGuard, IrqSpinGuard, IrqSpinLock, PerCpu, PollEvents,
+    Pollable, RwSpinLock, RwSpinReadGuard, RwSpinWriteGuard, SleepMutex, SleepMutexGuard,
+    WaitQueue as HxWaitQueue, WaitToken, WakeCallback, MAX_CPUS,
+};
 pub use mutex::{Mutex, MutexBlocking, MutexSpin};
 pub use semaphore::Semaphore;
 pub use up::UPSafeCell;
-
 
 #[cfg(feature = "smp")]
 pub(crate) use kernel_lock::{enter_kernel, leave_kernel};
@@ -19,3 +29,93 @@ pub(crate) fn enter_kernel() {}
 
 #[cfg(not(feature = "smp"))]
 pub(crate) fn leave_kernel() {}
+
+struct KernelTaskWaker {
+    task: Weak<crate::task::TaskControlBlock>,
+}
+
+impl WakeCallback for KernelTaskWaker {
+    fn wake(&self, _events: PollEvents) {
+        if let Some(task) = self.task.upgrade() {
+            task.wake_permit.store(true, Ordering::SeqCst);
+            crate::task::wake_blocked_task(task);
+        }
+    }
+}
+
+fn kernel_current_waker() -> Option<Arc<dyn WakeCallback>> {
+    let task = crate::task::current_task()?;
+    task.wake_permit.store(false, Ordering::SeqCst);
+    Some(Arc::new(KernelTaskWaker {
+        task: Arc::downgrade(&task),
+    }))
+}
+
+fn kernel_park_current(timeout_ns: Option<u64>) -> SysResult<()> {
+    crate::task::check_kill_current();
+    if kernel_check_interrupted() {
+        return Err(Errno::EINTR);
+    }
+    let Some(task) = crate::task::current_task() else {
+        core::hint::spin_loop();
+        return Ok(());
+    };
+    match timeout_ns {
+        None => {
+            let _ = crate::task::park_current_unless_permitted();
+            crate::task::check_kill_current();
+            if kernel_check_interrupted() {
+                Err(Errno::EINTR)
+            } else {
+                Ok(())
+            }
+        }
+        Some(ns) => {
+            let now_ns = crate::timer::get_time_ns() as u64;
+            let deadline_ns = now_ns.saturating_add(ns);
+            let wake_ms = ((deadline_ns + 999_999) / 1_000_000) as usize;
+            crate::timer::add_timer(
+                wake_ms.max(crate::timer::get_time_ms() + 1),
+                Arc::clone(&task),
+            );
+            let parked = crate::task::park_current_unless_permitted();
+            crate::timer::remove_timer(task);
+            crate::task::check_kill_current();
+            if kernel_check_interrupted() {
+                return Err(Errno::EINTR);
+            }
+            if parked && (crate::timer::get_time_ns() as u64) >= deadline_ns {
+                Err(Errno::ETIMEDOUT)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn kernel_check_interrupted() -> bool {
+    crate::task::current_task().is_some() && crate::syscall::signal::current_wait_interrupted()
+}
+
+fn kernel_monotonic_time_ns() -> u64 {
+    crate::timer::get_time_ns() as u64
+}
+
+static KERNEL_ARCH_HOOKS: ArchHooks = ArchHooks {
+    cpu_id: crate::arch::hart_id,
+    irq_enabled: crate::arch::irq_enabled,
+    irq_disable: crate::arch::irq_disable,
+    irq_restore: crate::arch::irq_restore,
+};
+
+static KERNEL_TASK_HOOKS: TaskHooks = TaskHooks {
+    current_waker: kernel_current_waker,
+    park_current: kernel_park_current,
+    check_interrupted: kernel_check_interrupted,
+    monotonic_time_ns: kernel_monotonic_time_ns,
+};
+
+pub fn init_hooks() {
+    hx_sync::register_arch_hooks(&KERNEL_ARCH_HOOKS);
+    hx_sync::register_task_hooks(&KERNEL_TASK_HOOKS);
+}

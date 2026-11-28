@@ -4,6 +4,7 @@ use crate::timer::{add_timer, get_time_ms};
 use alloc::sync::Arc;
 
 pub fn sys_sleep(ms: usize) -> isize {
+    crate::console::flush_current_tty();
     let expire_ms = get_time_ms() + ms;
     let task = current_task().unwrap();
     add_timer(expire_ms, task);
@@ -154,6 +155,7 @@ fn sleep_until_ns(expire_ns: usize, rem: usize) -> isize {
             return -4;
         }
         let wake_ms = (expire_ns + 999_999) / 1_000_000;
+        crate::console::flush_current_tty();
         let task = current_task().unwrap();
         add_timer(wake_ms.max(get_time_ms() + 1), task);
         block_current_and_run_next();

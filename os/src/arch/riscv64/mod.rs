@@ -168,6 +168,29 @@ pub fn enable_timer_interrupt() {
     }
 }
 
+#[inline]
+pub fn irq_enabled() -> bool {
+    sstatus::read().sie()
+}
+
+#[inline]
+pub fn irq_disable() -> bool {
+    let old: usize;
+    unsafe {
+        asm!("csrrci {}, sstatus, 2", out(reg) old, options(nomem, nostack));
+    }
+    old & 2 != 0
+}
+
+#[inline]
+pub fn irq_restore(was_enabled: bool) {
+    if was_enabled {
+        unsafe {
+            sstatus::set_sie();
+        }
+    }
+}
+
 pub fn user_status() -> usize {
     // Clear SPP to return to U mode.
     sstatus::read().bits() & !(1 << 8)

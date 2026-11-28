@@ -16,6 +16,7 @@ pub struct TaskControlBlock {
     pub kstack: KernelStack,
     linux_tid: Option<PidHandle>,
     pub(super) linux_thread: bool,
+    pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     // mutable
     inner: UPSafeCell<TaskControlBlockInner>,
 }
@@ -120,6 +121,7 @@ impl TaskControlBlock {
             kstack,
             linux_tid,
             linux_thread,
+            wake_permit: core::sync::atomic::AtomicBool::new(false),
             inner: unsafe {
                 UPSafeCell::new(TaskControlBlockInner {
                     res: Some(res),

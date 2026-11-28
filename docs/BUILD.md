@@ -48,7 +48,7 @@ git-fetch-with-cli = true
 sparse-registry = true
 ```
 
-仓库提交了 `os/`、`user/`、`easy-fs/`、`easy-fs-fuse/` 的 `Cargo.lock`。修改依赖时请同步更新对应的 lockfile。
+仓库提交了根 Workspace、`user/`、`easy-fs-fuse/` 的 `Cargo.lock`。修改依赖时请同步更新对应的 lockfile。
 
 ## 2. 构建内核
 

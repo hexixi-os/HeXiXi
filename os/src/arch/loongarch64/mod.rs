@@ -233,6 +233,43 @@ pub fn enable_timer_interrupt() {
     }
 }
 
+#[inline]
+pub fn irq_enabled() -> bool {
+    let crmd: usize;
+    unsafe {
+        asm!("csrrd {}, 0x0", out(reg) crmd, options(nomem, nostack));
+    }
+    crmd & (1 << 2) != 0
+}
+
+#[inline]
+pub fn irq_disable() -> bool {
+    let old: usize;
+    unsafe {
+        asm!(
+            "csrxchg $t0, $t1, 0x0",
+            inout("$t0") 0usize => old,
+            in("$t1") 1usize << 2,
+            options(nomem, nostack),
+        );
+    }
+    old & (1 << 2) != 0
+}
+
+#[inline]
+pub fn irq_restore(was_enabled: bool) {
+    if was_enabled {
+        unsafe {
+            asm!(
+                "csrxchg $t0, $t1, 0x0",
+                inout("$t0") 1usize << 2 => _,
+                in("$t1") 1usize << 2,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
+
 pub fn user_status() -> usize {
     3 | (1 << 2) // PRMD.PPLV=3, PRMD.PIE=1
 }

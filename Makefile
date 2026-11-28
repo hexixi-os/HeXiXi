@@ -6,7 +6,7 @@
 
 .PHONY: all kernel-rv kernel-la clean-user fmt
 
-KERNEL_BIN := os/target/riscv64gc-unknown-none-elf/release/os.bin
+KERNEL_BIN := target/riscv64gc-unknown-none-elf/release/os.bin
 KERNEL_OUT ?= kernel-rv
 
 all: kernel-rv
@@ -24,8 +24,8 @@ LA_FEATURES := oscomp_runner $(if $(filter 1,$(SCHED_SWITCH_STATS)),sched_switch
 
 kernel-la:
 	cd user && RUSTC_BOOTSTRAP=user_lib cargo +$(LA_TOOLCHAIN) build --locked --release --target $(LA_TARGET) --bin oscomp_runner
-	cd os && RUSTC_BOOTSTRAP=os cargo +$(LA_TOOLCHAIN) build --locked --release --target $(LA_TARGET) --features "$(LA_FEATURES)"
-	cp os/target/$(LA_TARGET)/release/os "$(LA_KERNEL_OUT)"
+	cd os && RUSTC_BOOTSTRAP=1 cargo +$(LA_TOOLCHAIN) build --locked --release --target $(LA_TARGET) --features "$(LA_FEATURES)"
+	cp target/$(LA_TARGET)/release/os "$(LA_KERNEL_OUT)"
 
 clean-user:
 	$(MAKE) -C os clean
@@ -33,4 +33,4 @@ clean-user:
 	rm -f kernel-rv kernel-la
 
 fmt:
-	cd easy-fs; cargo fmt; cd ../easy-fs-fuse; cargo fmt; cd ../os; cargo fmt; cd ../user; cargo fmt; cd ..
+	cargo fmt --all; cd easy-fs-fuse && cargo fmt; cd ../user && cargo fmt

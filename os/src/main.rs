@@ -55,6 +55,7 @@ fn clear_bss() {
 #[no_mangle]
 pub fn rust_main() -> ! {
     clear_bss();
+    sync::init_hooks();
     sync::enter_kernel();
     println!("[kernel] Hello, world!");
     let boot = arch::boot_info();

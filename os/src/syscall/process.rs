@@ -259,6 +259,7 @@ pub fn sys_waitid(
     if matches!(idtype, P_PID | P_PGID) && (id as isize) <= 0 && !(idtype == P_PGID && id == 0) {
         return -22;
     }
+    crate::console::flush_current_tty();
     loop {
         let process = current_process();
         let inner = process.inner_exclusive_access();
@@ -392,6 +393,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> isize
         p if p < -1 => Some(p.unsigned_abs() as usize),
         _ => None,
     };
+    crate::console::flush_current_tty();
     loop {
         let process = current_process();
         let inner = process.inner_exclusive_access();

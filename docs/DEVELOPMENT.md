@@ -23,7 +23,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 | `fs/` | VFS 挂载表、只读 EXT4、内存 Overlay 与 `tmpfs`、EasyFS 持久化后端（`persistent/`）、页缓存、符号链接、管道、设备与 `/proc` |
 | `net/` | smoltcp IPv4 TCP/UDP 协议栈、回环与 socket 状态机 |
 | `drivers/` | VirtIO MMIO/PCI 块设备（含第二块数据盘）与网卡驱动 |
-| `sync/` | 全局内核票号锁（SMP）、`UPSafeCell`、互斥锁、信号量、条件变量 |
+| `sync/` | `hx-sync` 架构/任务钩子注入、全局内核票号锁（SMP）、`UPSafeCell`、互斥锁、信号量、条件变量 |
 
 ### 运行环境要点
 
@@ -35,7 +35,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 - **崩溃定位**：panic 会打印最后 8 条系统调用号与调用栈地址，用 `addr2line` 还原行号：
   ```bash
-  addr2line -f -C -e os/target/riscv64gc-unknown-none-elf/release/os <地址>
+  addr2line -f -C -e target/riscv64gc-unknown-none-elf/release/os <地址>
   ```
 - **缺失系统调用**：串口搜索 `unsupported syscall`（每轮最多打印 40 条，返回 `ENOSYS`）。
 - **GDB**：带磁盘调试通过 `run_group.sh` 启动：
@@ -50,7 +50,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 回归项 | 命令 |
 |---|---|
-| EasyFS 宿主单元测试 | `cargo +stable test --manifest-path easy-fs/Cargo.toml` |
+| 基座与 EasyFS 宿主单元测试 | `cargo test -p hx-abi -p hx-sync -p easy-fs` |
 | EXT4 区间读取与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
 | ELF 入口契约与组选择（双架构） | `bash tools/oscomp/test_exec_entry.sh <riscv64\|loongarch64> /tmp/hexixi-exec.log` |
 | VFS、挂载、设备与共享 `futex`（双架构） | `bash tools/oscomp/test_vfs_abi.sh <riscv64\|loongarch64> /tmp/hexixi-vfs.log` |

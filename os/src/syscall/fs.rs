@@ -84,6 +84,9 @@ pub fn sys_close(fd: usize) -> isize {
     let closed = inner.fd_table[fd].take().unwrap();
     inner.set_close_on_exec(fd, false);
     drop(inner);
+    if closed.is_tty() {
+        process.flush_tty();
+    }
     super::lock::on_file_closed(pid, &closed);
     drop(closed);
     0
@@ -1307,6 +1310,7 @@ pub(super) fn poll_wait(deadline: Option<usize>, mut scan: impl FnMut() -> Resul
         if ready != 0 || deadline.map_or(false, |end| crate::timer::get_time_ns() >= end) {
             return Ok(ready);
         }
+        crate::console::flush_current_tty();
         crate::net::wait_for_io_until(deadline)?;
     }
 }
@@ -2098,6 +2102,9 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> isize {
         }
     }
     drop(inner);
+    if closed.iter().any(|f| f.is_tty()) {
+        proc.flush_tty();
+    }
     for file in closed {
         super::lock::on_file_closed(pid, &file);
     }
