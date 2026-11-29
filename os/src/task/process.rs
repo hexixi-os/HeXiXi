@@ -345,7 +345,7 @@ impl ProcessControlBlock {
         );
         let kstack_top = task.kstack.get_top();
         drop(task_inner);
-        *trap_cx = TrapContext::app_init_context(
+        *trap_cx = TrapContext::new_user(
             elf.entry,
             initial_sp,
             KERNEL_SPACE.exclusive_access().token(),
@@ -592,7 +592,7 @@ impl ProcessControlBlock {
         }
         let user_sp = base;
         // initialize trap_cx
-        *task_inner.get_trap_cx() = TrapContext::app_init_context(
+        *task_inner.get_trap_cx() = TrapContext::new_user(
             elf.start_entry,
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),

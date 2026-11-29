@@ -38,6 +38,22 @@ fn munmap(addr: usize, len: usize) -> isize {
     syscall(215, [addr, len, 0, 0, 0, 0])
 }
 
+fn check_mlock_populates_adjacent_page() {
+    let addr = 0x3000_0000;
+    let flags = PRIVATE | ANONYMOUS | FIXED_NOREPLACE;
+    assert_eq!(mmap(addr, 2 * PAGE, READ | WRITE, flags, -1, 0), addr as isize);
+    store(addr, b'A');
+
+    let mut resident = [0u8; 2];
+    let mincore = [addr, 2 * PAGE, resident.as_mut_ptr() as usize, 0, 0, 0];
+    assert_eq!(syscall(232, mincore), 0);
+    assert_eq!(resident, [1, 0]);
+    assert_eq!(syscall(228, [addr, 2 * PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(232, mincore), 0);
+    assert_eq!(resident, [1, 1], "mlock must populate the untouched leaf slot");
+    assert_eq!(munmap(addr, 2 * PAGE), 0);
+}
+
 fn check_fixed_remap() {
     const MAY_MOVE: usize = 1;
     const REMAP_FIXED: usize = 2;
@@ -112,6 +128,7 @@ fn expect_signal(addr: usize, write_access: bool, signal: i32) {
 
 #[no_mangle]
 fn main() -> i32 {
+    check_mlock_populates_adjacent_page();
     let dir = open("/\0", OpenFlags::RDONLY);
     assert!(dir >= 0);
     assert_eq!(mmap(0, PAGE, READ, PRIVATE, dir, 0), -19);

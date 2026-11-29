@@ -26,7 +26,7 @@ pub(crate) use page_table::{
     try_write_user, write_user, UserBufferIterator,
 };
 pub use page_table::{
-    translated_byte_buffer, translated_path, PageTable, PageTableEntry, UserBuffer,
+    translated_byte_buffer, translated_path, PageTable, UserBuffer,
 };
 pub(crate) use user_access::{copy_live_bytes, zero_live_bytes, UserValue};
 

@@ -123,8 +123,7 @@ impl Hal for VirtioHal {
     }
 
     fn virt_to_phys(vaddr: usize) -> usize {
-        PageTable::from_token(kernel_token())
-            .translate_va(VirtAddr::from(vaddr))
+        PageTable::translate_token_va(kernel_token(), VirtAddr::from(vaddr))
             .unwrap()
             .0
     }

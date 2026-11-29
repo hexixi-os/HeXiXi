@@ -5,7 +5,7 @@ bitflags! {
     /// Architecture-independent software page-table entry flags.
     ///
     /// Architectures translate these canonical flags to and from their hardware PTE
-    /// bit layout in `hx-arch::ArchMmu`.
+    /// bit layout through [`PteCodec`].
     pub struct PteFlags: u8 {
         const V = 1 << 0;
         const R = 1 << 1;

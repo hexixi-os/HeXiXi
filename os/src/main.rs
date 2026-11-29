@@ -11,7 +11,7 @@ mod board;
 #[path = "boards/loongarch_virt.rs"]
 mod board;
 
-mod arch;
+pub(crate) use hx_arch as arch;
 
 #[macro_use]
 mod console;

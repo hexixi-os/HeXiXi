@@ -83,11 +83,8 @@ impl ResidentPage {
         {
             if permissions.contains(access)
                 && (access != MapPermission::W || !self.copy_on_write)
-                && table.translate(vpn).map_or(false, |entry| {
-                    entry.is_valid()
-                        && entry
-                            .flags()
-                            .contains(PTEFlags::U | PTEFlags::from_bits(access.bits()).unwrap())
+                && table.translate(vpn).map_or(false, |(_, flags)| {
+                    flags.contains(PTEFlags::U | access.to_pte_flags())
                 })
             {
                 return PageFault::Resolved;

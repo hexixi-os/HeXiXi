@@ -3,16 +3,21 @@ mod sbi;
 #[cfg(feature = "smp")]
 mod smp;
 mod trap_cx;
+#[cfg(feature = "smp")]
 mod user_access;
 
-pub use sbi::{console_getchar, console_putchar, set_timer, shutdown};
-pub use trap_cx::{TrapContext, REG_A0, REG_FP, REG_RA, REG_SP, REG_SYSCALL, REG_TP};
+pub use sbi::{console_getchar, console_putchar, set_timer};
+#[cfg(feature = "smp")]
+pub use smp::{boot as boot_smp, mark_cpu_online, next_hart, online_hart_mask};
+pub use trap_cx::TrapContext;
+
+#[cfg(not(feature = "smp"))]
+impl crate::traits::ArchUserAccess for CurrentArch {}
 
 use crate::boot::BootInfo;
 use crate::codec::{
-    rv64_decode_mcontext, rv64_decode_pte, rv64_encode_dir, rv64_encode_mcontext, rv64_encode_pte,
-    rv64_root_to_token, rv64_token_to_root, RV64_FRAME_SIZE, RV64_MINSIGSTKSZ, RV64_PA_BITS,
-    RV64_SIGRETURN_TRAMPOLINE,
+    rv64_decode_mcontext, rv64_encode_mcontext, rv64_root_to_token, rv64_token_to_root,
+    Rv64PteCodec, RV64_FRAME_SIZE, RV64_MINSIGSTKSZ, RV64_PA_BITS, RV64_SIGRETURN_TRAMPOLINE,
 };
 use crate::traits::{
     ArchCpu, ArchIrqController, ArchMmu, ArchSignalFrame, KernelRegion, KernelRegions,
@@ -21,7 +26,7 @@ use crate::traits::{
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_abi::SysResult;
-use hx_mm_types::{MapPerm, PhysAddr, PhysPageNum, PteFlags, VirtAddr};
+use hx_mm_types::{MapPerm, PhysAddr, PhysPageNum, VirtAddr};
 use riscv::register::{
     mtvec::TrapMode,
     satp,
@@ -53,8 +58,10 @@ const QEMU_MMIO: &[(&str, usize, usize)] = &[
     ),
 ];
 
+const SMP_AD: bool = cfg!(feature = "smp");
+
 /// RISC-V64 HAL marker type implementing all `hx-arch` traits.
-pub struct CurrentArch;
+pub type CurrentArch = Rv64PteCodec<SMP_AD>;
 
 impl ArchCpu for CurrentArch {
     const NAME: &'static str = "riscv64";
@@ -98,23 +105,15 @@ impl ArchCpu for CurrentArch {
         }
     }
 
+    #[cfg(feature = "smp")]
     #[inline]
     fn send_ipi(cpu_mask: usize) {
-        #[cfg(feature = "smp")]
         smp::send_ipi(cpu_mask);
-        #[cfg(not(feature = "smp"))]
-        let _ = cpu_mask;
     }
 
-    fn boot_secondary_cpus(
-        hart_mask: usize,
-        kernel_token: usize,
-        secondary_entry: fn(usize) -> !,
-    ) {
-        #[cfg(feature = "smp")]
+    #[cfg(feature = "smp")]
+    fn boot_secondary_cpus(hart_mask: usize, kernel_token: usize, secondary_entry: fn(usize) -> !) {
         smp::boot(hart_mask, kernel_token, secondary_entry);
-        #[cfg(not(feature = "smp"))]
-        let _ = (hart_mask, kernel_token, secondary_entry);
     }
 
     fn shutdown() -> ! {
@@ -138,10 +137,8 @@ impl ArchCpu for CurrentArch {
 
 impl ArchMmu for CurrentArch {
     const PA_BITS: usize = RV64_PA_BITS;
-    const PAGE_LEVELS: usize = 3;
     const RAM_BASE: usize = 0x8000_0000;
     const DEFAULT_MEMORY_END: usize = 0x8FF0_0000;
-    const NEEDS_TRAMPOLINE: bool = true;
     const FLUSH_TLB_ON_DROP: bool = false;
 
     #[inline]
@@ -150,27 +147,8 @@ impl ArchMmu for CurrentArch {
     }
 
     #[inline]
-    fn kernel_virt_to_phys(va: usize) -> PhysAddr {
-        PhysAddr::from_masked(va, Self::PA_BITS)
-    }
-
-    #[inline]
     fn mmio_phys_to_virt(pa: PhysAddr, _size: usize) -> VirtAddr {
         VirtAddr::new_raw(pa.0)
-    }
-
-    #[inline]
-    fn encode_pte(ppn: PhysPageNum, flags: PteFlags, is_leaf: bool) -> usize {
-        if is_leaf {
-            rv64_encode_pte(ppn.0, flags, cfg!(feature = "smp"))
-        } else {
-            rv64_encode_dir(ppn.0)
-        }
-    }
-
-    #[inline]
-    fn decode_pte(raw: usize) -> (PhysPageNum, PteFlags) {
-        rv64_decode_pte(raw)
     }
 
     #[inline]
@@ -205,10 +183,10 @@ impl ArchMmu for CurrentArch {
         }
     }
 
+    #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_all(va: Option<VirtAddr>) {
         Self::flush_tlb_local(va);
-        #[cfg(feature = "smp")]
         smp::flush_remote(va.map(VirtAddr::as_raw));
     }
 
@@ -315,19 +293,10 @@ impl ArchSignalFrame for CurrentArch {
 }
 
 /// PR-28 stub for RISC-V PLIC (wired to live external IRQs in PR-32).
-impl ArchIrqController for CurrentArch {
-    fn init_boot_cpu() {}
-    fn init_secondary_cpu(_cpu_id: usize) {}
-    fn enable_irq(_irq: u32) {}
-    fn disable_irq(_irq: u32) {}
-    fn claim_irq() -> Option<u32> {
-        None
-    }
-    fn complete_irq(_irq: u32) {}
-}
+impl ArchIrqController for CurrentArch {}
 
 #[inline]
-pub fn hart_id() -> usize {
+fn hart_id() -> usize {
     #[cfg(feature = "smp")]
     {
         let hart: usize;
@@ -387,7 +356,7 @@ pub fn enable_timer_interrupt() {
     }
 }
 
-pub fn user_status() -> usize {
+fn user_status() -> usize {
     // Clear SPP to return to U mode.
     sstatus::read().bits() & !(1 << 8)
 }
@@ -439,36 +408,4 @@ pub unsafe fn return_to_user(
         in("a1") token,
         options(noreturn)
     );
-}
-
-#[inline]
-pub fn mark_cpu_online(cpu: usize) {
-    #[cfg(feature = "smp")]
-    smp::mark_cpu_online(cpu);
-    #[cfg(not(feature = "smp"))]
-    let _ = cpu;
-}
-
-#[inline]
-pub fn online_hart_mask() -> usize {
-    #[cfg(feature = "smp")]
-    {
-        smp::online_hart_mask()
-    }
-    #[cfg(not(feature = "smp"))]
-    {
-        1
-    }
-}
-
-#[inline]
-pub fn next_hart() -> usize {
-    #[cfg(feature = "smp")]
-    {
-        smp::next_hart()
-    }
-    #[cfg(not(feature = "smp"))]
-    {
-        0
-    }
 }

@@ -3,189 +3,125 @@ use super::{
     frame_alloc, FrameTracker, MapPermission, PageFault, PhysAddr, PhysAddrExt, PhysPageNum,
     PhysPageNumExt, VirtAddr, VirtPageNum, USER_END,
 };
+use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::PAGE_SIZE;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 pub use hx_mm_types::PTEFlags;
+use hx_mm_types::{GenericPageTable, MapError, PageTableMemory, RawPte, ReclaimedTables, PTE_PER_PAGE};
 
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct PageTableEntry {
-    pub bits: usize,
-}
-
-impl PageTableEntry {
-    pub fn new(ppn: PhysPageNum, flags: PTEFlags) -> Self {
-        PageTableEntry {
-            bits: crate::arch::pte(ppn.0, flags.bits()),
-        }
-    }
-    fn directory(ppn: PhysPageNum) -> Self {
-        Self { bits: crate::arch::directory_entry(ppn.0) }
-    }
-    fn publish_directory(&mut self, ppn: PhysPageNum) {
-        // A hardware walker may follow the pointer as soon as it becomes valid.
-        #[cfg(feature = "smp")]
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        *self = Self::directory(ppn);
-    }
-    pub fn empty() -> Self {
-        PageTableEntry { bits: 0 }
-    }
-    pub fn ppn(&self) -> PhysPageNum {
-        crate::arch::pte_ppn(self.bits).into()
-    }
-    pub fn flags(&self) -> PTEFlags {
-        PTEFlags::from_bits(crate::arch::pte_flags(self.bits)).unwrap()
-    }
-    pub fn is_valid(&self) -> bool {
-        (self.flags() & PTEFlags::V) != PTEFlags::empty()
-    }
-    pub fn writable(&self) -> bool {
-        (self.flags() & PTEFlags::W) != PTEFlags::empty()
-    }
-    pub fn executable(&self) -> bool {
-        (self.flags() & PTEFlags::X) != PTEFlags::empty()
-    }
-}
-
-pub struct PageTable {
-    root_ppn: PhysPageNum,
+struct KernelTableMem {
     frames: Vec<FrameTracker>,
 }
 
-/// Assume that it won't oom when creating/mapping.
+impl KernelTableMem {
+    fn take_table(&mut self, ppn: PhysPageNum) -> FrameTracker {
+        let index = self.frames.iter().position(|frame| frame.ppn == ppn).unwrap();
+        self.frames.swap_remove(index)
+    }
+}
+
+impl PageTableMemory for KernelTableMem {
+    fn table_ref(&self, ppn: PhysPageNum) -> &[RawPte; PTE_PER_PAGE] {
+        // The owning address space and kernel lock keep the walk path live.
+        unsafe { &*ppn.bytes_ptr().cast() }
+    }
+
+    fn table_mut(&mut self, ppn: PhysPageNum) -> &mut [RawPte; PTE_PER_PAGE] {
+        // Software page-table updates are serialized by the kernel.
+        unsafe { &mut *ppn.bytes_ptr().cast() }
+    }
+
+    fn alloc_table(&mut self) -> Option<PhysPageNum> {
+        let frame = frame_alloc()?;
+        let ppn = frame.ppn;
+        self.frames.push(frame);
+        Some(ppn)
+    }
+
+    fn free_unpublished_table(&mut self, ppn: PhysPageNum) {
+        drop(self.take_table(ppn));
+    }
+
+    fn publish_dir(&mut self, parent: PhysPageNum, index: usize, entry: RawPte) {
+        // Hardware walkers may follow this pointer as soon as it becomes valid.
+        #[cfg(feature = "smp")]
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        self.table_mut(parent)[index] = entry;
+    }
+}
+
+pub struct PageTable(GenericPageTable<CurrentArch, KernelTableMem>);
+
 impl PageTable {
     pub(super) fn try_new() -> Option<Self> {
         let frame = frame_alloc()?;
-        Some(Self {
-            root_ppn: frame.ppn,
-            frames: vec![frame],
-        })
+        let root = frame.ppn;
+        let memory = KernelTableMem { frames: vec![frame] };
+        Some(Self(GenericPageTable::new(root, memory)))
     }
-    /// Temporarily used to get arguments from user space.
-    pub fn from_token(satp: usize) -> Self {
-        Self {
-            root_ppn: PhysPageNum::from(crate::arch::token_to_root(satp)),
-            frames: Vec::new(),
-        }
+
+    /// Create a temporary read-only view for translating user addresses.
+    fn from_token(token: usize) -> Self {
+        let memory = KernelTableMem { frames: Vec::new() };
+        Self(GenericPageTable::new(CurrentArch::token_to_root(token), memory))
     }
-    fn find_pte_create(&mut self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
-        let [top, middle, leaf] = vpn.indexes();
-        let top_entry = &mut self.root_ppn.get_pte_array()[top];
-        if !top_entry.is_valid() {
-            // Allocate the full branch before publishing it. A failed allocation
-            // can then free its frames without involving remote page-table walkers.
-            let middle_frame = frame_alloc()?;
-            let leaf_frame = frame_alloc()?;
-            middle_frame.ppn.get_pte_array()[middle] = PageTableEntry::directory(leaf_frame.ppn);
-            top_entry.publish_directory(middle_frame.ppn);
-            self.frames.push(middle_frame);
-            self.frames.push(leaf_frame);
-        }
-        let middle_entry = &mut top_entry.ppn().get_pte_array()[middle];
-        if !middle_entry.is_valid() {
-            let leaf_frame = frame_alloc()?;
-            middle_entry.publish_directory(leaf_frame.ppn);
-            self.frames.push(leaf_frame);
-        }
-        Some(&mut middle_entry.ppn().get_pte_array()[leaf])
-    }
-    fn find_pte(&self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
-        let idxs = vpn.indexes();
-        let mut ppn = self.root_ppn;
-        let mut result: Option<&mut PageTableEntry> = None;
-        for (i, idx) in idxs.iter().enumerate() {
-            let pte = &mut ppn.get_pte_array()[*idx];
-            if i == 2 {
-                result = Some(pte);
-                break;
-            }
-            if !pte.is_valid() {
-                return None;
-            }
-            ppn = pte.ppn();
-        }
-        result
-    }
+
     pub fn try_map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) -> bool {
-        let pte = match self.find_pte_create(vpn) {
-            Some(pte) => pte,
-            None => return false,
-        };
-        assert!(!pte.is_valid(), "vpn {:?} is mapped before mapping", vpn);
-        *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
-        true
-    }
-    pub(super) fn prepare_mapping(&mut self, vpn: VirtPageNum) -> bool {
-        self.find_pte_create(vpn).is_some()
-    }
-    /// Install a mapping after all required page-table frames have been prepared.
-    pub(super) fn install_prepared(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
-        *self.find_pte(vpn).unwrap() = PageTableEntry::new(ppn, flags | PTEFlags::V);
-    }
-    pub fn unmap(&mut self, vpn: VirtPageNum) {
-        let pte = self.find_pte(vpn).unwrap();
-        assert!(pte.is_valid(), "vpn {:?} is invalid before unmapping", vpn);
-        *pte = PageTableEntry::empty();
-    }
-    pub(super) fn remap(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
-        let pte = self.find_pte(vpn).unwrap();
-        assert!(pte.is_valid());
-        *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
-    }
-    /// Unlink empty non-root tables. The caller holds their frames until after the TLB flush.
-    pub fn unmap_and_reclaim(&mut self, vpn: VirtPageNum, retired: &mut Vec<FrameTracker>) {
-        self.unmap(vpn);
-        self.reclaim_empty_path(vpn, retired);
-    }
-    pub(super) fn reclaim_empty_path(&mut self, vpn: VirtPageNum, retired: &mut Vec<FrameTracker>) {
-        let indexes = vpn.indexes();
-        let top_entry = self.root_ppn.get_pte_array()[indexes[0]];
-        if !top_entry.is_valid() {
-            return;
-        }
-        let middle = top_entry.ppn();
-        let middle_entry = middle.get_pte_array()[indexes[1]];
-        if !middle_entry.is_valid() {
-            return;
-        }
-        let leaf = middle_entry.ppn();
-        for (parent, index, child) in [(middle, indexes[1], leaf), (self.root_ppn, indexes[0], middle)] {
-            if child.get_pte_array().iter().any(PageTableEntry::is_valid) {
-                break;
-            }
-            parent.get_pte_array()[index] = PageTableEntry::empty();
-            let index = self.frames.iter().position(|frame| frame.ppn == child).unwrap();
-            retired.push(self.frames.swap_remove(index));
-        }
-    }
-    /// 改一个已映射页的权限位（mprotect 用，保留原 ppn）
-    pub fn set_flags(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
-        if let Some(pte) = self.find_pte(vpn) {
-            if pte.is_valid() {
-                let ppn = pte.ppn();
-                *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
-            }
+        match self.0.map(vpn, ppn, flags) {
+            Ok(()) => true,
+            Err(MapError::OutOfMemory) => false,
+            Err(err) => panic!("mapping VPN {:?} failed: {:?}", vpn, err),
         }
     }
 
-    pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
-        self.find_pte(vpn).map(|pte| *pte)
+    pub(super) fn prepare_mapping(&mut self, vpn: VirtPageNum) -> bool {
+        self.0.prepare_mapping(vpn).is_ok()
     }
-    #[allow(dead_code)]
-    pub fn translate_va(&self, va: VirtAddr) -> Option<PhysAddr> {
-        self.find_pte(va.clone().floor()).map(|pte| {
-            let aligned_pa: PhysAddr = pte.ppn().into();
-            let offset = va.page_offset();
-            let aligned_pa_usize: usize = aligned_pa.into();
-            (aligned_pa_usize + offset).into()
-        })
+
+    /// Install a mapping after all required page-table frames have been prepared.
+    pub(super) fn install_prepared(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+        self.0.install_prepared(vpn, ppn, flags).unwrap();
     }
+
+    pub(super) fn remap(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+        self.0.remap(vpn, ppn, flags).unwrap();
+    }
+
+    /// Unlink empty non-root tables. The caller holds their frames until after the TLB flush.
+    pub fn unmap_and_reclaim(&mut self, vpn: VirtPageNum, retired: &mut Vec<FrameTracker>) {
+        let tables = self.0.unmap_and_reclaim(vpn).unwrap();
+        self.retire_tables(tables, retired);
+    }
+
+    pub(super) fn reclaim_empty_path(&mut self, vpn: VirtPageNum, retired: &mut Vec<FrameTracker>) {
+        let tables = self.0.reclaim_empty_path(vpn);
+        self.retire_tables(tables, retired);
+    }
+
+    fn retire_tables(&mut self, tables: ReclaimedTables, retired: &mut Vec<FrameTracker>) {
+        let memory = self.0.memory_mut();
+        retired.extend(tables.iter().map(|ppn| memory.take_table(ppn)));
+    }
+
+    pub fn set_flags(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
+        // A nonresident page gets the new flags when its mapping is installed.
+        let _ = self.0.set_flags(vpn, flags);
+    }
+
+    pub fn translate(&self, vpn: VirtPageNum) -> Option<(PhysPageNum, PTEFlags)> {
+        self.0.translate(vpn)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn translate_token_va(token: usize, va: VirtAddr) -> Option<PhysAddr> {
+        Self::from_token(token).0.translate_va(va)
+    }
+
     pub fn token(&self) -> usize {
-        crate::arch::root_to_token(self.root_ppn.0)
+        CurrentArch::root_to_token(self.0.root_ppn())
     }
 }
 
@@ -226,7 +162,7 @@ fn report_bad_translation(token: usize, va: usize, pa: usize) {
             .unwrap_or(0),
         va,
         pa,
-        crate::arch::token_to_root(token),
+        CurrentArch::token_to_root(token).0,
         token,
         crate::syscall::LAST_SYSCALL.load(core::sync::atomic::Ordering::Relaxed)
     );
@@ -248,12 +184,12 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
         return None;
     }
     let vpn = VirtAddr::from(va).floor();
-    if let Some(entry) = table.translate(vpn).filter(PageTableEntry::is_valid) {
-        let required = PTEFlags::U | PTEFlags::from_bits(access.bits()).unwrap();
-        if entry.flags().contains(required) {
-            return Some(entry.ppn());
+    if let Some((ppn, flags)) = table.translate(vpn) {
+        let required = PTEFlags::U | access.to_pte_flags();
+        if flags.contains(required) {
+            return Some(ppn);
         }
-        if access != MapPermission::W || !entry.flags().contains(PTEFlags::U) {
+        if access != MapPermission::W || !flags.contains(PTEFlags::U) {
             return None;
         }
         // Kernel copyout may need the same COW fault as a user store.
@@ -265,7 +201,7 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
                     && inner.memory_set.handle_page_fault(vpn, access) == PageFault::Resolved
                 {
                     crate::arch::local_flush_tlb_page(va);
-                    return table.translate(vpn).map(|e| e.ppn());
+                    return table.translate(vpn).map(|(ppn, _)| ppn);
                 }
             }
         }

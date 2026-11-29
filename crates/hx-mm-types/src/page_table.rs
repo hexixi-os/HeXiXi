@@ -44,6 +44,10 @@ impl ReclaimedTables {
     pub fn as_slice(&self) -> &[Option<PhysPageNum>] {
         &self.frames[..self.count]
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = PhysPageNum> + '_ {
+        self.as_slice().iter().copied().flatten()
+    }
 }
 
 /// Safe memory accessor for 3-level page-table traversal and manipulation.
@@ -97,20 +101,10 @@ impl<C: PteCodec, M: PageTableMemory> GenericPageTable<C, M> {
         &mut self.memory
     }
 
-    /// Look up the leaf PTE for `vpn`, returning `None` if any directory level is absent.
+    /// Look up the leaf PTE for `vpn`, returning `None` for an unmapped page.
     pub fn translate(&self, vpn: VirtPageNum) -> Option<(PhysPageNum, PteFlags)> {
-        let [top, mid, leaf] = vpn.indexes();
-        let top_raw = self.memory.table_ref(self.root_ppn)[top];
-        let (mid_ppn, top_flags) = C::decode(top_raw);
-        if !top_flags.contains(PteFlags::V) {
-            return None;
-        }
-        let mid_raw = self.memory.table_ref(mid_ppn)[mid];
-        let (leaf_ppn, mid_flags) = C::decode(mid_raw);
-        if !mid_flags.contains(PteFlags::V) {
-            return None;
-        }
-        let leaf_raw = self.memory.table_ref(leaf_ppn)[leaf];
+        let leaf_table = self.find_leaf_table(vpn)?;
+        let leaf_raw = self.memory.table_ref(leaf_table)[vpn.indexes()[2]];
         let (ppn, flags) = C::decode(leaf_raw);
         if !flags.contains(PteFlags::V) {
             return None;
@@ -139,6 +133,24 @@ impl<C: PteCodec, M: PageTableMemory> GenericPageTable<C, M> {
             return Err(MapError::AlreadyMapped);
         }
         self.memory.table_mut(leaf_table)[leaf_idx] = C::encode_leaf(ppn, flags | PteFlags::V);
+        Ok(())
+    }
+
+    /// Allocate the directory path without changing an existing leaf mapping.
+    pub fn prepare_mapping(&mut self, vpn: VirtPageNum) -> Result<(), MapError> {
+        self.ensure_leaf_table(vpn).map(|_| ())
+    }
+
+    /// Write the leaf in an already prepared path, replacing any existing mapping.
+    pub fn install_prepared(
+        &mut self,
+        vpn: VirtPageNum,
+        ppn: PhysPageNum,
+        flags: PteFlags,
+    ) -> Result<(), MapError> {
+        let leaf_table = self.find_leaf_table(vpn).ok_or(MapError::NotMapped)?;
+        self.memory.table_mut(leaf_table)[vpn.indexes()[2]] =
+            C::encode_leaf(ppn, flags | PteFlags::V);
         Ok(())
     }
 
@@ -230,7 +242,7 @@ impl<C: PteCodec, M: PageTableMemory> GenericPageTable<C, M> {
 
     fn ensure_leaf_table(&mut self, vpn: VirtPageNum) -> Result<PhysPageNum, MapError> {
         let [top, mid, _] = vpn.indexes();
-        let (mut mid_ppn, top_flags) = C::decode(self.memory.table_ref(self.root_ppn)[top]);
+        let (mid_ppn, top_flags) = C::decode(self.memory.table_ref(self.root_ppn)[top]);
         if !top_flags.contains(PteFlags::V) {
             // Allocate both levels before publishing so an OOM leaves no dangling table.
             let new_mid = self.memory.alloc_table().ok_or(MapError::OutOfMemory)?;
@@ -252,8 +264,7 @@ impl<C: PteCodec, M: PageTableMemory> GenericPageTable<C, M> {
             let new_leaf = self.memory.alloc_table().ok_or(MapError::OutOfMemory)?;
             self.memory
                 .publish_dir(mid_ppn, mid, C::encode_dir(new_leaf));
-            mid_ppn = new_leaf;
-            return Ok(mid_ppn);
+            return Ok(new_leaf);
         }
         Ok(leaf_ppn)
     }

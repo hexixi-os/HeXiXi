@@ -32,7 +32,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
     }
     tasks[new_task_tid] = Some(Arc::clone(&new_task));
     let new_task_trap_cx = new_task_inner.get_trap_cx();
-    *new_task_trap_cx = TrapContext::app_init_context(
+    *new_task_trap_cx = TrapContext::new_user(
         entry,
         new_task_res.ustack_top(),
         kernel_token(),

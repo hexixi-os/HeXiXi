@@ -1,7 +1,7 @@
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
 use super::vma::{PageFault, VmaBacking, VmaSpace, USER_END};
-use super::{FrameTracker, MapPermission, PTEFlags, PageTable, PageTableEntry};
+use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
@@ -327,7 +327,7 @@ impl MemorySet {
         if permission.contains(MapPermission::X) {
             crate::arch::fence_icache();
         }
-        self.translate(start_va.floor()).map(|e| e.ppn())
+        self.translate(start_va.floor())
     }
 
     pub fn remove_area_with_start_vpn(&mut self, start_vpn: VirtPageNum) {
@@ -510,8 +510,8 @@ impl MemorySet {
     pub fn activate(&self) {
         crate::arch::activate_kernel_table(self.page_table.token());
     }
-    pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
-        self.page_table.translate(vpn)
+    pub fn translate(&self, vpn: VirtPageNum) -> Option<PhysPageNum> {
+        self.page_table.translate(vpn).map(|(ppn, _)| ppn)
     }
     pub fn recycle_data_pages(&mut self) {
         self.vmas = VmaSpace::default();
@@ -609,11 +609,8 @@ impl MapArea {
         let mut page_off = offset % PAGE_SIZE;
         while written < data.len() {
             let n = (PAGE_SIZE - page_off).min(data.len() - written);
-            let dst = &mut page_table
-                .translate(current_vpn)
-                .unwrap()
-                .ppn()
-                .get_bytes_array()[page_off..page_off + n];
+            let (ppn, _) = page_table.translate(current_vpn).unwrap();
+            let dst = &mut ppn.get_bytes_array()[page_off..page_off + n];
             dst.copy_from_slice(&data[written..written + n]);
             written += n;
             page_off = 0;
@@ -653,16 +650,19 @@ pub fn remap_test() {
         .page_table
         .translate(mid_text.floor())
         .unwrap()
-        .writable(),);
+        .1
+        .contains(PTEFlags::W));
     assert!(!kernel_space
         .page_table
         .translate(mid_rodata.floor())
         .unwrap()
-        .writable(),);
+        .1
+        .contains(PTEFlags::W));
     assert!(!kernel_space
         .page_table
         .translate(mid_data.floor())
         .unwrap()
-        .executable(),);
+        .1
+        .contains(PTEFlags::X));
     println!("remap_test passed!");
 }

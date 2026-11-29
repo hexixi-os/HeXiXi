@@ -4,7 +4,7 @@
 //! codecs to be verified on the host with `cargo test -p hx-arch`.
 
 use hx_abi::{Errno, SysResult};
-use hx_mm_types::{PhysPageNum, PteFlags};
+use hx_mm_types::{PhysPageNum, PteCodec, PteFlags, RawPte};
 
 // ---------------------------------------------------------------------------
 // RISC-V64 Sv39 PTE codec
@@ -12,6 +12,22 @@ use hx_mm_types::{PhysPageNum, PteFlags};
 
 pub const RV64_PA_BITS: usize = 56;
 pub const RV64_PPN_MASK: usize = (1usize << 44) - 1;
+
+pub struct Rv64PteCodec<const SMP_AD: bool>;
+
+impl<const SMP_AD: bool> PteCodec for Rv64PteCodec<SMP_AD> {
+    fn encode_leaf(ppn: PhysPageNum, flags: PteFlags) -> RawPte {
+        RawPte(rv64_encode_pte(ppn.0, flags, SMP_AD))
+    }
+
+    fn encode_dir(ppn: PhysPageNum) -> RawPte {
+        RawPte(rv64_encode_dir(ppn.0))
+    }
+
+    fn decode(raw: RawPte) -> (PhysPageNum, PteFlags) {
+        rv64_decode_pte(raw.0)
+    }
+}
 
 #[inline]
 pub const fn rv64_root_to_token(ppn: usize) -> usize {
@@ -55,6 +71,22 @@ pub const fn rv64_decode_pte(raw: usize) -> (PhysPageNum, PteFlags) {
 
 pub const LA64_PA_BITS: usize = 48;
 pub const LA64_PA_MASK: usize = (1usize << LA64_PA_BITS) - 1;
+
+pub struct La64PteCodec;
+
+impl PteCodec for La64PteCodec {
+    fn encode_leaf(ppn: PhysPageNum, flags: PteFlags) -> RawPte {
+        RawPte(la64_encode_pte(ppn.0, flags))
+    }
+
+    fn encode_dir(ppn: PhysPageNum) -> RawPte {
+        RawPte(la64_encode_dir(ppn.0))
+    }
+
+    fn decode(raw: RawPte) -> (PhysPageNum, PteFlags) {
+        la64_decode_pte(raw.0)
+    }
+}
 
 #[inline]
 pub const fn la64_root_to_token(ppn: usize) -> usize {
@@ -235,6 +267,65 @@ pub fn la64_decode_mcontext(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hx_mm_types::{GenericPageTable, PageTableMemory, VirtPageNum, PTE_PER_PAGE};
+
+    #[derive(Default)]
+    struct TableMemory(Vec<[RawPte; PTE_PER_PAGE]>);
+
+    impl PageTableMemory for TableMemory {
+        fn table_ref(&self, ppn: PhysPageNum) -> &[RawPte; PTE_PER_PAGE] {
+            &self.0[ppn.0 - 1]
+        }
+
+        fn table_mut(&mut self, ppn: PhysPageNum) -> &mut [RawPte; PTE_PER_PAGE] {
+            &mut self.0[ppn.0 - 1]
+        }
+
+        fn alloc_table(&mut self) -> Option<PhysPageNum> {
+            self.0.push([RawPte::empty(); PTE_PER_PAGE]);
+            Some(PhysPageNum(self.0.len()))
+        }
+
+        fn free_unpublished_table(&mut self, ppn: PhysPageNum) {
+            assert_eq!(ppn.0, self.0.len());
+            self.0.pop();
+        }
+    }
+
+    fn check_prepared_page_table<C: PteCodec>(writable_flags: PteFlags) {
+        let mut mem = TableMemory::default();
+        let root = mem.alloc_table().unwrap();
+        let mut table = GenericPageTable::<C, _>::new(root, mem);
+        let vpn = VirtPageNum(0x10_001);
+        let adjacent = VirtPageNum(0x10_002);
+        let first = PhysPageNum(0x80200);
+        let replacement = PhysPageNum(0x80234);
+
+        table.prepare_mapping(vpn).unwrap();
+        assert_eq!(table.translate(vpn), None);
+        table.install_prepared(vpn, first, PteFlags::R).unwrap();
+        assert_eq!(table.translate(vpn).unwrap().0, first);
+        assert_eq!(table.translate(adjacent), None);
+        table
+            .install_prepared(vpn, replacement, PteFlags::R | PteFlags::W | PteFlags::U)
+            .unwrap();
+        assert_eq!(table.translate(vpn), Some((replacement, writable_flags)));
+        assert_eq!(table.translate(adjacent), None);
+        let retired = table.unmap_and_reclaim(vpn).unwrap();
+        assert_eq!(
+            retired.iter().collect::<Vec<_>>(),
+            [PhysPageNum(3), PhysPageNum(2)]
+        );
+        assert_eq!(table.translate(vpn), None);
+    }
+
+    #[test]
+    fn generic_page_table_with_real_codecs() {
+        let writable = PteFlags::V | PteFlags::R | PteFlags::W | PteFlags::U;
+        check_prepared_page_table::<Rv64PteCodec<false>>(writable);
+        check_prepared_page_table::<Rv64PteCodec<true>>(writable | PteFlags::A | PteFlags::D);
+        check_prepared_page_table::<La64PteCodec>(writable);
+    }
 
     #[test]
     fn rv64_pte_roundtrip_and_smp_ad_bits() {

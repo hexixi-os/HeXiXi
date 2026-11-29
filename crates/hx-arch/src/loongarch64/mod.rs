@@ -1,23 +1,21 @@
 mod boot;
 mod trap_cx;
-mod user_access;
 
 pub use boot::boot_info;
-pub use trap_cx::{TrapContext, REG_A0, REG_FP, REG_RA, REG_SP, REG_SYSCALL, REG_TP};
+pub use trap_cx::TrapContext;
 
 use crate::codec::{
-    la64_decode_mcontext, la64_decode_pte, la64_encode_dir, la64_encode_mcontext, la64_encode_pte,
-    la64_root_to_token, la64_token_to_root, LA64_FRAME_SIZE, LA64_MINSIGSTKSZ, LA64_PA_BITS,
-    LA64_PA_MASK, LA64_SIGRETURN_TRAMPOLINE,
+    la64_decode_mcontext, la64_encode_mcontext, la64_root_to_token, la64_token_to_root,
+    La64PteCodec, LA64_FRAME_SIZE, LA64_MINSIGSTKSZ, LA64_PA_BITS, LA64_PA_MASK,
+    LA64_SIGRETURN_TRAMPOLINE,
 };
 use crate::traits::{
-    ArchCpu, ArchIrqController, ArchMmu, ArchSignalFrame, KernelRegions, KernelSectionBounds,
-    TrapCause, MAX_CPUS,
+    ArchCpu, ArchIrqController, ArchMmu, ArchSignalFrame, ArchUserAccess, TrapCause, MAX_CPUS,
 };
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_abi::SysResult;
-use hx_mm_types::{PhysAddr, PhysPageNum, PteFlags, VirtAddr};
+use hx_mm_types::{PhysAddr, PhysPageNum, VirtAddr};
 
 global_asm!(include_str!("entry.S"));
 global_asm!(include_str!("trap.S"));
@@ -30,7 +28,7 @@ const PCI_MMIO_START: usize = 0x4000_0000;
 const PCI_MMIO_END: usize = 0x8000_0000;
 
 /// LoongArch64 HAL marker type implementing all `hx-arch` traits.
-pub struct CurrentArch;
+pub type CurrentArch = La64PteCodec;
 
 impl ArchCpu for CurrentArch {
     const NAME: &'static str = "loongarch64";
@@ -88,11 +86,6 @@ impl ArchCpu for CurrentArch {
         }
     }
 
-    #[inline]
-    fn send_ipi(_cpu_mask: usize) {}
-
-    fn boot_secondary_cpus(_: usize, _: usize, _: fn(usize) -> !) {}
-
     fn shutdown() -> ! {
         // QEMU virt ACPI GED, S5 with the sleep enable bit set.
         unsafe {
@@ -112,20 +105,13 @@ impl ArchCpu for CurrentArch {
 
 impl ArchMmu for CurrentArch {
     const PA_BITS: usize = LA64_PA_BITS;
-    const PAGE_LEVELS: usize = 3;
     const RAM_BASE: usize = 0;
     const DEFAULT_MEMORY_END: usize = 0x0ff0_0000;
-    const NEEDS_TRAMPOLINE: bool = false;
     const FLUSH_TLB_ON_DROP: bool = true;
 
     #[inline]
     fn phys_to_virt(pa: PhysAddr) -> VirtAddr {
         VirtAddr::new_raw(DMW_CACHED | pa.0)
-    }
-
-    #[inline]
-    fn kernel_virt_to_phys(va: usize) -> PhysAddr {
-        PhysAddr::from_masked(va, Self::PA_BITS)
     }
 
     #[inline]
@@ -138,20 +124,6 @@ impl ArchMmu for CurrentArch {
                     .map_or(false, |end| end <= PCI_MMIO_END)
         );
         VirtAddr::new_raw(mmio_address(pa.0))
-    }
-
-    #[inline]
-    fn encode_pte(ppn: PhysPageNum, flags: PteFlags, is_leaf: bool) -> usize {
-        if is_leaf {
-            la64_encode_pte(ppn.0, flags)
-        } else {
-            la64_encode_dir(ppn.0)
-        }
-    }
-
-    #[inline]
-    fn decode_pte(raw: usize) -> (PhysPageNum, PteFlags) {
-        la64_decode_pte(raw)
     }
 
     #[inline]
@@ -200,31 +172,10 @@ impl ArchMmu for CurrentArch {
     }
 
     #[inline]
-    fn flush_tlb_all(va: Option<VirtAddr>) {
-        Self::flush_tlb_local(va);
-    }
-
-    #[inline]
     fn fence_icache() {
         unsafe {
             asm!("ibar 0");
         }
-    }
-
-    #[inline]
-    fn trampoline_paddr() -> Option<PhysAddr> {
-        None
-    }
-
-    #[inline]
-    fn kernel_regions(_ram_end: usize) -> KernelRegions {
-        // Boot DMW maps kernel RAM and MMIO; PGDH maps framed kernel stacks on demand.
-        KernelRegions::empty()
-    }
-
-    #[inline]
-    fn kernel_section_bounds() -> Option<KernelSectionBounds> {
-        None
     }
 }
 
@@ -252,16 +203,8 @@ impl ArchSignalFrame for CurrentArch {
 }
 
 /// PR-28 stub for LoongArch EIOINTC+PCH-PIC (wired to live external IRQs in PR-32).
-impl ArchIrqController for CurrentArch {
-    fn init_boot_cpu() {}
-    fn init_secondary_cpu(_cpu_id: usize) {}
-    fn enable_irq(_irq: u32) {}
-    fn disable_irq(_irq: u32) {}
-    fn claim_irq() -> Option<u32> {
-        None
-    }
-    fn complete_irq(_irq: u32) {}
-}
+impl ArchIrqController for CurrentArch {}
+impl ArchUserAccess for CurrentArch {}
 
 pub const fn mmio_address(pa: usize) -> usize {
     DMW_UNCACHED | pa
@@ -356,7 +299,7 @@ pub fn enable_timer_interrupt() {
     }
 }
 
-pub fn user_status() -> usize {
+fn user_status() -> usize {
     3 | (1 << 2) // PRMD.PPLV=3, PRMD.PIE=1
 }
 
@@ -411,17 +354,4 @@ pub unsafe fn return_to_user(
 ) -> ! {
     before_return();
     __loongarch_restore(cx, token)
-}
-
-#[inline]
-pub fn mark_cpu_online(_cpu: usize) {}
-
-#[inline]
-pub fn online_hart_mask() -> usize {
-    1
-}
-
-#[inline]
-pub fn next_hart() -> usize {
-    0
 }

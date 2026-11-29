@@ -1,7 +1,7 @@
 //! Unified dual-architecture HAL traits (`docs/ARCHITECTURE.md` §3.3).
 
 use hx_abi::SysResult;
-use hx_mm_types::{MapPerm, PhysAddr, PhysPageNum, PteFlags, VirtAddr, PAGE_SIZE};
+use hx_mm_types::{MapPerm, PhysAddr, PhysPageNum, PteCodec, VirtAddr, PAGE_SIZE};
 
 /// Maximum logical CPUs supported by the architecture HAL.
 pub const MAX_CPUS: usize = 8;
@@ -101,6 +101,98 @@ pub trait TrapFrameOps: Sized {
     ) -> Self;
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+macro_rules! impl_trap_frame_ops {
+    (sp: $sp:literal, ra: $ra:literal, tp: $tp:literal, fp: $fp:literal,
+     a0: $a0:literal, syscall: $syscall:literal) => {
+        #[inline]
+        fn pc(&self) -> usize {
+            self.sepc
+        }
+
+        #[inline]
+        fn set_pc(&mut self, pc: usize) {
+            self.sepc = pc;
+        }
+
+        #[inline]
+        fn sp(&self) -> usize {
+            self.x[$sp]
+        }
+
+        #[inline]
+        fn set_sp(&mut self, sp: usize) {
+            self.x[$sp] = sp;
+        }
+
+        #[inline]
+        fn ra(&self) -> usize {
+            self.x[$ra]
+        }
+
+        #[inline]
+        fn set_ra(&mut self, ra: usize) {
+            self.x[$ra] = ra;
+        }
+
+        #[inline]
+        fn fp(&self) -> usize {
+            self.x[$fp]
+        }
+
+        #[inline]
+        fn tls(&self) -> usize {
+            self.x[$tp]
+        }
+
+        #[inline]
+        fn set_tls(&mut self, tp: usize) {
+            self.x[$tp] = tp;
+        }
+
+        #[inline]
+        fn syscall_id(&self) -> usize {
+            self.x[$syscall]
+        }
+
+        #[inline]
+        fn syscall_args(&self) -> [usize; 6] {
+            [
+                self.x[$a0],
+                self.x[$a0 + 1],
+                self.x[$a0 + 2],
+                self.x[$a0 + 3],
+                self.x[$a0 + 4],
+                self.x[$a0 + 5],
+            ]
+        }
+
+        #[inline]
+        fn set_syscall_args(&mut self, args: &[usize; 6]) {
+            self.x[$a0..$a0 + 6].copy_from_slice(args);
+        }
+
+        #[inline]
+        fn set_return_value(&mut self, ret: usize) {
+            self.x[$a0] = ret;
+        }
+
+        #[inline]
+        fn set_arg(&mut self, index: usize, value: usize) {
+            debug_assert!(index < 6);
+            self.x[$a0 + index] = value;
+        }
+
+        #[inline]
+        fn set_kernel_sp(&mut self, kernel_sp: usize) {
+            self.kernel_sp = kernel_sp;
+        }
+    };
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use impl_trap_frame_ops;
+
 /// Linux LP64 signal frame `mcontext` codec per architecture.
 pub trait ArchSignalFrame {
     type Context: TrapFrameOps;
@@ -126,73 +218,96 @@ pub trait ArchCpu {
     fn irq_disable() -> bool;
     fn irq_restore(was_enabled: bool);
     fn wait_for_interrupt();
-    fn send_ipi(cpu_mask: usize);
+    fn send_ipi(_cpu_mask: usize) {}
     fn boot_secondary_cpus(
-        hart_mask: usize,
-        kernel_token: usize,
-        secondary_entry: fn(usize) -> !,
-    );
+        _hart_mask: usize,
+        _kernel_token: usize,
+        _secondary_entry: fn(usize) -> !,
+    ) {
+    }
     fn shutdown() -> !;
     fn shutdown_with_status(success: bool) -> !;
 }
 
 /// MMU address translation, PTE encoding, TLB invalidation, and kernel map layout.
-pub trait ArchMmu {
+pub trait ArchMmu: PteCodec {
     const PA_BITS: usize;
-    const PAGE_LEVELS: usize;
     const RAM_BASE: usize;
     const DEFAULT_MEMORY_END: usize;
-    const NEEDS_TRAMPOLINE: bool;
     const FLUSH_TLB_ON_DROP: bool;
 
     fn phys_to_virt(pa: PhysAddr) -> VirtAddr;
-    fn kernel_virt_to_phys(va: usize) -> PhysAddr;
+    fn kernel_virt_to_phys(va: usize) -> PhysAddr {
+        PhysAddr::from_masked(va, Self::PA_BITS)
+    }
     fn mmio_phys_to_virt(pa: PhysAddr, size: usize) -> VirtAddr;
-    fn encode_pte(ppn: PhysPageNum, flags: PteFlags, is_leaf: bool) -> usize;
-    fn decode_pte(raw: usize) -> (PhysPageNum, PteFlags);
     fn root_to_token(root_ppn: PhysPageNum) -> usize;
     fn token_to_root(token: usize) -> PhysPageNum;
     fn activate_table(root_ppn: PhysPageNum);
     fn flush_tlb_local(va: Option<VirtAddr>);
-    fn flush_tlb_all(va: Option<VirtAddr>);
+    fn flush_tlb_all(va: Option<VirtAddr>) {
+        Self::flush_tlb_local(va);
+    }
     fn fence_icache();
-    fn trampoline_paddr() -> Option<PhysAddr>;
-    fn kernel_regions(ram_end: usize) -> KernelRegions;
-    fn kernel_section_bounds() -> Option<KernelSectionBounds>;
+    fn trampoline_paddr() -> Option<PhysAddr> {
+        None
+    }
+    fn kernel_regions(_ram_end: usize) -> KernelRegions {
+        KernelRegions::empty()
+    }
+    fn kernel_section_bounds() -> Option<KernelSectionBounds> {
+        None
+    }
 }
 
-/// Low-level access to physical memory pages that may concurrently be mutated by
-/// userspace running on another CPU hart.
-pub trait ArchUserAccess {
-    unsafe fn copy_from_user_raw(src_phys: *const u8, dst: *mut u8, len: usize);
-    unsafe fn copy_to_user_raw(src: *const u8, dst_phys: *mut u8, len: usize);
-    unsafe fn copy_live_bytes(src: *const u8, dst: *mut u8, len: usize);
-    unsafe fn zero_user_raw(dst_phys: *mut u8, len: usize);
+macro_rules! user_scalar_access {
+    ($load:ident, $store:ident, $ty:ty) => {
+        #[inline]
+        unsafe fn $load(src_phys: *const $ty) -> $ty {
+            src_phys.read()
+        }
 
-    unsafe fn load_user_u8(src_phys: *const u8) -> u8;
-    unsafe fn store_user_u8(dst_phys: *mut u8, val: u8);
-    unsafe fn load_user_u16(src_phys: *const u16) -> u16;
-    unsafe fn store_user_u16(dst_phys: *mut u16, val: u16);
-    unsafe fn load_user_u32(src_phys: *const u32) -> u32;
-    unsafe fn store_user_u32(dst_phys: *mut u32, val: u32);
-    unsafe fn load_user_i32(src_phys: *const i32) -> i32;
-    unsafe fn store_user_i32(dst_phys: *mut i32, val: i32);
-    unsafe fn load_user_u64(src_phys: *const u64) -> u64;
-    unsafe fn store_user_u64(dst_phys: *mut u64, val: u64);
-    unsafe fn load_user_i64(src_phys: *const i64) -> i64;
-    unsafe fn store_user_i64(dst_phys: *mut i64, val: i64);
-    unsafe fn load_user_usize(src_phys: *const usize) -> usize;
-    unsafe fn store_user_usize(dst_phys: *mut usize, val: usize);
+        #[inline]
+        unsafe fn $store(dst_phys: *mut $ty, val: $ty) {
+            dst_phys.write(val);
+        }
+    };
+}
+
+/// Low-level direct-map access to live user memory.
+///
+/// The defaults are for single-core targets. Targets permitting simultaneous
+/// userspace access on other CPUs must provide their own implementations.
+pub trait ArchUserAccess {
+    #[inline]
+    unsafe fn copy_live_bytes(src: *const u8, dst: *mut u8, len: usize) {
+        core::ptr::copy(src, dst, len);
+    }
+
+    #[inline]
+    unsafe fn zero_user_raw(dst_phys: *mut u8, len: usize) {
+        dst_phys.write_bytes(0, len);
+    }
+
+    user_scalar_access!(load_user_u8, store_user_u8, u8);
+    user_scalar_access!(load_user_u16, store_user_u16, u16);
+    user_scalar_access!(load_user_u32, store_user_u32, u32);
+    user_scalar_access!(load_user_i32, store_user_i32, i32);
+    user_scalar_access!(load_user_u64, store_user_u64, u64);
+    user_scalar_access!(load_user_i64, store_user_i64, i64);
+    user_scalar_access!(load_user_usize, store_user_usize, usize);
 }
 
 /// External interrupt controller contract (PLIC on RV64, EIOINTC+PCH-PIC on LA64).
 ///
 /// Stubbed in PR-28 and wired to live device IRQs in PR-32.
 pub trait ArchIrqController {
-    fn init_boot_cpu();
-    fn init_secondary_cpu(cpu_id: usize);
-    fn enable_irq(irq: u32);
-    fn disable_irq(irq: u32);
-    fn claim_irq() -> Option<u32>;
-    fn complete_irq(irq: u32);
+    fn init_boot_cpu() {}
+    fn init_secondary_cpu(_cpu_id: usize) {}
+    fn enable_irq(_irq: u32) {}
+    fn disable_irq(_irq: u32) {}
+    fn claim_irq() -> Option<u32> {
+        None
+    }
+    fn complete_irq(_irq: u32) {}
 }
