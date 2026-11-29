@@ -185,6 +185,7 @@ pub(crate) fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
         *timers = temp;
     }
     if woken {
+        task.wake_permit.store(true, AtomicOrdering::SeqCst);
         crate::task::wake_blocked_task(Arc::clone(task));
     }
 }
@@ -207,7 +208,7 @@ pub fn check_timer() {
         }
     }
     for task in expired {
-        crate::task::WaitQueue::cancel(&task);
+        task.wake_permit.store(true, AtomicOrdering::SeqCst);
         crate::task::wake_blocked_task(task);
     }
 }

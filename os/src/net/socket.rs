@@ -84,38 +84,20 @@ pub(crate) fn wait_for_io() -> SysResult<()> {
 }
 
 pub(crate) fn wait_for_io_until(deadline_ns: Option<usize>) -> SysResult<()> {
-    let now_ms = timer::get_time_ms();
-    let current = task::current_task().unwrap();
-    if crate::syscall::signal::interrupts_wait(&current, now_ms) {
-        crate::syscall::signal::check_alarm();
-        return Err(Errno::EINTR);
+    let deadline = io_wait_deadline(deadline_ns);
+    match crate::sync::wait_for_event(task::poll_waiters().clone(), deadline) {
+        Err(Errno::ETIMEDOUT) => Ok(()),
+        result => result,
     }
-    if let Some(end_ns) = deadline_ns {
-        if timer::get_time_ns() >= end_ns {
-            return Ok(());
-        }
-    }
-    if !task::poll_waiters().register_current_interruptible() {
-        return Err(Errno::EINTR);
-    }
-    let wake_ms = if super::has_active_sockets() {
-        Some(now_ms.saturating_add(1))
+}
+
+pub(crate) fn io_wait_deadline(deadline_ns: Option<usize>) -> Option<usize> {
+    if super::has_active_sockets() {
+        let poll = timer::get_time_ms().saturating_add(1).saturating_mul(1_000_000);
+        Some(deadline_ns.map_or(poll, |end| end.min(poll)))
     } else {
-        deadline_ns.map(|end_ns| {
-            let end_ms = end_ns.saturating_add(999_999) / 1_000_000;
-            end_ms.max(now_ms.saturating_add(1))
-        })
-    };
-    if let Some(wake_ms) = wake_ms {
-        timer::add_timer(wake_ms, current.clone());
+        deadline_ns
     }
-    task::block_current_and_run_next();
-    task::WaitQueue::cancel(&current);
-    if wake_ms.is_some() {
-        timer::remove_timer(current);
-    }
-    task::check_kill_current();
-    Ok(())
 }
 
 impl State {

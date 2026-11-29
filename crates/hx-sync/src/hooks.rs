@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use hx_abi::SysResult;
 
-use crate::WakeCallback;
+use crate::{WaitToken, WakeCallback};
 
 /// Static dependency-inversion vtable for local CPU ID and interrupt masking.
 ///
@@ -23,8 +23,9 @@ pub struct ArchHooks {
 pub struct TaskHooks {
     /// Returns a `WakeCallback` handle that wakes the currently executing task.
     pub current_waker: fn() -> Option<Arc<dyn WakeCallback>>,
-    /// Suspends/blocks the current task until woken, interrupted (`EINTR`), or timed out (`ETIMEDOUT`).
-    pub park_current: fn(Option<u64>) -> SysResult<()>,
+    /// Park with a registration whose lifetime belongs to the sleeping task.
+    /// Only an interruptible park may return `EINTR`.
+    pub park_current: fn(Option<u64>, bool, WaitToken) -> SysResult<()>,
     /// Returns `true` if the current task has a pending interruptible signal.
     pub check_interrupted: fn() -> bool,
     /// Returns monotonic time in nanoseconds.
@@ -49,7 +50,11 @@ mod default_impl {
     fn default_current_waker() -> Option<Arc<dyn WakeCallback>> {
         None
     }
-    fn default_park_current(_timeout_ns: Option<u64>) -> SysResult<()> {
+    fn default_park_current(
+        _timeout_ns: Option<u64>,
+        _interruptible: bool,
+        _token: WaitToken,
+    ) -> SysResult<()> {
         core::hint::spin_loop();
         Ok(())
     }
@@ -174,14 +179,18 @@ pub(crate) mod test_mock {
         })
     }
 
-    fn host_park_current(timeout_ns: Option<u64>) -> SysResult<()> {
-        if host_check_interrupted() {
+    fn host_park_current(
+        timeout_ns: Option<u64>,
+        interruptible: bool,
+        _token: WaitToken,
+    ) -> SysResult<()> {
+        if interruptible && host_check_interrupted() {
             return Err(Errno::EINTR);
         }
         match timeout_ns {
             None => {
                 thread::park();
-                if host_check_interrupted() {
+                if interruptible && host_check_interrupted() {
                     Err(Errno::EINTR)
                 } else {
                     Ok(())
@@ -191,7 +200,7 @@ pub(crate) mod test_mock {
                 let dur = Duration::from_nanos(ns);
                 let start = Instant::now();
                 thread::park_timeout(dur);
-                if host_check_interrupted() {
+                if interruptible && host_check_interrupted() {
                     return Err(Errno::EINTR);
                 }
                 let notified = HOST_WAKER.with(|w| w.notified.swap(false, Ordering::Acquire));
@@ -206,6 +215,25 @@ pub(crate) mod test_mock {
 
     fn host_check_interrupted() -> bool {
         MOCK_INTERRUPTED.with(|f| f.get())
+    }
+
+    #[test]
+    fn pending_signal_only_interrupts_interruptible_park() {
+        let _machine = acquire_mock_machine();
+        set_mock_interrupted(true);
+        let queue = crate::WaitQueue::new();
+        let registration =
+            || queue.register_oneshot(PollEvents::all(), host_current_waker().unwrap());
+        assert_eq!(
+            host_park_current(Some(0), true, registration()),
+            Err(Errno::EINTR)
+        );
+        assert_eq!(
+            host_park_current(Some(0), false, registration()),
+            Err(Errno::ETIMEDOUT)
+        );
+        assert!(queue.is_empty());
+        set_mock_interrupted(false);
     }
 
     fn host_monotonic_time_ns() -> u64 {
@@ -297,9 +325,13 @@ pub(crate) fn current_waker() -> Option<Arc<dyn WakeCallback>> {
 }
 
 #[inline]
-pub(crate) fn park_current(timeout_ns: Option<u64>) -> SysResult<()> {
+pub(crate) fn park_current(
+    timeout_ns: Option<u64>,
+    interruptible: bool,
+    token: WaitToken,
+) -> SysResult<()> {
     let hooks = unsafe { &*TASK_HOOKS.load(Ordering::Acquire) };
-    (hooks.park_current)(timeout_ns)
+    (hooks.park_current)(timeout_ns, interruptible, token)
 }
 
 #[inline]

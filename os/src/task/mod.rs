@@ -7,7 +7,6 @@ mod signal;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
-mod wait_queue;
 
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};
@@ -30,9 +29,22 @@ pub use processor::{
 };
 pub use signal::SignalFlags;
 pub(crate) use manager::{has_ready_task, wake_blocked_task};
+pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait};
 pub use task::{TaskControlBlock, TaskStatus};
 pub(crate) use task::TaskControlBlockInner;
-pub(crate) use wait_queue::{poll_waiters, wake_poll_waiters, WaitQueue};
+use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
+
+lazy_static! {
+    static ref POLL_WAITERS: HxWaitQueue = HxWaitQueue::new();
+}
+
+pub(crate) fn poll_waiters() -> &'static HxWaitQueue {
+    &POLL_WAITERS
+}
+
+pub(crate) fn wake_poll_waiters() {
+    POLL_WAITERS.wake_all(PollEvents::all());
+}
 
 pub fn suspend_current_and_run_next() {
     // There must be an application running.
@@ -184,10 +196,10 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         }
         let exit_uid = process_inner.uid;
         if let Some(waiters) = parent_waiters {
-            waiters.wake_all();
+            waiters.wake_all(PollEvents::all());
         }
         if let Some(waiters) = init_waiters {
-            waiters.wake_all();
+            waiters.wake_all(PollEvents::all());
         }
 
         // deallocate user res (including tid/trap_cx/ustack) of all threads

@@ -1,7 +1,7 @@
 use hx_abi::SysResult;
 use super::user_abi::{abi_bytes, read_abi};
 use hx_abi::{EpollEvent, Errno};
-use super::fs::{file_by_fd, poll_deadline, poll_file, poll_wait, with_io_file};
+use super::fs::{file_by_fd, poll_deadline, poll_file, poll_wait, with_io_file, PollRegistrations};
 use super::net::install;
 use crate::fs::File;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
@@ -42,12 +42,12 @@ pub struct Epoll {
 }
 
 impl Watch {
-    fn probe(&self) -> (u32, u64, u64) {
+    fn probe(&self, registrations: Option<&mut PollRegistrations>) -> (u32, u64, u64) {
         if !self.enabled {
             return (0, self.last_in_gen, self.last_out_gen);
         }
         self.file.upgrade().map_or((0, 0, 0), |file| {
-            let active = u32::from(poll_file(file.as_ref())) & (self.events | EPOLLERR_HUP);
+            let active = u32::from(poll_file(file.as_ref(), self.events as u16, registrations)) & (self.events | EPOLLERR_HUP);
             let (in_gen, out_gen) = file.poll_generations();
             (active, in_gen, out_gen)
         })
@@ -67,7 +67,7 @@ impl Watch {
     }
 
     fn ready(&self) -> u32 {
-        let (active, in_gen, out_gen) = self.probe();
+        let (active, in_gen, out_gen) = self.probe(None);
         if self.edge_ready(active, in_gen, out_gen) {
             active
         } else {
@@ -134,7 +134,9 @@ impl Epoll {
         }
     }
 
-    fn collect(&self, pointer: usize, max_events: usize) -> SysResult<usize> {
+    fn collect(
+        &self, pointer: usize, max_events: usize, registrations: &mut PollRegistrations,
+    ) -> SysResult<usize> {
         let token = current_user_token();
         let mut watches = self.watches.exclusive_access();
         watches.retain(|watch| watch.file.strong_count() != 0);
@@ -144,7 +146,7 @@ impl Epoll {
                 break;
             }
             let watch = watches.front_mut().unwrap();
-            let (active, in_gen, out_gen) = watch.probe();
+            let (active, in_gen, out_gen) = watch.probe(Some(registrations));
             if active == 0 {
                 if watch.events & EPOLLET != 0 {
                     watch.edge_reported = false;
@@ -259,7 +261,7 @@ pub(super) fn wait(
         with_io_file(file_by_fd(fd)?, |file| {
             let epoll = file.as_any().downcast_ref::<Epoll>().ok_or(Errno::EINVAL)?;
             super::signal::with_signal_mask(mask, mask_size, || {
-                poll_wait(deadline, || epoll.collect(pointer, max))
+                poll_wait(deadline, |registrations| epoll.collect(pointer, max, registrations))
             })
         })
     })();

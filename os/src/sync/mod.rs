@@ -6,6 +6,7 @@ mod semaphore;
 mod up;
 
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use hx_abi::{Errno, SysResult};
 use hx_sync::{ArchHooks, TaskHooks};
@@ -43,7 +44,7 @@ impl WakeCallback for KernelTaskWaker {
     }
 }
 
-fn kernel_current_waker() -> Option<Arc<dyn WakeCallback>> {
+pub(crate) fn kernel_current_waker() -> Option<Arc<dyn WakeCallback>> {
     let task = crate::task::current_task()?;
     task.wake_permit.store(false, Ordering::SeqCst);
     Some(Arc::new(KernelTaskWaker {
@@ -51,46 +52,79 @@ fn kernel_current_waker() -> Option<Arc<dyn WakeCallback>> {
     }))
 }
 
-fn kernel_park_current(timeout_ns: Option<u64>) -> SysResult<()> {
-    crate::task::check_kill_current();
-    if kernel_check_interrupted() {
-        return Err(Errno::EINTR);
+/// Wait for a readiness change. The caller drops its condition guard first.
+pub(crate) fn wait_for_event(queue: HxWaitQueue, deadline_ns: Option<usize>) -> SysResult<()> {
+    let waker = kernel_current_waker().expect("event wait outside a task");
+    let token = queue.register_oneshot(PollEvents::all(), waker);
+    drop(queue);
+    park_registered(alloc::vec![token], deadline_ns)
+}
+
+pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>) -> SysResult<()> {
+    if deadline_ns.map_or(false, |end| crate::timer::get_time_ns() >= end) {
+        return if kernel_check_interrupted() {
+            Err(Errno::EINTR)
+        } else {
+            Err(Errno::ETIMEDOUT)
+        };
     }
-    let Some(task) = crate::task::current_task() else {
-        core::hint::spin_loop();
-        return Ok(());
+    park_with_tokens(tokens, deadline_ns.map(|ns| ns as u64), true)
+}
+
+fn kernel_park_current(
+    timeout_ns: Option<u64>,
+    interruptible: bool,
+    token: WaitToken,
+) -> SysResult<()> {
+    let deadline = timeout_ns.map(|ns| kernel_monotonic_time_ns().saturating_add(ns));
+    park_with_tokens(alloc::vec![token], deadline, interruptible)
+}
+
+fn park_with_tokens(
+    tokens: Vec<WaitToken>,
+    deadline: Option<u64>,
+    interruptible: bool,
+) -> SysResult<()> {
+    debug_assert_eq!(
+        current_irq_depth(),
+        0,
+        "cannot park while holding a spinlock"
+    );
+    // A killed task's kernel stack is discarded. The TCB owns registrations until it resumes.
+    let task = crate::task::current_task().unwrap();
+    {
+        let mut inner = task.inner_exclusive_access();
+        debug_assert!(
+            inner.wait_tokens.is_empty(),
+            "task already has wait registrations"
+        );
+        inner.wait_tokens = tokens;
+        inner.wait_interruptible = interruptible;
+    }
+    let result = if interruptible && kernel_check_interrupted() {
+        Err(Errno::EINTR)
+    } else {
+        if let Some(deadline_ns) = deadline {
+            let wake_ms = (deadline_ns.saturating_add(999_999) / 1_000_000) as usize;
+            crate::timer::add_timer(wake_ms.max(crate::timer::get_time_ms() + 1), task);
+        } else {
+            drop(task);
+        }
+        let parked = crate::task::park_current_unless_permitted();
+        if deadline.is_some() {
+            crate::timer::remove_timer(crate::task::current_task().unwrap());
+        }
+        if interruptible && kernel_check_interrupted() {
+            Err(Errno::EINTR)
+        } else if parked && deadline.map_or(false, |end| crate::timer::get_time_ns() as u64 >= end)
+        {
+            Err(Errno::ETIMEDOUT)
+        } else {
+            Ok(())
+        }
     };
-    match timeout_ns {
-        None => {
-            let _ = crate::task::park_current_unless_permitted();
-            crate::task::check_kill_current();
-            if kernel_check_interrupted() {
-                Err(Errno::EINTR)
-            } else {
-                Ok(())
-            }
-        }
-        Some(ns) => {
-            let now_ns = crate::timer::get_time_ns() as u64;
-            let deadline_ns = now_ns.saturating_add(ns);
-            let wake_ms = ((deadline_ns + 999_999) / 1_000_000) as usize;
-            crate::timer::add_timer(
-                wake_ms.max(crate::timer::get_time_ms() + 1),
-                Arc::clone(&task),
-            );
-            let parked = crate::task::park_current_unless_permitted();
-            crate::timer::remove_timer(task);
-            crate::task::check_kill_current();
-            if kernel_check_interrupted() {
-                return Err(Errno::EINTR);
-            }
-            if parked && (crate::timer::get_time_ns() as u64) >= deadline_ns {
-                Err(Errno::ETIMEDOUT)
-            } else {
-                Ok(())
-            }
-        }
-    }
+    crate::task::clear_wait_tokens(&crate::task::current_task().unwrap());
+    result
 }
 
 fn kernel_check_interrupted() -> bool {

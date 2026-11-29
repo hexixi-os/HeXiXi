@@ -1,3 +1,4 @@
+use hx_sync::{PollEvents, WaitToken, WakeCallback};
 use hx_abi::SysResult;
 use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
@@ -1269,22 +1270,53 @@ pub(super) fn poll_deadline(pointer: usize) -> SysResult<Option<usize>> {
     Ok(Some(crate::timer::get_time_ns().saturating_add(duration as usize)))
 }
 
-pub(super) fn poll_wait(deadline: Option<usize>, mut scan: impl FnMut() -> SysResult<usize>) -> SysResult<usize> {
+pub(super) struct PollRegistrations {
+    callback: Arc<dyn WakeCallback>,
+    tokens: Vec<WaitToken>,
+}
+
+pub(super) fn poll_wait(
+    deadline: Option<usize>,
+    mut scan: impl FnMut(&mut PollRegistrations) -> SysResult<usize>,
+) -> SysResult<usize> {
     loop {
         crate::net::poll();
-        let ready = scan()?;
+        let callback = crate::sync::kernel_current_waker().unwrap();
+        let mut registrations = PollRegistrations { callback, tokens: Vec::new() };
+        let ready = scan(&mut registrations)?;
         if ready != 0 || deadline.map_or(false, |end| crate::timer::get_time_ns() >= end) {
             return Ok(ready);
         }
         crate::console::flush_current_tty();
-        crate::net::wait_for_io_until(deadline)?;
+        // Descriptors without a native wait queue use the global readiness broadcast.
+        let PollRegistrations { callback, mut tokens } = registrations;
+        tokens.push(crate::task::poll_waiters().register_oneshot(PollEvents::all(), callback));
+        let sleep_deadline = crate::net::io_wait_deadline(deadline);
+        match crate::sync::park_registered(tokens, sleep_deadline) {
+            Ok(()) | Err(Errno::ETIMEDOUT) => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
-pub(super) fn poll_file(file: &dyn fs::File) -> u16 {
-    let ready = file.poll_events();
+pub(super) fn poll_file(
+    file: &dyn fs::File,
+    requested: u16,
+    registrations: Option<&mut PollRegistrations>,
+) -> u16 {
+    const NORMAL: u16 = 1 | 4;
+    let interested = requested | ((requested & (NORMAL << 6)) >> 6);
+    let ready = match (file.pollable(), registrations) {
+        (Some(pollable), Some(registrations)) => pollable
+            .poll(
+                PollEvents::from_bits_truncate(u32::from(interested)),
+                Some((&registrations.callback, &mut registrations.tokens)),
+            )
+            .bits() as u16,
+        _ => file.poll_events(),
+    };
     // POLLRDNORM and POLLWRNORM are aliases for normal read/write readiness.
-    ready | ((ready & (1 | 4)) << 6)
+    ready | ((ready & NORMAL) << 6)
 }
 
 pub fn sys_ppoll([fds, nfds, timeout, mask, mask_size, _]: [usize; 6]) -> SysResult {
@@ -1298,7 +1330,7 @@ pub fn sys_ppoll([fds, nfds, timeout, mask, mask_size, _]: [usize; 6]) -> SysRes
         let deadline = poll_deadline(timeout)?;
         let token = current_user_token();
         super::signal::with_signal_mask(mask, mask_size, || {
-            poll_wait(deadline, || {
+            poll_wait(deadline, |registrations| {
                 let mut ready = 0;
                 for i in 0..nfds {
                     let base = fds + i * size_of::<PollFd>();
@@ -1308,7 +1340,7 @@ pub fn sys_ppoll([fds, nfds, timeout, mask, mask_size, _]: [usize; 6]) -> SysRes
                         0
                     } else {
                         file_by_fd(fd as usize)
-                            .map_or(POLLNVAL, |file| poll_file(file.as_ref()) & (events | POLLERR | POLLHUP))
+                            .map_or(POLLNVAL, |file| poll_file(file.as_ref(), events, Some(registrations)) & (events | POLLERR | POLLHUP))
                     };
                     try_write_user(token, (base + 6) as *mut u16, returned).ok_or(Errno::EFAULT)?;
                     ready += (returned != 0) as usize;

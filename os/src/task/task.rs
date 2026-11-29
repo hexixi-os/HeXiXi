@@ -1,5 +1,5 @@
 use super::id::{try_kstack_alloc, TaskUserRes};
-use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext, WaitQueue};
+use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
 use crate::fs::SuspendedPipeIo;
 use crate::trap::TrapContext;
 use crate::{
@@ -44,7 +44,8 @@ pub struct TaskControlBlockInner {
     pub trap_cx_ppn: PhysPageNum,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
-    pub(super) wait_queue: Option<Weak<WaitQueue>>,
+    pub(crate) wait_interruptible: bool,
+    pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
     pub exit_code: Option<i32>,
     /// CLONE_CHILD_CLEARTID 的地址：线程退出时把它清零
     pub clear_child_tid: usize,
@@ -128,7 +129,8 @@ impl TaskControlBlock {
                     trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
-                    wait_queue: None,
+                    wait_interruptible: false,
+                    wait_tokens: Vec::new(),
                     exit_code: None,
                     clear_child_tid: 0,
                     set_child_tid: None,

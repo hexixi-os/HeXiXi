@@ -7,7 +7,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 pub use socket::SocketFile;
 pub use unix::{UnixAddress, UnixKind, UnixSocket};
-pub(crate) use socket::{wait_for_io_until, Kind, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
+pub(crate) use socket::{io_wait_deadline, Kind, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
 pub(crate) use unix::unix_unlink;
 
 use crate::sync::UPSafeCell;

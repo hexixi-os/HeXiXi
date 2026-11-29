@@ -1,9 +1,10 @@
+use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use crate::fs::{File, OpenFlags};
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
-use crate::task::{current_process, current_task, wake_poll_waiters, WaitQueue};
+use crate::task::{current_process, wake_poll_waiters};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
@@ -108,42 +109,11 @@ fn copy_in_vec(buffer: &UserBuffer) -> Vec<u8> {
     out
 }
 
-fn wait_on(queue: &Arc<WaitQueue>, deadline_ns: Option<usize>) -> SysResult<()> {
-    if crate::syscall::signal::current_wait_interrupted() {
-        return Err(Errno::EINTR);
+fn wait_on(queue: HxWaitQueue, deadline_ns: Option<usize>) -> SysResult<()> {
+    match wait_for_event(queue, deadline_ns) {
+        Err(Errno::ETIMEDOUT) => Err(Errno::EAGAIN),
+        result => result,
     }
-    if let Some(end) = deadline_ns {
-        if crate::timer::get_time_ns() >= end {
-            return Err(Errno::EAGAIN);
-        }
-    }
-    let current = current_task().unwrap();
-    if !queue.register_current_interruptible() {
-        return Err(Errno::EINTR);
-    }
-    let has_timer = if let Some(end) = deadline_ns {
-        let now = crate::timer::get_time_ns();
-        let remain_ms = end.saturating_sub(now).saturating_add(999_999) / 1_000_000;
-        let expire_ms = crate::timer::get_time_ms().saturating_add(remain_ms.max(1));
-        crate::timer::add_timer(expire_ms, Arc::clone(&current));
-        true
-    } else {
-        false
-    };
-    crate::task::block_current_and_run_next();
-    WaitQueue::cancel(&current);
-    if has_timer {
-        crate::timer::remove_timer(current);
-    }
-    if crate::syscall::signal::current_wait_interrupted() {
-        return Err(Errno::EINTR);
-    }
-    if let Some(end) = deadline_ns {
-        if crate::timer::get_time_ns() >= end {
-            return Err(Errno::EAGAIN);
-        }
-    }
-    Ok(())
 }
 
 struct StreamBuffer {
@@ -151,8 +121,8 @@ struct StreamBuffer {
     cap: usize,
     closed_read: bool,
     closed_write: bool,
-    readers: Arc<WaitQueue>,
-    writers: Arc<WaitQueue>,
+    readers: HxWaitQueue,
+    writers: HxWaitQueue,
     in_gen: u64,
     out_gen: u64,
 }
@@ -165,8 +135,8 @@ impl StreamBuffer {
                 cap,
                 closed_read: false,
                 closed_write: false,
-                readers: WaitQueue::new(),
-                writers: WaitQueue::new(),
+                readers: HxWaitQueue::new(),
+                writers: HxWaitQueue::new(),
                 in_gen: 0,
                 out_gen: 0,
             })
@@ -177,7 +147,7 @@ impl StreamBuffer {
         if !self.closed_write {
             self.closed_write = true;
             self.in_gen = self.in_gen.wrapping_add(1);
-            self.readers.wake_all();
+            self.readers.wake_all(PollEvents::all());
             wake_poll_waiters();
         }
     }
@@ -186,7 +156,7 @@ impl StreamBuffer {
         if !self.closed_read {
             self.closed_read = true;
             self.out_gen = self.out_gen.wrapping_add(1);
-            self.writers.wake_all();
+            self.writers.wake_all(PollEvents::all());
             wake_poll_waiters();
         }
     }
@@ -198,8 +168,8 @@ struct DgramQueue {
     max_bytes: usize,
     closed_read: bool,
     closed_write: bool,
-    readers: Arc<WaitQueue>,
-    writers: Arc<WaitQueue>,
+    readers: HxWaitQueue,
+    writers: HxWaitQueue,
     in_gen: u64,
     out_gen: u64,
 }
@@ -213,8 +183,8 @@ impl DgramQueue {
                 max_bytes: max_bytes.max(MIN_BUF_CAP),
                 closed_read: false,
                 closed_write: false,
-                readers: WaitQueue::new(),
-                writers: WaitQueue::new(),
+                readers: HxWaitQueue::new(),
+                writers: HxWaitQueue::new(),
                 in_gen: 0,
                 out_gen: 0,
             })
@@ -230,7 +200,7 @@ impl DgramQueue {
         if !self.closed_write {
             self.closed_write = true;
             self.in_gen = self.in_gen.wrapping_add(1);
-            self.readers.wake_all();
+            self.readers.wake_all(PollEvents::all());
             wake_poll_waiters();
         }
     }
@@ -239,7 +209,7 @@ impl DgramQueue {
         if !self.closed_read {
             self.closed_read = true;
             self.out_gen = self.out_gen.wrapping_add(1);
-            self.writers.wake_all();
+            self.writers.wake_all(PollEvents::all());
             wake_poll_waiters();
         }
     }
@@ -251,8 +221,8 @@ struct UnixListenerState {
     cred: UnixCred,
     backlog: usize,
     queue: VecDeque<(Arc<UnixSocket>, UnixAddress)>,
-    acceptors: Arc<WaitQueue>,
-    connectors: Arc<WaitQueue>,
+    acceptors: HxWaitQueue,
+    connectors: HxWaitQueue,
     closed: bool,
     in_gen: u64,
 }
@@ -495,8 +465,8 @@ impl UnixSocket {
                         cred: current_cred(),
                         backlog,
                         queue: VecDeque::new(),
-                        acceptors: WaitQueue::new(),
-                        connectors: WaitQueue::new(),
+                        acceptors: HxWaitQueue::new(),
+                        connectors: HxWaitQueue::new(),
                         closed: false,
                         in_gen: 0,
                     })
@@ -540,18 +510,18 @@ impl UnixSocket {
                     }
                     let (sock, peer) = l.queue.pop_front().unwrap();
                     sock.state.exclusive_access().nonblock = nonblock;
-                    l.connectors.wake_all();
+                    l.connectors.wake_all(PollEvents::all());
                     return Ok((sock, peer));
                 }
                 if l.closed {
                     return Err(Errno::EINVAL);
                 }
-                Arc::clone(&l.acceptors)
+                l.acceptors.clone()
             };
             if self_nonblock {
                 return Err(Errno::EAGAIN);
             }
-            wait_on(&acceptors, deadline)?;
+            wait_on(acceptors, deadline)?;
         }
     }
 
@@ -685,7 +655,7 @@ impl UnixSocket {
                         });
                         l.queue.push_back((server_sock, local_addr));
                         l.in_gen = l.in_gen.wrapping_add(1);
-                        l.acceptors.wake_all();
+                        l.acceptors.wake_all(PollEvents::all());
                         wake_poll_waiters();
                         drop(l);
 
@@ -695,13 +665,13 @@ impl UnixSocket {
                         state.peer_cred = Some(server_cred);
                         return Ok(());
                     }
-                    Arc::clone(&l.connectors)
+                    l.connectors.clone()
                 };
 
                 if self_nonblock {
                     return Err(Errno::EAGAIN);
                 }
-                wait_on(&connectors, None)?;
+                wait_on(connectors, None)?;
             }
         }
     }
@@ -768,8 +738,8 @@ impl UnixSocket {
             UnixPhase::Listening(ref listener) => {
                 let mut l = listener.exclusive_access();
                 l.closed = true;
-                l.acceptors.wake_all();
-                l.connectors.wake_all();
+                l.acceptors.wake_all(PollEvents::all());
+                l.connectors.wake_all(PollEvents::all());
                 wake_poll_waiters();
                 Ok(())
             }
@@ -834,16 +804,16 @@ impl UnixSocket {
                                 });
                             }
                             q.in_gen = q.in_gen.wrapping_add(1);
-                            q.readers.wake_all();
+                            q.readers.wake_all(PollEvents::all());
                             wake_poll_waiters();
                             return Ok(copied);
                         }
-                        Arc::clone(&q.writers)
+                        q.writers.clone()
                     };
                     if nonblock {
                         return Err(Errno::EAGAIN);
                     }
-                    wait_on(&writers, deadline)?;
+                    wait_on(writers, deadline)?;
                 }
             }
             UnixKind::SeqPacket => {
@@ -871,16 +841,16 @@ impl UnixSocket {
                             q.bytes += payload.len();
                             q.packets.push_back((payload, local_addr));
                             q.in_gen = q.in_gen.wrapping_add(1);
-                            q.readers.wake_all();
+                            q.readers.wake_all(PollEvents::all());
                             wake_poll_waiters();
                             return Ok(size);
                         }
-                        Arc::clone(&q.writers)
+                        q.writers.clone()
                     };
                     if nonblock {
                         return Err(Errno::EAGAIN);
                     }
-                    wait_on(&writers, deadline)?;
+                    wait_on(writers, deadline)?;
                 }
             }
             UnixKind::Dgram => {
@@ -924,16 +894,16 @@ impl UnixSocket {
                             q.bytes += payload.len();
                             q.packets.push_back((payload, local_addr));
                             q.in_gen = q.in_gen.wrapping_add(1);
-                            q.readers.wake_all();
+                            q.readers.wake_all(PollEvents::all());
                             wake_poll_waiters();
                             return Ok(size);
                         }
-                        Arc::clone(&q.writers)
+                        q.writers.clone()
                     };
                     if nonblock {
                         return Err(Errno::EAGAIN);
                     }
-                    wait_on(&writers, deadline)?;
+                    wait_on(writers, deadline)?;
                 }
             }
         }
@@ -981,7 +951,7 @@ impl UnixSocket {
                             if flags & MSG_PEEK == 0 {
                                 q.buf.drain(..count);
                                 q.out_gen = q.out_gen.wrapping_add(1);
-                                q.writers.wake_all();
+                                q.writers.wake_all(PollEvents::all());
                                 wake_poll_waiters();
                             }
                             return Ok((count, None));
@@ -989,12 +959,12 @@ impl UnixSocket {
                         if q.closed_write || q.closed_read {
                             return Ok((0, None));
                         }
-                        Arc::clone(&q.readers)
+                        q.readers.clone()
                     };
                     if nonblock {
                         return Err(Errno::EAGAIN);
                     }
-                    wait_on(&readers, deadline)?;
+                    wait_on(readers, deadline)?;
                 }
             }
             UnixKind::SeqPacket | UnixKind::Dgram => {
@@ -1015,7 +985,7 @@ impl UnixSocket {
                             q.packets.pop_front().map(|pkt| {
                                 q.bytes = q.bytes.saturating_sub(pkt.0.len());
                                 q.out_gen = q.out_gen.wrapping_add(1);
-                                q.writers.wake_all();
+                                q.writers.wake_all(PollEvents::all());
                                 wake_poll_waiters();
                                 pkt
                             })
@@ -1037,12 +1007,12 @@ impl UnixSocket {
                         if q.closed_read || (eof_on_peer_close && q.closed_write) {
                             return Ok((0, None));
                         }
-                        Arc::clone(&q.readers)
+                        q.readers.clone()
                     };
                     if nonblock {
                         return Err(Errno::EAGAIN);
                     }
-                    wait_on(&readers, deadline)?;
+                    wait_on(readers, deadline)?;
                 }
             }
         }
@@ -1160,8 +1130,8 @@ impl Drop for UnixSocket {
             UnixPhase::Listening(ref listener) => {
                 let mut l = listener.exclusive_access();
                 l.closed = true;
-                l.acceptors.wake_all();
-                l.connectors.wake_all();
+                l.acceptors.wake_all(PollEvents::all());
+                l.connectors.wake_all(PollEvents::all());
                 wake_poll_waiters();
             }
             UnixPhase::Fresh => {}
@@ -1173,11 +1143,35 @@ impl hx_sync::Pollable for UnixSocket {
     fn poll(
         &self,
         events: hx_sync::PollEvents,
-        _waiter: Option<(
+        waiter: Option<(
             &alloc::sync::Arc<dyn hx_sync::WakeCallback>,
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
+        if let Some((callback, tokens)) = waiter {
+            let mut register = |queue: &HxWaitQueue| {
+                tokens.push(queue.register_callback(events, Arc::clone(callback)));
+            };
+            let state = self.state.exclusive_access();
+            match &state.phase {
+                UnixPhase::Fresh => {}
+                UnixPhase::Listening(listener) => register(&listener.exclusive_access().acceptors),
+                UnixPhase::StreamConnected { rx, tx } => {
+                    register(&rx.exclusive_access().readers);
+                    register(&tx.exclusive_access().writers);
+                }
+                UnixPhase::SeqConnected { rx, tx } => {
+                    register(&rx.exclusive_access().readers);
+                    register(&tx.exclusive_access().writers);
+                }
+                UnixPhase::Dgram { rx, tx, .. } => {
+                    register(&rx.exclusive_access().readers);
+                    if let Some(tx) = tx {
+                        register(&tx.exclusive_access().writers);
+                    }
+                }
+            }
+        }
         let ready = hx_sync::PollEvents::from_bits_truncate(self.poll_events_raw() as u32);
         let mask = events
             | hx_sync::PollEvents::ERR

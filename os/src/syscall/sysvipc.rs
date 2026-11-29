@@ -1,5 +1,6 @@
 //! System V IPC: Shared Memory (`shm*`), Message Queues (`msg*`), and Semaphores (`sem*`).
 
+use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use crate::config::PAGE_SIZE;
@@ -9,7 +10,7 @@ use crate::mm::{
     USER_END,
 };
 use crate::sync::UPSafeCell;
-use crate::task::{block_current_and_run_next, current_process, current_task, current_user_token, WaitQueue};
+use crate::task::{current_process, current_user_token};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::sync::Arc;
@@ -561,8 +562,8 @@ struct MsgQueue {
     lspid: i32,
     lrpid: i32,
     messages: VecDeque<(i64, Vec<u8>)>,
-    readers: Arc<WaitQueue>,
-    writers: Arc<WaitQueue>,
+    readers: HxWaitQueue,
+    writers: HxWaitQueue,
 }
 
 struct MsgTable {
@@ -617,8 +618,8 @@ pub fn sys_msgget(key: i32, msgflg: usize) -> SysResult {
             lspid: 0,
             lrpid: 0,
             messages: VecDeque::new(),
-            readers: WaitQueue::new(),
-            writers: WaitQueue::new(),
+            readers: HxWaitQueue::new(),
+            writers: HxWaitQueue::new(),
         },
     );
     Ok(id as usize)
@@ -672,25 +673,15 @@ pub fn sys_msgsnd(msqid: i32, msgp: usize, msgsz: usize, msgflg: usize) -> SysRe
             q.messages.push_back((mtype, data));
             let readers = q.readers.clone();
             drop(table);
-            readers.wake_all();
+            readers.wake_all(PollEvents::all());
             return Ok(0);
         }
         if msgflg & IPC_NOWAIT != 0 {
             return Err(Errno::EAGAIN); // EAGAIN
         }
         let writers = q.writers.clone();
-        if !writers.register_current_interruptible() {
-            return Err(Errno::EINTR);
-        }
         drop(table);
-        block_current_and_run_next();
-        if let Some(t) = current_task() {
-            WaitQueue::cancel(&t);
-        }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
-        }
+        wait_for_event(writers, None)?;
     }
 }
 
@@ -770,7 +761,7 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
             out.extend_from_slice(&payload[..copy_len]);
             UserBuffer::new(ubufs).copy_from(&out);
             if !is_copy {
-                writers.wake_all();
+                writers.wake_all(PollEvents::all());
             }
             return Ok(copy_len as usize);
         }
@@ -779,18 +770,8 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
             return Err(Errno::ENOMSG); // ENOMSG
         }
         let readers = q.readers.clone();
-        if !readers.register_current_interruptible() {
-            return Err(Errno::EINTR);
-        }
         drop(table);
-        block_current_and_run_next();
-        if let Some(t) = current_task() {
-            WaitQueue::cancel(&t);
-        }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
-        }
+        wait_for_event(readers, None)?;
     }
 }
 
@@ -910,8 +891,8 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
             }
             let removed = table.queues.remove(&(msqid as usize)).unwrap();
             drop(table);
-            removed.readers.wake_all();
-            removed.writers.wake_all();
+            removed.readers.wake_all(PollEvents::all());
+            removed.writers.wake_all(PollEvents::all());
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -934,7 +915,7 @@ struct SemSet {
     ctime: i64,
     sems: Vec<SemElem>,
     undos: BTreeMap<usize, Vec<i32>>, // pid -> per-sem undo delta
-    waiters: Arc<WaitQueue>,
+    waiters: HxWaitQueue,
 }
 
 struct SemTable {
@@ -994,7 +975,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
             ctime: now_sec(),
             sems: vec![SemElem::default(); nsems as usize],
             undos: BTreeMap::new(),
-            waiters: WaitQueue::new(),
+            waiters: HxWaitQueue::new(),
         },
     );
     Ok(id as usize)
@@ -1104,7 +1085,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             }
             let removed = table.sets.remove(&(semid as usize)).unwrap();
             drop(table);
-            removed.waiters.wake_all();
+            removed.waiters.wake_all(PollEvents::all());
             Ok(0)
         }
         GETVAL | GETPID | GETNCNT | GETZCNT => {
@@ -1157,7 +1138,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             s.ctime = now_sec();
             let wq = s.waiters.clone();
             drop(table);
-            wq.wake_all();
+            wq.wake_all(PollEvents::all());
             Ok(0)
         }
         GETALL => {
@@ -1229,7 +1210,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             s.ctime = now_sec();
             let wq = s.waiters.clone();
             drop(table);
-            wq.wake_all();
+            wq.wake_all(PollEvents::all());
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -1342,7 +1323,7 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
             s.otime = now_sec();
             let wq = s.waiters.clone();
             drop(table);
-            wq.wake_all();
+            wq.wake_all(PollEvents::all());
             return Ok(0);
         }
 
@@ -1361,23 +1342,8 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
             s.sems[bnum].ncnt = s.sems[bnum].ncnt.saturating_add(1);
         }
         let wq = s.waiters.clone();
-        if !wq.register_current_interruptible() {
-            if bop == 0 {
-                s.sems[bnum].zcnt = s.sems[bnum].zcnt.saturating_sub(1);
-            } else {
-                s.sems[bnum].ncnt = s.sems[bnum].ncnt.saturating_sub(1);
-            }
-            return Err(Errno::EINTR);
-        }
         drop(table);
-        if let Some(dl) = deadline_ms {
-            crate::timer::add_timer(dl, current_task().unwrap());
-        }
-        block_current_and_run_next();
-        if let Some(t) = current_task() {
-            WaitQueue::cancel(&t);
-            crate::timer::remove_timer(t);
-        }
+        let result = wait_for_event(wq, deadline_ms.map(|ms| ms.saturating_mul(1_000_000)));
         {
             let mut table = SEM_TABLE.exclusive_access();
             if let Some(s) = table.sets.get_mut(&id) {
@@ -1390,9 +1356,9 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
                 return Err(Errno::EIDRM); // EIDRM
             }
         }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
+        match result {
+            Err(Errno::ETIMEDOUT) => return Err(Errno::EAGAIN),
+            other => other?,
         }
         if let Some(dl) = deadline_ms {
             if crate::timer::get_time_ms() >= dl {
@@ -1426,7 +1392,7 @@ pub(crate) fn on_process_exit(pid: usize, shm: &[ShmAttachment]) {
         }
     }
     for wq in to_wake {
-        wq.wake_all();
+        wq.wake_all(PollEvents::all());
     }
 }
 

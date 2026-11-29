@@ -1,9 +1,10 @@
+use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::File;
 use crate::mm::{UserBuffer, UserBufferIterator};
 use crate::sync::UPSafeCell;
-use crate::task::{block_current_and_run_next, current_task, WaitQueue};
+use crate::task::current_task;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -39,19 +40,19 @@ impl Pipe {
             if readable {
                 ring.readers_open += 1;
                 ring.write_gen = ring.write_gen.wrapping_add(1);
-                ring.writers.wake_all();
+                ring.writers.wake_all(PollEvents::all());
             }
             if writable {
                 ring.writers_open += 1;
                 ring.had_writer = true;
                 ring.read_gen = ring.read_gen.wrapping_add(1);
-                ring.readers.wake_all();
+                ring.readers.wake_all(PollEvents::all());
             }
         }
         crate::task::wake_poll_waiters();
         if !nonblock && !(readable && writable) {
             loop {
-                let mut ring = buffer.exclusive_access();
+                let ring = buffer.exclusive_access();
                 let peer_ready = if readable {
                     ring.writers_open > 0 || ring.had_writer
                 } else {
@@ -61,26 +62,12 @@ impl Pipe {
                     break;
                 }
                 let wq = if readable {
-                    Arc::clone(&ring.readers)
+                    ring.readers.clone()
                 } else {
-                    Arc::clone(&ring.writers)
+                    ring.writers.clone()
                 };
-                if !wq.register_current_interruptible() {
-                    if readable {
-                        ring.readers_open -= 1;
-                    }
-                    if writable {
-                        ring.writers_open -= 1;
-                    }
-                    return Err(Errno::EINTR); // EINTR
-                }
                 drop(ring);
-                block_current_and_run_next();
-                if let Some(t) = current_task() {
-                    WaitQueue::cancel(&t);
-                }
-                crate::task::check_kill_current();
-                if crate::syscall::signal::current_wait_interrupted() {
+                if let Err(error) = wait_for_event(wq, None) {
                     let mut ring = buffer.exclusive_access();
                     if readable {
                         ring.readers_open -= 1;
@@ -88,7 +75,7 @@ impl Pipe {
                     if writable {
                         ring.writers_open -= 1;
                     }
-                    return Err(Errno::EINTR);
+                    return Err(error);
                 }
             }
         }
@@ -145,7 +132,7 @@ impl Pipe {
             } else {
                 RingBufferStatus::Normal
             };
-            ring.writers.wake_all();
+            ring.writers.wake_all(PollEvents::all());
         }
         Ok(rounded)
     }
@@ -185,18 +172,11 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            if !waiters.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
+            let queue = waiters.clone();
             drop(output_ring);
             drop(input_ring);
-            block_current_and_run_next();
-            if let Some(task) = current_task() {
-                WaitQueue::cancel(&task);
-            }
-            crate::task::check_kill_current();
-            if crate::syscall::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(queue, None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -235,17 +215,10 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            if !ring.writers.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
+            let queue = ring.writers.clone();
             drop(ring);
-            block_current_and_run_next();
-            if let Some(task) = current_task() {
-                WaitQueue::cancel(&task);
-            }
-            crate::task::check_kill_current();
-            if crate::syscall::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(queue, None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -272,17 +245,10 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            if !ring.readers.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
+            let queue = ring.readers.clone();
             drop(ring);
-            block_current_and_run_next();
-            if let Some(t) = current_task() {
-                WaitQueue::cancel(&t);
-            }
-            crate::task::check_kill_current();
-            if crate::syscall::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(queue, None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -315,17 +281,10 @@ impl Pipe {
                 if nonblock {
                     return if written == 0 { Errno::EAGAIN.as_neg_isize() } else { written as isize };
                 }
-                if !ring.writers.register_current_interruptible() {
-                    return if written == 0 { Errno::EINTR.as_neg_isize() } else { written as isize };
-                }
+                let queue = ring.writers.clone();
                 drop(ring);
-                block_current_and_run_next();
-                if let Some(t) = current_task() {
-                    WaitQueue::cancel(&t);
-                }
-                crate::task::check_kill_current();
-                if crate::syscall::signal::current_wait_interrupted() {
-                    return if written == 0 { Errno::EINTR.as_neg_isize() } else { written as isize };
+                if let Err(error) = wait_for_event(queue, None) {
+                    return if written == 0 { error.as_neg_isize() } else { written as isize };
                 }
                 continue;
             }
@@ -361,8 +320,8 @@ pub struct PipeRingBuffer {
     readers_open: usize,
     writers_open: usize,
     had_writer: bool,
-    readers: Arc<WaitQueue>,
-    writers: Arc<WaitQueue>,
+    readers: HxWaitQueue,
+    writers: HxWaitQueue,
     read_gen: u64,
     write_gen: u64,
 }
@@ -385,8 +344,8 @@ impl PipeRingBuffer {
             readers_open,
             writers_open,
             had_writer,
-            readers: WaitQueue::new(),
-            writers: WaitQueue::new(),
+            readers: HxWaitQueue::new(),
+            writers: HxWaitQueue::new(),
             read_gen: 0,
             write_gen: u64::from(readers_open > 0),
         }
@@ -448,7 +407,7 @@ impl PipeRingBuffer {
             RingBufferStatus::Normal
         };
         self.write_gen = self.write_gen.wrapping_add(1);
-        self.writers.wake_all();
+        self.writers.wake_all(PollEvents::all());
     }
 
     fn append_bytes(&mut self, src: &[u8]) {
@@ -463,7 +422,7 @@ impl PipeRingBuffer {
             RingBufferStatus::Normal
         };
         self.read_gen = self.read_gen.wrapping_add(1);
-        self.readers.wake_all();
+        self.readers.wake_all(PollEvents::all());
     }
 
     pub fn available_read(&self) -> usize {
@@ -514,12 +473,12 @@ impl Drop for Pipe {
         if self.readable {
             ring.readers_open = ring.readers_open.saturating_sub(1);
             ring.write_gen = ring.write_gen.wrapping_add(1);
-            ring.writers.wake_all();
+            ring.writers.wake_all(PollEvents::all());
         }
         if self.writable {
             ring.writers_open = ring.writers_open.saturating_sub(1);
             ring.read_gen = ring.read_gen.wrapping_add(1);
-            ring.readers.wake_all();
+            ring.readers.wake_all(PollEvents::all());
         }
         drop(ring);
         crate::task::wake_poll_waiters();
@@ -530,31 +489,40 @@ pub(crate) struct SuspendedPipeIo(UserBufferIterator);
 
 unsafe impl Send for SuspendedPipeIo {}
 
-fn block_pipe_io(buffer: UserBufferIterator) -> UserBufferIterator {
+fn block_pipe_io(buffer: UserBufferIterator, queue: HxWaitQueue) -> SysResult<UserBufferIterator> {
     current_task()
         .unwrap()
         .inner_exclusive_access()
         .suspended_pipe_io = Some(SuspendedPipeIo(buffer));
-    block_current_and_run_next();
-    current_task()
+    let wait = wait_for_event(queue, None);
+    let buffer = current_task()
         .unwrap()
         .inner_exclusive_access()
         .suspended_pipe_io
         .take()
         .unwrap()
-        .0
+        .0;
+    wait.map(|()| buffer)
 }
 
 impl hx_sync::Pollable for Pipe {
     fn poll(
         &self,
         events: hx_sync::PollEvents,
-        _waiter: Option<(
+        waiter: Option<(
             &Arc<dyn hx_sync::WakeCallback>,
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
         let ring = self.buffer.exclusive_access();
+        if let Some((callback, tokens)) = waiter {
+            if self.readable {
+                tokens.push(ring.readers.register_callback(events, Arc::clone(callback)));
+            }
+            if self.writable {
+                tokens.push(ring.writers.register_callback(events, Arc::clone(callback)));
+            }
+        }
         let mut ev = hx_sync::PollEvents::empty();
         if self.readable {
             if ring.available_read() != 0 {
@@ -640,7 +608,7 @@ impl File for Pipe {
             if count != 0 {
                 let read_count = ring.read_into(&mut buf_iter, count);
                 ring.write_gen = ring.write_gen.wrapping_add(1);
-                ring.writers.wake_all();
+                ring.writers.wake_all(PollEvents::all());
                 drop(ring);
                 crate::task::wake_poll_waiters();
                 return read_count as isize;
@@ -651,11 +619,12 @@ impl File for Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize(); // EAGAIN
             }
-            if !ring.readers.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize(); // EINTR
-            }
+            let queue = ring.readers.clone();
             drop(ring);
-            buf_iter = block_pipe_io(buf_iter);
+            buf_iter = match block_pipe_io(buf_iter, queue) {
+                Ok(buffer) => buffer,
+                Err(error) => return error.as_neg_isize(),
+            };
         }
     }
 
@@ -694,22 +663,20 @@ impl File for Pipe {
                         write_size as isize
                     };
                 }
-                if !ring.writers.register_current_interruptible() {
-                    return if write_size == 0 {
-                        Errno::EINTR.as_neg_isize()
-                    } else {
-                        write_size as isize
-                    };
-                }
+                let queue = ring.writers.clone();
                 drop(ring);
-                buf_iter = block_pipe_io(buf_iter);
+                buf_iter = match block_pipe_io(buf_iter, queue) {
+                    Ok(buffer) => buffer,
+                    Err(error) if write_size == 0 => return error.as_neg_isize(),
+                    Err(_) => return write_size as isize,
+                };
                 continue;
             }
             let count = available.min(rem);
             let written = ring.write_from(&mut buf_iter, count);
             write_size += written;
             ring.read_gen = ring.read_gen.wrapping_add(1);
-            ring.readers.wake_all();
+            ring.readers.wake_all(PollEvents::all());
             drop(ring);
             crate::task::wake_poll_waiters();
         }

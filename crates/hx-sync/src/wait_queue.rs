@@ -233,7 +233,7 @@ impl WaitQueue {
             };
 
             // Register BEFORE re-evaluating `cond()` so no concurrent wakeup can be lost.
-            let _token = self.register_oneshot(PollEvents::all(), waker);
+            let token = self.register_oneshot(PollEvents::all(), waker);
 
             if cond() {
                 return Ok(());
@@ -257,13 +257,8 @@ impl WaitQueue {
                 None => None,
             };
 
-            match hooks::park_current(remaining_ns) {
+            match hooks::park_current(remaining_ns, interruptible, token) {
                 Ok(()) => {
-                    if cond() {
-                        return Ok(());
-                    }
-                }
-                Err(Errno::EINTR) if !interruptible => {
                     if cond() {
                         return Ok(());
                     }

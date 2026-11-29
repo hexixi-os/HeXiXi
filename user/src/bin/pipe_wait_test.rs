@@ -215,6 +215,27 @@ fn alarm_interrupts_reader() {
     assert_eq!(close(writer), 0);
 }
 
+fn signal_interrupts_poll() {
+    const SIGUSR1: usize = 10;
+    let [reader, writer] = endpoints();
+    let pid = child_pid();
+    if pid == 0 {
+        assert_eq!(close(reader), 0);
+        set_handler(SIGUSR1, alarm_handler as *const () as usize);
+        ALARM_HANDLED.store(false, Ordering::Relaxed);
+        assert_eq!(write(writer, b"r"), 1);
+        assert_eq!(syscall(73, [0, 0, 0, 0]), EINTR);
+        assert!(ALARM_HANDLED.load(Ordering::Relaxed));
+        exit(0);
+    }
+    assert_eq!(close(writer), 0);
+    assert_eq!(read(reader, &mut [0]), 1);
+    sleep(20);
+    assert_eq!(kill(pid as usize, 1 << SIGUSR1), 0);
+    reap(pid, 0);
+    assert_eq!(close(reader), 0);
+}
+
 #[no_mangle]
 fn main(argc: usize, _argv: &[&str]) -> i32 {
     let benchmark = open("pipe_wait_bench\0", OpenFlags::RDONLY);
@@ -239,6 +260,7 @@ fn main(argc: usize, _argv: &[&str]) -> i32 {
         killed_reader();
         group_exit_cancels_reader();
         alarm_interrupts_reader();
+        signal_interrupts_poll();
         println!("pipe-wait-test-ok");
     }
     0

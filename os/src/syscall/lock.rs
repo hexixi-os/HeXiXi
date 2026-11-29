@@ -1,12 +1,13 @@
 //! Advisory file locks (`flock` and `fcntl` POSIX/OFD record locks) and per-description owner/lease state.
 
+use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, Flock};
 use crate::fs::File;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::UPSafeCell;
-use crate::task::{block_current_and_run_next, current_process, current_task, current_user_token, WaitQueue};
+use crate::task::{current_process, current_user_token};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -48,18 +49,18 @@ struct RecordLock {
 #[derive(Default)]
 struct InodeLockState {
     records: Vec<RecordLock>,
-    waiters: Option<Arc<WaitQueue>>,
+    waiters: Option<HxWaitQueue>,
 }
 
 impl InodeLockState {
-    fn wq(&mut self) -> Arc<WaitQueue> {
-        self.waiters.get_or_insert_with(WaitQueue::new).clone()
+    fn wq(&mut self) -> HxWaitQueue {
+        self.waiters.get_or_insert_with(HxWaitQueue::new).clone()
     }
 }
 
 struct FlockEntry {
     holders: BTreeMap<usize, bool>, // ofd_key -> exclusive
-    waiters: Arc<WaitQueue>,
+    waiters: HxWaitQueue,
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +126,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
                     table.remove(&key);
                 }
                 drop(table);
-                wq.wake_all();
+                wq.wake_all(PollEvents::all());
             }
         }
         return Ok(0);
@@ -135,7 +136,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
         let mut table = FLOCK_TABLE.exclusive_access();
         let entry = table.entry(key).or_insert_with(|| FlockEntry {
             holders: BTreeMap::new(),
-            waiters: WaitQueue::new(),
+            waiters: HxWaitQueue::new(),
         });
         let conflict = entry.holders.iter().any(|(&holder, &is_ex)| {
             holder != me && (want_ex || is_ex)
@@ -145,7 +146,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
             let wq = entry.waiters.clone();
             drop(table);
             if !want_ex {
-                wq.wake_all();
+                wq.wake_all(PollEvents::all());
             }
             return Ok(0);
         }
@@ -153,18 +154,8 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
             return Err(Errno::EAGAIN); // EWOULDBLOCK / EAGAIN
         }
         let wq = entry.waiters.clone();
-        if !wq.register_current_interruptible() {
-            return Err(Errno::EINTR);
-        }
         drop(table);
-        block_current_and_run_next();
-        if let Some(t) = current_task() {
-            WaitQueue::cancel(&t);
-        }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
-        }
+        wait_for_event(wq, None)?;
     }
 }
 
@@ -368,7 +359,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
             }
             drop(table);
             if let Some(wq) = wq {
-                wq.wake_all();
+                wq.wake_all(PollEvents::all());
             }
         }
         return Ok(0);
@@ -396,7 +387,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
             WAIT_FOR.exclusive_access().remove(&pid);
             if l_type == F_RDLCK {
                 if let Some(wq) = wq {
-                    wq.wake_all();
+                    wq.wake_all(PollEvents::all());
                 }
             }
             return Ok(0);
@@ -412,21 +403,10 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
             WAIT_FOR.exclusive_access().insert(pid, real_blockers);
         }
         let wq = state.wq();
-        if !wq.register_current_interruptible() {
-            drop(table);
-            WAIT_FOR.exclusive_access().remove(&pid);
-            return Err(Errno::EINTR);
-        }
         drop(table);
-        block_current_and_run_next();
-        if let Some(t) = current_task() {
-            WaitQueue::cancel(&t);
-        }
+        let result = wait_for_event(wq, None);
         WAIT_FOR.exclusive_access().remove(&pid);
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
-        }
+        result?;
     }
 }
 
@@ -571,7 +551,7 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
             drop(table);
             if changed {
                 if let Some(wq) = wq {
-                    wq.wake_all();
+                    wq.wake_all(PollEvents::all());
                 }
             }
         }
@@ -586,7 +566,7 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
                     flocks.remove(&key);
                 }
                 drop(flocks);
-                wq.wake_all();
+                wq.wake_all(PollEvents::all());
             }
         }
     }
@@ -615,6 +595,6 @@ pub fn release_process_locks(pid: usize) {
         }
     }
     for wq in to_wake {
-        wq.wake_all();
+        wq.wake_all(PollEvents::all());
     }
 }

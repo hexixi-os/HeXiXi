@@ -1,7 +1,8 @@
-use super::{ProcessControlBlock, TaskControlBlock, TaskStatus, WaitQueue};
+use super::{ProcessControlBlock, TaskControlBlock, TaskStatus};
 use crate::sync::UPSafeCell;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use lazy_static::*;
 
 pub struct TaskManager {
@@ -69,13 +70,33 @@ pub fn add_task(task: Arc<TaskControlBlock>) {
 }
 
 pub fn remove_task(task: Arc<TaskControlBlock>) {
-    WaitQueue::cancel(&task);
+    clear_wait_tokens(&task);
     TASK_MANAGER.exclusive_access().remove(task);
+}
+
+pub(crate) fn clear_wait_tokens(task: &TaskControlBlock) {
+    let tokens = {
+        let mut inner = task.inner_exclusive_access();
+        inner.wait_interruptible = false;
+        core::mem::take(&mut inner.wait_tokens)
+    };
+    drop(tokens);
+}
+
+pub(crate) fn interrupt_blocked_wait(task: &Arc<TaskControlBlock>) {
+    task.wake_permit.store(true, Ordering::SeqCst);
+    let waiting = {
+        let inner = task.inner_exclusive_access();
+        !inner.job_parked && inner.wait_interruptible
+    };
+    if waiting {
+        wake_blocked_task(Arc::clone(task));
+    }
 }
 
 pub(crate) fn wake_blocked_task(task: Arc<TaskControlBlock>) {
     let mut inner = task.inner_exclusive_access();
-    if inner.task_status == TaskStatus::Blocking && inner.exit_code.is_none() {
+    if inner.task_status == TaskStatus::Blocking && !inner.job_parked && inner.exit_code.is_none() {
         inner.task_status = TaskStatus::Ready;
         drop(inner);
         add_task(task);

@@ -2,6 +2,7 @@
 //! `eventfd2(19)`, `signalfd4(74)`, `timerfd_create(85)`, `timerfd_settime(86)`,
 //! `timerfd_gettime(87)`, and `memfd_create(279)`.
 
+use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, ITimerSpec, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_REALTIME_ALARM};
@@ -9,7 +10,7 @@ use super::net::install;
 use crate::fs::{overlay, File};
 use crate::mm::{translated_path, try_read_user, try_write_user, UserBuffer};
 use crate::sync::UPSafeCell;
-use crate::task::{block_current_and_run_next, current_process, current_task, current_user_token, WaitQueue};
+use crate::task::{current_process, current_task, current_user_token};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -23,8 +24,8 @@ struct EventFdInner {
     counter: u64,
     read_gen: u64,
     write_gen: u64,
-    readers: Arc<WaitQueue>,
-    writers: Arc<WaitQueue>,
+    readers: HxWaitQueue,
+    writers: HxWaitQueue,
 }
 
 pub struct EventFdFile {
@@ -37,12 +38,20 @@ impl hx_sync::Pollable for EventFdFile {
     fn poll(
         &self,
         events: hx_sync::PollEvents,
-        _waiter: Option<(
+        waiter: Option<(
             &Arc<dyn hx_sync::WakeCallback>,
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
         let inner = self.inner.exclusive_access();
+        if let Some((callback, tokens)) = waiter {
+            if events.contains(PollEvents::IN) {
+                tokens.push(inner.readers.register_callback(events, Arc::clone(callback)));
+            }
+            if events.contains(PollEvents::OUT) {
+                tokens.push(inner.writers.register_callback(events, Arc::clone(callback)));
+            }
+        }
         let mut ev = hx_sync::PollEvents::empty();
         if inner.counter > 0 {
             ev |= hx_sync::PollEvents::IN;
@@ -114,24 +123,17 @@ impl File for EventFdFile {
                 let writers = inner.writers.clone();
                 drop(inner);
                 buf.copy_from(&val.to_ne_bytes());
-                writers.wake_all();
+                writers.wake_all(PollEvents::all());
                 crate::task::wake_poll_waiters();
                 return 8;
             }
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize(); // EAGAIN
             }
-            if !inner.readers.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
+            let queue = inner.readers.clone();
             drop(inner);
-            block_current_and_run_next();
-            if let Some(t) = current_task() {
-                WaitQueue::cancel(&t);
-            }
-            crate::task::check_kill_current();
-            if super::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(queue, None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -158,7 +160,7 @@ impl File for EventFdFile {
                 let readers = inner.readers.clone();
                 drop(inner);
                 if add > 0 {
-                    readers.wake_all();
+                    readers.wake_all(PollEvents::all());
                     crate::task::wake_poll_waiters();
                 }
                 return 8;
@@ -166,17 +168,10 @@ impl File for EventFdFile {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            if !inner.writers.register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
+            let queue = inner.writers.clone();
             drop(inner);
-            block_current_and_run_next();
-            if let Some(t) = current_task() {
-                WaitQueue::cancel(&t);
-            }
-            crate::task::check_kill_current();
-            if super::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(queue, None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -194,8 +189,8 @@ pub fn sys_eventfd2(initval: u32, flags: u32) -> SysResult {
                 counter: u64::from(initval),
                 read_gen: u64::from(initval > 0),
                 write_gen: 1,
-                readers: WaitQueue::new(),
-                writers: WaitQueue::new(),
+                readers: HxWaitQueue::new(),
+                writers: HxWaitQueue::new(),
             })
         },
     });
@@ -215,6 +210,7 @@ struct TimerFdInner {
 }
 
 pub struct TimerFdFile {
+    waiters: HxWaitQueue,
     clockid: i32,
     flags: AtomicU32,
     inner: UPSafeCell<TimerFdInner>,
@@ -253,6 +249,8 @@ pub(crate) fn check_timerfds() {
         if !inner.expiry_notified && timer.now_ns() >= inner.deadline_ns {
             inner.expiry_notified = true;
             ready = true;
+            drop(inner);
+            timer.waiters.wake_all(PollEvents::IN);
         }
         true
     });
@@ -320,11 +318,16 @@ impl hx_sync::Pollable for TimerFdFile {
     fn poll(
         &self,
         events: hx_sync::PollEvents,
-        _waiter: Option<(
+        waiter: Option<(
             &Arc<dyn hx_sync::WakeCallback>,
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
+        if let Some((callback, tokens)) = waiter {
+            if events.contains(PollEvents::IN) {
+                tokens.push(self.waiters.register_callback(events, Arc::clone(callback)));
+            }
+        }
         if self.expirations_peek() > 0 && events.contains(hx_sync::PollEvents::IN) {
             hx_sync::PollEvents::IN
         } else {
@@ -385,17 +388,9 @@ impl File for TimerFdFile {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            match next_mono {
-                Some(deadline) => {
-                    if let Err(e) = crate::net::wait_for_io_until(Some(deadline as usize)) {
-                        return e.as_neg_isize();
-                    }
-                }
-                None => {
-                    if let Err(e) = crate::net::wait_for_io_until(None) {
-                        return e.as_neg_isize();
-                    }
-                }
+            match wait_for_event(self.waiters.clone(), next_mono.map(|ns| ns as usize)) {
+                Ok(()) | Err(Errno::ETIMEDOUT) => {}
+                Err(error) => return error.as_neg_isize(),
             }
         }
     }
@@ -417,6 +412,7 @@ pub fn sys_timerfd_create(clockid: i32, flags: u32) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let file = Arc::new(TimerFdFile {
+        waiters: HxWaitQueue::new(),
         clockid,
         flags: AtomicU32::new(flags & TFD_NONBLOCK),
         inner: unsafe {
@@ -504,6 +500,7 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
         ARMED_TIMERFDS.exclusive_access().insert(key, Arc::downgrade(&file));
         crate::timer::arm_within_ms(timerfd_delay_ms(deadline_ns.saturating_sub(now)));
     }
+    tfd.waiters.wake_all(PollEvents::IN);
     crate::task::wake_poll_waiters();
     Ok(0)
 }
@@ -544,13 +541,16 @@ const SFD_NONBLOCK: u32 = 0o4000;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 
 pub struct SignalFdFile {
+    waiters: HxWaitQueue,
     mask: UPSafeCell<u64>,
     flags: AtomicU32,
 }
 
 impl SignalFdFile {
-    pub(crate) fn watches(&self, signal: u64) -> bool {
-        *self.mask.exclusive_access() & signal != 0
+    pub(crate) fn notify_signal(&self, signal: u64) {
+        if *self.mask.exclusive_access() & signal != 0 {
+            self.waiters.wake_all(PollEvents::IN);
+        }
     }
 
     fn has_pending(&self) -> bool {
@@ -567,11 +567,16 @@ impl hx_sync::Pollable for SignalFdFile {
     fn poll(
         &self,
         events: hx_sync::PollEvents,
-        _waiter: Option<(
+        waiter: Option<(
             &Arc<dyn hx_sync::WakeCallback>,
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
+        if let Some((callback, tokens)) = waiter {
+            if events.contains(PollEvents::IN) {
+                tokens.push(self.waiters.register_callback(events, Arc::clone(callback)));
+            }
+        }
         if self.has_pending() && events.contains(hx_sync::PollEvents::IN) {
             hx_sync::PollEvents::IN
         } else {
@@ -636,16 +641,8 @@ impl File for SignalFdFile {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            if !crate::task::poll_waiters().register_current_interruptible() {
-                return Errno::EINTR.as_neg_isize();
-            }
-            block_current_and_run_next();
-            if let Some(t) = current_task() {
-                WaitQueue::cancel(&t);
-            }
-            crate::task::check_kill_current();
-            if super::signal::current_wait_interrupted() {
-                return Errno::EINTR.as_neg_isize();
+            if let Err(error) = wait_for_event(self.waiters.clone(), None) {
+                return error.as_neg_isize();
             }
         }
     }
@@ -665,6 +662,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
     let mask = mask & !UNBLOCKABLE;
     if fd == -1 {
         let file = Arc::new(SignalFdFile {
+        waiters: HxWaitQueue::new(),
             mask: unsafe { UPSafeCell::new(mask) },
             flags: AtomicU32::new(flags & SFD_NONBLOCK),
         });
@@ -680,6 +678,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
             return Err(Errno::EINVAL);
         };
         *sfd.mask.exclusive_access() = mask;
+        sfd.waiters.wake_all(PollEvents::IN);
         crate::task::wake_poll_waiters();
         Ok(fd as usize)
     }

@@ -1,3 +1,4 @@
+use crate::sync::{wait_for_event, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
@@ -7,7 +8,7 @@ use crate::mm::{
 use crate::sync::UPSafeCell;
 use crate::task::{
     current_process, current_task, current_user_token, ProcessControlBlock,
-    ProcessControlBlockInner, WaitQueue,
+    ProcessControlBlockInner,
 };
 use alloc::{collections::{BTreeMap, VecDeque}, sync::{Arc, Weak}};
 use lazy_static::lazy_static;
@@ -304,11 +305,9 @@ pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> SysResult {
         thread.signal_mask = next & !UNBLOCKABLE;
     }
     // Signal delivery saves the original mask in the handler's sigreturn frame.
-    while crate::task::poll_waiters().register_current_interruptible() {
-        crate::task::block_current_and_run_next();
-        WaitQueue::cancel(&current_task().unwrap());
+    loop {
+        wait_for_event(crate::task::poll_waiters().clone(), None)?;
     }
-    Err(Errno::EINTR)
 }
 
 // Standard signals coalesce, while each real-time occurrence retains its own siginfo.
@@ -421,19 +420,17 @@ fn discard_pending(inner: &mut ProcessControlBlockInner, signo: usize) {
 }
 
 fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
-    WaitQueue::interrupt(task);
+    crate::task::interrupt_blocked_wait(task);
     crate::timer::interrupt_sleep(task);
     super::futex::interrupt_waiter(task);
 }
 
 fn wake_signal_fd_readers(inner: &ProcessControlBlockInner, signo: usize) {
     let bit = signal_bit(signo);
-    if inner.fd_table.iter().flatten().any(|file| {
-        file.as_any()
-            .downcast_ref::<super::eventfd::SignalFdFile>()
-            .map_or(false, |signalfd| signalfd.watches(bit))
-    }) {
-        crate::task::wake_poll_waiters();
+    for file in inner.fd_table.iter().flatten() {
+        if let Some(signalfd) = file.as_any().downcast_ref::<super::eventfd::SignalFdFile>() {
+            signalfd.notify_signal(bit);
+        }
     }
 }
 
@@ -483,7 +480,7 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
             }
             inner.child_waiters.clone()
         };
-        waiters.wake_all();
+        waiters.wake_all(PollEvents::all());
     }
 }
 

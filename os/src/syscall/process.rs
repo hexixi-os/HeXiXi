@@ -362,18 +362,7 @@ pub fn sys_waitid(
             }
             return Ok(0);
         }
-        crate::task::check_kill_current();
-        if !waiters.register_current_interruptible() {
-            return Err(Errno::EINTR);
-        }
-        crate::task::block_current_and_run_next();
-        if let Some(current) = crate::task::current_task() {
-            crate::task::WaitQueue::cancel(&current);
-        }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR);
-        }
+        crate::sync::wait_for_event(waiters, None)?;
     }
 }
 
@@ -436,18 +425,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         if options & WNOHANG != 0 {
             return Ok(0);
         }
-        crate::task::check_kill_current();
-        if !waiters.register_current_interruptible() {
-            return Err(Errno::EINTR); // EINTR
-        }
-        crate::task::block_current_and_run_next();
-        if let Some(current) = crate::task::current_task() {
-            crate::task::WaitQueue::cancel(&current);
-        }
-        crate::task::check_kill_current();
-        if super::signal::current_wait_interrupted() {
-            return Err(Errno::EINTR); // EINTR
-        }
+        crate::sync::wait_for_event(waiters, None)?;
     }
 }
 
@@ -1263,7 +1241,7 @@ pub fn sys_pselect6(
         bytes == 0 || (readfds.is_null() && writefds.is_null() && exceptfds.is_null());
     if sleep_only {
         return match super::signal::with_signal_mask(mask_ptr, mask_size, || {
-            super::fs::poll_wait(deadline, || Ok(0))
+            super::fs::poll_wait(deadline, |_| Ok(0))
         }) {
             Ok(_) => Ok(0),
             Err(error) => Err(error),
@@ -1288,7 +1266,7 @@ pub fn sys_pselect6(
     let mut final_w = alloc::vec![0u8; bytes];
     let mut final_e = alloc::vec![0u8; bytes];
     let result = super::signal::with_signal_mask(mask_ptr, mask_size, || {
-        super::fs::poll_wait(deadline, || {
+        super::fs::poll_wait(deadline, |registrations| {
             final_r.fill(0);
             final_w.fill(0);
             final_e.fill(0);
@@ -1319,7 +1297,9 @@ pub fn sys_pselect6(
                 let Some(file) = &files[fd] else {
                     return Err(Errno::EBADF); // EBADF
                 };
-                let events = file.poll_events();
+                let requested = u16::from(want_r) | (u16::from(want_w) << 2)
+                    | (u16::from(want_e) << 1);
+                let events = super::fs::poll_file(file.as_ref(), requested, Some(registrations));
                 if want_r && (events & (1 | 8 | 16) != 0 || file.poll_readable()) {
                     final_r[fd / 8] |= 1 << (fd % 8);
                     nready += 1;
