@@ -1,6 +1,6 @@
 //! Dynamic VFS mount table and [`FileSystemRegistry`] (`docs/ARCHITECTURE.md` §3.5).
 //!
-//! Replaces the closed `enum MountBackend` and legacy `UPSafeCell` with:
+//! Replaces the closed `enum MountBackend` and legacy exclusive cells with:
 //! - [`FS_REGISTRY`]: dynamic [`hx_vfs_core::FileSystemRegistry`] allowing any [`FileSystemType`]
 //!   (`ext4`, `tmpfs`, `proc`, `devtmpfs`, `easyfs`, `overlay`, or PR-30 writable EXT4) to register
 //!   at boot or runtime.

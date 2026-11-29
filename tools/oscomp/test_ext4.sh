@@ -3,6 +3,7 @@
 set -euo pipefail
 
 tool_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$tool_dir/../.." && pwd)
 official_image=${1:-}
 if [ -n "$official_image" ]; then
     official_image=$(cd "$(dirname "$official_image")" && pwd)/$(basename "$official_image")
@@ -10,9 +11,32 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-rustc +stable --edition 2021 "$tool_dir/tests/ext4_probe.rs" -o ext4_probe
-rustc +stable --edition 2021 --cfg 'feature="page_cache_adaptive"' \
-    "$tool_dir/tests/ext4_probe.rs" -o ext4_probe_adaptive
+cp "$repo/Cargo.lock" Cargo.lock
+cat > Cargo.toml <<EOF
+[package]
+name = "ext4_probe"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ext4_probe"
+path = '$tool_dir/tests/ext4_probe.rs'
+
+[dependencies]
+hx-abi = { path = '$repo/crates/hx-abi' }
+hx-driver-core = { path = '$repo/crates/hx-driver-core' }
+hx-mm-types = { path = '$repo/crates/hx-mm-types' }
+hx-sync = { path = '$repo/crates/hx-sync' }
+hx-vfs-core = { path = '$repo/crates/hx-vfs-core' }
+
+[features]
+page_cache_adaptive = []
+page_cache_none = []
+EOF
+cargo +stable build --target-dir "$tmp/host"
+cp "$tmp/host/debug/ext4_probe" ext4_probe
+cargo +stable build --target-dir "$tmp/host" --features page_cache_adaptive
+cp "$tmp/host/debug/ext4_probe" ext4_probe_adaptive
 
 truncate -s 32M fixture.img
 mkfs.ext4 -q -F -b 4096 fixture.img

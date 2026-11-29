@@ -1,3 +1,4 @@
+use hx_sync::SleepMutex;
 use crate::fs::ext4::{self, Ext4Fs};
 use crate::fs::page_cache::InodePageCache;
 use alloc::sync::Arc;
@@ -119,7 +120,7 @@ impl Inode for Ext4VfsInode {
             flags: IrqSpinLock::new(
                 flags & !(OpenFlags::CLOEXEC | OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::NOCTTY | OpenFlags::TRUNC),
             ),
-            offset: IrqSpinLock::new(0),
+            offset: SleepMutex::new(0),
         }))
     }
 
@@ -132,7 +133,7 @@ struct Ext4VfsOpenFile {
     dentry: Option<Arc<Dentry>>,
     inode: Arc<Ext4VfsInode>,
     flags: IrqSpinLock<OpenFlags>,
-    offset: IrqSpinLock<usize>,
+    offset: SleepMutex<usize>,
 }
 
 impl OpenFile for Ext4VfsOpenFile {

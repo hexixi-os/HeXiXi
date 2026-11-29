@@ -240,7 +240,7 @@ impl KernelFs for RootOverlayFs {
     fn open_executable(&self, full: &str, _rel: &str) -> SysResult<Executable> {
         match overlay_get(full) {
             Some(OverlayEntry::File(data)) => {
-                return data.exclusive_access().snapshot().map(Executable::Overlay);
+                return data.lock().snapshot().map(Executable::Overlay);
             }
             Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => {
                 return Err(Errno::EACCES);
@@ -469,7 +469,7 @@ impl KernelFs for RootOverlayFs {
                 Some(Ext4File::new(Arc::clone(fs), inode.clone())),
                 inode.mode & 0o7777,
             )?;
-            let mut d = data.exclusive_access();
+            let mut d = data.lock();
             if let Some(perm) = m {
                 d.mode = (d.mode & !0o7777) | (perm & 0o7777);
             }

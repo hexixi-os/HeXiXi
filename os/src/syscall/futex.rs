@@ -2,7 +2,7 @@ use hx_abi::SysResult;
 use super::user_abi::read_timeout_ns;
 use hx_abi::Errno;
 use crate::mm::{futex_phys_addr, try_read_user, PhysAddrExt, UserValue, VirtAddr};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{
     block_current_and_run_next, current_process, current_task, current_user_token,
     TaskControlBlock,
@@ -24,7 +24,7 @@ struct Waiter {
 }
 
 lazy_static! {
-    static ref WAITERS: UPSafeCell<VecDeque<Waiter>> = unsafe { UPSafeCell::new(VecDeque::new()) };
+    static ref WAITERS: IrqSpinLock<VecDeque<Waiter>> = IrqSpinLock::new(VecDeque::new());
 }
 
 fn is_shared_mapping(token: usize, address: usize) -> bool {
@@ -72,7 +72,7 @@ pub(crate) fn wake_one(token: usize, address: usize) {
             |()| None,
         );
     let private_key = Key::Private { token, address };
-    let mut waiters = WAITERS.exclusive_access();
+    let mut waiters = WAITERS.lock();
     if let Some(shared) = shared_key {
         if wake_matching(&mut waiters, shared, 1, u32::MAX) > 0 {
             return;
@@ -83,7 +83,7 @@ pub(crate) fn wake_one(token: usize, address: usize) {
 
 pub(crate) fn remove_task(task: &Arc<TaskControlBlock>) {
     WAITERS
-        .exclusive_access()
+        .lock()
         .retain(|waiter| !Arc::ptr_eq(&waiter.task, task));
 }
 
@@ -206,7 +206,7 @@ pub(crate) fn exit_robust_list(task: &Arc<TaskControlBlock>, token: usize) {
 }
 
 pub(crate) fn interrupt_waiter(task: &Arc<TaskControlBlock>) {
-    let mut waiters = WAITERS.exclusive_access();
+    let mut waiters = WAITERS.lock();
     if let Some(index) = waiters.iter().position(|waiter| Arc::ptr_eq(&waiter.task, task)) {
         resume(waiters.remove(index).unwrap(), Err(Errno::EINTR));
     }
@@ -214,7 +214,7 @@ pub(crate) fn interrupt_waiter(task: &Arc<TaskControlBlock>) {
 
 pub(crate) fn next_waiter_ms() -> Option<usize> {
     WAITERS
-        .exclusive_access()
+        .lock()
         .iter()
         .filter_map(|w| w.deadline.map(|ns| (ns + 999_999) / 1_000_000))
         .min()
@@ -222,7 +222,7 @@ pub(crate) fn next_waiter_ms() -> Option<usize> {
 
 pub(crate) fn check_waiters() {
     let now = crate::timer::get_time_ns();
-    let mut waiters = WAITERS.exclusive_access();
+    let mut waiters = WAITERS.lock();
     let mut index = 0;
     while index < waiters.len() {
         let waiter = &waiters[index];
@@ -296,7 +296,7 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
                 return Err(Errno::EINTR);
             }
             // Kernel entry is serialized and interrupts stay masked, so no wake can slip in before blocking.
-            WAITERS.exclusive_access().push_back(Waiter {
+            WAITERS.lock().push_back(Waiter {
                 key,
                 bits,
                 deadline,
@@ -337,7 +337,7 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
             } else {
                 None
             };
-            let mut waiters = WAITERS.exclusive_access();
+            let mut waiters = WAITERS.lock();
             let woken = wake_matching(&mut waiters, key, count as usize, bits);
             let mut moved = 0;
             if let Some(key2) = target_key {

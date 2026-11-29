@@ -133,8 +133,9 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         res.release_mappings();
     }
     task_inner.user_io_frames.clear();
-    task_inner.user_io_file = None;
+    let file = task_inner.user_io_file.take();
     drop(task_inner);
+    drop(file);
     drop(task);
     // however, if this is the main thread of current process
     // the process should terminate at once
@@ -206,6 +207,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         // it has to be done before we dealloc the whole memory_set
         // otherwise they will be deallocated twice
         let mut recycle_res = Vec::<TaskUserRes>::new();
+        let mut pinned_files = Vec::new();
         for task in process_inner.tasks.iter().filter(|t| t.is_some()) {
             let task = task.as_ref().unwrap();
             // Unlink waits before dropping an in-flight file, which can wake its peer.
@@ -213,7 +215,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             let mut task_inner = task.inner_exclusive_access();
             task_inner.suspended_pipe_io = None;
             task_inner.user_io_frames.clear();
-            task_inner.user_io_file = None;
+            pinned_files.extend(task_inner.user_io_file.take());
             if let Some(res) = task_inner.res.take() {
                 recycle_res.push(res);
             }
@@ -223,6 +225,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         // for now to avoid deadlock/double borrow problem.
         drop(process_inner);
         recycle_res.clear();
+        drop(pinned_files);
 
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
@@ -357,12 +360,12 @@ static HAS_RECYCLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 
 lazy_static! {
     /// 已退出线程的 TCB 延迟回收（不能在自己的内核栈上析构）
-    static ref RECYCLE_QUEUE: crate::sync::UPSafeCell<Vec<Arc<TaskControlBlock>>> =
-        unsafe { crate::sync::UPSafeCell::new(Vec::new()) };
+    static ref RECYCLE_QUEUE: crate::sync::IrqSpinLock<Vec<Arc<TaskControlBlock>>> =
+        crate::sync::IrqSpinLock::new(Vec::new());
 }
 
 pub fn recycle_task(task: Arc<TaskControlBlock>) {
-    RECYCLE_QUEUE.exclusive_access().push(task);
+    RECYCLE_QUEUE.lock().push(task);
     HAS_RECYCLED.store(true, core::sync::atomic::Ordering::Release);
 }
 
@@ -375,7 +378,7 @@ pub fn drain_recycled_tasks() {
     }
     let cur = current_task();
     let tasks: Vec<Arc<TaskControlBlock>> = {
-        let mut q = RECYCLE_QUEUE.exclusive_access();
+        let mut q = RECYCLE_QUEUE.lock();
         HAS_RECYCLED.store(false, core::sync::atomic::Ordering::Release);
         if q.is_empty() {
             return;
@@ -395,7 +398,7 @@ pub fn drain_recycled_tasks() {
         }
     }
     if !requeue.is_empty() {
-        let mut q = RECYCLE_QUEUE.exclusive_access();
+        let mut q = RECYCLE_QUEUE.lock();
         for t in requeue {
             q.push(t);
         }

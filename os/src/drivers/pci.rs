@@ -1,7 +1,7 @@
 use super::virtio_hal::VirtioHal;
 use crate::arch::mmio_address;
 use crate::board::{PCI_ECAM, PCI_MMIO_END, PCI_MMIO_START};
-use crate::sync::UPSafeCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 use virtio_pci::transport::{
     pci::{
         bus::{Cam, Command, PciRoot},
@@ -11,14 +11,13 @@ use virtio_pci::transport::{
 };
 
 // The single-hart LoongArch kernel probes devices with interrupts serialized.
-static PCI_MMIO_NEXT: UPSafeCell<u64> = unsafe { UPSafeCell::new(PCI_MMIO_START) };
+static PCI_MMIO_NEXT: AtomicU64 = AtomicU64::new(PCI_MMIO_START);
 
 pub(super) fn probe_virtio(device_type: DeviceType) -> Option<PciTransport> {
     probe_virtio_nth(device_type, 0)
 }
 
 pub(super) fn probe_virtio_nth(device_type: DeviceType, index: usize) -> Option<PciTransport> {
-    let mut next = PCI_MMIO_NEXT.exclusive_access();
     let mut root = unsafe { PciRoot::new(mmio_address(PCI_ECAM) as *mut u8, Cam::Ecam) };
     let (function, _) = root
         .enumerate_bus(0)
@@ -28,7 +27,7 @@ pub(super) fn probe_virtio_nth(device_type: DeviceType, index: usize) -> Option<
     // Direct boot has no PCI firmware. Assign memory BARs from the shared
     // MMIO window with decoding disabled and leave legacy I/O decoding off.
     root.set_command(function, Command::empty());
-    let mut address = *next;
+    let mut address = PCI_MMIO_NEXT.load(Ordering::Relaxed);
     let mut index = 0;
     while index < 6 {
         let bar = root.bar_info(function, index).ok()?;
@@ -56,7 +55,7 @@ pub(super) fn probe_virtio_nth(device_type: DeviceType, index: usize) -> Option<
     );
     match PciTransport::new::<VirtioHal>(&mut root, function) {
         Ok(transport) => {
-            *next = address;
+            PCI_MMIO_NEXT.store(address, Ordering::Relaxed);
             Some(transport)
         }
         Err(error) => {

@@ -2,7 +2,7 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::arch::{read_ticks, set_timer, timer_frequency};
-use crate::sync::UPSafeCell;
+use crate::sync::{CachePadded, IrqSpinLock, PerCpu, MAX_CPUS};
 use crate::task::TaskControlBlock;
 use alloc::collections::BinaryHeap;
 use alloc::sync::Arc;
@@ -16,23 +16,13 @@ const IDLE_TICKS_MS: usize = 100;
 #[cfg(not(feature = "smp"))]
 const IDLE_TICKS_MS: usize = 1000;
 
-#[cfg(not(feature = "smp"))]
-static NEXT_TRIGGER: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "smp")]
-static NEXT_TRIGGER: [AtomicUsize; crate::arch::MAX_HARTS] = {
-    const ZERO: AtomicUsize = AtomicUsize::new(0);
-    [ZERO; crate::arch::MAX_HARTS]
+static NEXT_TRIGGER: PerCpu<AtomicUsize> = {
+    const ZERO: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+    PerCpu::from_slots([ZERO; MAX_CPUS])
 };
 
 fn local_next_trigger() -> &'static AtomicUsize {
-    #[cfg(feature = "smp")]
-    {
-        &NEXT_TRIGGER[crate::arch::hart_id()]
-    }
-    #[cfg(not(feature = "smp"))]
-    {
-        &NEXT_TRIGGER
-    }
+    NEXT_TRIGGER.current()
 }
 
 pub fn get_time() -> usize {
@@ -81,7 +71,7 @@ fn next_timer_interval_ticks() -> usize {
         return freq / TICKS_PER_SEC;
     }
     let mut earliest_ms = TIMERS
-        .exclusive_access()
+        .lock()
         .peek()
         .map(|timer| timer.expire_ms);
     for candidate in [
@@ -146,20 +136,20 @@ impl Ord for TimerCondVar {
 }
 
 lazy_static! {
-    static ref TIMERS: UPSafeCell<BinaryHeap<TimerCondVar>> =
-        unsafe { UPSafeCell::new(BinaryHeap::<TimerCondVar>::new()) };
+    static ref TIMERS: IrqSpinLock<BinaryHeap<TimerCondVar>> =
+        IrqSpinLock::new(BinaryHeap::<TimerCondVar>::new());
 }
 
 pub fn add_timer(expire_ms: usize, task: Arc<TaskControlBlock>) {
     {
-        let mut timers = TIMERS.exclusive_access();
+        let mut timers = TIMERS.lock();
         timers.push(TimerCondVar { expire_ms, task });
     }
     arm_within_ms(expire_ms.saturating_sub(get_time_ms()).max(1));
 }
 
 pub fn remove_timer(task: Arc<TaskControlBlock>) {
-    let mut timers = TIMERS.exclusive_access();
+    let mut timers = TIMERS.lock();
     let mut temp = BinaryHeap::<TimerCondVar>::new();
     for condvar in timers.drain() {
         if Arc::as_ptr(&task) != Arc::as_ptr(&condvar.task) {
@@ -173,7 +163,7 @@ pub fn remove_timer(task: Arc<TaskControlBlock>) {
 pub(crate) fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
     let mut woken = false;
     {
-        let mut timers = TIMERS.exclusive_access();
+        let mut timers = TIMERS.lock();
         let mut temp = BinaryHeap::with_capacity(timers.len());
         for condvar in timers.drain() {
             if Arc::ptr_eq(&condvar.task, task) {
@@ -198,7 +188,7 @@ pub fn check_timer() {
     let current_ms = get_time_ms();
     let mut expired = Vec::new();
     {
-        let mut timers = TIMERS.exclusive_access();
+        let mut timers = TIMERS.lock();
         while let Some(timer) = timers.peek() {
             if timer.expire_ms <= current_ms {
                 expired.push(timers.pop().unwrap().task);

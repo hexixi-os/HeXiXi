@@ -1,9 +1,9 @@
+use hx_sync::SleepMutex;
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::{errno, page_cache, File, OpenFlags, PersistentFs, PersistentNode};
 use crate::config::PAGE_SIZE;
 use crate::mm::{copy_live_bytes, zero_live_bytes, FrameTracker, PhysPageNumExt, UserBuffer};
-use crate::sync::UPSafeCell;
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -33,7 +33,7 @@ impl PersistentNode {
 
     fn mapped_frame(&self, index: usize) -> Option<Arc<FrameTracker>> {
         self.mappings
-            .exclusive_access()
+            .lock()
             .get(&index)
             .and_then(|entry| entry.frame.upgrade())
     }
@@ -54,7 +54,7 @@ impl PersistentNode {
     fn map(&self, offset: usize, writable: bool) -> Option<Arc<FrameTracker>> {
         let index = offset / PAGE_SIZE;
         let frame = self.load(index, Access::Fault)?;
-        let mut mappings = self.mappings.exclusive_access();
+        let mut mappings = self.mappings.lock();
         let entry = mappings.entry(index).or_insert_with(|| TrackedPage {
             frame: Arc::downgrade(&frame),
             writeable_mapping: false,
@@ -144,7 +144,7 @@ impl PersistentNode {
         self.zero_tail(size.min(old_size));
         if size < old_size {
             let first = size / PAGE_SIZE + usize::from(size % PAGE_SIZE != 0);
-            let retired = self.mappings.exclusive_access().split_off(&first);
+            let retired = self.mappings.lock().split_off(&first);
             page_cache::discard_inode_pages(self.fs_id, self.inode.id(), first as u64);
             crate::task::invalidate_file_pages(self.identity(), first * PAGE_SIZE);
             drop(retired);
@@ -155,18 +155,16 @@ impl PersistentNode {
     pub(super) fn writeback(&self, offset: usize, length: usize) -> SysResult<()> {
         let len = self.inode.size();
         let mut scratch = Vec::new();
-        for (&index, entry) in self
-            .mappings
-            .exclusive_access()
-            .range(page_indices(offset, length))
-        {
-            if !entry.writeable_mapping {
-                continue;
-            }
-            let frame = match entry.frame.upgrade() {
-                Some(frame) => frame,
-                None => continue,
-            };
+        let pages: Vec<_> = self.mappings.lock().range(page_indices(offset, length))
+            .filter_map(|(&index, entry)| {
+                if entry.writeable_mapping {
+                    entry.frame.upgrade().map(|frame| (index, frame))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (index, frame) in pages {
             let start = index * PAGE_SIZE;
             let count = len.saturating_sub(start).min(PAGE_SIZE);
             if count != 0 {
@@ -179,7 +177,7 @@ impl PersistentNode {
     }
 
     pub(super) fn finish_writeback(&self, offset: usize, length: usize) {
-        let mut mappings = self.mappings.exclusive_access();
+        let mut mappings = self.mappings.lock();
         for (&index, entry) in mappings.range_mut(page_indices(offset, length)) {
             let cached = usize::from(page_cache::contains(self.page_key(index)));
             if entry.frame.strong_count() <= cached + usize::from(entry.unsynced.is_some()) {
@@ -194,7 +192,7 @@ impl PersistentNode {
 pub(super) struct PersistentFile {
     fs: Arc<PersistentFs>,
     node: Arc<PersistentNode>,
-    offset: UPSafeCell<usize>,
+    offset: SleepMutex<usize>,
     flags: OpenFlags,
 }
 
@@ -207,7 +205,7 @@ impl PersistentFile {
         let writer = flags.read_write()?.1;
         if writer || flags.contains(OpenFlags::TRUNC) {
             fs.check_writable()?;
-            if node.life.exclusive_access().executables != 0 {
+            if node.life.lock().executables != 0 {
                 return Err(Errno::ETXTBSY);
             }
             if flags.contains(OpenFlags::TRUNC) {
@@ -215,12 +213,12 @@ impl PersistentFile {
             }
         }
         if writer {
-            node.life.exclusive_access().writers += 1;
+            node.life.lock().writers += 1;
         }
         Ok(Self {
             fs,
             node,
-            offset: unsafe { UPSafeCell::new(0) },
+            offset: SleepMutex::new(0),
             flags,
         })
     }
@@ -265,7 +263,7 @@ impl PersistentFile {
 impl Drop for PersistentFile {
     fn drop(&mut self) {
         if self.writable() {
-            self.node.life.exclusive_access().writers -= 1;
+            self.node.life.lock().writers -= 1;
         }
     }
 }
@@ -300,14 +298,14 @@ impl File for PersistentFile {
     }
 
     fn read(&self, buffer: UserBuffer) -> usize {
-        let mut offset = self.offset.exclusive_access();
+        let mut offset = self.offset.lock();
         let count = self.read_buffer(*offset, buffer);
         *offset += count;
         count
     }
 
     fn write(&self, buffer: UserBuffer) -> isize {
-        let mut offset = self.offset.exclusive_access();
+        let mut offset = self.offset.lock();
         match self.write_buffer(*offset, buffer) {
             Ok((end, count)) => {
                 if count != 0 {
@@ -342,7 +340,7 @@ impl File for PersistentFile {
     }
 
     fn seek(&self, offset: isize) -> isize {
-        let start = *self.offset.exclusive_access() as isize;
+        let start = *self.offset.lock() as isize;
         start
             .checked_add(offset)
             .map_or(Errno::EOVERFLOW.as_neg_isize(), |position| self.seek_to(position))
@@ -352,7 +350,7 @@ impl File for PersistentFile {
         if position < 0 {
             return Errno::EINVAL.as_neg_isize();
         }
-        *self.offset.exclusive_access() = position as usize;
+        *self.offset.lock() = position as usize;
         position
     }
 
@@ -386,7 +384,7 @@ pub struct PersistentExecutable {
 
 impl PersistentExecutable {
     pub(super) fn open(fs: Arc<PersistentFs>, node: Arc<PersistentNode>) -> SysResult<Self> {
-        let mut life = node.life.exclusive_access();
+        let mut life = node.life.lock();
         if life.writers != 0 {
             return Err(Errno::ETXTBSY);
         } // ETXTBSY
@@ -411,6 +409,6 @@ impl PersistentExecutable {
 
 impl Drop for PersistentExecutable {
     fn drop(&mut self) {
-        self.node.life.exclusive_access().executables -= 1;
+        self.node.life.lock().executables -= 1;
     }
 }

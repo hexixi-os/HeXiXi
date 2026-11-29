@@ -10,7 +10,7 @@ pub use unix::{UnixAddress, UnixKind, UnixSocket};
 pub(crate) use socket::{io_wait_deadline, Kind, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
 pub(crate) use unix::unix_unlink;
 
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::timer;
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use device::{EthernetDevice, GATEWAY, GUEST, LOOPBACK};
@@ -29,7 +29,7 @@ const FIRST_EPHEMERAL: u16 = 49152;
 const CLOSE_TIMEOUT_MS: usize = 65_000;
 const HANDSHAKE_TIMEOUT_MS: usize = 30_000;
 
-static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
+static NETWORK: IrqSpinLock<Option<Network>> = IrqSpinLock::new(None);
 
 pub(crate) fn init() {
     let device = EthernetDevice::new();
@@ -48,7 +48,7 @@ pub(crate) fn init() {
         .routes(routes)
         .random_seed(timer::get_time() as u64)
         .finalize();
-    *NETWORK.exclusive_access() = Some(Network {
+    *NETWORK.lock() = Some(Network {
         iface,
         reservations: Vec::new(),
         closing: Vec::new(),
@@ -64,13 +64,13 @@ pub(crate) fn init() {
 
 pub(crate) fn has_active_sockets() -> bool {
     NETWORK
-        .exclusive_access()
+        .lock()
         .as_ref()
         .map_or(false, |network| network.socket_count != 0 || !network.closing.is_empty())
 }
 
 pub(crate) fn poll() {
-    if let Some(network) = NETWORK.exclusive_access().as_mut() {
+    if let Some(network) = NETWORK.lock().as_mut() {
         if network.socket_count == 0 && network.closing.is_empty() {
             return;
         }

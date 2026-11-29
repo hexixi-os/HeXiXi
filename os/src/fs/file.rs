@@ -423,13 +423,13 @@ impl File for NamedFifoFile {
     }
     fn read(&self, buf: UserBuffer) -> usize {
         if self.pipe.status_flags() & 0o1000000 == 0 {
-            self.node.times.exclusive_access().0 = overlay::now_ts();
+            self.node.times.lock().0 = overlay::now_ts();
         }
         self.pipe.read(buf)
     }
     fn read_result(&self, buf: UserBuffer) -> isize {
         if self.pipe.status_flags() & 0o1000000 == 0 {
-            self.node.times.exclusive_access().0 = overlay::now_ts();
+            self.node.times.lock().0 = overlay::now_ts();
         }
         self.pipe.read_result(buf)
     }
@@ -437,7 +437,7 @@ impl File for NamedFifoFile {
         let n = self.pipe.write(buf);
         if n > 0 {
             let ts = overlay::now_ts();
-            let mut t = self.node.times.exclusive_access();
+            let mut t = self.node.times.lock();
             t.1 = ts;
             t.2 = ts;
         }
@@ -469,7 +469,7 @@ impl File for NamedFifoFile {
         self.node
             .mode
             .store((cur & !0o7777) | (perm & 0o7777), Ordering::Relaxed);
-        self.node.times.exclusive_access().2 = overlay::now_ts();
+        self.node.times.lock().2 = overlay::now_ts();
         0
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> isize {
@@ -479,7 +479,7 @@ impl File for NamedFifoFile {
         if let Some(g) = gid {
             self.node.gid.store(g, Ordering::Relaxed);
         }
-        self.node.times.exclusive_access().2 = overlay::now_ts();
+        self.node.times.lock().2 = overlay::now_ts();
         0
     }
     fn stat_identity(&self) -> Option<(u64, u64)> {
@@ -489,10 +489,10 @@ impl File for NamedFifoFile {
         self.node.nlink.load(Ordering::Relaxed)
     }
     fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.node.times.exclusive_access()
+        *self.node.times.lock()
     }
     fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut t = self.node.times.exclusive_access();
+        let mut t = self.node.times.lock();
         if let Some(a) = atime {
             t.0 = a;
         }
@@ -508,7 +508,7 @@ impl File for NamedFifoFile {
         set_val: Option<(&[u8], usize)>,
         remove: bool,
     ) -> SysResult<Vec<u8>> {
-        overlay::apply_xattr_map(&mut self.node.xattrs.exclusive_access(), name, set_val, remove)
+        overlay::apply_xattr_map(&mut self.node.xattrs.lock(), name, set_val, remove)
     }
 }
 

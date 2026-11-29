@@ -1,11 +1,11 @@
 //! Opt-in measurements for a single fork→exec workload on one hart.
-use crate::{sync::UPSafeCell, timer::get_time_us};
+use crate::{sync::IrqSpinLock, timer::get_time_us};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 static LIVE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static COPIES: AtomicUsize = AtomicUsize::new(0);
-static PENDING: UPSafeCell<Option<Trial>> = unsafe { UPSafeCell::new(None) };
+static PENDING: IrqSpinLock<Option<Trial>> = IrqSpinLock::new(None);
 
 struct Trial {
     child: Option<usize>,
@@ -32,7 +32,7 @@ pub(crate) fn on_frame_copy() {
 pub(crate) fn begin() {
     let frames = LIVE_FRAMES.load(Relaxed);
     PEAK_FRAMES.store(frames, Relaxed);
-    *PENDING.exclusive_access() = Some(Trial {
+    *PENDING.lock() = Some(Trial {
         child: None,
         frames,
         copies: COPIES.load(Relaxed),
@@ -43,7 +43,7 @@ pub(crate) fn begin() {
 }
 
 pub(crate) fn prepared(pid: usize) {
-    if let Some(trial) = PENDING.exclusive_access().as_mut() {
+    if let Some(trial) = PENDING.lock().as_mut() {
         trial.child = Some(pid);
         trial.fork_copies = COPIES.load(Relaxed).wrapping_sub(trial.copies);
         trial.fork_us = get_time_us().wrapping_sub(trial.start);
@@ -51,7 +51,7 @@ pub(crate) fn prepared(pid: usize) {
 }
 
 pub(crate) fn complete(pid: usize, path: &str) {
-    let mut pending = PENDING.exclusive_access();
+    let mut pending = PENDING.lock();
     if pending.as_ref().and_then(|trial| trial.child) != Some(pid) {
         return;
     }

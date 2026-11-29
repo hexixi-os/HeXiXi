@@ -3,7 +3,7 @@ use super::File;
 use crate::drivers::block::EasyFsBlockAdapter;
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
-use crate::sync::UPSafeCell;
+use crate::sync::SleepMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hx_abi::OpenFlags;
@@ -13,7 +13,7 @@ use lazy_static::*;
 pub struct OSInode {
     readable: bool,
     writable: bool,
-    inner: UPSafeCell<OSInodeInner>,
+    inner: SleepMutex<OSInodeInner>,
 }
 
 pub struct OSInodeInner {
@@ -26,11 +26,11 @@ impl OSInode {
         Self {
             readable,
             writable,
-            inner: unsafe { UPSafeCell::new(OSInodeInner { offset: 0, inode }) },
+            inner: SleepMutex::new(OSInodeInner { offset: 0, inode }),
         }
     }
     pub fn read_all(&self) -> Vec<u8> {
-        let mut inner = self.inner.exclusive_access();
+        let mut inner = self.inner.lock();
         let mut buffer = [0u8; 512];
         let mut v: Vec<u8> = Vec::new();
         loop {
@@ -62,18 +62,18 @@ pub fn list_apps() {
 
 lazy_static! {
     /// 已 unlink 的文件名（easy-fs 不支持删除目录项，用墓碑模拟）
-    static ref UNLINKED: crate::sync::UPSafeCell<alloc::collections::BTreeSet<alloc::string::String>> =
-        unsafe { crate::sync::UPSafeCell::new(alloc::collections::BTreeSet::new()) };
+    static ref UNLINKED: crate::sync::IrqSpinLock<alloc::collections::BTreeSet<alloc::string::String>> =
+        crate::sync::IrqSpinLock::new(alloc::collections::BTreeSet::new());
 }
 
 pub fn mark_unlinked(name: &str) {
     UNLINKED
-        .exclusive_access()
+        .lock()
         .insert(alloc::string::String::from(name));
 }
 
 pub fn is_unlinked(name: &str) -> bool {
-    UNLINKED.exclusive_access().contains(name)
+    UNLINKED.lock().contains(name)
 }
 
 /// 根目录下的所有文件名（easy-fs 是扁平命名空间）
@@ -118,7 +118,7 @@ impl File for OSInode {
         self.writable
     }
     fn size(&self) -> usize {
-        self.inner.exclusive_access().inode.size()
+        self.inner.lock().inode.size()
     }
 
     fn supports_positioned_io(&self) -> bool {
@@ -126,7 +126,7 @@ impl File for OSInode {
     }
 
     fn read_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         let mut count = 0;
         let mut scratch = Vec::new();
         for part in buf.buffers {
@@ -140,7 +140,7 @@ impl File for OSInode {
     }
 
     fn write_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         let mut count = 0;
         let mut scratch = Vec::new();
         for part in buf.buffers {
@@ -160,7 +160,7 @@ impl File for OSInode {
     }
 
     fn read(&self, buf: UserBuffer) -> usize {
-        let mut inner = self.inner.exclusive_access();
+        let mut inner = self.inner.lock();
         let mut total_read_size = 0usize;
         let mut scratch = Vec::new();
         for buffer in buf.buffers {
@@ -176,7 +176,7 @@ impl File for OSInode {
         total_read_size
     }
     fn write(&self, buf: UserBuffer) -> isize {
-        let mut inner = self.inner.exclusive_access();
+        let mut inner = self.inner.lock();
         let mut total_write_size = 0usize;
         let mut scratch = Vec::new();
         for buffer in buf.buffers {
@@ -193,11 +193,11 @@ impl File for OSInode {
         if pos < 0 {
             return Errno::EINVAL.as_neg_isize();
         }
-        self.inner.exclusive_access().offset = pos as usize;
+        self.inner.lock().offset = pos as usize;
         pos
     }
     fn seek(&self, delta: isize) -> isize {
-        let cur = self.inner.exclusive_access().offset as isize;
+        let cur = self.inner.lock().offset as isize;
         cur.checked_add(delta).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
 }

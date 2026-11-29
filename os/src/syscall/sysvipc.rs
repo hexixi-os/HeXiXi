@@ -9,7 +9,7 @@ use crate::mm::{
     translated_byte_buffer, try_read_user, MapPermission, UserBuffer, VirtPageNum, VmaBacking,
     USER_END,
 };
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{current_process, current_user_token};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -78,16 +78,28 @@ struct IpcPerm {
     seq: u16,
 }
 
+struct IpcCredentials {
+    euid: u32,
+    egid: u32,
+    groups: Vec<u32>,
+}
+
+impl IpcCredentials {
+    fn current() -> Self {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        Self { euid: inner.euid, egid: inner.egid, groups: inner.groups.clone() }
+    }
+}
+
 impl IpcPerm {
-    fn new(key: i32, mode: u16, seq: u16) -> Self {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
+    fn new(key: i32, mode: u16, seq: u16, cred: &IpcCredentials) -> Self {
         Self {
             key,
-            uid: inner.euid,
-            gid: inner.egid,
-            cuid: inner.euid,
-            cgid: inner.egid,
+            uid: cred.euid,
+            gid: cred.egid,
+            cuid: cred.euid,
+            cgid: cred.egid,
             mode: mode & 0o777,
             seq,
         }
@@ -104,18 +116,16 @@ impl IpcPerm {
         out[24..26].copy_from_slice(&self.seq.to_ne_bytes());
     }
 
-    fn check_perm(&self, want: u16) -> SysResult<()> {
+    fn check_perm(&self, cred: &IpcCredentials, want: u16) -> SysResult<()> {
         if want == 0 {
             return Ok(());
         }
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
-        if inner.euid == 0 {
+        if cred.euid == 0 {
             return Ok(());
         }
-        let bits = if inner.euid == self.uid || inner.euid == self.cuid {
+        let bits = if cred.euid == self.uid || cred.euid == self.cuid {
             (self.mode >> 6) & 7
-        } else if inner.egid == self.gid || inner.egid == self.cgid || inner.groups.contains(&self.gid) {
+        } else if cred.egid == self.gid || cred.egid == self.cgid || cred.groups.contains(&self.gid) {
             (self.mode >> 3) & 7
         } else {
             self.mode & 7
@@ -127,10 +137,8 @@ impl IpcPerm {
         }
     }
 
-    fn can_control(&self) -> bool {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
-        inner.euid == 0 || inner.euid == self.uid || inner.euid == self.cuid
+    fn can_control(&self, cred: &IpcCredentials) -> bool {
+        cred.euid == 0 || cred.euid == self.uid || cred.euid == self.cuid
     }
 }
 
@@ -194,17 +202,17 @@ struct ShmTable {
 }
 
 lazy_static! {
-    static ref SHM_TABLE: UPSafeCell<ShmTable> = unsafe {
-        UPSafeCell::new(ShmTable {
+    static ref SHM_TABLE: IrqSpinLock<ShmTable> = IrqSpinLock::new(ShmTable {
             next_id: 1,
             seq: 1,
             segments: BTreeMap::new(),
-        })
-    };
+        });
 }
 
 pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> SysResult {
-    let mut table = SHM_TABLE.exclusive_access();
+    let cred = IpcCredentials::current();
+    let pid = current_process().getpid() as i32;
+    let table = SHM_TABLE.lock();
     if key != IPC_PRIVATE {
         if let Some((&id, seg)) = table
             .segments
@@ -217,7 +225,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> SysResult {
             if size > seg.size {
                 return Err(Errno::EINVAL); // EINVAL
             }
-            if let Err(e) = seg.perm.check_perm((shmflg & 0o777) as u16) {
+            if let Err(e) = seg.perm.check_perm(&cred, (shmflg & 0o777) as u16) {
                 return Err(e);
             }
             return Ok(id as usize);
@@ -233,17 +241,15 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> SysResult {
         return Err(Errno::ENOSPC); // ENOSPC
     }
     let aligned = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let backing = match overlay::new_shm_backing(aligned) {
-        Ok(b) => b,
-        Err(e) => return Err(e),
-    };
+    drop(table);
+    let backing = overlay::new_shm_backing(aligned)?;
+    let mut table = SHM_TABLE.lock();
     let id = table.next_id;
     table.next_id += 1;
     let seq = table.seq;
     table.seq = table.seq.wrapping_add(1);
     let now = now_sec();
-    let pid = current_process().getpid() as i32;
-    let perm = IpcPerm::new(key, (shmflg & 0o777) as u16, seq);
+    let perm = IpcPerm::new(key, (shmflg & 0o777) as u16, seq, &cred);
     table.segments.insert(
         id,
         ShmSegment {
@@ -264,17 +270,18 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> SysResult {
 }
 
 pub fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: usize) -> SysResult {
+    let cred = IpcCredentials::current();
     if shmid < 0 || (shmaddr == 0 && shmflg & SHM_REMAP != 0) {
         return Err(Errno::EINVAL);
     }
     let id = shmid as usize;
     let want_perm = if shmflg & SHM_RDONLY != 0 { 4 } else { 6 };
     let (backing, aligned_size) = {
-        let table = SHM_TABLE.exclusive_access();
+        let table = SHM_TABLE.lock();
         let Some(seg) = table.segments.get(&id) else {
             return Err(Errno::EINVAL); // EINVAL
         };
-        if let Err(e) = seg.perm.check_perm(want_perm) {
+        if let Err(e) = seg.perm.check_perm(&cred, want_perm) {
             return Err(e);
         }
         (seg.backing.clone(), (seg.size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1))
@@ -339,7 +346,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: usize) -> SysResult {
         .memory_set
         .insert_vma(range.clone(), perms, VmaBacking::file(backing, 0, true));
     {
-        let mut table = SHM_TABLE.exclusive_access();
+        let mut table = SHM_TABLE.lock();
         let seg = table.segments.get_mut(&id).unwrap();
         seg.nattch += 1;
         seg.atime = now_sec();
@@ -381,6 +388,7 @@ pub fn sys_shmdt(shmaddr: usize) -> SysResult {
 }
 
 pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
+    let cred = IpcCredentials::current();
     let token = current_user_token();
     match cmd {
         IPC_INFO => {
@@ -395,14 +403,14 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
                 return Err(Errno::EFAULT);
             };
             UserBuffer::new(b).copy_from(&info);
-            let max_idx = SHM_TABLE.exclusive_access().segments.len();
+            let max_idx = SHM_TABLE.lock().segments.len();
             Ok(max_idx as usize)
         }
         SHM_INFO => {
             if buf == 0 {
                 return Err(Errno::EFAULT);
             }
-            let table = SHM_TABLE.exclusive_access();
+            let table = SHM_TABLE.lock();
             let used_ids = table.segments.len() as i32;
             let tot_pages: usize = table.segments.values().map(|s| (s.size + PAGE_SIZE - 1) / PAGE_SIZE).sum();
             drop(table);
@@ -420,7 +428,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
             if buf == 0 {
                 return Err(Errno::EFAULT);
             }
-            let table = SHM_TABLE.exclusive_access();
+            let table = SHM_TABLE.lock();
             let (real_id, seg) = if cmd == SHM_STAT {
                 if shmid < 0 {
                     return Err(Errno::EINVAL);
@@ -438,7 +446,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
                     None => return Err(Errno::EINVAL),
                 }
             };
-            if let Err(e) = seg.perm.check_perm(4) {
+            if let Err(e) = seg.perm.check_perm(&cred, 4) {
                 return Err(e);
             }
             // Linux LP64 struct shmid64_ds (112 bytes)
@@ -482,11 +490,11 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
             let new_uid = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
             let new_gid = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
             let new_mode = u16::from_ne_bytes([raw[20], raw[21]]) & 0o777;
-            let mut table = SHM_TABLE.exclusive_access();
+            let mut table = SHM_TABLE.lock();
             let Some(seg) = table.segments.get_mut(&(shmid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !seg.perm.can_control() {
+            if !seg.perm.can_control(&cred) {
                 return Err(Errno::EPERM); // EPERM
             }
             seg.perm.uid = new_uid;
@@ -500,11 +508,11 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
                 return Err(Errno::EINVAL);
             }
             let id = shmid as usize;
-            let mut table = SHM_TABLE.exclusive_access();
+            let mut table = SHM_TABLE.lock();
             let Some(seg) = table.segments.get_mut(&id) else {
                 return Err(Errno::EINVAL);
             };
-            if !seg.perm.can_control() {
+            if !seg.perm.can_control(&cred) {
                 return Err(Errno::EPERM);
             }
             seg.marked_rmid = true;
@@ -517,11 +525,11 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
             if shmid < 0 {
                 return Err(Errno::EINVAL);
             }
-            let mut table = SHM_TABLE.exclusive_access();
+            let mut table = SHM_TABLE.lock();
             let Some(seg) = table.segments.get_mut(&(shmid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !seg.perm.can_control() {
+            if !seg.perm.can_control(&cred) {
                 return Err(Errno::EPERM);
             }
             seg.locked = cmd == SHM_LOCK;
@@ -532,14 +540,14 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: usize) -> SysResult {
 }
 
 pub fn shm_attach_id(shmid: usize) {
-    let mut table = SHM_TABLE.exclusive_access();
+    let mut table = SHM_TABLE.lock();
     if let Some(seg) = table.segments.get_mut(&shmid) {
         seg.nattch += 1;
     }
 }
 
 pub fn shm_detach_id(shmid: usize, pid: usize) {
-    let mut table = SHM_TABLE.exclusive_access();
+    let mut table = SHM_TABLE.lock();
     if let Some(seg) = table.segments.get_mut(&shmid) {
         seg.nattch = seg.nattch.saturating_sub(1);
         seg.dtime = now_sec();
@@ -573,23 +581,22 @@ struct MsgTable {
 }
 
 lazy_static! {
-    static ref MSG_TABLE: UPSafeCell<MsgTable> = unsafe {
-        UPSafeCell::new(MsgTable {
+    static ref MSG_TABLE: IrqSpinLock<MsgTable> = IrqSpinLock::new(MsgTable {
             next_id: 1,
             seq: 1,
             queues: BTreeMap::new(),
-        })
-    };
+        });
 }
 
 pub fn sys_msgget(key: i32, msgflg: usize) -> SysResult {
-    let mut table = MSG_TABLE.exclusive_access();
+    let cred = IpcCredentials::current();
+    let mut table = MSG_TABLE.lock();
     if key != IPC_PRIVATE {
         if let Some((&id, q)) = table.queues.iter().find(|(_, q)| q.perm.key == key) {
             if msgflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
                 return Err(Errno::EEXIST);
             }
-            if let Err(e) = q.perm.check_perm((msgflg & 0o777) as u16) {
+            if let Err(e) = q.perm.check_perm(&cred, (msgflg & 0o777) as u16) {
                 return Err(e);
             }
             return Ok(id as usize);
@@ -605,7 +612,7 @@ pub fn sys_msgget(key: i32, msgflg: usize) -> SysResult {
     table.next_id += 1;
     let seq = table.seq;
     table.seq = table.seq.wrapping_add(1);
-    let perm = IpcPerm::new(key, (msgflg & 0o777) as u16, seq);
+    let perm = IpcPerm::new(key, (msgflg & 0o777) as u16, seq, &cred);
     table.queues.insert(
         id,
         MsgQueue {
@@ -655,12 +662,13 @@ pub fn sys_msgsnd(msqid: i32, msgp: usize, msgsz: usize, msgflg: usize) -> SysRe
     let pid = current_process().getpid() as i32;
     let mut first = true;
     loop {
-        let mut table = MSG_TABLE.exclusive_access();
+        let cred = IpcCredentials::current();
+        let mut table = MSG_TABLE.lock();
         let Some(q) = table.queues.get_mut(&id) else {
             return if first { Err(Errno::EINVAL) } else { Err(Errno::EIDRM) }; // EINVAL initially, EIDRM if removed while waiting
         };
         first = false;
-        if let Err(e) = q.perm.check_perm(2) {
+        if let Err(e) = q.perm.check_perm(&cred, 2) {
             return Err(e);
         }
         if msgsz > q.qbytes {
@@ -701,12 +709,13 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
     let token = current_user_token();
     let mut first = true;
     loop {
-        let mut table = MSG_TABLE.exclusive_access();
+        let cred = IpcCredentials::current();
+        let mut table = MSG_TABLE.lock();
         let Some(q) = table.queues.get_mut(&id) else {
             return if first { Err(Errno::EINVAL) } else { Err(Errno::EIDRM) };
         };
         first = false;
-        if let Err(e) = q.perm.check_perm(4) {
+        if let Err(e) = q.perm.check_perm(&cred, 4) {
             return Err(e);
         }
         let match_idx = if is_copy {
@@ -737,7 +746,9 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
                 return Err(Errno::E2BIG); // E2BIG
             }
             let copy_len = msg_len.min(msgsz);
-            // Validate user write buffers BEFORE dequeuing so EFAULT doesn't lose the message!
+            // The kernel lock keeps the selected message stable across user-buffer validation.
+            // An EFAULT leaves the message available for another receive.
+            drop(table);
             let total_user = 8usize.checked_add(copy_len).ok_or(Errno::EFAULT);
             let Ok(total_user) = total_user else {
                 return Err(Errno::EFAULT);
@@ -745,6 +756,8 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
             let Some(ubufs) = translated_byte_buffer(token, msgp as *const u8, total_user, MapPermission::W) else {
                 return Err(Errno::EFAULT);
             };
+            let mut table = MSG_TABLE.lock();
+            let q = table.queues.get_mut(&id).ok_or(Errno::EIDRM)?;
             let (mtype, payload) = if is_copy {
                 q.messages[idx].clone()
             } else {
@@ -776,13 +789,14 @@ pub fn sys_msgrcv(msqid: i32, msgp: usize, msgsz: usize, msgtyp: isize, msgflg: 
 }
 
 pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
+    let cred = IpcCredentials::current();
     let token = current_user_token();
     match cmd {
         IPC_INFO | MSG_INFO => {
             if buf == 0 {
                 return Err(Errno::EFAULT);
             }
-            let table = MSG_TABLE.exclusive_access();
+            let table = MSG_TABLE.lock();
             let used = table.queues.len() as i32;
             drop(table);
             let mut info = [0u8; 32];
@@ -807,7 +821,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
             if buf == 0 {
                 return Err(Errno::EFAULT);
             }
-            let table = MSG_TABLE.exclusive_access();
+            let table = MSG_TABLE.lock();
             let (real_id, q) = if matches!(cmd, MSG_STAT | MSG_STAT_ANY) {
                 match table.queues.iter().nth(msqid as usize) {
                     Some((&id, q)) => (id, q),
@@ -820,7 +834,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
                 }
             };
             if cmd != MSG_STAT_ANY {
-                if let Err(e) = q.perm.check_perm(4) {
+                if let Err(e) = q.perm.check_perm(&cred, 4) {
                     return Err(e);
                 }
             }
@@ -863,12 +877,11 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
             if new_qbytes == 0 {
                 return Err(Errno::EINVAL);
             }
-            let euid = current_process().inner_exclusive_access().euid;
-            let mut table = MSG_TABLE.exclusive_access();
+            let mut table = MSG_TABLE.lock();
             let Some(q) = table.queues.get_mut(&(msqid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !q.perm.can_control() || (new_qbytes > q.qbytes && euid != 0) {
+            if !q.perm.can_control(&cred) || (new_qbytes > q.qbytes && cred.euid != 0) {
                 return Err(Errno::EPERM);
             }
             q.perm.uid = new_uid;
@@ -882,11 +895,11 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> SysResult {
             if msqid < 0 {
                 return Err(Errno::EINVAL);
             }
-            let mut table = MSG_TABLE.exclusive_access();
+            let mut table = MSG_TABLE.lock();
             let Some(q) = table.queues.get(&(msqid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !q.perm.can_control() {
+            if !q.perm.can_control(&cred) {
                 return Err(Errno::EPERM);
             }
             let removed = table.queues.remove(&(msqid as usize)).unwrap();
@@ -925,20 +938,19 @@ struct SemTable {
 }
 
 lazy_static! {
-    static ref SEM_TABLE: UPSafeCell<SemTable> = unsafe {
-        UPSafeCell::new(SemTable {
+    static ref SEM_TABLE: IrqSpinLock<SemTable> = IrqSpinLock::new(SemTable {
             next_id: 1,
             seq: 1,
             sets: BTreeMap::new(),
-        })
-    };
+        });
 }
 
 pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
+    let cred = IpcCredentials::current();
     if nsems < 0 || nsems as usize > SEMMSL {
         return Err(Errno::EINVAL);
     }
-    let mut table = SEM_TABLE.exclusive_access();
+    let mut table = SEM_TABLE.lock();
     if key != IPC_PRIVATE {
         if let Some((&id, s)) = table.sets.iter().find(|(_, s)| s.perm.key == key) {
             if semflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
@@ -947,7 +959,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
             if nsems as usize > s.sems.len() {
                 return Err(Errno::EINVAL);
             }
-            if let Err(e) = s.perm.check_perm((semflg & 0o777) as u16) {
+            if let Err(e) = s.perm.check_perm(&cred, (semflg & 0o777) as u16) {
                 return Err(e);
             }
             return Ok(id as usize);
@@ -966,7 +978,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
     table.next_id += 1;
     let seq = table.seq;
     table.seq = table.seq.wrapping_add(1);
-    let perm = IpcPerm::new(key, (semflg & 0o777) as u16, seq);
+    let perm = IpcPerm::new(key, (semflg & 0o777) as u16, seq, &cred);
     table.sets.insert(
         id,
         SemSet {
@@ -982,6 +994,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
 }
 
 pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
+    let cred = IpcCredentials::current();
     let token = current_user_token();
     let real_cmd = cmd & !0x100; // strip IPC_64 if passed
     match real_cmd {
@@ -989,7 +1002,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let used = SEM_TABLE.exclusive_access().sets.len() as i32;
+            let used = SEM_TABLE.lock().sets.len() as i32;
             let mut info = [0u8; 40];
             let fields: [i32; 10] = if real_cmd == SEM_INFO {
                 [used, 0, 0, used, SEMMSL as i32, 32000, 500, SEMMNI as i32, SEMVMX, SEMVMX]
@@ -1012,7 +1025,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let table = SEM_TABLE.exclusive_access();
+            let table = SEM_TABLE.lock();
             let (real_id, s) = if matches!(real_cmd, SEM_STAT | SEM_STAT_ANY) {
                 match table.sets.iter().nth(semid as usize) {
                     Some((&id, s)) => (id, s),
@@ -1025,7 +1038,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
                 }
             };
             if real_cmd != SEM_STAT_ANY {
-                if let Err(e) = s.perm.check_perm(4) {
+                if let Err(e) = s.perm.check_perm(&cred, 4) {
                     return Err(e);
                 }
             }
@@ -1059,11 +1072,11 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             let new_uid = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
             let new_gid = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
             let new_mode = u16::from_ne_bytes([raw[20], raw[21]]) & 0o777;
-            let mut table = SEM_TABLE.exclusive_access();
+            let mut table = SEM_TABLE.lock();
             let Some(s) = table.sets.get_mut(&(semid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !s.perm.can_control() {
+            if !s.perm.can_control(&cred) {
                 return Err(Errno::EPERM);
             }
             s.perm.uid = new_uid;
@@ -1076,11 +1089,11 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             if semid < 0 {
                 return Err(Errno::EINVAL);
             }
-            let mut table = SEM_TABLE.exclusive_access();
+            let mut table = SEM_TABLE.lock();
             let Some(s) = table.sets.get(&(semid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if !s.perm.can_control() {
+            if !s.perm.can_control(&cred) {
                 return Err(Errno::EPERM);
             }
             let removed = table.sets.remove(&(semid as usize)).unwrap();
@@ -1092,11 +1105,11 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             if semid < 0 || semnum < 0 {
                 return Err(Errno::EINVAL);
             }
-            let table = SEM_TABLE.exclusive_access();
+            let table = SEM_TABLE.lock();
             let Some(s) = table.sets.get(&(semid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if let Err(e) = s.perm.check_perm(4) {
+            if let Err(e) = s.perm.check_perm(&cred, 4) {
                 return Err(e);
             }
             let Some(elem) = s.sems.get(semnum as usize) else {
@@ -1117,11 +1130,12 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
             if !(0..=SEMVMX).contains(&val) {
                 return Err(Errno::ERANGE); // ERANGE
             }
-            let mut table = SEM_TABLE.exclusive_access();
+            let pid = current_process().getpid() as i32;
+            let mut table = SEM_TABLE.lock();
             let Some(s) = table.sets.get_mut(&(semid as usize)) else {
                 return Err(Errno::EINVAL);
             };
-            if let Err(e) = s.perm.check_perm(2) {
+            if let Err(e) = s.perm.check_perm(&cred, 2) {
                 return Err(e);
             }
             let idx = semnum as usize;
@@ -1129,7 +1143,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
                 return Err(Errno::EINVAL);
             }
             s.sems[idx].val = val;
-            s.sems[idx].pid = current_process().getpid() as i32;
+            s.sems[idx].pid = pid;
             for undo in s.undos.values_mut() {
                 if let Some(slot) = undo.get_mut(idx) {
                     *slot = 0;
@@ -1149,11 +1163,11 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
                 return Err(Errno::EFAULT);
             }
             let vals: Vec<u16> = {
-                let table = SEM_TABLE.exclusive_access();
+                let table = SEM_TABLE.lock();
                 let Some(s) = table.sets.get(&(semid as usize)) else {
                     return Err(Errno::EINVAL);
                 };
-                if let Err(e) = s.perm.check_perm(4) {
+                if let Err(e) = s.perm.check_perm(&cred, 4) {
                     return Err(e);
                 }
                 s.sems.iter().map(|e| e.val as u16).collect()
@@ -1174,11 +1188,11 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
                 return Err(Errno::EFAULT);
             }
             let count = {
-                let table = SEM_TABLE.exclusive_access();
+                let table = SEM_TABLE.lock();
                 let Some(s) = table.sets.get(&(semid as usize)) else {
                     return Err(Errno::EINVAL);
                 };
-                if let Err(e) = s.perm.check_perm(2) {
+                if let Err(e) = s.perm.check_perm(&cred, 2) {
                     return Err(e);
                 }
                 s.sems.len()
@@ -1198,7 +1212,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SysResult {
                 return Err(Errno::ERANGE);
             }
             let pid = current_process().getpid() as i32;
-            let mut table = SEM_TABLE.exclusive_access();
+            let mut table = SEM_TABLE.lock();
             let Some(s) = table.sets.get_mut(&(semid as usize)) else {
                 return Err(Errno::EINVAL);
             };
@@ -1271,12 +1285,13 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
     let pid = current_process().getpid();
     let mut first = true;
     loop {
-        let mut table = SEM_TABLE.exclusive_access();
+        let cred = IpcCredentials::current();
+        let mut table = SEM_TABLE.lock();
         let Some(s) = table.sets.get_mut(&id) else {
             return if first { Err(Errno::EINVAL) } else { Err(Errno::EIDRM) }; // EINVAL initially, EIDRM if removed
         };
         first = false;
-        if let Err(e) = s.perm.check_perm(if want_alter { 2 } else { 4 }) {
+        if let Err(e) = s.perm.check_perm(&cred, if want_alter { 2 } else { 4 }) {
             return Err(e);
         }
         let nsems = s.sems.len();
@@ -1345,7 +1360,7 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
         drop(table);
         let result = wait_for_event(wq, deadline_ms.map(|ms| ms.saturating_mul(1_000_000)));
         {
-            let mut table = SEM_TABLE.exclusive_access();
+            let mut table = SEM_TABLE.lock();
             if let Some(s) = table.sets.get_mut(&id) {
                 if bop == 0 {
                     s.sems[bnum].zcnt = s.sems[bnum].zcnt.saturating_sub(1);
@@ -1374,7 +1389,7 @@ pub(crate) fn on_process_exit(pid: usize, shm: &[ShmAttachment]) {
     }
     let mut to_wake = Vec::new();
     {
-        let mut table = SEM_TABLE.exclusive_access();
+        let mut table = SEM_TABLE.lock();
         for s in table.sets.values_mut() {
             if let Some(adj) = s.undos.remove(&pid) {
                 let mut changed = false;
@@ -1403,7 +1418,7 @@ pub fn proc_snapshot(kind: &str) -> Option<Vec<u8>> {
             let mut s = alloc::string::String::from(
                 "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
             );
-            let table = SHM_TABLE.exclusive_access();
+            let table = SHM_TABLE.lock();
             for (&id, seg) in &table.segments {
                 let mut mode = seg.perm.mode;
                 if seg.marked_rmid {
@@ -1426,7 +1441,7 @@ pub fn proc_snapshot(kind: &str) -> Option<Vec<u8>> {
             let mut s = alloc::string::String::from(
                 "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
             );
-            let table = MSG_TABLE.exclusive_access();
+            let table = MSG_TABLE.lock();
             for (&id, q) in &table.queues {
                 let _ = writeln!(
                     s,
@@ -1442,7 +1457,7 @@ pub fn proc_snapshot(kind: &str) -> Option<Vec<u8>> {
             let mut s = alloc::string::String::from(
                 "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
             );
-            let table = SEM_TABLE.exclusive_access();
+            let table = SEM_TABLE.lock();
             for (&id, sem) in &table.sets {
                 let _ = writeln!(
                     s,

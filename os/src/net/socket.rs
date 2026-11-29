@@ -3,7 +3,7 @@ use hx_abi::SysResult;
 use super::{Network, ANY, CLOSE_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, NETWORK};
 use crate::fs::File;
 use crate::mm::UserBuffer;
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::{task, timer};
 use alloc::{sync::Arc, vec::Vec};
 use smoltcp::{
@@ -57,7 +57,7 @@ struct State {
 
 pub struct SocketFile {
     kind: Kind,
-    state: UPSafeCell<State>,
+    state: IrqSpinLock<State>,
 }
 
 fn copy_in(user: &UserBuffer, target: &mut [u8]) {
@@ -182,7 +182,7 @@ impl State {
 
 impl SocketFile {
     pub(crate) fn new(kind: Kind, nonblock: bool) -> SysResult<Arc<Self>> {
-        let mut network = NETWORK.exclusive_access();
+        let mut network = NETWORK.lock();
         let net = network.as_mut().ok_or(Errno::ENETDOWN)?;
         net.poll();
         Ok(Self::from_state(
@@ -197,15 +197,15 @@ impl SocketFile {
     fn from_state(kind: Kind, state: State) -> Arc<Self> {
         Arc::new(Self {
             kind,
-            state: unsafe { UPSafeCell::new(state) },
+            state: IrqSpinLock::new(state),
         })
     }
 
     fn with_state<T>(&self, operation: impl FnOnce(&mut Network, &mut State) -> T) -> T {
-        let mut network = NETWORK.exclusive_access();
+        let mut network = NETWORK.lock();
         let net = network.as_mut().unwrap();
         net.poll();
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         if self.kind == Kind::Tcp {
             state.refresh_tcp(net);
         }
@@ -219,7 +219,7 @@ impl SocketFile {
         mut operation: impl FnMut(&mut Network, &mut State) -> SysResult<T>,
     ) -> SysResult<T> {
         let deadline = {
-            let state = self.state.exclusive_access();
+            let state = self.state.lock();
             let timeout = if receiving {
                 state.receive_timeout
             } else {
@@ -665,7 +665,7 @@ impl SocketFile {
     }
 
     pub(crate) fn set_io_timeout(&self, receive: bool, value: Option<usize>) {
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         if receive {
             state.receive_timeout = value;
         } else {
@@ -674,7 +674,7 @@ impl SocketFile {
     }
 
     pub(crate) fn io_timeout(&self, receive: bool) -> usize {
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         if receive {
             state.receive_timeout
         } else {
@@ -747,9 +747,9 @@ impl SocketFile {
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        let mut network = NETWORK.exclusive_access();
+        let mut network = NETWORK.lock();
         let net = network.as_mut().unwrap();
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         let reservation = state.bound.take();
         if self.kind == Kind::Udp {
             match reservation {
@@ -848,7 +848,7 @@ impl File for SocketFile {
     }
 
     fn status_flags(&self) -> u32 {
-        2 | if self.state.exclusive_access().nonblock {
+        2 | if self.state.lock().nonblock {
             0x800
         } else {
             0
@@ -856,7 +856,7 @@ impl File for SocketFile {
     }
 
     fn set_status_flags(&self, flags: u32) {
-        self.state.exclusive_access().nonblock = flags & 0x800 != 0;
+        self.state.lock().nonblock = flags & 0x800 != 0;
     }
 
     fn poll_readable(&self) -> bool {

@@ -1,9 +1,5 @@
-mod condvar;
 #[cfg(feature = "smp")]
 mod kernel_lock;
-mod mutex;
-mod semaphore;
-mod up;
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -11,16 +7,12 @@ use core::sync::atomic::Ordering;
 use hx_abi::{Errno, SysResult};
 use hx_sync::{ArchHooks, TaskHooks};
 
-pub use condvar::Condvar;
 #[allow(unused_imports)]
 pub use hx_sync::{
     current_irq_depth, CachePadded, IrqGuard, IrqSpinGuard, IrqSpinLock, PerCpu, PollEvents,
     Pollable, RwSpinLock, RwSpinReadGuard, RwSpinWriteGuard, SleepMutex, SleepMutexGuard,
     WaitQueue as HxWaitQueue, WaitToken, WakeCallback, MAX_CPUS,
 };
-pub use mutex::{Mutex, MutexBlocking, MutexSpin};
-pub use semaphore::Semaphore;
-pub use up::UPSafeCell;
 
 #[cfg(feature = "smp")]
 pub(crate) use kernel_lock::{enter_kernel, leave_kernel};

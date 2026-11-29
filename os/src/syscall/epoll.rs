@@ -5,7 +5,7 @@ use super::fs::{file_by_fd, poll_deadline, poll_file, poll_wait, with_io_file, P
 use super::net::install;
 use crate::fs::File;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::current_user_token;
 use alloc::{
     collections::VecDeque,
@@ -25,6 +25,7 @@ const SUPPORTED_EVENTS: u32 = 0x2000 | 0x1ff | EPOLLONESHOT | EPOLLET;
 const EVENT_SIZE: usize = core::mem::size_of::<EpollEvent>();
 const MAX_WATCHES: usize = 1024;
 
+#[derive(Clone)]
 struct Watch {
     fd: usize,
     file: Weak<dyn File + Send + Sync>,
@@ -38,7 +39,7 @@ struct Watch {
 }
 
 pub struct Epoll {
-    watches: UPSafeCell<VecDeque<Watch>>,
+    watches: IrqSpinLock<VecDeque<Watch>>,
 }
 
 impl Watch {
@@ -93,21 +94,24 @@ impl Epoll {
             return Err(Errno::EPERM);
         }
         let target = Arc::downgrade(&target);
-        let mut watches = self.watches.exclusive_access();
+        let event = if op == EPOLL_CTL_DEL {
+            None
+        } else {
+            let event = read_abi::<EpollEvent>(current_user_token(), pointer as *const u8)?;
+            if event.events & !SUPPORTED_EVENTS != 0 {
+                return Err(Errno::EINVAL);
+            }
+            Some(event)
+        };
+        let mut watches = self.watches.lock();
         watches.retain(|watch| watch.file.strong_count() != 0);
         let existing = watches
             .iter()
             .position(|watch| watch.fd == fd && watch.file.ptr_eq(&target));
-        if op == EPOLL_CTL_DEL {
+        let Some(EpollEvent { events, data, .. }) = event else {
             watches.remove(existing.ok_or(Errno::ENOENT)?);
             return Ok(());
-        }
-        let token = current_user_token();
-        let EpollEvent { events, data, .. } =
-            read_abi(token, pointer as *const u8)?;
-        if events & !SUPPORTED_EVENTS != 0 {
-            return Err(Errno::EINVAL);
-        }
+        };
         let watch = Watch {
             fd,
             file: target,
@@ -138,48 +142,49 @@ impl Epoll {
         &self, pointer: usize, max_events: usize, registrations: &mut PollRegistrations,
     ) -> SysResult<usize> {
         let token = current_user_token();
-        let mut watches = self.watches.exclusive_access();
-        watches.retain(|watch| watch.file.strong_count() != 0);
+        let count = {
+            let mut watches = self.watches.lock();
+            watches.retain(|watch| watch.file.strong_count() != 0);
+            watches.len()
+        };
         let mut written = 0;
-        for _ in 0..watches.len() {
+        for _ in 0..count {
             if written == max_events {
                 break;
             }
-            let watch = watches.front_mut().unwrap();
+            // The kernel lock serializes ctl with this scan. Release the watch list before
+            // probing another I/O object or faulting in a userspace output page.
+            let watch = self.watches.lock().front().unwrap().clone();
             let (active, in_gen, out_gen) = watch.probe(Some(registrations));
-            if active == 0 {
-                if watch.events & EPOLLET != 0 {
-                    watch.edge_reported = false;
-                    watch.last_events = 0;
-                    watch.last_in_gen = in_gen;
-                    watch.last_out_gen = out_gen;
-                }
-            } else if watch.edge_ready(active, in_gen, out_gen) {
+            let event = if watch.edge_ready(active, in_gen, out_gen) {
                 let address = pointer + written * EVENT_SIZE;
-                let buffer = match translated_byte_buffer(
-                    token,
-                    address as *const u8,
-                    EVENT_SIZE,
-                    MapPermission::W,
-                ) {
+                let buffer = match translated_byte_buffer(token, address as *const u8, EVENT_SIZE, MapPermission::W) {
                     Some(buffer) => UserBuffer::new(buffer),
                     None if written != 0 => break,
                     None => return Err(Errno::EFAULT),
                 };
-                let event = EpollEvent { events: active, data: watch.data, reserved: 0 };
-                buffer.copy_from(abi_bytes(&event));
-                written += 1;
-                if watch.events & EPOLLET != 0 {
-                    watch.edge_reported = true;
+                Some((buffer, EpollEvent { events: active, data: watch.data, reserved: 0 }))
+            } else {
+                None
+            };
+            {
+                let mut watches = self.watches.lock();
+                let watch = watches.front_mut().unwrap();
+                if watch.events & EPOLLET != 0 && (active == 0 || event.is_some()) {
+                    watch.edge_reported = active != 0;
                     watch.last_events = active;
                     watch.last_in_gen = in_gen;
                     watch.last_out_gen = out_gen;
                 }
-                if watch.events & EPOLLONESHOT != 0 {
+                if event.is_some() && watch.events & EPOLLONESHOT != 0 {
                     watch.enabled = false;
                 }
+                watches.rotate_left(1);
             }
-            watches.rotate_left(1);
+            if let Some((buffer, event)) = event {
+                buffer.copy_from(abi_bytes(&event));
+                written += 1;
+            }
         }
         Ok(written)
     }
@@ -202,10 +207,8 @@ impl File for Epoll {
         Errno::EINVAL.as_neg_isize()
     }
     fn poll_readable(&self) -> bool {
-        self.watches
-            .exclusive_access()
-            .iter()
-            .any(|watch| watch.ready() != 0)
+        let watches = self.watches.lock().clone();
+        watches.iter().any(|watch| watch.ready() != 0)
     }
     fn poll_writable(&self) -> bool {
         false
@@ -220,7 +223,7 @@ pub(super) fn create([flags, ..]: [usize; 6]) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let epoll = Arc::new(Epoll {
-        watches: unsafe { UPSafeCell::new(VecDeque::new()) },
+        watches: IrqSpinLock::new(VecDeque::new()),
     });
     install(epoll, flags != 0)
 }

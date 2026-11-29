@@ -6,7 +6,7 @@ use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, Flock};
 use crate::fs::File;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{current_process, current_user_token};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -83,15 +83,15 @@ impl Default for FileExtraState {
 }
 
 lazy_static! {
-    static ref RECORD_LOCKS: UPSafeCell<BTreeMap<(u64, u64), InodeLockState>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
-    static ref FLOCK_TABLE: UPSafeCell<BTreeMap<(u64, u64), FlockEntry>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
-    static ref FILE_EXTRA: UPSafeCell<BTreeMap<usize, FileExtraState>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref RECORD_LOCKS: IrqSpinLock<BTreeMap<(u64, u64), InodeLockState>> =
+        IrqSpinLock::new(BTreeMap::new());
+    static ref FLOCK_TABLE: IrqSpinLock<BTreeMap<(u64, u64), FlockEntry>> =
+        IrqSpinLock::new(BTreeMap::new());
+    static ref FILE_EXTRA: IrqSpinLock<BTreeMap<usize, FileExtraState>> =
+        IrqSpinLock::new(BTreeMap::new());
     // Waiting edge: pid -> set of pids blocking it (for EDEADLK detection)
-    static ref WAIT_FOR: UPSafeCell<BTreeMap<usize, Vec<usize>>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref WAIT_FOR: IrqSpinLock<BTreeMap<usize, Vec<usize>>> =
+        IrqSpinLock::new(BTreeMap::new());
 }
 
 fn ofd_key(file: &Arc<dyn File + Send + Sync>) -> usize {
@@ -118,7 +118,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
     let key = file_identity(&file);
     let me = ofd_key(&file);
     if cmd == LOCK_UN {
-        let mut table = FLOCK_TABLE.exclusive_access();
+        let mut table = FLOCK_TABLE.lock();
         if let Some(entry) = table.get_mut(&key) {
             if entry.holders.remove(&me).is_some() {
                 let wq = entry.waiters.clone();
@@ -133,7 +133,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
     }
     let want_ex = cmd == LOCK_EX;
     loop {
-        let mut table = FLOCK_TABLE.exclusive_access();
+        let mut table = FLOCK_TABLE.lock();
         let entry = table.entry(key).or_insert_with(|| FlockEntry {
             holders: BTreeMap::new(),
             waiters: HxWaitQueue::new(),
@@ -230,7 +230,7 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, o
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::PosixPid(pid) };
     let key = file_identity(file);
     let found = {
-        let table = RECORD_LOCKS.exclusive_access();
+        let table = RECORD_LOCKS.lock();
         table.get(&key).and_then(|state| {
             state
                 .records
@@ -252,7 +252,7 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, o
 }
 
 fn would_deadlock(me: usize, blockers: &[usize]) -> bool {
-    let wf = WAIT_FOR.exclusive_access();
+    let wf = WAIT_FOR.lock();
     let mut stack: Vec<usize> = blockers.to_vec();
     let mut visited = Vec::new();
     while let Some(cur) = stack.pop() {
@@ -350,7 +350,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
     let key = file_identity(file);
 
     if l_type == F_UNLCK {
-        let mut table = RECORD_LOCKS.exclusive_access();
+        let mut table = RECORD_LOCKS.lock();
         if let Some(state) = table.get_mut(&key) {
             apply_record_change(&mut state.records, owner, pid as i32, start, end, F_UNLCK);
             let wq = state.waiters.clone();
@@ -366,7 +366,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
     }
 
     loop {
-        let mut table = RECORD_LOCKS.exclusive_access();
+        let mut table = RECORD_LOCKS.lock();
         let state = table.entry(key).or_default();
         let mut blockers = Vec::new();
         for r in &state.records {
@@ -384,7 +384,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
             apply_record_change(&mut state.records, owner, pid as i32, start, end, l_type);
             let wq = state.waiters.clone();
             drop(table);
-            WAIT_FOR.exclusive_access().remove(&pid);
+            WAIT_FOR.lock().remove(&pid);
             if l_type == F_RDLCK {
                 if let Some(wq) = wq {
                     wq.wake_all(PollEvents::all());
@@ -400,12 +400,12 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
             if would_deadlock(pid, &real_blockers) {
                 return Err(Errno::EDEADLK); // EDEADLK
             }
-            WAIT_FOR.exclusive_access().insert(pid, real_blockers);
+            WAIT_FOR.lock().insert(pid, real_blockers);
         }
         let wq = state.wq();
         drop(table);
         let result = wait_for_event(wq, None);
-        WAIT_FOR.exclusive_access().remove(&pid);
+        WAIT_FOR.lock().remove(&pid);
         result?;
     }
 }
@@ -418,7 +418,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
     let token = current_user_token();
     match cmd {
         F_GETOWN => {
-            let ex = FILE_EXTRA.exclusive_access().get(&k).copied().unwrap_or_default();
+            let ex = FILE_EXTRA.lock().get(&k).copied().unwrap_or_default();
             if ex.owner_type == 2 { Ok(-ex.owner_pid as usize) } else { Ok(ex.owner_pid as usize) }
         }
         F_SETOWN => {
@@ -442,7 +442,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                     return Err(Errno::ESRCH);
                 }
             }
-            let mut map = FILE_EXTRA.exclusive_access();
+            let mut map = FILE_EXTRA.lock();
             let entry = map.entry(k).or_default();
             if who < 0 {
                 entry.owner_type = 2; // F_OWNER_PGRP
@@ -454,7 +454,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
             Ok(0)
         }
         F_GETOWN_EX => {
-            let ex = FILE_EXTRA.exclusive_access().get(&k).copied().unwrap_or_default();
+            let ex = FILE_EXTRA.lock().get(&k).copied().unwrap_or_default();
             let mut raw = [0u8; 8];
             raw[0..4].copy_from_slice(&ex.owner_type.to_ne_bytes());
             raw[4..8].copy_from_slice(&ex.owner_pid.to_ne_bytes());
@@ -492,22 +492,22 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                     return Err(Errno::ESRCH);
                 }
             }
-            let mut map = FILE_EXTRA.exclusive_access();
+            let mut map = FILE_EXTRA.lock();
             let entry = map.entry(k).or_default();
             entry.owner_type = if opid == 0 { 0 } else { otype };
             entry.owner_pid = opid;
             Ok(0)
         }
-        F_GETSIG => Ok(FILE_EXTRA.exclusive_access().get(&k).map_or(0, |e| e.sig as usize)),
+        F_GETSIG => Ok(FILE_EXTRA.lock().get(&k).map_or(0, |e| e.sig as usize)),
         F_SETSIG => {
             if arg > 64 {
                 return Err(Errno::EINVAL);
             }
-            FILE_EXTRA.exclusive_access().entry(k).or_default().sig = arg as i32;
+            FILE_EXTRA.lock().entry(k).or_default().sig = arg as i32;
             Ok(0)
         }
         F_GETLEASE => Ok(FILE_EXTRA
-            .exclusive_access()
+            .lock()
             .get(&k)
             .map_or(F_UNLCK as usize, |e| e.lease as usize)),
         F_SETLEASE => {
@@ -524,7 +524,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
             if l == F_RDLCK && file.writable() {
                 return Err(Errno::EAGAIN); // EAGAIN
             }
-            FILE_EXTRA.exclusive_access().entry(k).or_default().lease = l;
+            FILE_EXTRA.lock().entry(k).or_default().lease = l;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -536,7 +536,7 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
     let ofd = ofd_key(file);
     // POSIX rule: closing ANY descriptor for an inode drops all POSIX record locks held by this pid on it.
     {
-        let mut table = RECORD_LOCKS.exclusive_access();
+        let mut table = RECORD_LOCKS.lock();
         if let Some(state) = table.get_mut(&key) {
             let before = state.records.len();
             state.records.retain(|r| r.owner != OwnerKey::PosixPid(pid));
@@ -557,8 +557,8 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
         }
     }
     if Arc::strong_count(file) <= 1 {
-        FILE_EXTRA.exclusive_access().remove(&ofd);
-        let mut flocks = FLOCK_TABLE.exclusive_access();
+        FILE_EXTRA.lock().remove(&ofd);
+        let mut flocks = FLOCK_TABLE.lock();
         if let Some(entry) = flocks.get_mut(&key) {
             if entry.holders.remove(&ofd).is_some() {
                 let wq = entry.waiters.clone();
@@ -573,10 +573,10 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
 }
 
 pub fn release_process_locks(pid: usize) {
-    WAIT_FOR.exclusive_access().remove(&pid);
+    WAIT_FOR.lock().remove(&pid);
     let mut to_wake = Vec::new();
     {
-        let mut table = RECORD_LOCKS.exclusive_access();
+        let mut table = RECORD_LOCKS.lock();
         let mut empty_keys = Vec::new();
         for (&k, state) in table.iter_mut() {
             let before = state.records.len();

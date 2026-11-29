@@ -221,7 +221,7 @@ pub(crate) mod lock;
 mod net;
 mod process;
 pub mod signal;
-mod sync;
+pub(crate) mod sync;
 pub(crate) mod sysvipc;
 mod thread;
 

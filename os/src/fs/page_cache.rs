@@ -1,6 +1,6 @@
 use crate::config::PAGE_SIZE;
 use crate::mm::{frame_alloc, FrameTracker, PhysPageNumExt};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -190,7 +190,7 @@ struct PageCache {
     clock: u64,
 }
 
-static CACHE: UPSafeCell<Option<PageCache>> = unsafe { UPSafeCell::new(None) };
+static CACHE: IrqSpinLock<Option<PageCache>> = IrqSpinLock::new(None);
 
 impl PageCache {
     fn touch(&mut self, key: FilePageKey) -> Option<Arc<FrameTracker>> {
@@ -266,7 +266,7 @@ impl PageCache {
 
 pub(super) fn statistics() -> CacheStats {
     CACHE
-        .exclusive_access()
+        .lock()
         .as_ref()
         .map_or_else(CacheStats::default, PageCache::statistics)
 }
@@ -277,7 +277,7 @@ pub(super) fn get_or_load(
     load: impl FnOnce(&mut [u8]),
 ) -> Option<Arc<FrameTracker>> {
     let retain = {
-        let mut state = CACHE.exclusive_access();
+        let mut state = CACHE.lock();
         let cache = state.get_or_insert_with(PageCache::default);
         if let Some(hit) = cache.touch(key) {
             cache.stats.hits = cache.stats.hits.saturating_add(1);
@@ -308,29 +308,29 @@ pub(super) fn get_or_load(
         Some(frame) => Arc::new(frame),
         None => {
             if retain {
-                CACHE.exclusive_access().as_mut().unwrap().bypass(key);
+                CACHE.lock().as_mut().unwrap().bypass(key);
             }
             return None;
         }
     };
     load(frame.ppn.get_bytes_array());
     if retain {
-        Some(CACHE.exclusive_access().as_mut().unwrap().admit(key, frame))
+        Some(CACHE.lock().as_mut().unwrap().admit(key, frame))
     } else {
         Some(frame)
     }
 }
 
 pub(super) fn existing(key: FilePageKey) -> Option<Arc<FrameTracker>> {
-    CACHE.exclusive_access().as_ref()?.entries.get(&key).map(|entry| entry.frame.clone())
+    CACHE.lock().as_ref()?.entries.get(&key).map(|entry| entry.frame.clone())
 }
 
 pub(super) fn contains(key: FilePageKey) -> bool {
-    CACHE.exclusive_access().as_ref().map_or(false, |cache| cache.entries.contains_key(&key))
+    CACHE.lock().as_ref().map_or(false, |cache| cache.entries.contains_key(&key))
 }
 
 pub(super) fn discard_inode_pages(fs: usize, inode: u32, first: u64) {
-    if let Some(cache) = CACHE.exclusive_access().as_mut() {
+    if let Some(cache) = CACHE.lock().as_mut() {
         let retained = |key: &FilePageKey| key.fs != fs || key.inode != inode || key.index < first;
         cache.entries.retain(|key, _| retained(key));
         cache.history.entries.retain(|key, _| retained(key));
@@ -339,13 +339,13 @@ pub(super) fn discard_inode_pages(fs: usize, inode: u32, first: u64) {
 }
 
 pub(crate) fn reclaim_one() -> bool {
-    CACHE.try_exclusive_access().map_or(false, |mut cache| {
+    CACHE.try_lock().map_or(false, |mut cache| {
         cache.as_mut().map_or(false, PageCache::evict_one)
     })
 }
 
 pub(super) fn discard_fs(fs: usize) {
-    if let Some(cache) = CACHE.exclusive_access().as_mut() {
+    if let Some(cache) = CACHE.lock().as_mut() {
         cache.entries.retain(|key, _| key.fs != fs);
         cache.history.discard_fs(fs);
     }

@@ -8,7 +8,7 @@ use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPage
 use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
 use crate::fs::{open_executable, resolve_path, Executable};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,12 +16,12 @@ use core::ops::Range;
 use lazy_static::*;
 
 lazy_static! {
-    pub static ref KERNEL_SPACE: Arc<UPSafeCell<MemorySet>> =
-        Arc::new(unsafe { UPSafeCell::new(MemorySet::new_kernel()) });
+    pub static ref KERNEL_SPACE: Arc<IrqSpinLock<MemorySet>> =
+        Arc::new(IrqSpinLock::new(MemorySet::new_kernel()));
 }
 
 pub fn kernel_token() -> usize {
-    KERNEL_SPACE.exclusive_access().token()
+    KERNEL_SPACE.lock().token()
 }
 
 pub struct MemorySet {
@@ -103,8 +103,10 @@ impl MemorySet {
         }
     }
 
-    pub(crate) fn sync_mapped_files(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
-        self.vmas.sync_files(range)
+    pub(crate) fn mapped_file_ranges(&self, range: &Range<VirtPageNum>)
+        -> Vec<(Arc<dyn crate::fs::File + Send + Sync>, usize, usize)>
+    {
+        self.vmas.mapped_file_ranges(range)
     }
 
     pub fn insert_vma(&mut self, range: Range<VirtPageNum>, permissions: MapPermission, backing: VmaBacking) {
@@ -641,7 +643,7 @@ pub fn remap_test() {
     let Some(bounds) = CurrentArch::kernel_section_bounds() else {
         return;
     };
-    let kernel_space = KERNEL_SPACE.exclusive_access();
+    let kernel_space = KERNEL_SPACE.lock();
     let mid_text: VirtAddr = ((bounds.text.0 + bounds.text.1) / 2).into();
     let mid_rodata: VirtAddr = ((bounds.rodata.0 + bounds.rodata.1) / 2).into();
     let mid_data: VirtAddr = ((bounds.data.0 + bounds.data.1) / 2).into();

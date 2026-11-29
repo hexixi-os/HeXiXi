@@ -1,7 +1,7 @@
 use super::__switch;
 use super::{fetch_task, TaskStatus};
 use super::{ProcessControlBlock, TaskContext, TaskControlBlock};
-use crate::sync::UPSafeCell;
+use crate::sync::{IrqSpinLock, PerCpu};
 use crate::trap::TrapContext;
 use alloc::sync::Arc;
 use lazy_static::*;
@@ -52,31 +52,19 @@ impl Processor {
     }
 }
 
-#[cfg(not(feature = "smp"))]
 lazy_static! {
-    static ref PROCESSOR: UPSafeCell<Processor> = unsafe { UPSafeCell::new(Processor::new()) };
-}
-#[cfg(feature = "smp")]
-lazy_static! {
-    static ref PROCESSORS: [UPSafeCell<Processor>; crate::arch::MAX_HARTS] =
-        core::array::from_fn(|_| unsafe { UPSafeCell::new(Processor::new()) });
+    static ref PROCESSORS: PerCpu<IrqSpinLock<Processor>> =
+        PerCpu::new_with(|_| IrqSpinLock::new(Processor::new()));
 }
 
-fn local_processor() -> &'static UPSafeCell<Processor> {
-    #[cfg(feature = "smp")]
-    {
-        &PROCESSORS[crate::arch::hart_id()]
-    }
-    #[cfg(not(feature = "smp"))]
-    {
-        &PROCESSOR
-    }
+fn local_processor() -> &'static IrqSpinLock<Processor> {
+    PROCESSORS.current()
 }
 
 pub fn run_tasks() -> ! {
     loop {
         super::drain_recycled_tasks();
-        let mut processor = local_processor().exclusive_access();
+        let mut processor = local_processor().lock();
         if let Some(task) = fetch_task() {
             let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
             // access coming task TCB exclusively
@@ -112,11 +100,11 @@ pub fn run_tasks() -> ! {
 }
 
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
-    local_processor().exclusive_access().take_current()
+    local_processor().lock().take_current()
 }
 
 pub fn current_task() -> Option<Arc<TaskControlBlock>> {
-    local_processor().exclusive_access().current()
+    local_processor().lock().current()
 }
 
 pub fn current_process() -> Arc<ProcessControlBlock> {
@@ -152,13 +140,13 @@ pub fn current_kstack_top() -> usize {
 }
 
 pub fn current_slice_elapsed() -> bool {
-    let dispatch = local_processor().exclusive_access().dispatch_ticks;
+    let dispatch = local_processor().lock().dispatch_ticks;
     let min_slice = crate::arch::timer_frequency() / 200;
     crate::arch::read_ticks().wrapping_sub(dispatch) >= min_slice
 }
 
 pub fn schedule(switched_task_cx_ptr: *mut TaskContext) {
-    let mut processor = local_processor().exclusive_access();
+    let mut processor = local_processor().lock();
     let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
     drop(processor);
     unsafe {

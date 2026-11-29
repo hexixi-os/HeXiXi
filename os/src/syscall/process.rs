@@ -335,8 +335,10 @@ pub fn sys_waitid(
             if options & WNOWAIT == 0 {
                 let mut inner = process.inner_exclusive_access();
                 if exited {
+                    let child = inner.children.remove(idx);
+                    drop(inner);
                     remove_from_pid2process(found_pid);
-                    inner.children.remove(idx);
+                    drop(child);
                 } else if let Some(ch) = inner.children.get(idx) {
                     ch.inner_exclusive_access().job_wait_status = None;
                 }
@@ -411,8 +413,10 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
             }
             let mut inner = process.inner_exclusive_access();
             if exited {
+                let child = inner.children.remove(idx);
+                drop(inner);
                 remove_from_pid2process(found_pid);
-                inner.children.remove(idx);
+                drop(child);
             } else {
                 inner.children[idx].inner_exclusive_access().job_wait_status = None;
             }
@@ -522,19 +526,17 @@ struct UtsNames {
 }
 
 lazy_static::lazy_static! {
-    static ref UTS_NAMES: crate::sync::UPSafeCell<UtsNames> = {
+    static ref UTS_NAMES: crate::sync::IrqSpinLock<UtsNames> = {
         let mut nodename = [0u8; 65];
         nodename[..5].copy_from_slice(b"rcore");
         let mut domainname = [0u8; 65];
         domainname[..11].copy_from_slice(b"localdomain");
-        unsafe {
-            crate::sync::UPSafeCell::new(UtsNames {
+        crate::sync::IrqSpinLock::new(UtsNames {
                 nodename,
                 nodename_len: 5,
                 domainname,
                 domainname_len: 11,
             })
-        }
     };
 }
 
@@ -542,7 +544,7 @@ lazy_static::lazy_static! {
 pub fn sys_uname(buf: *mut u8) -> SysResult {
     let mut name = UtsName::default();
     {
-        let uts = UTS_NAMES.exclusive_access();
+        let uts = UTS_NAMES.lock();
         for (out, field) in [
             (&mut name.sysname, b"Linux".as_slice()),
             (&mut name.nodename, &uts.nodename[..uts.nodename_len]),
@@ -580,7 +582,7 @@ pub fn sys_sethostname(name: *const u8, len: usize) -> SysResult {
             *d = s.read();
         }
     }
-    let mut uts = UTS_NAMES.exclusive_access();
+    let mut uts = UTS_NAMES.lock();
     uts.nodename = tmp;
     uts.nodename_len = len;
     Ok(0)
@@ -608,7 +610,7 @@ pub fn sys_setdomainname(name: *const u8, len: usize) -> SysResult {
             *d = s.read();
         }
     }
-    let mut uts = UTS_NAMES.exclusive_access();
+    let mut uts = UTS_NAMES.lock();
     uts.domainname = tmp;
     uts.domainname_len = len;
     Ok(0)
@@ -979,16 +981,20 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
         Some(range) => range,
         None => return Err(Errno::EINVAL),
     };
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    let result = inner.memory_set.check_user_range(&range, MapPermission::empty()).and_then(|()| {
+    let files = {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        inner.memory_set.check_user_range(&range, MapPermission::empty())?;
         if flags & MS_SYNC != 0 && range.start < range.end {
-            inner.memory_set.sync_mapped_files(&range)
+            inner.memory_set.mapped_file_ranges(&range)
         } else {
-            Ok(())
+            Vec::new()
         }
-    });
-    result.map(|_| 0)
+    };
+    for (file, offset, len) in files {
+        file.sync_range(offset, len)?;
+    }
+    Ok(0)
 }
 
 fn sched_target_process(pid: i32) -> SysResult<Arc<ProcessControlBlock>> {

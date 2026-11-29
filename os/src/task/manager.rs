@@ -1,5 +1,5 @@
 use super::{ProcessControlBlock, TaskControlBlock, TaskStatus};
-use crate::sync::UPSafeCell;
+use crate::sync::{IrqSpinLock, RwSpinLock};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
@@ -58,20 +58,20 @@ impl TaskManager {
 }
 
 lazy_static! {
-    pub static ref TASK_MANAGER: UPSafeCell<TaskManager> =
-        unsafe { UPSafeCell::new(TaskManager::new()) };
-    pub static ref PID2PCB: UPSafeCell<BTreeMap<usize, Arc<ProcessControlBlock>>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    pub static ref TASK_MANAGER: IrqSpinLock<TaskManager> =
+        IrqSpinLock::new(TaskManager::new());
+    pub static ref PID2PCB: RwSpinLock<BTreeMap<usize, Arc<ProcessControlBlock>>> =
+        RwSpinLock::new(BTreeMap::new());
 }
 
 pub fn add_task(task: Arc<TaskControlBlock>) {
-    TASK_MANAGER.exclusive_access().add(task);
+    TASK_MANAGER.lock().add(task);
     crate::timer::arm_within_ms(10);
 }
 
 pub fn remove_task(task: Arc<TaskControlBlock>) {
     clear_wait_tokens(&task);
-    TASK_MANAGER.exclusive_access().remove(task);
+    TASK_MANAGER.lock().remove(task);
 }
 
 pub(crate) fn clear_wait_tokens(task: &TaskControlBlock) {
@@ -104,24 +104,24 @@ pub(crate) fn wake_blocked_task(task: Arc<TaskControlBlock>) {
 }
 
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
-    TASK_MANAGER.exclusive_access().fetch()
+    TASK_MANAGER.lock().fetch()
 }
 
 pub fn has_ready_task() -> bool {
-    TASK_MANAGER.exclusive_access().has_ready()
+    TASK_MANAGER.lock().has_ready()
 }
 
 pub fn pid2process(pid: usize) -> Option<Arc<ProcessControlBlock>> {
-    let map = PID2PCB.exclusive_access();
+    let map = PID2PCB.read();
     map.get(&pid).map(Arc::clone)
 }
 
 pub(crate) fn process_ids() -> alloc::vec::Vec<usize> {
-    PID2PCB.exclusive_access().keys().copied().collect()
+    PID2PCB.read().keys().copied().collect()
 }
 
 pub fn tid2task(tid: usize) -> Option<Arc<TaskControlBlock>> {
-    PID2PCB.exclusive_access().values().find_map(|process| {
+    PID2PCB.read().values().find_map(|process| {
         process.inner_exclusive_access().tasks.iter().flatten()
             .find(|task| task.linux_tid() == tid)
             .cloned()
@@ -129,11 +129,11 @@ pub fn tid2task(tid: usize) -> Option<Arc<TaskControlBlock>> {
 }
 
 pub fn insert_into_pid2process(pid: usize, process: Arc<ProcessControlBlock>) {
-    PID2PCB.exclusive_access().insert(pid, process);
+    PID2PCB.write().insert(pid, process);
 }
 
 pub fn remove_from_pid2process(pid: usize) {
-    let mut map = PID2PCB.exclusive_access();
+    let mut map = PID2PCB.write();
     if map.remove(&pid).is_none() {
         panic!("cannot find pid {} in pid2task!", pid);
     }
@@ -141,13 +141,13 @@ pub fn remove_from_pid2process(pid: usize) {
 
 /// Truncate holds the kernel lock and has released its file borrow.
 pub(crate) fn invalidate_file_pages(identity: (u64, u64), first_invalid: usize) {
-    for process in PID2PCB.exclusive_access().values() {
+    for process in PID2PCB.read().values() {
         process.inner_exclusive_access().memory_set.invalidate_file_pages(identity, first_invalid);
     }
 }
 
 pub(crate) fn has_shared_writable_mapping(identity: (u64, u64)) -> bool {
-    for process in PID2PCB.exclusive_access().values() {
+    for process in PID2PCB.read().values() {
         let inner = process.inner_exclusive_access();
         if !inner.is_zombie && inner.memory_set.has_shared_writable_mapping(identity) {
             return true;
@@ -164,7 +164,7 @@ fn path_within_mount(path: &str, target: &str) -> bool {
 }
 
 pub(crate) fn mount_is_busy(target: &str, dev: Option<u64>) -> bool {
-    for process in PID2PCB.exclusive_access().values() {
+    for process in PID2PCB.read().values() {
         let inner = process.inner_exclusive_access();
         if inner.is_zombie {
             continue;

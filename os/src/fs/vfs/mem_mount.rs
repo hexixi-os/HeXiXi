@@ -192,7 +192,7 @@ impl KernelFs for MemMountFs {
         }
         match self.inner.get(rel) {
             Some(OverlayEntry::File(data)) => {
-                data.exclusive_access().snapshot().map(Executable::Overlay)
+                data.lock().snapshot().map(Executable::Overlay)
             }
             Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => {
                 Err(Errno::EACCES)

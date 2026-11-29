@@ -12,7 +12,7 @@ pub fn set_ram_end(v: usize) {
 pub fn ram_end() -> usize {
     RAM_END.load(Ordering::Relaxed)
 }
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::{vec, vec::Vec};
 use core::fmt::{self, Debug, Formatter};
 use lazy_static::*;
@@ -101,8 +101,8 @@ impl BitmapFrameAllocator {
 }
 
 lazy_static! {
-    static ref FRAME_ALLOCATOR: UPSafeCell<BitmapFrameAllocator> =
-        unsafe { UPSafeCell::new(BitmapFrameAllocator::default()) };
+    static ref FRAME_ALLOCATOR: IrqSpinLock<BitmapFrameAllocator> =
+        IrqSpinLock::new(BitmapFrameAllocator::default());
 }
 
 pub fn init_frame_allocator() {
@@ -115,7 +115,7 @@ pub fn init_frame_allocator() {
     let ekernel_pa = crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0;
     let start = PhysAddr::from(heap_end.max(ekernel_pa)).ceil();
     let end = PhysAddr::from(ram_end()).floor();
-    FRAME_ALLOCATOR.exclusive_access().init(start, end);
+    FRAME_ALLOCATOR.lock().init(start, end);
     println!(
         "[mm] frame allocator: {:#x}..{:#x} = {} pages",
         usize::from(PhysAddr::from(start)),
@@ -125,9 +125,9 @@ pub fn init_frame_allocator() {
 }
 
 pub fn frame_alloc() -> Option<FrameTracker> {
-    let mut ppn = FRAME_ALLOCATOR.exclusive_access().alloc();
+    let mut ppn = FRAME_ALLOCATOR.lock().alloc();
     if ppn.is_none() && crate::fs::page_cache::reclaim_one() {
-        ppn = FRAME_ALLOCATOR.exclusive_access().alloc();
+        ppn = FRAME_ALLOCATOR.lock().alloc();
     }
     if ppn.is_none() {
         println!("[mm] OUT OF FRAMES");
@@ -159,11 +159,11 @@ pub(crate) fn frame_alloc_charged(used: &'static AtomicUsize, limit: usize) -> O
 }
 
 pub fn frame_dealloc(ppn: PhysPageNum) {
-    FRAME_ALLOCATOR.exclusive_access().dealloc(ppn);
+    FRAME_ALLOCATOR.lock().dealloc(ppn);
     #[cfg(feature = "elf_startup_stats")]
     crate::fork_stats::on_frame_free();
 }
 
 pub(crate) fn free_frame_count() -> usize {
-    FRAME_ALLOCATOR.exclusive_access().free.len()
+    FRAME_ALLOCATOR.lock().free.len()
 }

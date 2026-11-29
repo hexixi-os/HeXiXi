@@ -3,7 +3,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use crate::fs::{File, OpenFlags};
 use crate::mm::UserBuffer;
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{current_process, wake_poll_waiters};
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -51,20 +51,21 @@ enum UnixKey {
     Abstract(Vec<u8>),
 }
 
+#[derive(Clone)]
 enum UnixBinding {
     Bound(Weak<()>),
-    Listener(Weak<UPSafeCell<UnixListenerState>>),
-    Dgram(Weak<UPSafeCell<DgramQueue>>),
+    Listener(Weak<IrqSpinLock<UnixListenerState>>),
+    Dgram(Weak<IrqSpinLock<DgramQueue>>),
 }
 
 lazy_static! {
-    static ref UNIX_REGISTRY: UPSafeCell<BTreeMap<UnixKey, UnixBinding>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref UNIX_REGISTRY: IrqSpinLock<BTreeMap<UnixKey, UnixBinding>> =
+        IrqSpinLock::new(BTreeMap::new());
 }
 
 pub(crate) fn unix_unlink(canonical_path: &str) {
     UNIX_REGISTRY
-        .exclusive_access()
+        .lock()
         .remove(&UnixKey::Path(String::from(canonical_path)));
 }
 
@@ -128,9 +129,8 @@ struct StreamBuffer {
 }
 
 impl StreamBuffer {
-    fn new(cap: usize) -> Arc<UPSafeCell<Self>> {
-        Arc::new(unsafe {
-            UPSafeCell::new(Self {
+    fn new(cap: usize) -> Arc<IrqSpinLock<Self>> {
+        Arc::new(IrqSpinLock::new(Self {
                 buf: VecDeque::new(),
                 cap,
                 closed_read: false,
@@ -139,8 +139,7 @@ impl StreamBuffer {
                 writers: HxWaitQueue::new(),
                 in_gen: 0,
                 out_gen: 0,
-            })
-        })
+            }))
     }
 
     fn close_write(&mut self) {
@@ -175,9 +174,8 @@ struct DgramQueue {
 }
 
 impl DgramQueue {
-    fn new(max_bytes: usize) -> Arc<UPSafeCell<Self>> {
-        Arc::new(unsafe {
-            UPSafeCell::new(Self {
+    fn new(max_bytes: usize) -> Arc<IrqSpinLock<Self>> {
+        Arc::new(IrqSpinLock::new(Self {
                 packets: VecDeque::new(),
                 bytes: 0,
                 max_bytes: max_bytes.max(MIN_BUF_CAP),
@@ -187,8 +185,7 @@ impl DgramQueue {
                 writers: HxWaitQueue::new(),
                 in_gen: 0,
                 out_gen: 0,
-            })
-        })
+            }))
     }
 
     fn is_full(&self, next_len: usize) -> bool {
@@ -229,18 +226,18 @@ struct UnixListenerState {
 
 enum UnixPhase {
     Fresh,
-    Listening(Arc<UPSafeCell<UnixListenerState>>),
+    Listening(Arc<IrqSpinLock<UnixListenerState>>),
     StreamConnected {
-        rx: Arc<UPSafeCell<StreamBuffer>>,
-        tx: Arc<UPSafeCell<StreamBuffer>>,
+        rx: Arc<IrqSpinLock<StreamBuffer>>,
+        tx: Arc<IrqSpinLock<StreamBuffer>>,
     },
     SeqConnected {
-        rx: Arc<UPSafeCell<DgramQueue>>,
-        tx: Arc<UPSafeCell<DgramQueue>>,
+        rx: Arc<IrqSpinLock<DgramQueue>>,
+        tx: Arc<IrqSpinLock<DgramQueue>>,
     },
     Dgram {
-        rx: Arc<UPSafeCell<DgramQueue>>,
-        tx: Option<Arc<UPSafeCell<DgramQueue>>>,
+        rx: Arc<IrqSpinLock<DgramQueue>>,
+        tx: Option<Arc<IrqSpinLock<DgramQueue>>>,
         paired: bool,
     },
 }
@@ -265,7 +262,7 @@ struct UnixState {
 
 pub struct UnixSocket {
     kind: UnixKind,
-    state: UPSafeCell<UnixState>,
+    state: IrqSpinLock<UnixState>,
 }
 
 fn resolve_key(addr: &UnixAddress, follow_final: bool) -> SysResult<UnixKey> {
@@ -283,6 +280,22 @@ fn resolve_key(addr: &UnixAddress, follow_final: bool) -> SysResult<UnixKey> {
     }
 }
 
+fn missing_target(key: &UnixKey) -> Errno {
+    match key {
+        UnixKey::Path(path) if !crate::fs::exists(path) => Errno::ENOENT,
+        _ => Errno::ECONNREFUSED,
+    }
+}
+
+fn dgram_target(key: &UnixKey) -> SysResult<Arc<IrqSpinLock<DgramQueue>>> {
+    let binding = UNIX_REGISTRY.lock().get(key).cloned();
+    match binding {
+        Some(UnixBinding::Dgram(target)) => target.upgrade().ok_or_else(|| missing_target(key)),
+        Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => Err(Errno::EPROTOTYPE),
+        None => Err(missing_target(key)),
+    }
+}
+
 impl UnixSocket {
     pub fn new(kind: UnixKind, nonblock: bool) -> Arc<Self> {
         let phase = match kind {
@@ -295,8 +308,7 @@ impl UnixSocket {
         };
         Arc::new(Self {
             kind,
-            state: unsafe {
-                UPSafeCell::new(UnixState {
+            state: IrqSpinLock::new(UnixState {
                     phase,
                     local_addr: UnixAddress::Unnamed,
                     bound_key: None,
@@ -312,8 +324,7 @@ impl UnixSocket {
                     send_timeout: None,
                     read_shutdown: false,
                     write_shutdown: false,
-                })
-            },
+                }),
         })
     }
 
@@ -368,8 +379,7 @@ impl UnixSocket {
         let make = |phase| {
             Arc::new(Self {
                 kind,
-                state: unsafe {
-                    UPSafeCell::new(UnixState {
+                state: IrqSpinLock::new(UnixState {
                         phase,
                         local_addr: UnixAddress::Unnamed,
                         bound_key: None,
@@ -385,16 +395,14 @@ impl UnixSocket {
                         send_timeout: None,
                         read_shutdown: false,
                         write_shutdown: false,
-                    })
-                },
+                    }),
             })
         };
         (make(phase_a), make(phase_b))
     }
 
     pub(crate) fn bind(&self, addr: UnixAddress) -> SysResult<()> {
-        let mut state = self.state.exclusive_access();
-        if state.bound_key.is_some() {
+        if self.state.lock().bound_key.is_some() {
             return Err(Errno::EINVAL); // EINVAL: already bound
         }
         if matches!(addr, UnixAddress::Unnamed) {
@@ -424,7 +432,8 @@ impl UnixSocket {
                 Err(e) => return Err(e),
             }
         }
-        let mut reg = UNIX_REGISTRY.exclusive_access();
+        let mut state = self.state.lock();
+        let mut reg = UNIX_REGISTRY.lock();
         if let Some(existing) = reg.get(&key) {
             let alive = match existing {
                 UnixBinding::Bound(w) => w.strong_count() > 0,
@@ -451,34 +460,33 @@ impl UnixSocket {
         if self.kind == UnixKind::Dgram {
             return Err(Errno::EOPNOTSUPP); // EOPNOTSUPP
         }
-        let mut state = self.state.exclusive_access();
+        let cred = current_cred();
+        let mut state = self.state.lock();
         let Some(ref key) = state.bound_key else {
             return Err(Errno::EINVAL); // EINVAL: must bind before listen
         };
         let backlog = backlog.clamp(1, 128) as usize;
         match state.phase {
             UnixPhase::Fresh => {
-                let listener = Arc::new(unsafe {
-                    UPSafeCell::new(UnixListenerState {
+                let listener = Arc::new(IrqSpinLock::new(UnixListenerState {
                         kind: self.kind,
                         local_addr: state.local_addr.clone(),
-                        cred: current_cred(),
+                        cred,
                         backlog,
                         queue: VecDeque::new(),
                         acceptors: HxWaitQueue::new(),
                         connectors: HxWaitQueue::new(),
                         closed: false,
                         in_gen: 0,
-                    })
-                });
+                    }));
                 UNIX_REGISTRY
-                    .exclusive_access()
+                    .lock()
                     .insert(key.clone(), UnixBinding::Listener(Arc::downgrade(&listener)));
                 state.phase = UnixPhase::Listening(listener);
                 Ok(())
             }
             UnixPhase::Listening(ref listener) => {
-                listener.exclusive_access().backlog = backlog;
+                listener.lock().backlog = backlog;
                 Ok(())
             }
             _ => Err(Errno::EINVAL),
@@ -495,7 +503,7 @@ impl UnixSocket {
         }
         loop {
             let (listener, self_nonblock, timeout) = {
-                let state = self.state.exclusive_access();
+                let state = self.state.lock();
                 let UnixPhase::Listening(ref listener) = state.phase else {
                     return Err(Errno::EINVAL);
                 };
@@ -503,13 +511,13 @@ impl UnixSocket {
             };
             let deadline = timeout.map(|d| crate::timer::get_time_ns().saturating_add(d));
             let acceptors = {
-                let mut l = listener.exclusive_access();
+                let mut l = listener.lock();
                 if !l.queue.is_empty() {
                     if !has_fd_slot() {
                         return Err(Errno::EMFILE); // EMFILE
                     }
                     let (sock, peer) = l.queue.pop_front().unwrap();
-                    sock.state.exclusive_access().nonblock = nonblock;
+                    sock.state.lock().nonblock = nonblock;
                     l.connectors.wake_all(PollEvents::all());
                     return Ok((sock, peer));
                 }
@@ -527,29 +535,9 @@ impl UnixSocket {
 
     pub(crate) fn connect(&self, addr: UnixAddress) -> SysResult<()> {
         let key = resolve_key(&addr, true)?;
-        let missing_err = |key: &UnixKey| -> Errno {
-            match key {
-                UnixKey::Path(p) => {
-                    if crate::fs::exists(p) {
-                        Errno::ECONNREFUSED // ECONNREFUSED
-                    } else {
-                        Errno::ENOENT // ENOENT
-                    }
-                }
-                UnixKey::Abstract(_) => Errno::ECONNREFUSED, // ECONNREFUSED
-            }
-        };
-
         if self.kind == UnixKind::Dgram {
-            let target_rx = {
-                let reg = UNIX_REGISTRY.exclusive_access();
-                match reg.get(&key) {
-                    Some(UnixBinding::Dgram(w)) => w.upgrade().ok_or_else(|| missing_err(&key))?,
-                    Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(Errno::EPROTOTYPE), // EPROTOTYPE
-                    None => return Err(missing_err(&key)),
-                }
-            };
-            let mut state = self.state.exclusive_access();
+            let target_rx = dgram_target(&key)?;
+            let mut state = self.state.lock();
             if let UnixPhase::Dgram { ref mut tx, .. } = state.phase {
                 *tx = Some(target_rx);
                 state.peer_addr = addr;
@@ -559,7 +547,7 @@ impl UnixSocket {
             }
         } else {
             let (self_nonblock, local_addr, send_cap, recv_cap) = {
-                let state = self.state.exclusive_access();
+                let state = self.state.lock();
                 match state.phase {
                     UnixPhase::Fresh => {}
                     UnixPhase::StreamConnected { .. } | UnixPhase::SeqConnected { .. } => {
@@ -576,20 +564,19 @@ impl UnixSocket {
             };
 
             loop {
-                let listener = {
-                    let reg = UNIX_REGISTRY.exclusive_access();
-                    match reg.get(&key) {
-                        Some(UnixBinding::Listener(w)) => {
-                            w.upgrade().ok_or_else(|| missing_err(&key))?
-                        }
-                        Some(UnixBinding::Bound(_)) => return Err(Errno::ECONNREFUSED), // ECONNREFUSED
-                        Some(UnixBinding::Dgram(_)) => return Err(Errno::EPROTOTYPE), // EPROTOTYPE
-                        None => return Err(missing_err(&key)),
+                let binding = UNIX_REGISTRY.lock().get(&key).cloned();
+                let listener = match binding {
+                    Some(UnixBinding::Listener(target)) => {
+                        target.upgrade().ok_or_else(|| missing_target(&key))?
                     }
+                    Some(UnixBinding::Bound(_)) => return Err(Errno::ECONNREFUSED),
+                    Some(UnixBinding::Dgram(_)) => return Err(Errno::EPROTOTYPE),
+                    None => return Err(missing_target(&key)),
                 };
 
+                let client_cred = current_cred();
                 let connectors = {
-                    let mut l = listener.exclusive_access();
+                    let mut l = listener.lock();
                     if l.closed {
                         return Err(Errno::ECONNREFUSED); // ECONNREFUSED
                     }
@@ -597,7 +584,6 @@ impl UnixSocket {
                         return Err(Errno::EPROTOTYPE); // EPROTOTYPE
                     }
                     if l.queue.len() < l.backlog {
-                        let client_cred = current_cred();
                         let server_cred = l.cred;
                         let server_local = l.local_addr.clone();
                         let (client_phase, server_phase) = match self.kind {
@@ -633,8 +619,7 @@ impl UnixSocket {
                         };
                         let server_sock = Arc::new(Self {
                             kind: self.kind,
-                            state: unsafe {
-                                UPSafeCell::new(UnixState {
+                            state: IrqSpinLock::new(UnixState {
                                     phase: server_phase,
                                     local_addr: server_local.clone(),
                                     bound_key: None,
@@ -650,8 +635,7 @@ impl UnixSocket {
                                     send_timeout: None,
                                     read_shutdown: false,
                                     write_shutdown: false,
-                                })
-                            },
+                                }),
                         });
                         l.queue.push_back((server_sock, local_addr));
                         l.in_gen = l.in_gen.wrapping_add(1);
@@ -659,7 +643,7 @@ impl UnixSocket {
                         wake_poll_waiters();
                         drop(l);
 
-                        let mut state = self.state.exclusive_access();
+                        let mut state = self.state.lock();
                         state.phase = client_phase;
                         state.peer_addr = server_local;
                         state.peer_cred = Some(server_cred);
@@ -677,11 +661,11 @@ impl UnixSocket {
     }
 
     pub(crate) fn local_addr(&self) -> UnixAddress {
-        self.state.exclusive_access().local_addr.clone()
+        self.state.lock().local_addr.clone()
     }
 
     pub(crate) fn peer_addr(&self) -> SysResult<UnixAddress> {
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         match state.phase {
             UnixPhase::StreamConnected { .. } | UnixPhase::SeqConnected { .. } => {
                 Ok(state.peer_addr.clone())
@@ -695,7 +679,7 @@ impl UnixSocket {
         if how > 2 {
             return Err(Errno::EINVAL);
         }
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         if matches!(state.phase, UnixPhase::Fresh) {
             return Err(Errno::ENOTCONN); // ENOTCONN
         }
@@ -708,35 +692,35 @@ impl UnixSocket {
         match state.phase {
             UnixPhase::StreamConnected { ref rx, ref tx } => {
                 if how != 1 {
-                    rx.exclusive_access().close_read();
+                    rx.lock().close_read();
                 }
                 if how != 0 {
-                    tx.exclusive_access().close_write();
+                    tx.lock().close_write();
                 }
                 Ok(())
             }
             UnixPhase::SeqConnected { ref rx, ref tx } => {
                 if how != 1 {
-                    rx.exclusive_access().close_read();
+                    rx.lock().close_read();
                 }
                 if how != 0 {
-                    tx.exclusive_access().close_write();
+                    tx.lock().close_write();
                 }
                 Ok(())
             }
             UnixPhase::Dgram { ref rx, ref tx, .. } => {
                 if how != 1 {
-                    rx.exclusive_access().close_read();
+                    rx.lock().close_read();
                 }
                 if how != 0 {
                     if let Some(tx) = tx {
-                        tx.exclusive_access().close_write();
+                        tx.lock().close_write();
                     }
                 }
                 Ok(())
             }
             UnixPhase::Listening(ref listener) => {
-                let mut l = listener.exclusive_access();
+                let mut l = listener.lock();
                 l.closed = true;
                 l.acceptors.wake_all(PollEvents::all());
                 l.connectors.wake_all(PollEvents::all());
@@ -755,7 +739,7 @@ impl UnixSocket {
     ) -> SysResult<usize> {
         let size = buffer.len();
         let (nonblock, timeout, local_addr) = {
-            let state = self.state.exclusive_access();
+            let state = self.state.lock();
             if state.write_shutdown {
                 return Err(Errno::EPIPE); // EPIPE
             }
@@ -773,7 +757,7 @@ impl UnixSocket {
                     return Err(Errno::EISCONN); // EISCONN / EOPNOTSUPP
                 }
                 let tx = {
-                    let state = self.state.exclusive_access();
+                    let state = self.state.lock();
                     match state.phase {
                         UnixPhase::StreamConnected { ref tx, .. } => Arc::clone(tx),
                         _ => return Err(Errno::EPIPE), // EPIPE / ENOTCONN
@@ -781,7 +765,7 @@ impl UnixSocket {
                 };
                 loop {
                     let writers = {
-                        let mut q = tx.exclusive_access();
+                        let mut q = tx.lock();
                         if q.closed_read || q.closed_write {
                             return Err(Errno::EPIPE); // EPIPE
                         }
@@ -824,7 +808,7 @@ impl UnixSocket {
                     return Err(Errno::EMSGSIZE); // EMSGSIZE
                 }
                 let tx = {
-                    let state = self.state.exclusive_access();
+                    let state = self.state.lock();
                     match state.phase {
                         UnixPhase::SeqConnected { ref tx, .. } => Arc::clone(tx),
                         _ => return Err(Errno::EPIPE),
@@ -833,7 +817,7 @@ impl UnixSocket {
                 let payload = copy_in_vec(buffer);
                 loop {
                     let writers = {
-                        let mut q = tx.exclusive_access();
+                        let mut q = tx.lock();
                         if q.closed_read || q.closed_write {
                             return Err(Errno::EPIPE);
                         }
@@ -859,23 +843,9 @@ impl UnixSocket {
                 }
                 let target_rx = if let Some(dest) = dest {
                     let key = resolve_key(&dest, true)?;
-                    let reg = UNIX_REGISTRY.exclusive_access();
-                    match reg.get(&key) {
-                        Some(UnixBinding::Dgram(w)) => w.upgrade().ok_or_else(|| match &key {
-                            UnixKey::Path(p) if !crate::fs::exists(p) => Errno::ENOENT,
-                            _ => Errno::ECONNREFUSED,
-                        })?,
-                        Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(Errno::EPROTOTYPE),
-                        None => {
-                            return Err(match &key {
-                                UnixKey::Path(p) if crate::fs::exists(p) => Errno::ECONNREFUSED,
-                                UnixKey::Path(_) => Errno::ENOENT,
-                                UnixKey::Abstract(_) => Errno::ECONNREFUSED,
-                            });
-                        }
-                    }
+                    dgram_target(&key)?
                 } else {
-                    let state = self.state.exclusive_access();
+                    let state = self.state.lock();
                     match state.phase {
                         UnixPhase::Dgram {
                             tx: Some(ref tx), ..
@@ -886,7 +856,7 @@ impl UnixSocket {
                 let payload = copy_in_vec(buffer);
                 loop {
                     let writers = {
-                        let mut q = target_rx.exclusive_access();
+                        let mut q = target_rx.lock();
                         if q.closed_read {
                             return Err(Errno::ECONNREFUSED); // ECONNREFUSED
                         }
@@ -916,7 +886,7 @@ impl UnixSocket {
     ) -> SysResult<(usize, Option<UnixAddress>)> {
         let size = buffer.len();
         let (nonblock, timeout) = {
-            let state = self.state.exclusive_access();
+            let state = self.state.lock();
             if state.read_shutdown {
                 return Ok((0, None));
             }
@@ -930,7 +900,7 @@ impl UnixSocket {
         match self.kind {
             UnixKind::Stream => {
                 let rx = {
-                    let state = self.state.exclusive_access();
+                    let state = self.state.lock();
                     match state.phase {
                         UnixPhase::StreamConnected { ref rx, .. } => Arc::clone(rx),
                         _ => return Err(Errno::EINVAL), // EINVAL / ENOTCONN
@@ -941,7 +911,7 @@ impl UnixSocket {
                 }
                 loop {
                     let readers = {
-                        let mut q = rx.exclusive_access();
+                        let mut q = rx.lock();
                         if !q.buf.is_empty() {
                             let count = size.min(q.buf.len());
                             let (first, second) = q.buf.as_slices();
@@ -969,7 +939,7 @@ impl UnixSocket {
             }
             UnixKind::SeqPacket | UnixKind::Dgram => {
                 let (rx, eof_on_peer_close) = {
-                    let state = self.state.exclusive_access();
+                    let state = self.state.lock();
                     match state.phase {
                         UnixPhase::SeqConnected { ref rx, .. } => (Arc::clone(rx), true),
                         UnixPhase::Dgram { ref rx, .. } => (Arc::clone(rx), false),
@@ -978,7 +948,7 @@ impl UnixSocket {
                 };
                 loop {
                     let readers = {
-                        let mut q = rx.exclusive_access();
+                        let mut q = rx.lock();
                         if let Some((data, src)) = if flags & MSG_PEEK != 0 {
                             q.packets.front().cloned()
                         } else {
@@ -1019,7 +989,7 @@ impl UnixSocket {
     }
 
     pub(crate) fn set_io_timeout(&self, receive: bool, value: Option<usize>) {
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         if receive {
             state.receive_timeout = value;
         } else {
@@ -1028,7 +998,7 @@ impl UnixSocket {
     }
 
     pub(crate) fn io_timeout(&self, receive: bool) -> usize {
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         if receive {
             state.receive_timeout
         } else {
@@ -1038,7 +1008,7 @@ impl UnixSocket {
     }
 
     pub(crate) fn set_option(&self, level: usize, option: usize, value: i32) -> SysResult<()> {
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         match (level, option) {
             (1, 2) => {
                 state.reuse_addr = value != 0;
@@ -1051,12 +1021,12 @@ impl UnixSocket {
                 if option == 7 {
                     state.send_limit = limit;
                     if let UnixPhase::StreamConnected { ref tx, .. } = state.phase {
-                        tx.exclusive_access().cap = limit;
+                        tx.lock().cap = limit;
                     }
                 } else {
                     state.receive_limit = limit;
                     if let UnixPhase::StreamConnected { ref rx, .. } = state.phase {
-                        rx.exclusive_access().cap = limit;
+                        rx.lock().cap = limit;
                     }
                 }
                 Ok(())
@@ -1071,7 +1041,7 @@ impl UnixSocket {
     }
 
     pub(crate) fn get_option(&self, level: usize, option: usize) -> SysResult<i32> {
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         match (level, option) {
             (1, 2) => Ok(state.reuse_addr as i32),
             (1, 3) => Ok(self.kind.sock_type()), // SO_TYPE
@@ -1088,7 +1058,7 @@ impl UnixSocket {
 
     pub(crate) fn peer_cred(&self) -> UnixCred {
         self.state
-            .exclusive_access()
+            .lock()
             .peer_cred
             .unwrap_or(UnixCred {
                 pid: 0,
@@ -1100,35 +1070,35 @@ impl UnixSocket {
 
 impl Drop for UnixSocket {
     fn drop(&mut self) {
-        let mut state = self.state.exclusive_access();
+        let mut state = self.state.lock();
         if let Some(UnixKey::Abstract(bytes)) = state.bound_key.take() {
             UNIX_REGISTRY
-                .exclusive_access()
+                .lock()
                 .remove(&UnixKey::Abstract(bytes));
         }
         match state.phase {
             UnixPhase::StreamConnected { ref rx, ref tx } => {
-                rx.exclusive_access().close_read();
-                tx.exclusive_access().close_write();
+                rx.lock().close_read();
+                tx.lock().close_write();
             }
             UnixPhase::SeqConnected { ref rx, ref tx } => {
-                rx.exclusive_access().close_read();
-                tx.exclusive_access().close_write();
+                rx.lock().close_read();
+                tx.lock().close_write();
             }
             UnixPhase::Dgram {
                 ref rx,
                 ref tx,
                 paired,
             } => {
-                rx.exclusive_access().close_read();
+                rx.lock().close_read();
                 if paired {
                     if let Some(tx) = tx {
-                        tx.exclusive_access().close_write();
+                        tx.lock().close_write();
                     }
                 }
             }
             UnixPhase::Listening(ref listener) => {
-                let mut l = listener.exclusive_access();
+                let mut l = listener.lock();
                 l.closed = true;
                 l.acceptors.wake_all(PollEvents::all());
                 l.connectors.wake_all(PollEvents::all());
@@ -1152,22 +1122,22 @@ impl hx_sync::Pollable for UnixSocket {
             let mut register = |queue: &HxWaitQueue| {
                 tokens.push(queue.register_callback(events, Arc::clone(callback)));
             };
-            let state = self.state.exclusive_access();
+            let state = self.state.lock();
             match &state.phase {
                 UnixPhase::Fresh => {}
-                UnixPhase::Listening(listener) => register(&listener.exclusive_access().acceptors),
+                UnixPhase::Listening(listener) => register(&listener.lock().acceptors),
                 UnixPhase::StreamConnected { rx, tx } => {
-                    register(&rx.exclusive_access().readers);
-                    register(&tx.exclusive_access().writers);
+                    register(&rx.lock().readers);
+                    register(&tx.lock().writers);
                 }
                 UnixPhase::SeqConnected { rx, tx } => {
-                    register(&rx.exclusive_access().readers);
-                    register(&tx.exclusive_access().writers);
+                    register(&rx.lock().readers);
+                    register(&tx.lock().writers);
                 }
                 UnixPhase::Dgram { rx, tx, .. } => {
-                    register(&rx.exclusive_access().readers);
+                    register(&rx.lock().readers);
                     if let Some(tx) = tx {
-                        register(&tx.exclusive_access().writers);
+                        register(&tx.lock().writers);
                     }
                 }
             }
@@ -1220,14 +1190,14 @@ impl File for UnixSocket {
         0o140777
     }
     fn status_flags(&self) -> u32 {
-        2 | if self.state.exclusive_access().nonblock {
+        2 | if self.state.lock().nonblock {
             0x800
         } else {
             0
         }
     }
     fn set_status_flags(&self, flags: u32) {
-        self.state.exclusive_access().nonblock = flags & 0x800 != 0;
+        self.state.lock().nonblock = flags & 0x800 != 0;
     }
     fn poll_readable(&self) -> bool {
         self.poll_events_raw() & 1 != 0
@@ -1243,29 +1213,33 @@ impl UnixSocket {
         const OUT: u16 = 4;
         const HUP: u16 = 16;
         const RDHUP: u16 = 0x2000;
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         match state.phase {
             UnixPhase::Fresh => 0,
             UnixPhase::Listening(ref listener) => {
-                if !listener.exclusive_access().queue.is_empty() {
+                if !listener.lock().queue.is_empty() {
                     IN
                 } else {
                     0
                 }
             }
             UnixPhase::StreamConnected { ref rx, ref tx } => {
-                let r = rx.exclusive_access();
-                let t = tx.exclusive_access();
-                let rx_closed = state.read_shutdown || r.closed_write;
-                let tx_closed = state.write_shutdown || t.closed_read;
+                let (rx_ready, rx_closed) = {
+                    let r = rx.lock();
+                    (!r.buf.is_empty(), state.read_shutdown || r.closed_write)
+                };
+                let (tx_ready, tx_closed) = {
+                    let t = tx.lock();
+                    (t.buf.len() < t.cap, state.write_shutdown || t.closed_read)
+                };
                 let mut mask = 0u16;
-                if !r.buf.is_empty() || rx_closed {
+                if rx_ready || rx_closed {
                     mask |= IN;
                 }
                 if rx_closed {
                     mask |= RDHUP;
                 }
-                if (!tx_closed && t.buf.len() < t.cap) || tx_closed {
+                if tx_ready || tx_closed {
                     mask |= OUT;
                 }
                 if rx_closed && tx_closed {
@@ -1274,18 +1248,22 @@ impl UnixSocket {
                 mask
             }
             UnixPhase::SeqConnected { ref rx, ref tx } => {
-                let r = rx.exclusive_access();
-                let t = tx.exclusive_access();
-                let rx_closed = state.read_shutdown || r.closed_write;
-                let tx_closed = state.write_shutdown || t.closed_read;
+                let (rx_ready, rx_closed) = {
+                    let r = rx.lock();
+                    (!r.packets.is_empty(), state.read_shutdown || r.closed_write)
+                };
+                let (tx_ready, tx_closed) = {
+                    let t = tx.lock();
+                    (!t.is_full(0), state.write_shutdown || t.closed_read)
+                };
                 let mut mask = 0u16;
-                if !r.packets.is_empty() || rx_closed {
+                if rx_ready || rx_closed {
                     mask |= IN;
                 }
                 if rx_closed {
                     mask |= RDHUP;
                 }
-                if (!tx_closed && !t.is_full(0)) || tx_closed {
+                if tx_ready || tx_closed {
                     mask |= OUT;
                 }
                 if rx_closed && tx_closed {
@@ -1294,14 +1272,14 @@ impl UnixSocket {
                 mask
             }
             UnixPhase::Dgram { ref rx, ref tx, .. } => {
-                let r = rx.exclusive_access();
+                let readable = !rx.lock().packets.is_empty() || state.read_shutdown;
                 let mut mask = 0u16;
-                if !r.packets.is_empty() || state.read_shutdown {
+                if readable {
                     mask |= IN;
                 }
                 let writable = match tx {
                     Some(tx) => {
-                        let t = tx.exclusive_access();
+                        let t = tx.lock();
                         !t.is_full(0) || t.closed_read
                     }
                     None => true,
@@ -1314,22 +1292,22 @@ impl UnixSocket {
         }
     }
     fn poll_generations_raw(&self) -> (u64, u64) {
-        let state = self.state.exclusive_access();
+        let state = self.state.lock();
         match state.phase {
             UnixPhase::Fresh => (0, 0),
-            UnixPhase::Listening(ref listener) => (listener.exclusive_access().in_gen, 0),
-            UnixPhase::StreamConnected { ref rx, ref tx } => (
-                rx.exclusive_access().in_gen,
-                tx.exclusive_access().out_gen,
-            ),
-            UnixPhase::SeqConnected { ref rx, ref tx } => (
-                rx.exclusive_access().in_gen,
-                tx.exclusive_access().out_gen,
-            ),
-            UnixPhase::Dgram { ref rx, ref tx, .. } => (
-                rx.exclusive_access().in_gen,
-                tx.as_ref().map_or(0, |q| q.exclusive_access().out_gen),
-            ),
+            UnixPhase::Listening(ref listener) => (listener.lock().in_gen, 0),
+            UnixPhase::StreamConnected { ref rx, ref tx } => {
+                let inbound = rx.lock().in_gen;
+                (inbound, tx.lock().out_gen)
+            }
+            UnixPhase::SeqConnected { ref rx, ref tx } => {
+                let inbound = rx.lock().in_gen;
+                (inbound, tx.lock().out_gen)
+            }
+            UnixPhase::Dgram { ref rx, ref tx, .. } => {
+                let inbound = rx.lock().in_gen;
+                (inbound, tx.as_ref().map_or(0, |q| q.lock().out_gen))
+            }
         }
     }
 }

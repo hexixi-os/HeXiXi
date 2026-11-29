@@ -14,7 +14,9 @@ const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(crate::config::PAGE_SIZE - 1
 
 pub(super) fn with_io_file<T>(file: Arc<dyn fs::File>, operation: impl FnOnce(&dyn fs::File) -> T) -> T {
     let pointer = Arc::as_ptr(&file);
-    crate::task::current_task().unwrap().inner_exclusive_access().user_io_file = Some(file);
+    let previous = crate::task::current_task().unwrap().inner_exclusive_access()
+        .user_io_file.replace(file);
+    drop(previous);
     // The task pins the file through the syscall. If the thread group exits,
     // the syscall is discarded and the task's cleanup drops the reference.
     operation(unsafe { &*pointer })
@@ -205,18 +207,16 @@ struct ConsoleSettings {
 }
 
 lazy_static::lazy_static! {
-    static ref CONSOLE_SETTINGS: crate::sync::UPSafeCell<ConsoleSettings> = {
+    static ref CONSOLE_SETTINGS: crate::sync::IrqSpinLock<ConsoleSettings> = {
         let mut termios = [0; 36];
         // The boot UART delivers raw bytes. B38400 | CS8 | CREAD, VMIN = 1.
         termios[8..12].copy_from_slice(&0o277u32.to_ne_bytes());
         termios[17 + 6] = 1;
-        unsafe {
-            crate::sync::UPSafeCell::new(ConsoleSettings {
+        crate::sync::IrqSpinLock::new(ConsoleSettings {
                 termios,
                 winsize: [24, 0, 80, 0, 0, 0, 0, 0],
                 foreground: None,
             })
-        }
     };
 }
 
@@ -332,21 +332,21 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
 
         match request {
             TCGETS => {
-                let value = CONSOLE_SETTINGS.exclusive_access().termios;
+                let value = CONSOLE_SETTINGS.lock().termios;
                 output(&value)
             }
             TCSETS | TCSETSW | TCSETSF => {
                 let value = ioctl_input(arg)?;
-                CONSOLE_SETTINGS.exclusive_access().termios = value;
+                CONSOLE_SETTINGS.lock().termios = value;
                 Ok(())
             }
             TIOCGWINSZ => {
-                let value = CONSOLE_SETTINGS.exclusive_access().winsize;
+                let value = CONSOLE_SETTINGS.lock().winsize;
                 output(&value)
             }
             TIOCSWINSZ => {
                 let value = ioctl_input(arg)?;
-                CONSOLE_SETTINGS.exclusive_access().winsize = value;
+                CONSOLE_SETTINGS.lock().winsize = value;
                 Ok(())
             }
             TIOCGPGRP | TIOCSPGRP | TIOCGSID => {
@@ -356,7 +356,7 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
                 match request {
                     TIOCGSID => output(&(sid as i32).to_ne_bytes()),
                     TIOCGPGRP => {
-                        let group = CONSOLE_SETTINGS.exclusive_access().foreground.as_ref()
+                        let group = CONSOLE_SETTINGS.lock().foreground.as_ref()
                             .map_or(sid, |pgid| pgid.0);
                         output(&(group as i32).to_ne_bytes())
                     }
@@ -364,7 +364,7 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
                         let group = i32::from_ne_bytes(ioctl_input(arg)?);
                         if group <= 0 { return Err(Errno::EINVAL); }
                         let group = crate::task::ProcessControlBlock::group_in_session(group as usize, sid)?;
-                        CONSOLE_SETTINGS.exclusive_access().foreground = Some(group);
+                        CONSOLE_SETTINGS.lock().foreground = Some(group);
                         Ok(())
                     }
                 }

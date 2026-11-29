@@ -3,7 +3,7 @@ use hx_abi::SysResult;
 use super::elf::ElfImage;
 use super::resident::{alloc_page, ResidentPage};
 use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
-use crate::{config::PAGE_SIZE, fs::File, sync::UPSafeCell};
+use crate::{config::PAGE_SIZE, fs::File, sync::IrqSpinLock};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::Range;
 
@@ -20,7 +20,7 @@ pub enum PageFault {
 pub enum VmaBacking {
     Anonymous,
     SharedAnonymous {
-        pages: Arc<UPSafeCell<BTreeMap<usize, Arc<FrameTracker>>>>,
+        pages: Arc<IrqSpinLock<BTreeMap<usize, Arc<FrameTracker>>>>,
         offset: usize,
     },
     File {
@@ -38,7 +38,7 @@ impl VmaBacking {
     pub fn anonymous(shared: bool) -> Self {
         if shared {
             Self::SharedAnonymous {
-                pages: Arc::new(unsafe { UPSafeCell::new(BTreeMap::new()) }),
+                pages: Arc::new(IrqSpinLock::new(BTreeMap::new())),
                 offset: 0,
             }
         } else {
@@ -84,7 +84,7 @@ impl VmaBacking {
         let (frame, copy_on_write) = match self {
             Self::Anonymous => (alloc_page()?, false),
             Self::SharedAnonymous { pages, offset } => {
-                let mut pages = pages.exclusive_access();
+                let mut pages = pages.lock();
                 let index = (offset + bytes) / PAGE_SIZE;
                 let page = if let Some(page) = pages.get(&index) {
                     page.clone()
@@ -218,16 +218,22 @@ impl VmaSpace {
         })
     }
 
-    pub(super) fn sync_files(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
-        for (&start, area) in self.areas.range(..range.end) {
-            if area.end <= range.start { continue; }
+    pub(super) fn mapped_file_ranges(
+        &self,
+        range: &Range<VirtPageNum>,
+    ) -> Vec<(Arc<dyn File + Send + Sync>, usize, usize)> {
+        self.areas.range(..range.end).filter_map(|(&start, area)| {
+            if area.end <= range.start {
+                return None;
+            }
             if let VmaBacking::File { file, offset, shared: true } = &area.backing {
                 let low = start.max(range.start);
                 let high = area.end.min(range.end);
-                file.sync_range(offset + (low.0 - start.0) * PAGE_SIZE, (high.0 - low.0) * PAGE_SIZE)?;
+                Some((file.clone(), offset + (low.0 - start.0) * PAGE_SIZE, (high.0 - low.0) * PAGE_SIZE))
+            } else {
+                None
             }
-        }
-        Ok(())
+        }).collect()
     }
 
     pub(super) fn is_shared_at(&self, vpn: VirtPageNum) -> bool {

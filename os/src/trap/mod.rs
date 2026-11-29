@@ -52,15 +52,15 @@ pub fn trap_handler() -> ! {
             };
             let result = syscall(id, args);
             // cx is changed during sys_exec, so we have to fetch it again
-            let cx = {
+            let (cx, pinned_file) = {
                 let task = crate::task::current_task().unwrap();
                 let mut inner = task.inner_exclusive_access();
                 if !inner.user_io_frames.is_empty() {
                     inner.user_io_frames.clear();
                 }
-                inner.user_io_file = None;
-                inner.get_trap_cx()
+                (inner.get_trap_cx(), inner.user_io_file.take())
             };
+            drop(pinned_file);
             let replaced_context = matches!(
                 id,
                 crate::syscall::SYSCALL_RT_SIGRETURN | crate::syscall::SYSCALL_EXEC

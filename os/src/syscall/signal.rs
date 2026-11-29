@@ -5,7 +5,7 @@ use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
 use crate::mm::{
     try_read_user, try_write_user, MapPermission, MemorySet, UserValue, VirtAddr,
 };
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{
     current_process, current_task, current_user_token, ProcessControlBlock,
     ProcessControlBlockInner,
@@ -58,8 +58,8 @@ const CPU_LIMIT_HARD_TIMER: usize = 4;
 
 lazy_static! {
     // Keyed by (deadline_us, pid, timer_kind) so wakeups and periodic timers stay ordered.
-    static ref ALARMS: UPSafeCell<BTreeMap<(u64, usize, usize), Weak<ProcessControlBlock>>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref ALARMS: IrqSpinLock<BTreeMap<(u64, usize, usize), Weak<ProcessControlBlock>>> =
+        IrqSpinLock::new(BTreeMap::new());
 }
 
 /// Install the user-mode rt_sigreturn trampoline and legacy signal-context VMA.
@@ -144,7 +144,7 @@ pub fn sys_setitimer(which: usize, new: *const u8, old: *mut u8) -> SysResult {
     let mut inner = process.inner_exclusive_access();
     let prev_deadline = inner.itimers[which][1];
     if prev_deadline != 0 {
-        ALARMS.exclusive_access().remove(&(prev_deadline, pid, which));
+        ALARMS.lock().remove(&(prev_deadline, pid, which));
     }
     if value_us == 0 {
         inner.itimers[which] = [0, 0];
@@ -152,7 +152,7 @@ pub fn sys_setitimer(which: usize, new: *const u8, old: *mut u8) -> SysResult {
         let deadline_us = now_us.saturating_add(value_us);
         inner.itimers[which] = [interval_us, deadline_us];
         ALARMS
-            .exclusive_access()
+            .lock()
             .insert((deadline_us, pid, which), Arc::downgrade(&process));
         drop(inner);
         crate::timer::arm_within_ms(((value_us + 999) / 1000).max(1) as usize);
@@ -164,7 +164,7 @@ pub(crate) fn arm_cpu_limit(process: &Arc<ProcessControlBlock>, cur_sec: usize, 
     let pid = process.getpid();
     let now_us = crate::timer::get_time_us() as u64;
     let mut inner = process.inner_exclusive_access();
-    let mut alarms = ALARMS.exclusive_access();
+    let mut alarms = ALARMS.lock();
     if inner.cpu_soft_deadline_us != 0 {
         alarms.remove(&(inner.cpu_soft_deadline_us, pid, CPU_LIMIT_SOFT_TIMER));
         inner.cpu_soft_deadline_us = 0;
@@ -198,14 +198,14 @@ pub(crate) fn arm_cpu_limit(process: &Arc<ProcessControlBlock>, cur_sec: usize, 
 
 pub(crate) fn next_alarm_ms() -> Option<usize> {
     ALARMS
-        .exclusive_access()
+        .lock()
         .keys()
         .next()
         .map(|&(deadline_us, _, _)| ((deadline_us + 999) / 1000) as usize)
 }
 
 pub(crate) fn cancel_alarm(pid: usize, inner: &mut ProcessControlBlockInner) {
-    let mut alarms = ALARMS.exclusive_access();
+    let mut alarms = ALARMS.lock();
     for which in 0..3 {
         let deadline = inner.itimers[which][1];
         if deadline != 0 {
@@ -578,7 +578,7 @@ pub fn check_alarm() {
     let now_us = crate::timer::get_time_us() as u64;
     loop {
         let (key, process) = {
-            let mut alarms = ALARMS.exclusive_access();
+            let mut alarms = ALARMS.lock();
             let key = match alarms.keys().next() {
                 Some(&key) if key.0 <= now_us => key,
                 _ => return,
@@ -596,7 +596,7 @@ pub fn check_alarm() {
                     let next = now_us.saturating_add(interval_us);
                     inner.itimers[which][1] = next;
                     ALARMS
-                        .exclusive_access()
+                        .lock()
                         .insert((next, pid, which), Arc::downgrade(&process));
                     rearm_ms = Some(((interval_us + 999) / 1000).max(1) as usize);
                 } else {
@@ -608,7 +608,7 @@ pub fn check_alarm() {
                 let next = now_us.saturating_add(1_000_000);
                 inner.cpu_soft_deadline_us = next;
                 ALARMS
-                    .exclusive_access()
+                    .lock()
                     .insert((next, pid, CPU_LIMIT_SOFT_TIMER), Arc::downgrade(&process));
                 rearm_ms = Some(1000);
                 queue_process_signal(&mut inner, SignalInfo::kernel(24)); // SIGXCPU

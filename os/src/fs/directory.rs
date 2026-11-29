@@ -6,10 +6,9 @@ use super::{
     File,
 };
 use crate::mm::UserBuffer;
-use crate::sync::UPSafeCell;
 use alloc::sync::{Arc, Weak};
 use alloc::{borrow::Cow, string::String};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[derive(Clone)]
 pub(super) enum DirectoryIdentity {
@@ -54,7 +53,7 @@ impl DirectoryLocation {
 /// Directory location and cursor shared by descriptors for the same open instance.
 pub struct DirectoryFile {
     location: DirectoryLocation,
-    position: UPSafeCell<usize>,
+    position: AtomicUsize,
     extra_flags: AtomicU32,
 }
 
@@ -62,7 +61,7 @@ impl DirectoryFile {
     pub(super) fn new(path: &str, identity: DirectoryIdentity) -> Self {
         Self {
             location: DirectoryLocation::new(path, identity),
-            position: unsafe { UPSafeCell::new(0) },
+            position: AtomicUsize::new(0),
             extra_flags: AtomicU32::new(0o200000), // O_DIRECTORY
         }
     }
@@ -72,11 +71,11 @@ impl DirectoryFile {
     }
 
     pub fn position(&self) -> usize {
-        *self.position.exclusive_access()
+        self.position.load(Ordering::Relaxed)
     }
 
     pub fn set_position(&self, position: usize) {
-        *self.position.exclusive_access() = position;
+        self.position.store(position, Ordering::Relaxed);
     }
 }
 
@@ -131,7 +130,7 @@ impl File for DirectoryFile {
     ) -> SysResult<alloc::vec::Vec<u8>> {
         match &self.location.identity {
             DirectoryIdentity::Upper(dir) => {
-                super::overlay::apply_xattr_map(&mut dir.xattrs.exclusive_access(), name, set_val, remove)
+                super::overlay::apply_xattr_map(&mut dir.xattrs.lock(), name, set_val, remove)
             }
             DirectoryIdentity::Lower | DirectoryIdentity::Permanent => {
                 if set_val.is_some() || remove {

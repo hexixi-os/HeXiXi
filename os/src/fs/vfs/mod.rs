@@ -159,7 +159,7 @@ pub(in crate::fs) fn open_overlay(
 ) -> SysResult<Arc<dyn File + Send + Sync>> {
     if flags.contains(OpenFlags::TRUNC) {
         {
-            let d = data.exclusive_access();
+            let d = data.lock();
             if let Some(s) = d.seals {
                 if s & 0x8 != 0 || (s & 0x2 != 0 && d.len() > 0) {
                     return Err(Errno::EPERM);
@@ -254,7 +254,7 @@ fn apply_overlay_entry_meta(
 ) -> SysResult<()> {
     match entry {
         OverlayEntry::File(data) => {
-            let mut d = data.exclusive_access();
+            let mut d = data.lock();
             let (m, nu, ng) = update(d.mode, d.uid, d.gid)?;
             if let Some(perm) = m {
                 d.mode = (d.mode & !0o7777) | (perm & 0o7777);
@@ -294,7 +294,7 @@ fn apply_overlay_entry_meta(
             if let Some(g) = ng {
                 f.gid.store(g, Ordering::Relaxed);
             }
-            f.times.exclusive_access().2 = overlay::now_ts();
+            f.times.lock().2 = overlay::now_ts();
             Ok(())
         }
         OverlayEntry::Special(s) => {
@@ -312,7 +312,7 @@ fn apply_overlay_entry_meta(
             if let Some(g) = ng {
                 s.gid.store(g, Ordering::Relaxed);
             }
-            s.times.exclusive_access().2 = overlay::now_ts();
+            s.times.lock().2 = overlay::now_ts();
             Ok(())
         }
         OverlayEntry::Symlink(link) => {
@@ -332,7 +332,7 @@ fn apply_overlay_entry_meta(
 fn overlay_entry_mode_owner(entry: &OverlayEntry) -> SysResult<(u16, u32, u32)> {
     match entry {
         OverlayEntry::File(data) => {
-            let d = data.exclusive_access();
+            let d = data.lock();
             Ok((d.mode, d.uid, d.gid))
         }
         OverlayEntry::Directory(dir) => {

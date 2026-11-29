@@ -5,7 +5,8 @@ use hx_abi::{
     CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID,
     NSEC_PER_SEC,
 };
-use crate::sync::{Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
+mod teaching;
+pub(crate) use teaching::{Condvar, Mutex, Semaphore};
 use crate::task::{block_current_and_run_next, current_process, current_task};
 use crate::timer::{add_timer, get_time_ms};
 use alloc::sync::Arc;
@@ -21,11 +22,7 @@ pub fn sys_sleep(ms: usize) -> SysResult {
 
 pub fn sys_mutex_create(blocking: bool) -> SysResult {
     let process = current_process();
-    let mutex: Option<Arc<dyn Mutex>> = if !blocking {
-        Some(Arc::new(MutexSpin::new()))
-    } else {
-        Some(Arc::new(MutexBlocking::new()))
-    };
+    let mutex = Some(Arc::new(Mutex::new(blocking)));
     let mut process_inner = process.inner_exclusive_access();
     if let Some(id) = process_inner
         .mutex_list
@@ -137,7 +134,7 @@ pub fn sys_condvar_wait(condvar_id: usize, mutex_id: usize) -> SysResult {
     let condvar = Arc::clone(process_inner.condvar_list[condvar_id].as_ref().unwrap());
     let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
     drop(process_inner);
-    condvar.wait(mutex);
+    condvar.wait(&mutex);
     Ok(0)
 }
 

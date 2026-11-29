@@ -6,7 +6,7 @@ use crate::mm::{
     copy_live_bytes, frame_alloc_charged, ram_end, zero_live_bytes, FrameTracker, PhysPageNumExt,
     UserBuffer,
 };
-use crate::sync::UPSafeCell;
+use crate::sync::{IrqSpinLock, SleepMutex};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 
-pub(super) type OverlayData = Arc<UPSafeCell<OverlayContents>>;
+pub(super) type OverlayData = Arc<IrqSpinLock<OverlayContents>>;
 const MAX_DATA_PAGES: usize = 128 * 1024 * 1024 / PAGE_SIZE;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_PATH_BYTES: usize = 2 * 1024 * 1024;
@@ -103,10 +103,10 @@ pub(super) struct OverlayDirectory {
     mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
     mounted: Arc<AtomicBool>,
     detached: AtomicBool,
-    pub(super) path: UPSafeCell<String>,
+    pub(super) path: IrqSpinLock<String>,
     pub(super) ino: u32,
-    times: UPSafeCell<((i64, i64), (i64, i64), (i64, i64))>,
-    pub(super) xattrs: UPSafeCell<BTreeMap<String, Vec<u8>>>,
+    times: IrqSpinLock<((i64, i64), (i64, i64), (i64, i64))>,
+    pub(super) xattrs: IrqSpinLock<BTreeMap<String, Vec<u8>>>,
     _charge: Option<InodeCharge>,
 }
 
@@ -121,7 +121,7 @@ impl OverlayDirectory {
 
     pub(super) fn set_mode(&self, perm: u16) {
         self.mode.store(0o40000 | (perm & 0o7777), Ordering::Relaxed);
-        self.times.exclusive_access().2 = now_ts();
+        self.times.lock().2 = now_ts();
     }
 
     pub(super) fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) {
@@ -131,15 +131,15 @@ impl OverlayDirectory {
         if let Some(g) = gid {
             self.gid.store(g, Ordering::Relaxed);
         }
-        self.times.exclusive_access().2 = now_ts();
+        self.times.lock().2 = now_ts();
     }
 
     pub(super) fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.times.exclusive_access()
+        *self.times.lock()
     }
 
     pub(super) fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) {
-        let mut t = self.times.exclusive_access();
+        let mut t = self.times.lock();
         if let Some(a) = atime {
             t.0 = a;
         }
@@ -150,7 +150,7 @@ impl OverlayDirectory {
     }
 
     pub(super) fn full_path(&self) -> String {
-        let rel = self.path.exclusive_access();
+        let rel = self.path.lock();
         let prefix = self.mount_prefix.lock();
         if prefix.is_empty() {
             rel.clone()
@@ -173,9 +173,9 @@ pub(super) struct FifoNode {
     pub(super) dev: u64,
     pub(super) ino: u32,
     pub(super) nlink: AtomicU32,
-    pub(super) times: UPSafeCell<((i64, i64), (i64, i64), (i64, i64))>,
-    pub(super) xattrs: UPSafeCell<BTreeMap<String, Vec<u8>>>,
-    pub(super) buffer: Arc<UPSafeCell<PipeRingBuffer>>,
+    pub(super) times: IrqSpinLock<((i64, i64), (i64, i64), (i64, i64))>,
+    pub(super) xattrs: IrqSpinLock<BTreeMap<String, Vec<u8>>>,
+    pub(super) buffer: Arc<IrqSpinLock<PipeRingBuffer>>,
     _charge: InodeCharge,
 }
 
@@ -187,8 +187,8 @@ pub(super) struct SpecialNode {
     pub(super) ino: u32,
     pub(super) rdev: (u32, u32),
     pub(super) nlink: AtomicU32,
-    pub(super) times: UPSafeCell<((i64, i64), (i64, i64), (i64, i64))>,
-    pub(super) xattrs: UPSafeCell<BTreeMap<String, Vec<u8>>>,
+    pub(super) times: IrqSpinLock<((i64, i64), (i64, i64), (i64, i64))>,
+    pub(super) xattrs: IrqSpinLock<BTreeMap<String, Vec<u8>>>,
     _charge: InodeCharge,
 }
 
@@ -252,7 +252,7 @@ impl File for SpecialFile {
         self.node
             .mode
             .store((cur & !0o7777) | (perm & 0o7777), Ordering::Relaxed);
-        self.node.times.exclusive_access().2 = now_ts();
+        self.node.times.lock().2 = now_ts();
         0
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> isize {
@@ -262,7 +262,7 @@ impl File for SpecialFile {
         if let Some(g) = gid {
             self.node.gid.store(g, Ordering::Relaxed);
         }
-        self.node.times.exclusive_access().2 = now_ts();
+        self.node.times.lock().2 = now_ts();
         0
     }
     fn stat_identity(&self) -> Option<(u64, u64)> {
@@ -275,10 +275,10 @@ impl File for SpecialFile {
         self.node.nlink.load(Ordering::Relaxed)
     }
     fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.node.times.exclusive_access()
+        *self.node.times.lock()
     }
     fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut t = self.node.times.exclusive_access();
+        let mut t = self.node.times.lock();
         if let Some(a) = atime {
             t.0 = a;
         }
@@ -294,7 +294,7 @@ impl File for SpecialFile {
         set_val: Option<(&[u8], usize)>,
         remove: bool,
     ) -> SysResult<Vec<u8>> {
-        apply_xattr_map(&mut self.node.xattrs.exclusive_access(), name, set_val, remove)
+        apply_xattr_map(&mut self.node.xattrs.lock(), name, set_val, remove)
     }
 }
 
@@ -332,10 +332,10 @@ impl File for FifoStatFile {
         self.0.nlink.load(Ordering::Relaxed)
     }
     fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.0.times.exclusive_access()
+        *self.0.times.lock()
     }
     fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut t = self.0.times.exclusive_access();
+        let mut t = self.0.times.lock();
         if let Some(a) = atime {
             t.0 = a;
         }
@@ -351,7 +351,7 @@ impl File for FifoStatFile {
         set_val: Option<(&[u8], usize)>,
         remove: bool,
     ) -> SysResult<Vec<u8>> {
-        apply_xattr_map(&mut self.0.xattrs.exclusive_access(), name, set_val, remove)
+        apply_xattr_map(&mut self.0.xattrs.lock(), name, set_val, remove)
     }
 }
 
@@ -368,7 +368,7 @@ pub(super) enum OverlayEntry {
 impl OverlayEntry {
     pub(super) fn dirent(&self) -> Option<(u32, u8)> {
         match self {
-            Self::File(data) => Some((data.exclusive_access().ino, 1)),
+            Self::File(data) => Some((data.lock().ino, 1)),
             Self::Directory(dir) => Some((dir.ino, 2)),
             Self::Symlink(link) => link.stat_identity().map(|(_, ino)| (ino as u32, 7)),
             Self::Fifo(fifo) => Some((fifo.ino, 5)),
@@ -509,7 +509,7 @@ pub(crate) struct MemFs {
     mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
     mounted: Arc<AtomicBool>,
     root: Arc<OverlayDirectory>,
-    entries: UPSafeCell<Namespace>,
+    entries: SleepMutex<Namespace>,
 }
 
 impl MemFs {
@@ -525,10 +525,10 @@ impl MemFs {
             mount_prefix: Arc::clone(&mount_prefix),
             mounted: Arc::clone(&mounted),
             detached: AtomicBool::new(false),
-            path: unsafe { UPSafeCell::new(String::new()) },
+            path: IrqSpinLock::new(String::new()),
             ino: 1,
-            times: unsafe { UPSafeCell::new((ts, ts, ts)) },
-            xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
+            times: IrqSpinLock::new((ts, ts, ts)),
+            xattrs: IrqSpinLock::new(BTreeMap::new()),
             _charge: None,
         });
         Self {
@@ -537,7 +537,7 @@ impl MemFs {
             mount_prefix,
             mounted,
             root,
-            entries: unsafe { UPSafeCell::new(Namespace::default()) },
+            entries: SleepMutex::new(Namespace::default()),
         }
     }
 
@@ -557,10 +557,10 @@ impl MemFs {
             mount_prefix: Arc::clone(&prefix),
             mounted: Arc::clone(&mounted),
             detached: AtomicBool::new(false),
-            path: unsafe { UPSafeCell::new(String::new()) },
+            path: IrqSpinLock::new(String::new()),
             ino: next_inode(),
-            times: unsafe { UPSafeCell::new((ts, ts, ts)) },
-            xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
+            times: IrqSpinLock::new((ts, ts, ts)),
+            xattrs: IrqSpinLock::new(BTreeMap::new()),
             _charge: Some(charge),
         });
         Ok(Arc::new(Self {
@@ -569,7 +569,7 @@ impl MemFs {
             mount_prefix: prefix,
             mounted,
             root,
-            entries: unsafe { UPSafeCell::new(Namespace::default()) },
+            entries: SleepMutex::new(Namespace::default()),
         }))
     }
 
@@ -597,14 +597,14 @@ impl MemFs {
 
     pub(super) fn unmount(&self) {
         self.mounted.store(false, Ordering::Relaxed);
-        let removed = self.entries.exclusive_access().clear();
+        let removed = self.entries.lock().clear();
         for entry in removed {
             detach(Some(entry));
         }
     }
 
     pub(super) fn get(&self, name: &str) -> Option<OverlayEntry> {
-        self.entries.exclusive_access().entries.get(name).cloned()
+        self.entries.lock().entries.get(name).cloned()
     }
 
     pub(super) fn new_file(&self, lower: Option<Ext4File>, linked: bool, permissions: u16) -> SysResult<OverlayData> {
@@ -618,7 +618,7 @@ impl MemFs {
         permissions: u16,
         gid_override: Option<u32>,
     ) -> SysResult<OverlayData> {
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         if let Some(OverlayEntry::File(data)) = entries.entries.get(name) {
             return Ok(data.clone());
         }
@@ -637,7 +637,7 @@ impl MemFs {
         let (fsuid, fsgid) = current_fsuid_fsgid();
         let gid = gid_override.unwrap_or(fsgid);
         let ts = now_ts();
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         entries.check_insert(name)?;
         let directory = Arc::new(OverlayDirectory {
             mode: AtomicU16::new(0o40000 | permissions),
@@ -647,10 +647,10 @@ impl MemFs {
             mount_prefix: Arc::clone(&self.mount_prefix),
             mounted: Arc::clone(&self.mounted),
             detached: AtomicBool::new(false),
-            path: unsafe { UPSafeCell::new(String::from(name)) },
+            path: IrqSpinLock::new(String::from(name)),
             ino: next_inode(),
-            times: unsafe { UPSafeCell::new((ts, ts, ts)) },
-            xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
+            times: IrqSpinLock::new((ts, ts, ts)),
+            xattrs: IrqSpinLock::new(BTreeMap::new()),
             _charge: Some(InodeCharge::new()?),
         });
         entries.insert(String::from(name), OverlayEntry::Directory(directory));
@@ -674,7 +674,7 @@ impl MemFs {
         let gid = gid_override.unwrap_or(fsgid);
         let ts = now_ts();
         let charge = InodeCharge::new()?;
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         entries.check_insert(name)?;
         let entry = if ftype == 0o010000 {
             OverlayEntry::Fifo(Arc::new(FifoNode {
@@ -684,9 +684,9 @@ impl MemFs {
                 dev: self.dev,
                 ino: next_inode(),
                 nlink: AtomicU32::new(1),
-                times: unsafe { UPSafeCell::new((ts, ts, ts)) },
-                xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
-                buffer: Arc::new(unsafe { UPSafeCell::new(PipeRingBuffer::new_fifo()) }),
+                times: IrqSpinLock::new((ts, ts, ts)),
+                xattrs: IrqSpinLock::new(BTreeMap::new()),
+                buffer: Arc::new(IrqSpinLock::new(PipeRingBuffer::new_fifo())),
                 _charge: charge,
             }))
         } else {
@@ -698,8 +698,8 @@ impl MemFs {
                 ino: next_inode(),
                 rdev,
                 nlink: AtomicU32::new(1),
-                times: unsafe { UPSafeCell::new((ts, ts, ts)) },
-                xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
+                times: IrqSpinLock::new((ts, ts, ts)),
+                xattrs: IrqSpinLock::new(BTreeMap::new()),
                 _charge: charge,
             }))
         };
@@ -708,21 +708,21 @@ impl MemFs {
     }
 
     pub(super) fn link_entry(&self, new_name: &str, entry: OverlayEntry) -> SysResult<()> {
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         entries.check_insert(new_name)?;
         match &entry {
             OverlayEntry::File(data) => {
-                let mut d = data.exclusive_access();
+                let mut d = data.lock();
                 d.nlink = d.nlink.saturating_add(1);
                 d.ctime = now_ts();
             }
             OverlayEntry::Fifo(fifo) => {
                 fifo.nlink.fetch_add(1, Ordering::Relaxed);
-                fifo.times.exclusive_access().2 = now_ts();
+                fifo.times.lock().2 = now_ts();
             }
             OverlayEntry::Special(spec) => {
                 spec.nlink.fetch_add(1, Ordering::Relaxed);
-                spec.times.exclusive_access().2 = now_ts();
+                spec.times.lock().2 = now_ts();
             }
             OverlayEntry::Symlink(link) => {
                 link.add_link();
@@ -735,7 +735,7 @@ impl MemFs {
     }
 
     pub(super) fn symlink(&self, name: &str, target: Vec<u8>) -> SysResult<()> {
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         entries.check_insert(name)?;
         let charge = SymlinkCharge::new(target.len())?;
         let link = Arc::new(Symlink::new(
@@ -748,7 +748,7 @@ impl MemFs {
     }
 
     pub(super) fn unlink(&self, name: &str, hide_lower: bool, directory: bool) -> SysResult<()> {
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         let children = if directory {
             child_paths(&entries.entries, name)
         } else {
@@ -778,7 +778,7 @@ impl MemFs {
         source: OverlayEntry,
         hide_lower: bool,
     ) -> SysResult<()> {
-        let mut entries = self.entries.exclusive_access();
+        let mut entries = self.entries.lock();
         let removes_source = usize::from(entries.entries.contains_key(old));
         let adds_destination = usize::from(!entries.entries.contains_key(new));
         let whiteout = usize::from(hide_lower);
@@ -809,12 +809,12 @@ impl MemFs {
             for path in destination_children {
                 detach(entries.remove(&path));
             }
-            *dir.path.exclusive_access() = String::from(new);
+            *dir.path.lock() = String::from(new);
             for old_path in paths {
                 let new_path = alloc::format!("{}{}", new, &old_path[old.len()..]);
                 let child = entries.remove(&old_path).unwrap();
                 if let OverlayEntry::Directory(dir) = &child {
-                    *dir.path.exclusive_access() = new_path.clone();
+                    *dir.path.lock() = new_path.clone();
                 }
                 entries.insert(new_path, child);
             }
@@ -835,7 +835,7 @@ impl MemFs {
             prefix.push('/');
         }
         self.entries
-            .exclusive_access()
+            .lock()
             .entries
             .range(prefix.clone()..)
             .take_while(|(path, _)| path.starts_with(&prefix))
@@ -904,8 +904,7 @@ fn new_file_with_dev(
         }
     }
     let ts = now_ts();
-    Ok(Arc::new(unsafe {
-        UPSafeCell::new(OverlayContents {
+    Ok(Arc::new(IrqSpinLock::new(OverlayContents {
             mode: 0o100000 | permissions,
             uid,
             gid,
@@ -924,8 +923,7 @@ fn new_file_with_dev(
                 lower_len: len,
                 pages: BTreeMap::new(),
             },
-        })
-    }))
+        })))
 }
 
 pub(super) fn overlay_mkdir_with_gid(name: &str, permissions: u16, gid_override: Option<u32>) -> SysResult<()> {
@@ -947,13 +945,13 @@ pub(super) fn overlay_symlink(name: &str, target: Vec<u8>) -> SysResult<()> {
 fn detach(entry: Option<OverlayEntry>) {
     match entry {
         Some(OverlayEntry::File(data)) => {
-            let mut d = data.exclusive_access();
+            let mut d = data.lock();
             d.nlink = d.nlink.saturating_sub(1);
             d.ctime = now_ts();
         }
         Some(OverlayEntry::Directory(dir)) => {
             dir.detached.store(true, Ordering::Relaxed);
-            *dir.path.exclusive_access() = String::new();
+            *dir.path.lock() = String::new();
         }
         Some(OverlayEntry::Symlink(link)) => link.detach(),
         Some(OverlayEntry::Fifo(fifo)) => {
@@ -1022,7 +1020,7 @@ pub struct FileData {
 
 pub(super) fn resize(data: &OverlayData, len: usize) {
     let (identity, retired) = {
-        let mut data = data.exclusive_access();
+        let mut data = data.lock();
         let identity = data.identity();
         let ts = now_ts();
         data.mtime = ts;
@@ -1071,15 +1069,12 @@ fn alloc_overlay_page() -> Option<Arc<FrameTracker>> {
 }
 
 impl FileData {
-    fn read_lower(&self, offset: usize, buffer: &mut [u8]) {
-        let count = self.lower_len.saturating_sub(offset).min(buffer.len());
-        if count > 0 {
-            self.lower
-                .as_ref()
-                .unwrap()
-                .read_at(offset, &mut buffer[..count]);
+    fn lower_span(&self, offset: usize) -> Option<(Arc<Ext4File>, usize)> {
+        let count = self.lower_len.saturating_sub(offset);
+        if count == 0 {
+            return None;
         }
-        buffer[count..].fill(0);
+        self.lower.as_ref().map(|file| (Arc::clone(file), count))
     }
 
     fn zero_tail(&self, offset: usize, end_in_page: usize) {
@@ -1089,18 +1084,6 @@ impl FileData {
                 unsafe { zero_live_bytes(page.ppn.bytes_ptr().add(tail), end_in_page - tail) };
             }
         }
-    }
-
-    fn page(&mut self, index: usize) -> Option<Arc<FrameTracker>> {
-        if let Some(page) = self.pages.get(&index) {
-            return Some(page.clone());
-        }
-        let page = alloc_overlay_page()?;
-        if index * PAGE_SIZE < self.lower_len {
-            self.read_lower(index * PAGE_SIZE, page.ppn.get_bytes_array());
-        }
-        self.pages.insert(index, page.clone());
-        Some(page)
     }
 
     fn snapshot(&self) -> SysResult<Self> {
@@ -1119,72 +1102,51 @@ impl FileData {
     }
 
     pub(super) fn read_at(&self, offset: usize, buffer: &mut [u8]) -> usize {
-        unsafe { self.copy_out(offset, buffer.as_mut_ptr(), buffer.len(), None) }
-    }
-
-    unsafe fn copy_out(
-        &self,
-        offset: usize,
-        dst: *mut u8,
-        capacity: usize,
-        mut user_scratch: Option<&mut Vec<u8>>,
-    ) -> usize {
-        let len = self.len.saturating_sub(offset).min(capacity);
+        let len = self.len.saturating_sub(offset).min(buffer.len());
         let mut copied = 0;
         while copied < len {
             let pos = offset + copied;
             let start = pos % PAGE_SIZE;
             let count = (len - copied).min(PAGE_SIZE - start);
-            if let Some(page) = self.pages.get(&(pos / PAGE_SIZE)) {
-                copy_live_bytes(page.ppn.bytes_ptr().add(start), dst.add(copied), count);
-            } else if pos < self.lower_len {
-                match user_scratch.as_deref_mut() {
-                    #[cfg(feature = "smp")]
-                    Some(scratch) => {
-                        scratch.resize(count, 0);
-                        self.read_lower(pos, scratch);
-                        copy_live_bytes(scratch.as_ptr(), dst.add(copied), count);
-                    }
-                    _ => self.read_lower(
-                        pos,
-                        core::slice::from_raw_parts_mut(dst.add(copied), count),
-                    ),
-                }
-            } else {
-                zero_live_bytes(dst.add(copied), count);
-            }
+            read_chunk(
+                pos,
+                &mut buffer[copied..copied + count],
+                self.pages.get(&(pos / PAGE_SIZE)),
+                self.lower_span(pos),
+            );
             copied += count;
         }
         len
     }
+}
 
-    unsafe fn copy_in(&mut self, offset: usize, src: *const u8, len: usize) -> usize {
-        let mut written = 0;
-        while written < len {
-            let pos = offset + written;
-            let start = pos % PAGE_SIZE;
-            let count = (len - written).min(PAGE_SIZE - start);
-            let page = match self.page(pos / PAGE_SIZE) {
-                Some(page) => page,
-                None => break,
-            };
-            copy_live_bytes(src.add(written), page.ppn.bytes_ptr().add(start), count);
-            if self.len < pos {
-                self.zero_tail(
-                    self.len,
-                    (self.len % PAGE_SIZE + pos - self.len).min(PAGE_SIZE),
-                );
-            }
-            self.len = self.len.max(pos + count);
-            written += count;
+fn read_chunk(
+    offset: usize,
+    bytes: &mut [u8],
+    page: Option<&Arc<FrameTracker>>,
+    lower: Option<(Arc<Ext4File>, usize)>,
+) {
+    if let Some(page) = page {
+        unsafe {
+            copy_live_bytes(
+                page.ppn.bytes_ptr().add(offset % PAGE_SIZE),
+                bytes.as_mut_ptr(),
+                bytes.len(),
+            );
         }
-        written
+    } else {
+        let loaded = lower.map_or(0, |(file, available)| {
+            let count = bytes.len().min(available);
+            file.read_at(offset, &mut bytes[..count]);
+            count
+        });
+        bytes[loaded..].fill(0);
     }
 }
 
 pub(super) struct OverlayFile {
     data: OverlayData,
-    offset: UPSafeCell<usize>,
+    offset: SleepMutex<usize>,
     flags: OpenFlags,
     status: AtomicU32,
 }
@@ -1201,28 +1163,41 @@ impl OverlayFile {
         }
         Self {
             data,
-            offset: unsafe { UPSafeCell::new(0) },
+            offset: SleepMutex::new(0),
             flags,
             status: AtomicU32::new(st),
         }
     }
 
     fn read_buffer(&self, start: usize, buf: UserBuffer) -> usize {
-        let mut data = self.data.exclusive_access();
         if self.status.load(Ordering::Relaxed) & 0o1000000 == 0 {
-            data.atime = now_ts();
+            self.data.lock().atime = now_ts();
         }
         let mut offset = start;
         let mut scratch = Vec::new();
         for chunk in buf.buffers {
-            let n = unsafe {
-                data.contents.copy_out(
-                    offset,
-                    chunk.as_mut_ptr(),
-                    chunk.len(),
-                    Some(&mut scratch),
-                )
-            };
+            let n = chunk.write_with(&mut scratch, |bytes| {
+                let mut copied = 0;
+                while copied < bytes.len() {
+                    let pos = offset + copied;
+                    let (count, page, lower) = {
+                        let inode = self.data.lock();
+                        let data = &inode.contents;
+                        let count = data.len.saturating_sub(pos)
+                            .min(bytes.len() - copied)
+                            .min(PAGE_SIZE - pos % PAGE_SIZE);
+                        if count == 0 {
+                            break;
+                        }
+                        let page = data.pages.get(&(pos / PAGE_SIZE)).cloned();
+                        let lower = if page.is_none() { data.lower_span(pos) } else { None };
+                        (count, page, lower)
+                    };
+                    read_chunk(pos, &mut bytes[copied..copied + count], page.as_ref(), lower);
+                    copied += count;
+                }
+                copied
+            });
             offset += n;
             if n < chunk.len() {
                 break;
@@ -1231,9 +1206,56 @@ impl OverlayFile {
         offset - start
     }
 
+    fn load_page(&self, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
+        let index = offset / PAGE_SIZE;
+        let lower = {
+            let inode = self.data.lock();
+            let data = &inode.contents;
+            if let Some(page) = data.pages.get(&index) {
+                return Some(page.clone());
+            }
+            data.lower_span(offset)
+        };
+        let page = if shared {
+            alloc_overlay_page()?
+        } else {
+            Arc::new(crate::mm::frame_alloc()?)
+        };
+        if lower.is_some() {
+            read_chunk(offset, page.ppn.get_bytes_array(), None, lower);
+        }
+        if shared {
+            let mut inode = self.data.lock();
+            Some(inode.contents.pages.entry(index).or_insert(page).clone())
+        } else {
+            Some(page)
+        }
+    }
+
+    unsafe fn copy_in(&self, offset: usize, src: *const u8, len: usize) -> usize {
+        let mut written = 0;
+        while written < len {
+            let pos = offset + written;
+            let start = pos % PAGE_SIZE;
+            let count = (len - written).min(PAGE_SIZE - start);
+            let Some(page) = self.load_page(pos - start, true) else {
+                break;
+            };
+            copy_live_bytes(src.add(written), page.ppn.bytes_ptr().add(start), count);
+            let mut inode = self.data.lock();
+            let data = &mut inode.contents;
+            if data.len < pos {
+                data.zero_tail(data.len, (data.len % PAGE_SIZE + pos - data.len).min(PAGE_SIZE));
+            }
+            data.len = data.len.max(pos + count);
+            written += count;
+        }
+        written
+    }
+
     fn write_buffer(&self, start: usize, buf: UserBuffer, positioned: bool) -> SysResult<(usize, usize)> {
 
-        let mut d = self.data.exclusive_access();
+        let d = self.data.lock();
         if let Some(seals) = d.seals {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(Errno::EPERM);
@@ -1247,6 +1269,7 @@ impl OverlayFile {
                 return Err(Errno::EPERM);
             }
         }
+        drop(d);
         let first = position;
         for chunk in buf.buffers {
             let len = chunk.len();
@@ -1260,7 +1283,7 @@ impl OverlayFile {
                 }
                 break;
             }
-            let n = unsafe { d.contents.copy_in(position, chunk.as_ptr(), count) };
+            let n = unsafe { self.copy_in(position, chunk.as_ptr(), count) };
             if n == 0 && position == first {
                 return Err(Errno::ENOSPC);
             }
@@ -1271,14 +1294,13 @@ impl OverlayFile {
         }
         if position > first {
             let ts = now_ts();
+            let (euid, _) = current_fsuid_fsgid();
+            let mut d = self.data.lock();
             d.mtime = ts;
             d.ctime = ts;
             // Clear SUID/SGID on write by non-root (or POSIX write semantics)
-            if d.mode & 0o6000 != 0 {
-                let (euid, _) = current_fsuid_fsgid();
-                if euid != 0 {
-                    d.mode &= !0o6000;
-                }
+            if euid != 0 {
+                d.mode &= !0o6000;
             }
         }
         Ok((position, position - first))
@@ -1291,11 +1313,11 @@ impl File for OverlayFile {
     }
 
     fn mode(&self) -> u16 {
-        self.data.exclusive_access().mode
+        self.data.lock().mode
     }
 
     fn owner(&self) -> (u32, u32) {
-        let d = self.data.exclusive_access();
+        let d = self.data.lock();
         (d.uid, d.gid)
     }
 
@@ -1314,12 +1336,12 @@ impl File for OverlayFile {
     }
 
     fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        let d = self.data.exclusive_access();
+        let d = self.data.lock();
         (d.atime, d.mtime, d.ctime)
     }
 
     fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut d = self.data.exclusive_access();
+        let mut d = self.data.lock();
         if let Some(a) = atime {
             d.atime = a;
         }
@@ -1331,7 +1353,7 @@ impl File for OverlayFile {
     }
 
     fn seals(&self) -> Option<u32> {
-        self.data.exclusive_access().seals
+        self.data.lock().seals
     }
 
     fn add_seals(&self, add: u32) -> isize {
@@ -1342,7 +1364,7 @@ impl File for OverlayFile {
             return Errno::EPERM.as_neg_isize(); // EPERM
         }
         let (cur, id) = {
-            let d = self.data.exclusive_access();
+            let d = self.data.lock();
             let Some(cur) = d.seals else {
                 return Errno::EINVAL.as_neg_isize();
             };
@@ -1357,7 +1379,7 @@ impl File for OverlayFile {
                 return Errno::EBUSY.as_neg_isize(); // EBUSY
             }
         }
-        let mut d = self.data.exclusive_access();
+        let mut d = self.data.lock();
         let Some(cur) = d.seals else {
             return Errno::EINVAL.as_neg_isize();
         };
@@ -1374,7 +1396,7 @@ impl File for OverlayFile {
         set_val: Option<(&[u8], usize)>,
         remove: bool,
     ) -> SysResult<Vec<u8>> {
-        let mut d = self.data.exclusive_access();
+        let mut d = self.data.lock();
         let res = apply_xattr_map(&mut d.xattrs, name, set_val, remove);
         if (set_val.is_some() || remove) && res.is_ok() {
             d.ctime = now_ts();
@@ -1383,14 +1405,14 @@ impl File for OverlayFile {
     }
 
     fn set_mode(&self, perm: u16) -> isize {
-        let mut d = self.data.exclusive_access();
+        let mut d = self.data.lock();
         d.mode = (d.mode & !0o7777) | (perm & 0o7777);
         d.ctime = now_ts();
         0
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> isize {
-        let mut d = self.data.exclusive_access();
+        let mut d = self.data.lock();
         if let Some(u) = uid {
             d.uid = u;
         }
@@ -1408,7 +1430,7 @@ impl File for OverlayFile {
         if !self.writable() {
             return Errno::EBADF.as_neg_isize();
         }
-        let mut d = self.data.exclusive_access();
+        let d = self.data.lock();
         if let Some(seals) = d.seals {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Errno::EPERM.as_neg_isize();
@@ -1419,17 +1441,19 @@ impl File for OverlayFile {
             return 0;
         }
         let end = offset.saturating_add(len).min(file_len);
+        drop(d);
         let zeros = [0u8; 256];
         let mut pos = offset;
         while pos < end {
             let chunk = (end - pos).min(zeros.len());
-            let n = unsafe { d.contents.copy_in(pos, zeros.as_ptr(), chunk) };
+            let n = unsafe { self.copy_in(pos, zeros.as_ptr(), chunk) };
             if n == 0 {
                 return Errno::ENOSPC.as_neg_isize();
             }
             pos += n;
         }
         let ts = now_ts();
+        let mut d = self.data.lock();
         d.mtime = ts;
         d.ctime = ts;
         0
@@ -1444,22 +1468,22 @@ impl File for OverlayFile {
     }
 
     fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some(self.data.exclusive_access().identity())
+        Some(self.data.lock().identity())
     }
 
     fn link_count(&self) -> u32 {
-        self.data.exclusive_access().nlink
+        self.data.lock().nlink
     }
 
     fn read(&self, buf: UserBuffer) -> usize {
-        let mut offset = self.offset.exclusive_access();
+        let mut offset = self.offset.lock();
         let count = self.read_buffer(*offset, buf);
         *offset += count;
         count
     }
 
     fn write(&self, buf: UserBuffer) -> isize {
-        let mut offset = self.offset.exclusive_access();
+        let mut offset = self.offset.lock();
         match self.write_buffer(*offset, buf, false) {
             Ok((end, count)) => {
                 if count != 0 {
@@ -1485,7 +1509,7 @@ impl File for OverlayFile {
     }
 
     fn size(&self) -> usize {
-        self.data.exclusive_access().contents.len
+        self.data.lock().contents.len
     }
 
     fn set_len(&self, len: usize) -> isize {
@@ -1493,7 +1517,7 @@ impl File for OverlayFile {
             return Errno::EINVAL.as_neg_isize();
         }
         {
-            let d = self.data.exclusive_access();
+            let d = self.data.lock();
             if let Some(seals) = d.seals {
                 if seals & F_SEAL_WRITE != 0 {
                     return Errno::EPERM.as_neg_isize();
@@ -1514,12 +1538,12 @@ impl File for OverlayFile {
         if pos < 0 {
             return Errno::EINVAL.as_neg_isize();
         }
-        *self.offset.exclusive_access() = pos as usize;
+        *self.offset.lock() = pos as usize;
         pos
     }
 
     fn seek(&self, delta: isize) -> isize {
-        let position = *self.offset.exclusive_access() as isize;
+        let position = *self.offset.lock() as isize;
         position
             .checked_add(delta)
             .map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
@@ -1531,26 +1555,15 @@ impl File for OverlayFile {
 
     fn supports_mapped_writes(&self) -> bool {
         self.data
-            .exclusive_access()
+            .lock()
             .seals
             .map_or(true, |s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0)
     }
 
     fn mapping_page(&self, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
-        let mut inode = self.data.exclusive_access();
-        let data = &mut inode.contents;
-        if offset >= data.len || offset % PAGE_SIZE != 0 {
+        if offset % PAGE_SIZE != 0 || offset >= self.data.lock().contents.len {
             return None;
         }
-        let index = offset / PAGE_SIZE;
-        if shared {
-            return data.page(index);
-        }
-        if let Some(page) = data.pages.get(&index) {
-            return Some(page.clone());
-        }
-        let page = Arc::new(crate::mm::frame_alloc()?);
-        data.read_lower(offset, page.ppn.get_bytes_array());
-        Some(page)
+        self.load_page(offset, shared)
     }
 }

@@ -4,7 +4,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::{open_directory, page_cache, DirectoryIdentity, File, OpenFlags};
 use crate::drivers::block::{secondary_disk, EasyFsBlockAdapter, SecondaryDisk};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::{
     collections::BTreeMap,
     string::String,
@@ -20,7 +20,7 @@ pub(super) const MAGIC: u64 = 0x3b80_0001;
 const MS_RDONLY: usize = 1;
 const MS_SILENT: usize = 1 << 15;
 const DEVICE_BASE: u64 = 1 << 25;
-static ACTIVE: UPSafeCell<Option<Weak<PersistentFs>>> = unsafe { UPSafeCell::new(None) };
+static ACTIVE: IrqSpinLock<Option<Weak<PersistentFs>>> = IrqSpinLock::new(None);
 
 pub(super) fn errno(error: FsError) -> Errno {
     match error {
@@ -43,15 +43,15 @@ pub(super) struct PersistentFs {
     device: Arc<dyn BlockDevice>,
     root: Arc<Inode>,
     readonly: bool,
-    nodes: UPSafeCell<BTreeMap<u32, Arc<PersistentNode>>>,
+    nodes: IrqSpinLock<BTreeMap<u32, Arc<PersistentNode>>>,
 }
 
 pub(super) struct PersistentNode {
     inode: Arc<Inode>,
     fs_id: usize,
-    path: UPSafeCell<String>,
-    life: UPSafeCell<Life>,
-    mappings: UPSafeCell<BTreeMap<usize, file::TrackedPage>>,
+    path: IrqSpinLock<String>,
+    life: IrqSpinLock<Life>,
+    mappings: IrqSpinLock<BTreeMap<usize, file::TrackedPage>>,
 }
 
 struct Life {
@@ -62,10 +62,10 @@ struct Life {
 
 impl PersistentNode {
     pub(super) fn path(&self) -> String {
-        self.path.exclusive_access().clone()
+        self.path.lock().clone()
     }
     pub(super) fn linked(&self) -> bool {
-        self.life.exclusive_access().linked
+        self.life.lock().linked
     }
     pub(super) fn identity(&self) -> (u64, u64) {
         (
@@ -93,7 +93,7 @@ impl PersistentFs {
             return Err(Errno::EINVAL);
         }
         if ACTIVE
-            .exclusive_access()
+            .lock()
             .as_ref()
             .and_then(Weak::upgrade)
             .is_some()
@@ -119,14 +119,14 @@ impl PersistentFs {
             device,
             readonly,
             root: Arc::new(EasyFileSystem::root_inode(&filesystem)),
-            nodes: unsafe { UPSafeCell::new(BTreeMap::new()) },
+            nodes: IrqSpinLock::new(BTreeMap::new()),
         });
-        *ACTIVE.exclusive_access() = Some(Arc::downgrade(&fs));
+        *ACTIVE.lock() = Some(Arc::downgrade(&fs));
         Ok(fs)
     }
 
     pub(super) fn sync_active() -> SysResult<()> {
-        let active = ACTIVE.exclusive_access().as_ref().and_then(Weak::upgrade);
+        let active = ACTIVE.lock().as_ref().and_then(Weak::upgrade);
         active.map_or(Ok(()), |fs| fs.sync())
     }
 
@@ -176,22 +176,20 @@ impl PersistentFs {
     }
 
     fn node(&self, inode: Arc<Inode>, full: &str) -> Arc<PersistentNode> {
-        let mut entries = self.nodes.exclusive_access();
+        let mut entries = self.nodes.lock();
         entries
             .entry(inode.id())
             .or_insert_with(|| {
                 Arc::new(PersistentNode {
                     inode,
                     fs_id: self.id,
-                    path: unsafe { UPSafeCell::new(String::from(full)) },
-                    life: unsafe {
-                        UPSafeCell::new(Life {
+                    path: IrqSpinLock::new(String::from(full)),
+                    life: IrqSpinLock::new(Life {
                             linked: true,
                             writers: 0,
                             executables: 0,
-                        })
-                    },
-                    mappings: unsafe { UPSafeCell::new(BTreeMap::new()) },
+                        }),
+                    mappings: IrqSpinLock::new(BTreeMap::new()),
                 })
             })
             .clone()
@@ -275,9 +273,9 @@ impl PersistentFs {
     }
 
     fn detach(&self, inode: Arc<Inode>) {
-        let node = self.nodes.exclusive_access().remove(&inode.id());
+        let node = self.nodes.lock().remove(&inode.id());
         if let Some(node) = node {
-            node.life.exclusive_access().linked = false;
+            node.life.lock().linked = false;
         } else {
             inode.reap();
         }
@@ -307,13 +305,9 @@ impl PersistentFs {
         {
             self.detach(replaced);
         }
-        for node in self
-            .nodes
-            .exclusive_access()
-            .values()
-            .filter(|node| node.inode.is_dir())
-        {
-            let mut path = node.path.exclusive_access();
+        let nodes: Vec<_> = self.nodes.lock().values().cloned().collect();
+        for node in nodes.iter().filter(|node| node.inode.is_dir()) {
+            let mut path = node.path.lock();
             if let Some(rest) = path
                 .strip_prefix(old_full)
                 .filter(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -355,12 +349,12 @@ impl PersistentFs {
         if self.readonly {
             return Ok(());
         }
-        let nodes = self.nodes.exclusive_access();
-        for node in nodes.values() {
+        let nodes: Vec<_> = self.nodes.lock().values().cloned().collect();
+        for node in &nodes {
             node.writeback(0, usize::MAX)?;
         }
         self.barrier()?;
-        for node in nodes.values() {
+        for node in &nodes {
             node.finish_writeback(0, usize::MAX);
         }
         Ok(())

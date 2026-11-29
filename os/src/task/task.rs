@@ -4,11 +4,11 @@ use crate::fs::SuspendedPipeIo;
 use crate::trap::TrapContext;
 use crate::{
     mm::{FrameTracker, PhysPageNum, PhysPageNumExt},
-    sync::UPSafeCell,
+    sync::IrqSpinLock,
 };
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefMut;
+use hx_sync::IrqSpinGuard;
 
 pub struct TaskControlBlock {
     // immutable
@@ -18,7 +18,7 @@ pub struct TaskControlBlock {
     pub(super) linux_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     // mutable
-    inner: UPSafeCell<TaskControlBlockInner>,
+    inner: IrqSpinLock<TaskControlBlockInner>,
 }
 
 impl TaskControlBlock {
@@ -28,8 +28,8 @@ impl TaskControlBlock {
             .map_or_else(|| self.process.upgrade().unwrap().getpid(), |tid| tid.0)
     }
 
-    pub fn inner_exclusive_access(&self) -> RefMut<'_, TaskControlBlockInner> {
-        self.inner.exclusive_access()
+    pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, TaskControlBlockInner> {
+        self.inner.lock()
     }
 
     pub fn get_user_token(&self) -> usize {
@@ -123,8 +123,7 @@ impl TaskControlBlock {
             linux_tid,
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
-            inner: unsafe {
-                UPSafeCell::new(TaskControlBlockInner {
+            inner: IrqSpinLock::new(TaskControlBlockInner {
                     res: Some(res),
                     trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
@@ -146,8 +145,7 @@ impl TaskControlBlock {
                     user_io_file: None,
                     suspended_pipe_io: None,
                     comm: [0; 16],
-                })
-            },
+                }),
         }
     }
 }

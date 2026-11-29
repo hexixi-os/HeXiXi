@@ -1,7 +1,7 @@
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 use crate::mm::{MapPermission, PhysPageNum, VirtAddr, KERNEL_SPACE};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -40,10 +40,10 @@ impl RecycleAllocator {
 }
 
 lazy_static! {
-    static ref PID_ALLOCATOR: UPSafeCell<RecycleAllocator> =
-        unsafe { UPSafeCell::new(RecycleAllocator::new()) };
-    static ref KSTACK_ALLOCATOR: UPSafeCell<RecycleAllocator> =
-        unsafe { UPSafeCell::new(RecycleAllocator::new()) };
+    static ref PID_ALLOCATOR: IrqSpinLock<RecycleAllocator> =
+        IrqSpinLock::new(RecycleAllocator::new());
+    static ref KSTACK_ALLOCATOR: IrqSpinLock<RecycleAllocator> =
+        IrqSpinLock::new(RecycleAllocator::new());
 }
 
 pub const IDLE_PID: usize = 0;
@@ -51,12 +51,12 @@ pub const IDLE_PID: usize = 0;
 pub struct PidHandle(pub usize);
 
 pub fn pid_alloc() -> PidHandle {
-    PidHandle(PID_ALLOCATOR.exclusive_access().alloc())
+    PidHandle(PID_ALLOCATOR.lock().alloc())
 }
 
 impl Drop for PidHandle {
     fn drop(&mut self) {
-        PID_ALLOCATOR.exclusive_access().dealloc(self.0);
+        PID_ALLOCATOR.lock().dealloc(self.0);
     }
 }
 
@@ -74,9 +74,9 @@ pub fn kstack_alloc() -> KernelStack {
 }
 
 pub(super) fn try_kstack_alloc() -> Option<KernelStack> {
-    let kstack_id = KSTACK_ALLOCATOR.exclusive_access().alloc();
+    let kstack_id = KSTACK_ALLOCATOR.lock().alloc();
     let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
-    let mapped = KERNEL_SPACE.exclusive_access().try_insert_framed_area(
+    let mapped = KERNEL_SPACE.lock().try_insert_framed_area(
         kstack_bottom.into(),
         kstack_top.into(),
         MapPermission::R | MapPermission::W,
@@ -87,7 +87,7 @@ pub(super) fn try_kstack_alloc() -> Option<KernelStack> {
         crate::arch::flush_tlb();
         Some(KernelStack(kstack_id))
     } else {
-        KSTACK_ALLOCATOR.exclusive_access().dealloc(kstack_id);
+        KSTACK_ALLOCATOR.lock().dealloc(kstack_id);
         None
     }
 }
@@ -97,9 +97,9 @@ impl Drop for KernelStack {
         let (kernel_stack_bottom, _) = kernel_stack_position(self.0);
         let kernel_stack_bottom_va: VirtAddr = kernel_stack_bottom.into();
         KERNEL_SPACE
-            .exclusive_access()
+            .lock()
             .remove_area_with_start_vpn(kernel_stack_bottom_va.into());
-        KSTACK_ALLOCATOR.exclusive_access().dealloc(self.0);
+        KSTACK_ALLOCATOR.lock().dealloc(self.0);
     }
 }
 

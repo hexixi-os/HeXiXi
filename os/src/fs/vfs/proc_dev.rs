@@ -20,7 +20,7 @@ use hx_sync::IrqSpinLock;
 use hx_vfs_core::{Dentry, FileSystem, FileSystemType, Inode, MountFlags};
 
 // ============================================================================
-// 1. ProcVfs & ProcSnapshot (using IrqSpinLock, zero UPSafeCell)
+// 1. ProcVfs & ProcSnapshot (using IrqSpinLock, zero IrqSpinLock)
 // ============================================================================
 
 /// Snapshot file for `/proc/*` virtual files; offset guarded by `IrqSpinLock` (Redline 2 safe).

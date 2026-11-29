@@ -2,6 +2,7 @@
 //!
 //! 目前支持：超级块、连续布局的块组描述符、inode、extent 树和目录项遍历。
 
+use hx_sync::SleepMutex;
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::page_cache::{self, Access, FilePageKey, ReadStream};
@@ -9,7 +10,7 @@ use crate::config::PAGE_SIZE;
 use crate::drivers::block::BLOCK_DEVICE;
 use crate::fs::File;
 use crate::mm::{FrameTracker, PhysPageNumExt, UserBuffer};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::string::String;
@@ -106,8 +107,8 @@ pub struct Ext4Fs {
     /// 块组描述符表的起始字节偏移与单个描述符大小
     group_desc_offset: u64,
     group_desc_size: usize,
-    lookup_cache: UPSafeCell<VecDeque<(u32, String, Inode)>>,
-    directory_cache: UPSafeCell<VecDeque<(u32, Arc<Vec<DirectoryEntry>>)>>,
+    lookup_cache: IrqSpinLock<VecDeque<(u32, String, Inode)>>,
+    directory_cache: IrqSpinLock<VecDeque<(u32, Arc<Vec<DirectoryEntry>>)>>,
 }
 
 enum BlockMapping {
@@ -147,8 +148,8 @@ impl Ext4Fs {
             // 块组描述符表紧跟在超级块所在块之后：(first_data_block + 1) 号块
             group_desc_offset: (first_data_block + 1) * block_size as u64,
             group_desc_size: desc_size,
-            lookup_cache: unsafe { UPSafeCell::new(VecDeque::new()) },
-            directory_cache: unsafe { UPSafeCell::new(VecDeque::new()) },
+            lookup_cache: IrqSpinLock::new(VecDeque::new()),
+            directory_cache: IrqSpinLock::new(VecDeque::new()),
         })
     }
 
@@ -372,14 +373,19 @@ impl Ext4Fs {
         if inode.size > DIRECTORY_CACHE_MAX_BYTES {
             return Arc::new(self.read_directory(inode));
         }
-        let mut cache = self.directory_cache.exclusive_access();
+        let mut cache = self.directory_cache.lock();
         if let Some(index) = cache.iter().position(|(ino, _)| *ino == inode.ino) {
             let entry = cache.remove(index).unwrap();
             let entries = Arc::clone(&entry.1);
             cache.push_back(entry);
             return entries;
         }
+        drop(cache);
         let entries = Arc::new(self.read_directory(inode));
+        let mut cache = self.directory_cache.lock();
+        if let Some((_, cached)) = cache.iter().find(|(ino, _)| *ino == inode.ino) {
+            return Arc::clone(cached);
+        }
         if cache.len() == DIRECTORY_CACHE_CAPACITY {
             cache.pop_front();
         }
@@ -428,7 +434,7 @@ impl Ext4Fs {
 
     fn lookup_cached(&self, parent: u32, name: &str, load: impl FnOnce() -> Option<Inode>) -> Option<Inode> {
         {
-            let mut cache = self.lookup_cache.exclusive_access();
+            let mut cache = self.lookup_cache.lock();
             if let Some(idx) = cache.iter().position(|(dir, child, _)| *dir == parent && child == name) {
                 let entry = cache.remove(idx).unwrap();
                 let inode = entry.2.clone();
@@ -437,7 +443,7 @@ impl Ext4Fs {
             }
         }
         let inode = load()?;
-        let mut cache = self.lookup_cache.exclusive_access();
+        let mut cache = self.lookup_cache.lock();
         if !cache.iter().any(|(dir, child, _)| *dir == parent && child == name) {
             if cache.len() == LOOKUP_CACHE_CAPACITY {
                 cache.pop_front();
@@ -479,8 +485,8 @@ pub fn probe() -> bool {
 pub struct Ext4File {
     fs: Arc<Ext4Fs>,
     inode: Inode,
-    offset: UPSafeCell<usize>,
-    stream: UPSafeCell<ReadStream>,
+    offset: SleepMutex<usize>,
+    stream: SleepMutex<ReadStream>,
     extra_flags: AtomicU32,
 }
 
@@ -494,8 +500,8 @@ impl Ext4File {
         Self {
             fs,
             inode,
-            offset: unsafe { UPSafeCell::new(0) },
-            stream: unsafe { UPSafeCell::new(ReadStream::default()) },
+            offset: SleepMutex::new(0),
+            stream: SleepMutex::new(ReadStream::default()),
             extra_flags: AtomicU32::new(status & MUTABLE),
         }
     }
@@ -567,8 +573,8 @@ impl File for Ext4File {
         }
     }
     fn read(&self, buf: UserBuffer) -> usize {
-        let mut off = self.offset.exclusive_access();
-        let mut stream = self.stream.exclusive_access();
+        let mut off = self.offset.lock();
+        let mut stream = self.stream.lock();
         let count = self.read_buffer(*off, buf, Some(&mut stream));
         *off += count;
         count
@@ -592,11 +598,11 @@ impl File for Ext4File {
         if pos < 0 {
             return Errno::EINVAL.as_neg_isize();
         }
-        *self.offset.exclusive_access() = pos as usize;
+        *self.offset.lock() = pos as usize;
         pos
     }
     fn seek(&self, offset: isize) -> isize {
-        let cur = *self.offset.exclusive_access() as isize;
+        let cur = *self.offset.lock() as isize;
         cur.checked_add(offset).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
     fn write(&self, _buf: UserBuffer) -> isize {

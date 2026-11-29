@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::fs::File as KernelFile;
+use hx_abi::{Errno, SysResult};
+use mm::PhysPageNumExt;
 
 mod drivers {
     pub mod block {
-        pub static BLOCK_DEVICE: crate::ImageDevice = crate::ImageDevice;
+        pub static BLOCK_DEVICE: &dyn hx_driver_core::BlockDevice = &crate::ImageDevice;
     }
 }
 
@@ -23,22 +25,26 @@ mod config {
 
 mod mm {
     use crate::config::PAGE_SIZE;
+    use hx_mm_types::PhysPageNum;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static LIVE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
     pub struct FrameTracker {
-        pub ppn: MockPage,
+        pub ppn: PhysPageNum,
     }
 
-    pub struct MockPage(usize);
+    pub(crate) trait PhysPageNumExt {
+        fn get_bytes_array(&self) -> &'static mut [u8];
+        fn bytes_ptr(&self) -> *mut u8;
+    }
 
-    impl MockPage {
-        pub fn get_bytes_array(&self) -> &'static mut [u8] {
+    impl PhysPageNumExt for PhysPageNum {
+        fn get_bytes_array(&self) -> &'static mut [u8] {
             unsafe { std::slice::from_raw_parts_mut(self.bytes_ptr(), PAGE_SIZE) }
         }
 
-        pub(crate) fn bytes_ptr(&self) -> *mut u8 {
+        fn bytes_ptr(&self) -> *mut u8 {
             self.0 as *mut u8
         }
     }
@@ -47,7 +53,7 @@ mod mm {
         let page = Box::into_raw(Box::new([0u8; PAGE_SIZE]));
         LIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
         Some(FrameTracker {
-            ppn: MockPage(page as usize),
+            ppn: PhysPageNum(page as usize),
         })
     }
 
@@ -117,6 +123,7 @@ mod mm {
 
 mod fs {
     pub trait File {
+        fn as_any(&self) -> &dyn core::any::Any;
         fn mode(&self) -> u16;
         fn owner(&self) -> (u32, u32) {
             (0, 0)
@@ -129,6 +136,14 @@ mod fs {
         }
         fn readable(&self) -> bool;
         fn writable(&self) -> bool;
+        fn status_flags(&self) -> u32;
+        fn set_status_flags(&self, flags: u32);
+        fn xattr_op(
+            &self,
+            name: &str,
+            set_val: Option<(&[u8], usize)>,
+            remove: bool,
+        ) -> hx_abi::SysResult<Vec<u8>>;
         fn read(&self, buf: crate::mm::UserBuffer) -> usize;
         fn write(&self, buf: crate::mm::UserBuffer) -> isize;
         fn supports_positioned_io(&self) -> bool;
@@ -149,21 +164,34 @@ mod fs {
 mod ext4;
 #[path = "../../../os/src/fs/page_cache.rs"]
 mod page_cache;
-#[path = "../../../os/src/sync/up.rs"]
-mod sync;
+mod sync {
+    pub use hx_sync::IrqSpinLock;
+}
 
 static DISK: OnceLock<File> = OnceLock::new();
 static SECTORS_READ: AtomicUsize = AtomicUsize::new(0);
 
 struct ImageDevice;
 
-impl ImageDevice {
-    fn read_block(&self, block: usize, buf: &mut [u8]) {
-        SECTORS_READ.fetch_add(1, Ordering::Relaxed);
+impl hx_driver_core::BlockDevice for ImageDevice {
+    fn num_blocks(&self) -> u64 {
+        DISK.get().unwrap().metadata().unwrap().len() / self.block_size() as u64
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn read_blocks(&self, block: u64, buf: &mut [u8]) -> SysResult<()> {
+        SECTORS_READ.fetch_add(buf.len() / self.block_size(), Ordering::Relaxed);
         DISK.get()
             .unwrap()
-            .read_exact_at(buf, block as u64 * 512)
-            .unwrap();
+            .read_exact_at(buf, block * self.block_size() as u64)
+            .map_err(|_| Errno::EIO)
+    }
+
+    fn write_blocks(&self, _block: u64, _buf: &[u8]) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 }
 

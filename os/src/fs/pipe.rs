@@ -3,7 +3,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::File;
 use crate::mm::{UserBuffer, UserBufferIterator};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::current_task;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,25 +18,25 @@ pub struct Pipe {
     readable: bool,
     writable: bool,
     flags: AtomicU32,
-    buffer: Arc<UPSafeCell<PipeRingBuffer>>,
+    buffer: Arc<IrqSpinLock<PipeRingBuffer>>,
 }
 
 impl Pipe {
     pub fn open_fifo(
-        buffer: Arc<UPSafeCell<PipeRingBuffer>>,
+        buffer: Arc<IrqSpinLock<PipeRingBuffer>>,
         readable: bool,
         writable: bool,
         status_flags: u32,
     ) -> SysResult<Arc<Self>> {
         let nonblock = status_flags & O_NONBLOCK != 0;
         if writable && !readable && nonblock {
-            let ring = buffer.exclusive_access();
+            let ring = buffer.lock();
             if ring.readers_open == 0 {
                 return Err(Errno::ENXIO); // ENXIO: O_WRONLY | O_NONBLOCK with no reader
             }
         }
         {
-            let mut ring = buffer.exclusive_access();
+            let mut ring = buffer.lock();
             if readable {
                 ring.readers_open += 1;
                 ring.write_gen = ring.write_gen.wrapping_add(1);
@@ -52,7 +52,7 @@ impl Pipe {
         crate::task::wake_poll_waiters();
         if !nonblock && !(readable && writable) {
             loop {
-                let ring = buffer.exclusive_access();
+                let ring = buffer.lock();
                 let peer_ready = if readable {
                     ring.writers_open > 0 || ring.had_writer
                 } else {
@@ -68,7 +68,7 @@ impl Pipe {
                 };
                 drop(ring);
                 if let Err(error) = wait_for_event(wq, None) {
-                    let mut ring = buffer.exclusive_access();
+                    let mut ring = buffer.lock();
                     if readable {
                         ring.readers_open -= 1;
                     }
@@ -89,11 +89,11 @@ impl Pipe {
     }
 
     pub fn pipe_size(&self) -> usize {
-        self.buffer.exclusive_access().arr.len()
+        self.buffer.lock().arr.len()
     }
 
     pub fn available_read_bytes(&self) -> usize {
-        self.buffer.exclusive_access().available_read()
+        self.buffer.lock().available_read()
     }
 
     pub fn set_pipe_size(&self, requested: usize, privileged: bool) -> SysResult {
@@ -107,7 +107,7 @@ impl Pipe {
         if rounded > 4 * 1024 * 1024 {
             return Err(Errno::ENOMEM); // ENOMEM cap to protect kernel heap
         }
-        let mut ring = self.buffer.exclusive_access();
+        let mut ring = self.buffer.lock();
         let avail = ring.available_read();
         if rounded < avail {
             return Err(Errno::EBUSY); // EBUSY
@@ -143,8 +143,16 @@ impl Pipe {
             || (self.flags.load(Ordering::Relaxed) | output.flags.load(Ordering::Relaxed))
                 & O_NONBLOCK != 0;
         loop {
-            let mut input_ring = self.buffer.exclusive_access();
-            let mut output_ring = output.buffer.exclusive_access();
+            let (mut input_ring, mut output_ring) =
+                if Arc::as_ptr(&self.buffer) < Arc::as_ptr(&output.buffer) {
+                    let input = self.buffer.lock();
+                    let output = output.buffer.lock();
+                    (input, output)
+                } else {
+                    let output = output.buffer.lock();
+                    let input = self.buffer.lock();
+                    (input, output)
+                };
             let available = input_ring.available_read();
             let waiters = if available == 0 {
                 if input_ring.all_write_ends_closed() {
@@ -183,7 +191,7 @@ impl Pipe {
 
     /// Complete a peek followed by a synchronous write to a regular file.
     pub fn consume_kernel(&self, count: usize) {
-        self.buffer.exclusive_access().consume_head(count);
+        self.buffer.lock().consume_head(count);
         crate::task::wake_poll_waiters();
     }
 
@@ -196,7 +204,7 @@ impl Pipe {
     ) -> isize {
         let nonblock = force_nonblock || self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
         loop {
-            let mut ring = self.buffer.exclusive_access();
+            let ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
@@ -204,10 +212,11 @@ impl Pipe {
             }
             let count = ring.available_write().min(scratch.len());
             if count > 0 {
+                drop(ring);
+                // Synchronous file I/O retains the kernel lock, so the pipe still has room.
                 let copied = read(&mut scratch[..count]);
                 if copied > 0 {
-                    ring.append_bytes(&scratch[..copied as usize]);
-                    drop(ring);
+                    self.buffer.lock().append_bytes(&scratch[..copied as usize]);
                     crate::task::wake_poll_waiters();
                 }
                 return copied;
@@ -232,7 +241,7 @@ impl Pipe {
         }
         let nonblock = force_nonblock || self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
         loop {
-            let ring = self.buffer.exclusive_access();
+            let ring = self.buffer.lock();
             let avail = ring.available_read();
             if avail > 0 {
                 let n = avail.min(dst.len());
@@ -258,7 +267,7 @@ impl Pipe {
             return Errno::EBADF.as_neg_isize();
         }
         if src.is_empty() {
-            let ring = self.buffer.exclusive_access();
+            let ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
@@ -269,7 +278,7 @@ impl Pipe {
         let nonblock = force_nonblock || self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
         let mut written = 0usize;
         while written < src.len() {
-            let mut ring = self.buffer.exclusive_access();
+            let mut ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
@@ -451,7 +460,7 @@ impl PipeRingBuffer {
 
 /// Return (read_end, write_end)
 pub fn make_pipe_with_flags(flags: u32) -> (Arc<Pipe>, Arc<Pipe>) {
-    let buffer = Arc::new(unsafe { UPSafeCell::new(PipeRingBuffer::new()) });
+    let buffer = Arc::new(IrqSpinLock::new(PipeRingBuffer::new()));
     let read_end = Arc::new(Pipe {
         readable: true,
         writable: false,
@@ -469,7 +478,7 @@ pub fn make_pipe_with_flags(flags: u32) -> (Arc<Pipe>, Arc<Pipe>) {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        let mut ring = self.buffer.exclusive_access();
+        let mut ring = self.buffer.lock();
         if self.readable {
             ring.readers_open = ring.readers_open.saturating_sub(1);
             ring.write_gen = ring.write_gen.wrapping_add(1);
@@ -514,7 +523,7 @@ impl hx_sync::Pollable for Pipe {
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
-        let ring = self.buffer.exclusive_access();
+        let ring = self.buffer.lock();
         if let Some((callback, tokens)) = waiter {
             if self.readable {
                 tokens.push(ring.readers.register_callback(events, Arc::clone(callback)));
@@ -548,7 +557,7 @@ impl hx_sync::Pollable for Pipe {
     }
 
     fn poll_generations(&self) -> (u64, u64) {
-        let ring = self.buffer.exclusive_access();
+        let ring = self.buffer.lock();
         (ring.read_gen, ring.write_gen)
     }
 }
@@ -582,11 +591,11 @@ impl File for Pipe {
         self.flags.store(flags & mask, Ordering::Relaxed);
     }
     fn poll_readable(&self) -> bool {
-        let b = self.buffer.exclusive_access();
+        let b = self.buffer.lock();
         b.available_read() > 0 || b.all_write_ends_closed()
     }
     fn poll_writable(&self) -> bool {
-        self.buffer.exclusive_access().available_write() > 0
+        self.buffer.lock().available_write() > 0
     }
 
     fn read(&self, buf: UserBuffer) -> usize {
@@ -602,7 +611,7 @@ impl File for Pipe {
         let nonblock = self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
         let mut buf_iter = buf.into_iter();
         loop {
-            let mut ring = self.buffer.exclusive_access();
+            let mut ring = self.buffer.lock();
             let available = ring.available_read();
             let count = available.min(len);
             if count != 0 {
@@ -632,7 +641,7 @@ impl File for Pipe {
         assert!(self.writable());
         let len = buf.len();
         if len == 0 {
-            let ring = self.buffer.exclusive_access();
+            let ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
@@ -644,8 +653,9 @@ impl File for Pipe {
         let mut buf_iter = buf.into_iter();
         let mut write_size = 0usize;
         while write_size < len {
-            let mut ring = self.buffer.exclusive_access();
+            let mut ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
+                drop(ring);
                 crate::syscall::signal::queue_current(13); // SIGPIPE
                 return if write_size == 0 {
                     Errno::EPIPE.as_neg_isize()

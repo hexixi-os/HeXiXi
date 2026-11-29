@@ -7,7 +7,8 @@ use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::{DirectoryLocation, Executable, File, Stdin, Stdout};
 use crate::mm::{write_user, MemorySet, VirtPageNum, KERNEL_SPACE};
-use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
+use crate::sync::IrqSpinLock;
+use crate::syscall::sync::{Condvar, Mutex, Semaphore};
 use crate::syscall::sysvipc::{shm_detach_id, ShmAttachment};
 use crate::arch::TrapFrameOps;
 use crate::trap::{trap_handler, TrapContext};
@@ -16,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::collections::BTreeSet;
-use core::cell::RefMut;
+use hx_sync::IrqSpinGuard;
 use core::ops::Range;
 
 pub(crate) const RLIMIT_NOFILE: usize = 7;
@@ -35,7 +36,7 @@ pub struct ProcessControlBlock {
     #[cfg(feature = "smp")]
     hart: usize,
     // mutable
-    inner: UPSafeCell<ProcessControlBlockInner>,
+    inner: IrqSpinLock<ProcessControlBlockInner>,
 }
 
 pub struct ProcessControlBlockInner {
@@ -66,7 +67,7 @@ pub struct ProcessControlBlockInner {
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
-    pub mutex_list: Vec<Option<Arc<dyn Mutex>>>,
+    pub mutex_list: Vec<Option<Arc<Mutex>>>,
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
     /// 当前工作目录
@@ -229,13 +230,13 @@ impl ProcessControlBlock {
         { 0 }
     }
 
-    pub fn inner_exclusive_access(&self) -> RefMut<'_, ProcessControlBlockInner> {
-        self.inner.exclusive_access()
+    pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessControlBlockInner> {
+        self.inner.lock()
     }
 
     /// 拿不到（已被借用）时返回 None，供内核代用户访问内存/补缺页时探测使用
-    pub fn try_inner_exclusive_access(&self) -> Option<RefMut<'_, ProcessControlBlockInner>> {
-        self.inner.try_exclusive_access()
+    pub fn try_inner_exclusive_access(&self) -> Option<IrqSpinGuard<'_, ProcessControlBlockInner>> {
+        self.inner.try_lock()
     }
 
     pub(crate) fn flush_tty(&self) {
@@ -262,8 +263,7 @@ impl ProcessControlBlock {
             pid: pid_handle,
             #[cfg(feature = "smp")]
             hart: crate::arch::hart_id(),
-            inner: unsafe {
-                UPSafeCell::new(ProcessControlBlockInner {
+            inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
                     memory_set,
                     parent: None,
@@ -328,8 +328,7 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                })
-            },
+                }),
         });
         // create a main thread, we should allocate ustack and trap_cx here
         let task = Arc::new(TaskControlBlock::new(
@@ -351,7 +350,7 @@ impl ProcessControlBlock {
         *trap_cx = TrapContext::new_user(
             elf.entry,
             initial_sp,
-            KERNEL_SPACE.exclusive_access().token(),
+            KERNEL_SPACE.lock().token(),
             kstack_top,
             trap_handler as *const () as usize,
         );
@@ -460,6 +459,7 @@ impl ProcessControlBlock {
         task_inner.res.as_mut().unwrap().ustack_base = elf.stack_base;
         task_inner.res.as_mut().unwrap().alloc_user_res();
         task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
+        drop(task_inner);
         let (uid, euid, gid, egid, close_fds) = {
             let mut pinner = self.inner_exclusive_access();
             pinner.brk_base = heap_base;
@@ -500,6 +500,7 @@ impl ProcessControlBlock {
         }
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
+        let mut task_inner = task.inner_exclusive_access();
         let mut sp = task_inner.res.as_mut().unwrap().ustack_top();
         let argc = args.len();
 
@@ -598,7 +599,7 @@ impl ProcessControlBlock {
         *task_inner.get_trap_cx() = TrapContext::new_user(
             elf.start_entry,
             user_sp,
-            KERNEL_SPACE.exclusive_access().token(),
+            KERNEL_SPACE.lock().token(),
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
@@ -636,8 +637,7 @@ impl ProcessControlBlock {
             pid,
             #[cfg(feature = "smp")]
             hart: crate::arch::next_hart(),
-            inner: unsafe {
-                UPSafeCell::new(ProcessControlBlockInner {
+            inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
                     memory_set,
                     parent: Some(Arc::downgrade(self)),
@@ -695,8 +695,7 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                })
-            },
+                }),
         });
         // 子进程继承父进程的工作目录与堆/mmap 指针
         let parent_cpu_limit = parent.resource_limits[0];

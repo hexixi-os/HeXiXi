@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::{overlay::SymlinkCharge, File};
 use crate::mm::UserBuffer;
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -16,13 +16,13 @@ pub(super) struct Symlink {
     links: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
-    xattrs: UPSafeCell<BTreeMap<String, Vec<u8>>>,
-    charge: UPSafeCell<Option<SymlinkCharge>>,
+    xattrs: IrqSpinLock<BTreeMap<String, Vec<u8>>>,
+    charge: IrqSpinLock<Option<SymlinkCharge>>,
 }
 
 lazy_static! {
-    static ref LOWER_LINKS: UPSafeCell<BTreeMap<(u64, u64), Weak<Symlink>>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref LOWER_LINKS: IrqSpinLock<BTreeMap<(u64, u64), Weak<Symlink>>> =
+        IrqSpinLock::new(BTreeMap::new());
 }
 
 impl Symlink {
@@ -43,8 +43,8 @@ impl Symlink {
             links: AtomicU32::new(1),
             uid: AtomicU32::new(fsuid),
             gid: AtomicU32::new(fsgid),
-            xattrs: unsafe { UPSafeCell::new(BTreeMap::new()) },
-            charge: unsafe { UPSafeCell::new(charge) },
+            xattrs: IrqSpinLock::new(BTreeMap::new()),
+            charge: IrqSpinLock::new(charge),
         }
     }
 
@@ -59,20 +59,23 @@ impl Symlink {
 
     pub fn lower(fs: &super::ext4::Ext4Fs, inode: &super::ext4::Inode) -> SysResult<Arc<Self>> {
         let identity = fs.inode_identity(inode);
-        let mut links = LOWER_LINKS.exclusive_access();
+        if let Some(link) = LOWER_LINKS.lock().get(&identity).and_then(Weak::upgrade) {
+            return Ok(link);
+        }
+        let link = Arc::new(Self::new(fs.read_symlink(inode)?, Some(identity), None));
+        link.links
+            .store(u32::from(inode.link_count), Ordering::Relaxed);
+        let mut links = LOWER_LINKS.lock();
         if let Some(link) = links.get(&identity).and_then(Weak::upgrade) {
             return Ok(link);
         }
         links.retain(|_, link| link.strong_count() != 0);
-        let link = Arc::new(Self::new(fs.read_symlink(inode)?, Some(identity), None));
-        link.links
-            .store(u32::from(inode.link_count), Ordering::Relaxed);
         links.insert(identity, Arc::downgrade(&link));
         Ok(link)
     }
 
     pub fn reserve_copy_up(&self) -> SysResult<Option<SymlinkCharge>> {
-        if self.charge.exclusive_access().is_some() {
+        if self.charge.lock().is_some() {
             Ok(None)
         } else {
             SymlinkCharge::new(self.target.len()).map(Some)
@@ -80,7 +83,7 @@ impl Symlink {
     }
 
     pub fn commit_copy_up(&self, charge: SymlinkCharge) {
-        *self.charge.exclusive_access() = Some(charge);
+        *self.charge.lock() = Some(charge);
     }
 
     pub fn add_link(&self) {
@@ -136,6 +139,6 @@ impl File for Symlink {
         set_val: Option<(&[u8], usize)>,
         remove: bool,
     ) -> SysResult<Vec<u8>> {
-        super::overlay::apply_xattr_map(&mut self.xattrs.exclusive_access(), name, set_val, remove)
+        super::overlay::apply_xattr_map(&mut self.xattrs.lock(), name, set_val, remove)
     }
 }

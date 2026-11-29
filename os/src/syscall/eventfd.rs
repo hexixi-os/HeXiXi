@@ -9,7 +9,7 @@ use hx_abi::{Errno, ITimerSpec, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, 
 use super::net::install;
 use crate::fs::{overlay, File};
 use crate::mm::{translated_path, try_read_user, try_write_user, UserBuffer};
-use crate::sync::UPSafeCell;
+use crate::sync::IrqSpinLock;
 use crate::task::{current_process, current_task, current_user_token};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -31,7 +31,7 @@ struct EventFdInner {
 pub struct EventFdFile {
     semaphore: bool,
     flags: AtomicU32,
-    inner: UPSafeCell<EventFdInner>,
+    inner: IrqSpinLock<EventFdInner>,
 }
 
 impl hx_sync::Pollable for EventFdFile {
@@ -43,7 +43,7 @@ impl hx_sync::Pollable for EventFdFile {
             &mut alloc::vec::Vec<hx_sync::WaitToken>,
         )>,
     ) -> hx_sync::PollEvents {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         if let Some((callback, tokens)) = waiter {
             if events.contains(PollEvents::IN) {
                 tokens.push(inner.readers.register_callback(events, Arc::clone(callback)));
@@ -70,7 +70,7 @@ impl hx_sync::Pollable for EventFdFile {
     }
 
     fn poll_generations(&self) -> (u64, u64) {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         (inner.read_gen, inner.write_gen)
     }
 }
@@ -95,10 +95,10 @@ impl File for EventFdFile {
         self.flags.store(flags & EFD_NONBLOCK, Ordering::Relaxed);
     }
     fn poll_readable(&self) -> bool {
-        self.inner.exclusive_access().counter > 0
+        self.inner.lock().counter > 0
     }
     fn poll_writable(&self) -> bool {
-        self.inner.exclusive_access().counter < u64::MAX - 1
+        self.inner.lock().counter < u64::MAX - 1
     }
     fn read(&self, buf: UserBuffer) -> usize {
         self.read_result(buf).max(0) as usize
@@ -109,7 +109,7 @@ impl File for EventFdFile {
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
-            let mut inner = self.inner.exclusive_access();
+            let mut inner = self.inner.lock();
             if inner.counter > 0 {
                 let val = if self.semaphore {
                     inner.counter -= 1;
@@ -151,7 +151,7 @@ impl File for EventFdFile {
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
-            let mut inner = self.inner.exclusive_access();
+            let mut inner = self.inner.lock();
             if add <= (u64::MAX - 1) - inner.counter {
                 inner.counter += add;
                 if add > 0 {
@@ -184,15 +184,13 @@ pub fn sys_eventfd2(initval: u32, flags: u32) -> SysResult {
     let file = Arc::new(EventFdFile {
         semaphore: flags & EFD_SEMAPHORE != 0,
         flags: AtomicU32::new(flags & EFD_NONBLOCK),
-        inner: unsafe {
-            UPSafeCell::new(EventFdInner {
+        inner: IrqSpinLock::new(EventFdInner {
                 counter: u64::from(initval),
                 read_gen: u64::from(initval > 0),
                 write_gen: 1,
                 readers: HxWaitQueue::new(),
                 writers: HxWaitQueue::new(),
-            })
-        },
+            }),
     });
     install(file, flags & EFD_CLOEXEC != 0)
 }
@@ -213,12 +211,12 @@ pub struct TimerFdFile {
     waiters: HxWaitQueue,
     clockid: i32,
     flags: AtomicU32,
-    inner: UPSafeCell<TimerFdInner>,
+    inner: IrqSpinLock<TimerFdInner>,
 }
 
 lazy_static! {
-    static ref ARMED_TIMERFDS: UPSafeCell<BTreeMap<usize, Weak<dyn File + Send + Sync>>> =
-        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref ARMED_TIMERFDS: IrqSpinLock<BTreeMap<usize, Weak<dyn File + Send + Sync>>> =
+        IrqSpinLock::new(BTreeMap::new());
 }
 
 fn timerfd_delay_ms(remaining_ns: u64) -> usize {
@@ -226,11 +224,11 @@ fn timerfd_delay_ms(remaining_ns: u64) -> usize {
 }
 
 pub(crate) fn next_timerfd_ms() -> Option<usize> {
-    let armed = ARMED_TIMERFDS.exclusive_access();
+    let armed = ARMED_TIMERFDS.lock();
     let remaining = armed.values().filter_map(|weak| {
         let file = weak.upgrade()?;
         let timer = file.as_any().downcast_ref::<TimerFdFile>()?;
-        let inner = timer.inner.exclusive_access();
+        let inner = timer.inner.lock();
         (inner.deadline_ns != 0 && !inner.expiry_notified)
             .then(|| inner.deadline_ns.saturating_sub(timer.now_ns()))
     }).min()?;
@@ -239,10 +237,10 @@ pub(crate) fn next_timerfd_ms() -> Option<usize> {
 
 pub(crate) fn check_timerfds() {
     let mut ready = false;
-    ARMED_TIMERFDS.exclusive_access().retain(|_, weak| {
+    ARMED_TIMERFDS.lock().retain(|_, weak| {
         let Some(file) = weak.upgrade() else { return false };
         let timer = file.as_any().downcast_ref::<TimerFdFile>().unwrap();
-        let mut inner = timer.inner.exclusive_access();
+        let mut inner = timer.inner.lock();
         if inner.deadline_ns == 0 {
             return false;
         }
@@ -269,7 +267,7 @@ impl TimerFdFile {
     }
 
     fn expirations_peek(&self) -> u64 {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         if inner.deadline_ns == 0 {
             return 0;
         }
@@ -284,7 +282,7 @@ impl TimerFdFile {
     }
 
     fn consume_expirations(&self) -> (u64, Option<u64>) {
-        let mut inner = self.inner.exclusive_access();
+        let mut inner = self.inner.lock();
         if inner.deadline_ns == 0 {
             return (0, None);
         }
@@ -336,7 +334,7 @@ impl hx_sync::Pollable for TimerFdFile {
     }
 
     fn poll_generations(&self) -> (u64, u64) {
-        let inner = self.inner.exclusive_access();
+        let inner = self.inner.lock();
         let exp = if inner.deadline_ns != 0 && self.now_ns() >= inner.deadline_ns {
             1
         } else {
@@ -415,14 +413,12 @@ pub fn sys_timerfd_create(clockid: i32, flags: u32) -> SysResult {
         waiters: HxWaitQueue::new(),
         clockid,
         flags: AtomicU32::new(flags & TFD_NONBLOCK),
-        inner: unsafe {
-            UPSafeCell::new(TimerFdInner {
+        inner: IrqSpinLock::new(TimerFdInner {
                 deadline_ns: 0,
                 interval_ns: 0,
                 set_gen: 1,
                 expiry_notified: false,
-            })
-        },
+            }),
     });
     install(file, flags & TFD_CLOEXEC != 0)
 }
@@ -465,7 +461,7 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
     };
     let now = tfd.now_ns();
     if old_val != 0 {
-        let inner = tfd.inner.exclusive_access();
+        let inner = tfd.inner.lock();
         let rem = if inner.deadline_ns == 0 {
             0
         } else {
@@ -477,7 +473,7 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
             return Err(e);
         }
     }
-    let mut inner = tfd.inner.exclusive_access();
+    let mut inner = tfd.inner.lock();
     inner.set_gen = inner.set_gen.wrapping_add(2);
     inner.expiry_notified = false;
     if new_value == 0 {
@@ -495,9 +491,9 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
     drop(inner);
     let key = tfd as *const TimerFdFile as usize;
     if deadline_ns == 0 {
-        ARMED_TIMERFDS.exclusive_access().remove(&key);
+        ARMED_TIMERFDS.lock().remove(&key);
     } else {
-        ARMED_TIMERFDS.exclusive_access().insert(key, Arc::downgrade(&file));
+        ARMED_TIMERFDS.lock().insert(key, Arc::downgrade(&file));
         crate::timer::arm_within_ms(timerfd_delay_ms(deadline_ns.saturating_sub(now)));
     }
     tfd.waiters.wake_all(PollEvents::IN);
@@ -518,7 +514,7 @@ pub fn sys_timerfd_gettime(fd: usize, curr_val: usize) -> SysResult {
     };
     let now = tfd.now_ns();
     let (interval, rem) = {
-        let inner = tfd.inner.exclusive_access();
+        let inner = tfd.inner.lock();
         let r = if inner.deadline_ns == 0 {
             0
         } else if now >= inner.deadline_ns {
@@ -542,19 +538,19 @@ const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 
 pub struct SignalFdFile {
     waiters: HxWaitQueue,
-    mask: UPSafeCell<u64>,
+    mask: IrqSpinLock<u64>,
     flags: AtomicU32,
 }
 
 impl SignalFdFile {
     pub(crate) fn notify_signal(&self, signal: u64) {
-        if *self.mask.exclusive_access() & signal != 0 {
+        if *self.mask.lock() & signal != 0 {
             self.waiters.wake_all(PollEvents::IN);
         }
     }
 
     fn has_pending(&self) -> bool {
-        let mask = *self.mask.exclusive_access();
+        let mask = *self.mask.lock();
         let proc = current_process();
         let pinner = proc.inner_exclusive_access();
         let task = current_task().unwrap();
@@ -621,7 +617,7 @@ impl File for SignalFdFile {
         let max_items = buf.len() / 128;
         let mut out = alloc::vec::Vec::new();
         loop {
-            let mask = *self.mask.exclusive_access();
+            let mask = *self.mask.lock();
             while out.len() / 128 < max_items {
                 let Some(info) = super::signal::take_pending_info(mask) else {
                     break;
@@ -663,7 +659,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
     if fd == -1 {
         let file = Arc::new(SignalFdFile {
         waiters: HxWaitQueue::new(),
-            mask: unsafe { UPSafeCell::new(mask) },
+            mask: IrqSpinLock::new(mask),
             flags: AtomicU32::new(flags & SFD_NONBLOCK),
         });
         install(file, flags & SFD_CLOEXEC != 0)
@@ -677,7 +673,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
         let Some(sfd) = existing.as_any().downcast_ref::<SignalFdFile>() else {
             return Err(Errno::EINVAL);
         };
-        *sfd.mask.exclusive_access() = mask;
+        *sfd.mask.lock() = mask;
         sfd.waiters.wake_all(PollEvents::IN);
         crate::task::wake_poll_waiters();
         Ok(fd as usize)
