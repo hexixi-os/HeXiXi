@@ -1,3 +1,6 @@
+use hx_abi::SysResult;
+use super::user_abi::{read_abi, write_abi};
+use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
 use crate::mm::{
     try_read_user, try_write_user, MapPermission, MemorySet, UserValue, VirtAddr,
 };
@@ -25,14 +28,6 @@ const SA_RESETHAND: usize = 0x80000000;
 pub const SIGSTUB_VA: usize = 0x00FF_E000;
 /// Upper end of the signal VA reservation in the ELF loader.
 pub const SIGCTX_VA: usize = 0x00FF_F000;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SignalAction {
-    pub handler: usize,
-    flags: usize,
-    mask: u64,
-}
 
 // The ABI is three aligned integer fields. A shared mapping may change between fields.
 unsafe impl UserValue for SignalAction {
@@ -86,77 +81,65 @@ pub fn setup_signal_pages(memory_set: &mut MemorySet) {
     }
 }
 
-fn encode_itimer(interval_us: u64, deadline_us: u64, now_us: u64) -> [u8; 32] {
+fn itimer_value(interval_us: u64, deadline_us: u64, now_us: u64) -> ITimerVal {
     let rem_us = if deadline_us == 0 {
         0
     } else {
         deadline_us.saturating_sub(now_us).max(1)
     };
-    let fields = [
-        (interval_us / 1_000_000) as i64,
-        (interval_us % 1_000_000) as i64,
-        (rem_us / 1_000_000) as i64,
-        (rem_us % 1_000_000) as i64,
-    ];
-    let mut out = [0u8; 32];
-    for (slot, val) in out.chunks_exact_mut(8).zip(fields) {
-        slot.copy_from_slice(&val.to_ne_bytes());
+    ITimerVal {
+        it_interval: Timeval::from_micros(interval_us),
+        it_value: Timeval::from_micros(rem_us),
     }
-    out
 }
 
-pub fn sys_getitimer(which: usize, value: *mut u8) -> isize {
+pub fn sys_getitimer(which: usize, value: *mut u8) -> SysResult {
     if which > 2 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if value.is_null() {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     check_alarm();
     let now_us = crate::timer::get_time_us() as u64;
     let [interval_us, deadline_us] = current_process().inner_exclusive_access().itimers[which];
-    let bytes = encode_itimer(interval_us, deadline_us, now_us);
-    frame::copy_out(current_user_token(), value as usize, &bytes).map_or(-14, |_| 0)
+    let timer = itimer_value(interval_us, deadline_us, now_us);
+    write_abi(current_user_token(), value, &timer).map(|()| 0)
 }
 
-pub fn sys_setitimer(which: usize, new: *const u8, old: *mut u8) -> isize {
+pub fn sys_setitimer(which: usize, new: *const u8, old: *mut u8) -> SysResult {
     if which > 2 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if new.is_null() {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     check_alarm();
     let token = current_user_token();
-    let Some(raw_new) = frame::copy_in(token, new as usize, 32) else {
-        return -14;
+    let timer = match read_abi::<ITimerVal>(token, new) {
+        Ok(timer) => timer,
+        Err(err) => return Err(err),
     };
-    let fields: [i64; 4] = core::array::from_fn(|i| {
-        i64::from_ne_bytes(raw_new[i * 8..(i + 1) * 8].try_into().unwrap())
-    });
-    if fields[0] < 0
-        || !(0..1_000_000).contains(&fields[1])
-        || fields[2] < 0
-        || !(0..1_000_000).contains(&fields[3])
-    {
-        return -22;
-    }
+    let micros = |time: Timeval| {
+        if time.tv_sec < 0 || !(0..USEC_PER_SEC as i64).contains(&time.tv_usec) {
+            return Err(Errno::EINVAL);
+        }
+        Ok((time.tv_sec as u64).saturating_mul(USEC_PER_SEC).saturating_add(time.tv_usec as u64))
+    };
+    let (interval_us, value_us) = match (micros(timer.it_interval), micros(timer.it_value)) {
+        (Ok(interval), Ok(value)) => (interval, value),
+        (Err(err), _) | (_, Err(err)) => return Err(err),
+    };
     let now_us = crate::timer::get_time_us() as u64;
     let process = current_process();
     let pid = process.getpid();
     if !old.is_null() {
         let [prev_interval, prev_deadline] = process.inner_exclusive_access().itimers[which];
-        let bytes = encode_itimer(prev_interval, prev_deadline, now_us);
-        if frame::copy_out(token, old as usize, &bytes).is_none() {
-            return -14;
+        let previous = itimer_value(prev_interval, prev_deadline, now_us);
+        if let Err(err) = write_abi(token, old, &previous) {
+            return Err(err);
         }
     }
-    let interval_us = (fields[0] as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add(fields[1] as u64);
-    let value_us = (fields[2] as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add(fields[3] as u64);
     let mut inner = process.inner_exclusive_access();
     let prev_deadline = inner.itimers[which][1];
     if prev_deadline != 0 {
@@ -173,7 +156,7 @@ pub fn sys_setitimer(which: usize, new: *const u8, old: *mut u8) -> isize {
         drop(inner);
         crate::timer::arm_within_ms(((value_us + 999) / 1000).max(1) as usize);
     }
-    0
+    Ok(0)
 }
 
 pub(crate) fn arm_cpu_limit(process: &Arc<ProcessControlBlock>, cur_sec: usize, max_sec: usize) {
@@ -239,9 +222,9 @@ pub(crate) fn cancel_alarm(pid: usize, inner: &mut ProcessControlBlockInner) {
     }
 }
 
-pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> isize {
+pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> SysResult {
     if !(1..=64).contains(&signo) || size != 8 || (act != 0 && matches!(signo, 9 | 19)) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let token = current_user_token();
     let action = if act == 0 {
@@ -249,13 +232,13 @@ pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> is
     } else {
         match try_read_user(token, act as *const SignalAction) {
             Some(action) => Some(action),
-            None => return -14,
+            None => return Err(Errno::EFAULT),
         }
     };
     let process = current_process();
     let previous = process.inner_exclusive_access().signal_actions[signo - 1];
     if old != 0 && try_write_user(token, old as *mut SignalAction, previous).is_none() {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     if let Some(action) = action {
         let mut inner = process.inner_exclusive_access();
@@ -264,12 +247,12 @@ pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> is
             discard_pending(&mut inner, signo);
         }
     }
-    0
+    Ok(0)
 }
 
-pub fn sys_rt_sigprocmask(how: usize, set: usize, old: usize, size: usize) -> isize {
+pub fn sys_rt_sigprocmask(how: usize, set: usize, old: usize, size: usize) -> SysResult {
     if size != 8 || (set != 0 && how > 2) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let token = current_user_token();
     let task = current_task().unwrap();
@@ -283,19 +266,19 @@ pub fn sys_rt_sigprocmask(how: usize, set: usize, old: usize, size: usize) -> is
                 1 => previous & !mask,
                 _ => mask,
             },
-            None => return -14,
+            None => return Err(Errno::EFAULT),
         }
     };
     if old != 0 && try_write_user(token, old as *mut u64, previous).is_none() {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     task.inner_exclusive_access().signal_mask = requested & !UNBLOCKABLE;
-    0
+    Ok(0)
 }
 
-pub(super) fn sys_rt_sigpending(set: usize, size: usize) -> isize {
+pub(super) fn sys_rt_sigpending(set: usize, size: usize) -> SysResult {
     if size > core::mem::size_of::<u64>() {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     check_alarm();
     let pending = {
@@ -305,14 +288,14 @@ pub(super) fn sys_rt_sigpending(set: usize, size: usize) -> isize {
         let thread = task.inner_exclusive_access();
         (inner.signal_pending | thread.pending_signals) & thread.signal_mask
     };
-    frame::copy_out(current_user_token(), set, &pending.to_ne_bytes()[..size]).map_or(-14, |_| 0)
+    frame::copy_out(current_user_token(), set, &pending.to_ne_bytes()[..size]).map(|()| 0).ok_or(Errno::EFAULT)
 }
 
-pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> isize {
+pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> SysResult {
     if size != core::mem::size_of::<u64>() {
-        return -22;
+        return Err(Errno::EINVAL);
     }
-    let Some(next) = frame::copy_in(current_user_token(), set, size) else { return -14 };
+    let Some(next) = frame::copy_in(current_user_token(), set, size) else { return Err(Errno::EFAULT) };
     let next = u64::from_ne_bytes(next.as_slice().try_into().unwrap());
     {
         let task = current_task().unwrap();
@@ -325,7 +308,7 @@ pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> isize {
         crate::task::block_current_and_run_next();
         WaitQueue::cancel(&current_task().unwrap());
     }
-    -4
+    Err(Errno::EINTR)
 }
 
 // Standard signals coalesce, while each real-time occurrence retains its own siginfo.
@@ -558,17 +541,17 @@ pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, p
     generate(process, None, SignalInfo::sender(signo, 0, pid, uid));
 }
 
-pub fn sys_thread_kill(tgid: Option<usize>, tid: usize, signo: usize) -> isize {
+pub fn sys_thread_kill(tgid: Option<usize>, tid: usize, signo: usize) -> SysResult {
     if tid == 0 || tgid == Some(0) || signo > 64 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
-    let Some(task) = crate::task::tid2task(tid) else { return -3 };
-    let Some(process) = task.process.upgrade() else { return -3 };
+    let Some(task) = crate::task::tid2task(tid) else { return Err(Errno::ESRCH) };
+    let Some(process) = task.process.upgrade() else { return Err(Errno::ESRCH) };
     if tgid.map_or(false, |pid| pid != process.getpid()) || task.inner_exclusive_access().exit_code.is_some() {
-        return -3;
+        return Err(Errno::ESRCH);
     }
     generate(&process, Some(&task), SignalInfo::sender(signo, -6, current_process().getpid(), 0));
-    0
+    Ok(0)
 }
 
 fn take_signal(process: &mut ProcessControlBlockInner, thread: &mut TaskControlBlockInner, set: u64) -> Option<SignalInfo> {
@@ -782,16 +765,16 @@ impl Restart {
 pub(crate) fn with_signal_mask<T>(
     mask_ptr: usize,
     mask_size: usize,
-    f: impl FnOnce() -> Result<T, isize>,
-) -> Result<T, isize> {
+    f: impl FnOnce() -> SysResult<T>,
+) -> SysResult<T> {
     if mask_ptr == 0 {
         return f();
     }
     if mask_size != core::mem::size_of::<u64>() {
-        return Err(-22);
+        return Err(Errno::EINVAL);
     }
     let token = current_user_token();
-    let new_mask = try_read_user(token, mask_ptr as *const u64).ok_or(-14isize)? & !UNBLOCKABLE;
+    let new_mask = try_read_user(token, mask_ptr as *const u64).ok_or(Errno::EFAULT)? & !UNBLOCKABLE;
     let task = current_task().unwrap();
     let old_mask = {
         let mut thread = task.inner_exclusive_access();
@@ -801,7 +784,7 @@ pub(crate) fn with_signal_mask<T>(
         old
     };
     let result = f();
-    if result.as_ref().err() != Some(&-4) {
+    if result.as_ref().err() != Some(&Errno::EINTR) {
         let mut thread = task.inner_exclusive_access();
         thread.signal_mask = thread.saved_signal_mask.take().unwrap_or(old_mask);
     }

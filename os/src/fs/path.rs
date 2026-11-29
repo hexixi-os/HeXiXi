@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::directory::{DirectoryIdentity, DirectoryLocation};
 use super::ext4;
 use super::mount::resolve_mount;
@@ -45,7 +47,7 @@ pub(super) fn lower_ancestor_is_hidden(name: &str) -> bool {
     false
 }
 
-pub(super) fn lower_symlink(name: &str) -> Result<Option<Arc<Symlink>>, isize> {
+pub(super) fn lower_symlink(name: &str) -> SysResult<Option<Arc<Symlink>>> {
     let lower = EXT4
         .as_ref()
         .zip(lower_inode(name).filter(ext4::Inode::is_symlink));
@@ -62,21 +64,21 @@ pub(super) fn lower_dir_has_entries(path: &str) -> bool {
     }
 }
 
-pub(super) fn require_parent_directories(name: &str) -> Result<(), isize> {
+pub(super) fn require_parent_directories(name: &str) -> SysResult<()> {
     for (separator, _) in name.match_indices('/') {
         if !path_is_directory(&name[..separator])? {
-            return Err(-20); // ENOTDIR
+            return Err(Errno::ENOTDIR); // ENOTDIR
         }
     }
     Ok(())
 }
 
-pub fn require_directory(name: &str) -> Result<(), isize> {
+pub fn require_directory(name: &str) -> SysResult<()> {
     require_parent_directories(name)?;
     if path_is_directory(name)? {
         Ok(())
     } else {
-        Err(-20) // ENOTDIR
+        Err(Errno::ENOTDIR) // ENOTDIR
     }
 }
 
@@ -126,7 +128,7 @@ pub(super) fn is_virtual_namespace(path: &str) -> bool {
 }
 
 /// Walk components in order so a link target changes the meaning of a later `..`.
-pub fn resolve_from(name: &str, base: &str, follow_final: bool) -> Result<String, isize> {
+pub fn resolve_from(name: &str, base: &str, follow_final: bool) -> SysResult<String> {
     resolve_from_in_root(name, base, "", follow_final)
 }
 
@@ -135,7 +137,7 @@ pub(crate) fn resolve_from_in_root(
     base: &str,
     root: &str,
     follow_final: bool,
-) -> Result<String, isize> {
+) -> SysResult<String> {
     let mut resolved = String::new();
     if name.starts_with('/') {
         resolved.push_str(root);
@@ -164,7 +166,7 @@ pub(crate) fn resolve_from_in_root(
             resolved.push('/');
         }
         if part.len() > 255 || resolved.len() + part.len() >= 4096 {
-            return Err(-36);
+            return Err(Errno::ENAMETOOLONG);
         }
         resolved.push_str(&part);
         let hierarchical = has_ext4() || is_virtual_namespace(&resolved);
@@ -172,10 +174,10 @@ pub(crate) fn resolve_from_in_root(
             if let Some(link) = find_symlink(&resolved)? {
                 followed += 1;
                 if followed > 40 {
-                    return Err(-40);
+                    return Err(Errno::ELOOP);
                 }
                 let target =
-                    core::str::from_utf8(link.link_target().unwrap()).map_err(|_| -84isize)?;
+                    core::str::from_utf8(link.link_target().unwrap()).map_err(|_| Errno::EILSEQ)?;
                 if target.starts_with('/') {
                     resolved.clear();
                     resolved.push_str(root);
@@ -192,19 +194,19 @@ pub(crate) fn resolve_from_in_root(
             }
         }
         if !remaining.is_empty() && hierarchical && !path_is_directory(&resolved)? {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
     }
     Ok(resolved)
 }
 
-pub fn resolve_path(name: &str) -> Result<String, isize> {
+pub fn resolve_path(name: &str) -> SysResult<String> {
     resolve_path_with(name, true)
 }
 
-pub fn resolve_path_with(name: &str, follow_final: bool) -> Result<String, isize> {
+pub fn resolve_path_with(name: &str, follow_final: bool) -> SysResult<String> {
     if name.is_empty() {
-        return Err(-2);
+        return Err(Errno::ENOENT);
     }
     let (cwd, root) = match crate::task::current_task().and_then(|t| t.process.upgrade()) {
         Some(proc) => {
@@ -220,7 +222,7 @@ pub fn resolve_path_with(name: &str, follow_final: bool) -> Result<String, isize
         return resolve_from(name, "", follow_final);
     };
     if !directory_is_live(&cwd) {
-        return Err(-2);
+        return Err(Errno::ENOENT);
     }
     resolve_from_in_root(name, &cwd.path(), &root, follow_final)
 }

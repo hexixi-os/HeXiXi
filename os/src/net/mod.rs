@@ -3,6 +3,8 @@ mod socket;
 mod udp;
 mod unix;
 
+use hx_abi::Errno;
+use hx_abi::SysResult;
 pub use socket::SocketFile;
 pub use unix::{UnixAddress, UnixKind, UnixSocket};
 pub(crate) use socket::{wait_for_io_until, Kind, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
@@ -225,9 +227,9 @@ impl Network {
         changed
     }
 
-    fn allocate(&mut self, kind: Kind, receive: usize, send: usize) -> Result<SocketHandle, isize> {
+    fn allocate(&mut self, kind: Kind, receive: usize, send: usize) -> SysResult<SocketHandle> {
         if self.socket_count >= MAX_STACK_SOCKETS {
-            return Err(-105); // ENOBUFS
+            return Err(Errno::ENOBUFS); // ENOBUFS
         }
         let handle = match kind {
             Kind::Tcp => self.iface.add_socket(tcp_socket(receive, send)),
@@ -255,19 +257,19 @@ impl Network {
             || (address == IpAddress::Ipv4(GUEST) && self.iface.device().has_nic())
     }
 
-    fn source_for(&self, address: IpAddress) -> Result<IpAddress, isize> {
+    fn source_for(&self, address: IpAddress) -> SysResult<IpAddress> {
         match address {
             IpAddress::Ipv4(address) if address == LOOPBACK => Ok(address.into()),
             IpAddress::Ipv4(address) if address.0[0] != 127 && self.iface.device().has_nic() => {
                 Ok(GUEST.into())
             }
-            _ => Err(-101), // ENETUNREACH
+            _ => Err(Errno::ENETUNREACH), // ENETUNREACH
         }
     }
 
-    fn reserve(&mut self, kind: Kind, mut local: IpEndpoint) -> Result<IpEndpoint, isize> {
+    fn reserve(&mut self, kind: Kind, mut local: IpEndpoint) -> SysResult<IpEndpoint> {
         if !local.addr.is_unspecified() && !self.local_address(local.addr) {
-            return Err(-99); // EADDRNOTAVAIL
+            return Err(Errno::EADDRNOTAVAIL); // EADDRNOTAVAIL
         }
         let in_use = |local: IpEndpoint| {
             self.reservations.iter().any(|&(protocol, other)| {
@@ -287,10 +289,10 @@ impl Network {
                     return Ok(local);
                 }
             }
-            return Err(-98);
+            return Err(Errno::EADDRINUSE);
         }
         if in_use(local) {
-            return Err(-98); // EADDRINUSE
+            return Err(Errno::EADDRINUSE); // EADDRINUSE
         }
         self.reservations.push((kind, local));
         Ok(local)

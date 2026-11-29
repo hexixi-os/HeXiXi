@@ -1,3 +1,4 @@
+use hx_abi::Errno;
 use super::random::RandomFile;
 use super::{stdio, File, OpenFlags};
 use crate::mm::UserBuffer;
@@ -115,7 +116,7 @@ impl File for FullFile {
         buf.fill_zero()
     }
     fn write(&self, _buf: UserBuffer) -> isize {
-        -28
+        Errno::ENOSPC.as_neg_isize()
     }
     fn seek(&self, _offset: isize) -> isize {
         0
@@ -154,7 +155,7 @@ impl File for RtcFile {
         0
     }
     fn write(&self, _buf: UserBuffer) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
 }
 

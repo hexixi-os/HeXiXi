@@ -1,3 +1,4 @@
+use hx_abi::Errno;
 use super::{default_statfs, open_directory, proc_rel_path, KernelFs, MetaUpdater, MountedKernelFs, StaticRootInode};
 use crate::fs::devfs::{dev_dir_exists, dev_file_exists, list_dev_dir, open_dev_file, DEV_DEVICE};
 use crate::fs::directory::DirectoryIdentity;
@@ -60,7 +61,7 @@ impl File for ProcSnapshot {
     }
 
     fn write(&self, _buffer: UserBuffer) -> isize {
-        -30
+        Errno::EROFS.as_neg_isize()
     }
 
     fn size(&self) -> usize {
@@ -69,7 +70,7 @@ impl File for ProcSnapshot {
 
     fn seek_to(&self, position: isize) -> isize {
         if position < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         *self.offset.lock() = position as usize;
         position
@@ -79,11 +80,11 @@ impl File for ProcSnapshot {
         let offset = *self.offset.lock() as isize;
         offset
             .checked_add(delta)
-            .map_or(-75, |position| self.seek_to(position))
+            .map_or(Errno::EOVERFLOW.as_neg_isize(), |position| self.seek_to(position))
     }
 
     fn set_len(&self, _len: usize) -> isize {
-        -30
+        Errno::EROFS.as_neg_isize()
     }
 }
 
@@ -139,7 +140,7 @@ impl KernelFs for ProcVfs {
         true
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         let proc_path = proc_rel_path(rel);
         if procfs::is_directory(&proc_path) {
             return Ok(true);
@@ -150,18 +151,18 @@ impl KernelFs for ProcVfs {
         {
             return Ok(false);
         }
-        Err(-2)
+        Err(Errno::ENOENT)
     }
 
-    fn working_directory(&self, full: &str, rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, rel: &str) -> SysResult<DirectoryIdentity> {
         require_parent_directories(full)?;
-        procfs::directory_identity(&proc_rel_path(rel)).ok_or_else(|| -> isize {
+        procfs::directory_identity(&proc_rel_path(rel)).ok_or_else(|| {
             if path_is_directory(full).unwrap_or(false) {
-                -2
+                Errno::ENOENT
             } else if exists(full) {
-                -20
+                Errno::ENOTDIR
             } else {
-                -2
+                Errno::ENOENT
             }
         })
     }
@@ -173,9 +174,9 @@ impl KernelFs for ProcVfs {
         flags: OpenFlags,
         _permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let create = flags.contains(OpenFlags::CREATE);
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let create = flags.contains(OpenFlags::CREAT);
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let directory = flags.contains(OpenFlags::DIRECTORY);
         let proc_path = proc_rel_path(rel);
         if let Some(identity) = procfs::directory_identity(&proc_path) {
@@ -183,45 +184,45 @@ impl KernelFs for ProcVfs {
         }
         if let Some(v) = virtual_file(&proc_path) {
             if exclusive || directory {
-                return Err(if exclusive { -17 } else { -20 });
+                return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
             }
             if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
-                return Err(-30);
+                return Err(Errno::EROFS);
             }
             return Ok(Arc::new(ProcSnapshot::new(v)));
         }
         require_parent_directories(full)?;
-        Err(if create { -30 } else { -2 })
+        Err(if create { Errno::EROFS } else { Errno::ENOENT })
     }
 
-    fn find_symlink(&self, rel: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+    fn find_symlink(&self, rel: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
         if let Some(target) = procfs::symlink_target(&proc_rel_path(rel)) {
             return Ok(Some(Arc::new(Symlink::new(target, None, None))));
         }
         Ok(None)
     }
 
-    fn symlink(&self, _full: &str, rel: &str, _target: Vec<u8>) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn symlink(&self, _full: &str, rel: &str, _target: Vec<u8>) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn mknod(&self, _full: &str, rel: &str, _mode: u16, _rdev: (u32, u32)) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn mknod(&self, _full: &str, rel: &str, _mode: u16, _rdev: (u32, u32)) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn unlink(&self, _full: &str, _rel: &str, remove_directory: bool) -> Result<(), isize> {
-        Err(if remove_directory { -20 } else { -30 })
+    fn unlink(&self, _full: &str, _rel: &str, remove_directory: bool) -> SysResult<()> {
+        Err(if remove_directory { Errno::ENOTDIR } else { Errno::EROFS })
     }
 
     fn list_dir(&self, _full: &str, rel: &str) -> Vec<(String, u32, u8)> {
         procfs::entries(&proc_rel_path(rel)).unwrap_or_default()
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         let proc_path = proc_rel_path(rel);
         if procfs::is_directory(&proc_path) {
             return Ok((0o40555, 0, 0));
@@ -232,7 +233,7 @@ impl KernelFs for ProcVfs {
         if procfs::process_file_exists(&proc_path) || PROC_FILES.contains(&rel) {
             return Ok((0o100444, 0, 0));
         }
-        Err(-2)
+        Err(Errno::ENOENT)
     }
 
     fn mutate_path_meta(
@@ -240,9 +241,9 @@ impl KernelFs for ProcVfs {
         _full: &str,
         rel: &str,
         _update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let _ = self.path_mode_owner(rel)?;
-        Err(-30)
+        Err(Errno::EROFS)
     }
 
     fn virtual_file_bytes(&self, rel: &str) -> Option<Vec<u8>> {
@@ -323,17 +324,17 @@ impl KernelFs for DevVfs {
         true
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         if dev_dir_exists(rel) {
             return Ok(true);
         }
         if dev_file_exists(rel) {
             return Ok(false);
         }
-        Err(-2)
+        Err(Errno::ENOENT)
     }
 
-    fn working_directory(&self, full: &str, _rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, _rel: &str) -> SysResult<DirectoryIdentity> {
         require_directory(full)?;
         Ok(DirectoryIdentity::Permanent)
     }
@@ -345,51 +346,51 @@ impl KernelFs for DevVfs {
         flags: OpenFlags,
         _permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let create = flags.contains(OpenFlags::CREATE);
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let create = flags.contains(OpenFlags::CREAT);
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let directory = flags.contains(OpenFlags::DIRECTORY);
         if dev_dir_exists(rel) {
             return open_directory(full, flags, DirectoryIdentity::Permanent, status);
         }
         if let Some(device) = open_dev_file(rel, flags) {
             if exclusive || directory {
-                return Err(if exclusive { -17 } else { -20 });
+                return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
             }
             return Ok(device);
         }
         require_parent_directories(full)?;
-        Err(if create { -30 } else { -2 })
+        Err(if create { Errno::EROFS } else { Errno::ENOENT })
     }
 
-    fn symlink(&self, _full: &str, rel: &str, _target: Vec<u8>) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn symlink(&self, _full: &str, rel: &str, _target: Vec<u8>) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn mknod(&self, _full: &str, rel: &str, _mode: u16, _rdev: (u32, u32)) -> Result<(), isize> {
-        Err(if rel.is_empty() { -17 } else { -30 })
+    fn mknod(&self, _full: &str, rel: &str, _mode: u16, _rdev: (u32, u32)) -> SysResult<()> {
+        Err(if rel.is_empty() { Errno::EEXIST } else { Errno::EROFS })
     }
 
-    fn unlink(&self, _full: &str, _rel: &str, remove_directory: bool) -> Result<(), isize> {
-        Err(if remove_directory { -20 } else { -30 })
+    fn unlink(&self, _full: &str, _rel: &str, remove_directory: bool) -> SysResult<()> {
+        Err(if remove_directory { Errno::ENOTDIR } else { Errno::EROFS })
     }
 
     fn list_dir(&self, _full: &str, rel: &str) -> Vec<(String, u32, u8)> {
         list_dev_dir(rel)
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         if dev_dir_exists(rel) {
             return Ok((0o40755, 0, 0));
         }
         if dev_file_exists(rel) {
             return Ok((0o20666, 0, 0));
         }
-        Err(-2)
+        Err(Errno::ENOENT)
     }
 
     fn mutate_path_meta(
@@ -397,9 +398,9 @@ impl KernelFs for DevVfs {
         _full: &str,
         rel: &str,
         _update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let _ = self.path_mode_owner(rel)?;
-        Err(-30)
+        Err(Errno::EROFS)
     }
 }
 

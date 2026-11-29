@@ -32,8 +32,7 @@ pub(in crate::fs) struct MemMountFs {
 
 impl MemMountFs {
     pub(in crate::fs) fn new(fstype: &'static str, target: &str, magic: u64) -> SysResult<Arc<Self>> {
-        let inner = MemFs::new_mountable(target, magic)
-            .map_err(|e| Errno::from_ret(e).err().unwrap_or(Errno::ENOMEM))?;
+        let inner = MemFs::new_mountable(target, magic)?;
         let fs_id = page_cache::new_fs_id();
         let root_inode: Arc<dyn Inode> = Arc::new(StaticRootInode {
             ino: u64::from(inner.root_ino()),
@@ -90,7 +89,7 @@ impl KernelFs for MemMountFs {
         self.inner.set_mount_prefix(target);
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         if rel.is_empty() {
             return Ok(true);
         }
@@ -102,18 +101,18 @@ impl KernelFs for MemMountFs {
                 | OverlayEntry::Special(_),
             ) => Ok(false),
             Some(OverlayEntry::Directory(_)) => Ok(true),
-            Some(OverlayEntry::Whiteout) | None => Err(-2),
+            Some(OverlayEntry::Whiteout) | None => Err(Errno::ENOENT),
         }
     }
 
-    fn working_directory(&self, full: &str, rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, rel: &str) -> SysResult<DirectoryIdentity> {
         require_directory(full)?;
         if rel.is_empty() {
             Ok(DirectoryIdentity::Upper(self.inner.root_dir()))
         } else {
             match self.inner.get(rel) {
                 Some(OverlayEntry::Directory(dir)) => Ok(DirectoryIdentity::Upper(dir)),
-                _ => Err(-20),
+                _ => Err(Errno::ENOTDIR),
             }
         }
     }
@@ -125,9 +124,9 @@ impl KernelFs for MemMountFs {
         flags: OpenFlags,
         permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let create = flags.contains(OpenFlags::CREATE);
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let create = flags.contains(OpenFlags::CREAT);
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let directory = flags.contains(OpenFlags::DIRECTORY);
         if rel.is_empty() {
             return open_directory(
@@ -143,7 +142,7 @@ impl KernelFs for MemMountFs {
             }
             Some(OverlayEntry::File(data)) => {
                 if exclusive || directory {
-                    return Err(if exclusive { -17 } else { -20 });
+                    return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
                 }
                 open_overlay(data, flags, status)
             }
@@ -153,11 +152,11 @@ impl KernelFs for MemMountFs {
             Some(OverlayEntry::Special(spec)) => {
                 open_special_entry(spec, flags, status, exclusive, directory)
             }
-            Some(OverlayEntry::Symlink(_)) => Err(if exclusive { -17 } else { -40 }),
+            Some(OverlayEntry::Symlink(_)) => Err(if exclusive { Errno::EEXIST } else { Errno::ELOOP }),
             Some(OverlayEntry::Whiteout) | None => {
                 require_parent_directories(full)?;
                 if !create || directory {
-                    return Err(-2);
+                    return Err(Errno::ENOENT);
                 }
                 let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, permissions, false);
                 open_overlay(self.inner.create_with_gid(rel, None, perms, gid_ovr)?, flags, status)
@@ -165,7 +164,7 @@ impl KernelFs for MemMountFs {
         }
     }
 
-    fn open_for_stat(&self, full: &str, rel: &str) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    fn open_for_stat(&self, full: &str, rel: &str) -> SysResult<Arc<dyn File + Send + Sync>> {
         if !rel.is_empty() {
             match self.inner.get(rel) {
                 Some(OverlayEntry::Fifo(fifo)) => return Ok(Arc::new(FifoStatFile(fifo))),
@@ -183,27 +182,27 @@ impl KernelFs for MemMountFs {
         permissions: u16,
         flags: OpenFlags,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
         open_overlay(self.inner.new_file(None, false, permissions)?, flags, status)
     }
 
-    fn open_executable(&self, _full: &str, rel: &str) -> Result<Executable, isize> {
+    fn open_executable(&self, _full: &str, rel: &str) -> SysResult<Executable> {
         if rel.is_empty() {
-            return Err(-13);
+            return Err(Errno::EACCES);
         }
         match self.inner.get(rel) {
             Some(OverlayEntry::File(data)) => {
                 data.exclusive_access().snapshot().map(Executable::Overlay)
             }
             Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => {
-                Err(-13)
+                Err(Errno::EACCES)
             }
-            Some(OverlayEntry::Symlink(_)) => Err(-40),
-            Some(OverlayEntry::Whiteout) | None => Err(-2),
+            Some(OverlayEntry::Symlink(_)) => Err(Errno::ELOOP),
+            Some(OverlayEntry::Whiteout) | None => Err(Errno::ENOENT),
         }
     }
 
-    fn find_symlink(&self, rel: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+    fn find_symlink(&self, rel: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
         if rel.is_empty() {
             return Ok(None);
         }
@@ -213,62 +212,62 @@ impl KernelFs for MemMountFs {
         })
     }
 
-    fn symlink(&self, full: &str, rel: &str, target: Vec<u8>) -> Result<(), isize> {
+    fn symlink(&self, full: &str, rel: &str, target: Vec<u8>) -> SysResult<()> {
         if rel.is_empty() {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         self.inner.symlink(rel, target)
     }
 
-    fn mkdir(&self, full: &str, rel: &str, permissions: u16) -> Result<(), isize> {
+    fn mkdir(&self, full: &str, rel: &str, permissions: u16) -> SysResult<()> {
         if rel.is_empty() {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, permissions, true);
         self.inner.mkdir_with_gid(rel, perms, gid_ovr)
     }
 
-    fn mknod(&self, full: &str, rel: &str, mode: u16, rdev: (u32, u32)) -> Result<(), isize> {
+    fn mknod(&self, full: &str, rel: &str, mode: u16, rdev: (u32, u32)) -> SysResult<()> {
         if rel.is_empty() {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         let ftype = mode & 0o170000;
         let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, mode & 0o7777, false);
         self.inner.mknod(rel, ftype | perms, rdev, gid_ovr)
     }
 
-    fn link(&self, _old_full: &str, old_rel: &str, _new_full: &str, new_rel: &str) -> Result<(), isize> {
-        let entry = self.inner.get(old_rel).ok_or(-2isize)?;
+    fn link(&self, _old_full: &str, old_rel: &str, _new_full: &str, new_rel: &str) -> SysResult<()> {
+        let entry = self.inner.get(old_rel).ok_or(Errno::ENOENT)?;
         if matches!(entry, OverlayEntry::Directory(_)) {
-            return Err(-1); // EPERM
+            return Err(Errno::EPERM); // EPERM
         }
         self.inner.link_entry(new_rel, entry)
     }
 
-    fn unlink(&self, full: &str, rel: &str, remove_directory: bool) -> Result<(), isize> {
+    fn unlink(&self, full: &str, rel: &str, remove_directory: bool) -> SysResult<()> {
         require_parent_directories(full)?;
         let is_directory = path_is_directory(full)?;
         match (is_directory, remove_directory) {
-            (true, false) => return Err(-21),
-            (false, true) => return Err(-20),
+            (true, false) => return Err(Errno::EISDIR),
+            (false, true) => return Err(Errno::ENOTDIR),
             (true, true) => {
                 if list_dir_path(full)
                     .iter()
                     .any(|(child, _, _)| child != "." && child != "..")
                 {
-                    return Err(-39);
+                    return Err(Errno::ENOTEMPTY);
                 }
             }
             (false, false) => {}
@@ -284,8 +283,8 @@ impl KernelFs for MemMountFs {
         new_rel: &str,
         _is_directory: bool,
         _no_replace: bool,
-    ) -> Result<(), isize> {
-        let source = self.inner.get(old_rel).ok_or(-2isize)?;
+    ) -> SysResult<()> {
+        let source = self.inner.get(old_rel).ok_or(Errno::ENOENT)?;
         if let (OverlayEntry::Symlink(source_link), Some(OverlayEntry::Symlink(target_link))) =
             (&source, self.inner.get(new_rel))
         {
@@ -312,7 +311,7 @@ impl KernelFs for MemMountFs {
         entries
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         if rel.is_empty() {
             let dir = self.inner.root_dir();
             let (u, g) = dir.owner();
@@ -320,7 +319,7 @@ impl KernelFs for MemMountFs {
         }
         match self.inner.get(rel) {
             Some(entry) => overlay_entry_mode_owner(&entry),
-            None => Err(-2),
+            None => Err(Errno::ENOENT),
         }
     }
 
@@ -329,7 +328,7 @@ impl KernelFs for MemMountFs {
         _full: &str,
         rel: &str,
         update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         if rel.is_empty() {
             let dir = self.inner.root_dir();
             let (u, g) = dir.owner();
@@ -342,7 +341,7 @@ impl KernelFs for MemMountFs {
         }
         match self.inner.get(rel) {
             Some(entry) => apply_overlay_entry_meta(&entry, update),
-            None => Err(-2),
+            None => Err(Errno::ENOENT),
         }
     }
 }

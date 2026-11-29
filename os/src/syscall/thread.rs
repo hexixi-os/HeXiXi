@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use crate::{
     arch::TrapFrameOps,
     mm::kernel_token,
@@ -6,7 +8,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
+pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
     let ustack_base = task
@@ -17,7 +19,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
         .ustack_base;
     let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), Some(ustack_base)) {
         Some(task) => Arc::new(task),
-        None => return -12,
+        None => return Err(Errno::ENOMEM),
     };
     // add new task to scheduler
     add_task(Arc::clone(&new_task));
@@ -40,16 +42,16 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
         trap_handler as *const () as usize,
     );
     new_task_trap_cx.set_arg(0, arg);
-    new_task_tid as isize
+    Ok(new_task_tid as usize)
 }
-pub fn sys_gettid() -> isize {
-    current_task()
+pub fn sys_gettid() -> SysResult {
+    Ok(current_task()
         .unwrap()
         .inner_exclusive_access()
         .res
         .as_ref()
         .unwrap()
-        .tid as isize
+        .tid as usize)
 }
 
 /// thread does not exist, return -1
@@ -80,7 +82,7 @@ pub fn sys_waittid(tid: usize) -> i32 {
 
 /// clone(220) 的线程语义：CLONE_VM|CLONE_THREAD 时创建同进程内的新线程。
 /// musl 的 __clone 在子线程里需要：sp = stack 参数、tp = tls 参数、a0 = 0。
-pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> isize {
+pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> SysResult {
     const CLONE_VM: usize = 0x100;
     const CLONE_FILES: usize = 0x400;
     const CLONE_FS: usize = 0x200;
@@ -109,13 +111,13 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
             | CLONE_CHILD_SETTID
             | CLONE_CHILD_CLEARTID;
         if (flags & 0xff) > 64 || flags & !FORK_ALLOWED != 0 {
-            return -22;
+            return Err(Errno::EINVAL);
         }
         let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
             let token = current_task().unwrap().get_user_token();
             match crate::mm::prepare_user_write(token, ptid as *mut i32) {
                 Some(word) => Some(word),
-                None => return -14,
+                None => return Err(Errno::EFAULT),
             }
         } else {
             None
@@ -124,7 +126,7 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
             stack,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
-        );
+        )?;
         if child_pid > 0 {
             if let Some(word) = parent_tid {
                 word.write(child_pid as i32);
@@ -133,14 +135,14 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
                 crate::task::suspend_current_and_run_next();
             }
         }
-        return child_pid;
+        return Ok(child_pid);
     }
     if flags & GROUP != GROUP
         || flags & !THREAD_FLAGS != 0
         || stack == 0
         || stack >= crate::mm::USER_END
     {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
@@ -148,7 +150,7 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
         match crate::mm::prepare_user_write(token, ptid as *mut i32) {
             Some(word) => Some(word),
-            None => return -14,
+            None => return Err(Errno::EFAULT),
         }
     } else {
         None
@@ -160,7 +162,7 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     };
     let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None) {
         Some(task) => Arc::new(task),
-        None => return -12,
+        None => return Err(Errno::ENOMEM),
     };
     let linux_tid = new_task.linux_tid();
     if let Some(word) = parent_tid {
@@ -197,5 +199,5 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     new_cx.set_return_value(0);
     drop(new_task_inner);
     add_task(new_task);
-    linux_tid as isize
+    Ok(linux_tid as usize)
 }

@@ -1,3 +1,6 @@
+use hx_abi::SysResult;
+use super::user_abi::read_timeout_ns;
+use hx_abi::Errno;
 use crate::mm::{futex_phys_addr, try_read_user, PhysAddrExt, UserValue, VirtAddr};
 use crate::sync::UPSafeCell;
 use crate::task::{
@@ -41,7 +44,7 @@ fn resolve_futex_word(token: usize, address: usize, private: bool) -> Option<(Ke
     Some((key, word))
 }
 
-fn resume(waiter: Waiter, result: isize) {
+fn resume(waiter: Waiter, result: SysResult<()>) {
     waiter.task.inner_exclusive_access().futex_result = result;
     crate::task::wake_blocked_task(waiter.task);
 }
@@ -52,7 +55,7 @@ fn wake_matching(waiters: &mut VecDeque<Waiter>, key: Key, count: usize, bits: u
     while index < waiters.len() && woken < count {
         let waiter = &waiters[index];
         if waiter.key == key && waiter.bits & bits != 0 {
-            resume(waiters.remove(index).unwrap(), 0);
+            resume(waiters.remove(index).unwrap(), Ok(()));
             woken += 1;
         } else {
             index += 1;
@@ -84,18 +87,18 @@ pub(crate) fn remove_task(task: &Arc<TaskControlBlock>) {
         .retain(|waiter| !Arc::ptr_eq(&waiter.task, task));
 }
 
-pub(crate) fn sys_set_robust_list(head: usize, len: usize) -> isize {
+pub(crate) fn sys_set_robust_list(head: usize, len: usize) -> SysResult {
     if len != 3 * core::mem::size_of::<usize>() {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     current_task().unwrap().inner_exclusive_access().robust_list = head;
-    0
+    Ok(0)
 }
 
-pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> isize {
+pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> SysResult {
     use crate::mm::try_write_user;
     if pid < 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let caller = current_process();
     let (caller_pid, caller_euid) = {
@@ -106,17 +109,17 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
         current_task().unwrap()
     } else if let Some(task) = crate::task::tid2task(pid as usize) {
         if task.inner_exclusive_access().exit_code.is_some() {
-            return -3;
+            return Err(Errno::ESRCH);
         }
         task
     } else if let Some(proc) = crate::task::pid2process(pid as usize) {
         let inner = proc.inner_exclusive_access();
         if inner.is_zombie {
-            return -3;
+            return Err(Errno::ESRCH);
         }
         inner.get_task(0)
     } else {
-        return -3;
+        return Err(Errno::ESRCH);
     };
     if let Some(target_proc) = task.process.upgrade() {
         let target_inner = target_proc.inner_exclusive_access();
@@ -125,10 +128,10 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
             && caller_euid != target_inner.uid
             && caller_euid != target_inner.euid
         {
-            return -1;
+            return Err(Errno::EPERM);
         }
     } else {
-        return -3;
+        return Err(Errno::ESRCH);
     }
     let head = task.inner_exclusive_access().robust_list;
     let token = current_user_token();
@@ -138,9 +141,9 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
         || try_write_user(token, head_ptr as *mut usize, head).is_none()
         || try_write_user(token, len_ptr as *mut usize, size).is_none()
     {
-        return -14;
+        return Err(Errno::EFAULT);
     }
-    0
+    Ok(0)
 }
 
 pub(crate) fn exit_robust_list(task: &Arc<TaskControlBlock>, token: usize) {
@@ -205,7 +208,7 @@ pub(crate) fn exit_robust_list(task: &Arc<TaskControlBlock>, token: usize) {
 pub(crate) fn interrupt_waiter(task: &Arc<TaskControlBlock>) {
     let mut waiters = WAITERS.exclusive_access();
     if let Some(index) = waiters.iter().position(|waiter| Arc::ptr_eq(&waiter.task, task)) {
-        resume(waiters.remove(index).unwrap(), -4);
+        resume(waiters.remove(index).unwrap(), Err(Errno::EINTR));
     }
 }
 
@@ -225,28 +228,21 @@ pub(crate) fn check_waiters() {
         let waiter = &waiters[index];
         let interrupted = super::signal::interrupts_wait(&waiter.task, now / 1_000_000);
         if interrupted {
-            resume(waiters.remove(index).unwrap(), -4);
+            resume(waiters.remove(index).unwrap(), Err(Errno::EINTR));
         } else if waiter.deadline.map_or(false, |deadline| now >= deadline) {
-            resume(waiters.remove(index).unwrap(), -110);
+            resume(waiters.remove(index).unwrap(), Err(Errno::ETIMEDOUT));
         } else {
             index += 1;
         }
     }
 }
 
-fn deadline(token: usize, pointer: usize, relative: bool) -> Result<Option<usize>, isize> {
+fn deadline(token: usize, pointer: usize, relative: bool) -> SysResult<Option<usize>> {
     if pointer == 0 {
         return Ok(None);
     }
-    let seconds = try_read_user(token, pointer as *const i64).ok_or(-14isize)?;
-    let nanos_pointer = pointer.checked_add(8).ok_or(-14isize)?;
-    let nanos = try_read_user(token, nanos_pointer as *const i64).ok_or(-14isize)?;
-    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
-        return Err(-22);
-    }
-    let duration = (seconds as usize)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(nanos as usize);
+    let duration = read_timeout_ns(token, pointer as *const u8)
+        ? as usize;
     Ok(Some(if relative {
         crate::timer::get_time_ns().saturating_add(duration)
     } else {
@@ -254,7 +250,7 @@ fn deadline(token: usize, pointer: usize, relative: bool) -> Result<Option<usize
     }))
 }
 
-pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) -> isize {
+pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) -> SysResult {
     const WAIT: usize = 0;
     const WAKE: usize = 1;
     const REQUEUE: usize = 3;
@@ -262,14 +258,14 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
     const WAIT_BITSET: usize = 9;
     const WAKE_BITSET: usize = 10;
     const PRIVATE_FLAG: usize = 128;
-    const CLOCK_REALTIME: usize = 256;
+    const FUTEX_CLOCK_REALTIME: usize = 256;
     let private = op & PRIVATE_FLAG != 0;
-    let command = op & !(PRIVATE_FLAG | CLOCK_REALTIME);
-    if op & CLOCK_REALTIME != 0 && command != WAIT_BITSET {
-        return -38;
+    let command = op & !(PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if op & FUTEX_CLOCK_REALTIME != 0 && command != WAIT_BITSET {
+        return Err(Errno::ENOSYS);
     }
     if address % 4 != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let token = current_user_token();
     let bits = if matches!(command, WAIT_BITSET | WAKE_BITSET) {
@@ -278,26 +274,26 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
         u32::MAX
     };
     if bits == 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     match command {
         WAIT | WAIT_BITSET => {
             let (key, word) = match resolve_futex_word(token, address, private) {
                 Some(resolved) => resolved,
-                None => return -14,
+                None => return Err(Errno::EFAULT),
             };
             if word != value as u32 {
-                return -11;
+                return Err(Errno::EAGAIN);
             }
             let deadline = match deadline(token, arg4, command == WAIT) {
                 Ok(deadline) => deadline,
-                Err(errno) => return errno,
+                Err(errno) => return Err(errno),
             };
             if deadline.map_or(false, |end| end <= crate::timer::get_time_ns()) {
-                return -110;
+                return Err(Errno::ETIMEDOUT);
             }
             if super::signal::current_wait_interrupted() {
-                return -4;
+                return Err(Errno::EINTR);
             }
             // Kernel entry is serialized and interrupts stay masked, so no wake can slip in before blocking.
             WAITERS.exclusive_access().push_back(Waiter {
@@ -315,6 +311,7 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
                 .unwrap()
                 .inner_exclusive_access()
                 .futex_result
+                .map(|()| 0)
         }
         WAKE | WAKE_BITSET | REQUEUE | CMP_REQUEUE => {
             let count = value as i32;
@@ -322,20 +319,20 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
             if count < 0
                 || (requeue && ((arg4 as i32) < 0 || address2 % 4 != 0 || address == address2))
             {
-                return -22;
+                return Err(Errno::EINVAL);
             }
             let (key, word) = match resolve_futex_word(token, address, private) {
                 Some(resolved) => resolved,
-                None => return -14,
+                None => return Err(Errno::EFAULT),
             };
             if command == CMP_REQUEUE && word != arg6 as u32 {
-                return -11;
+                return Err(Errno::EAGAIN);
             }
             let target_key = if requeue {
                 match resolve_futex_word(token, address2, private) {
-                    Some((key2, _)) if key2 == key => return -22,
+                    Some((key2, _)) if key2 == key => return Err(Errno::EINVAL),
                     Some((key2, _)) => Some(key2),
-                    None => return -14,
+                    None => return Err(Errno::EFAULT),
                 }
             } else {
                 None
@@ -353,8 +350,8 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
                     moved += 1;
                 }
             }
-            (woken + moved) as isize
+            Ok((woken + moved) as usize)
         }
-        _ => -38,
+        _ => Err(Errno::ENOSYS),
     }
 }

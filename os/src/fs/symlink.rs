@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{overlay::SymlinkCharge, File};
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -55,7 +57,7 @@ impl Symlink {
         }
     }
 
-    pub fn lower(fs: &super::ext4::Ext4Fs, inode: &super::ext4::Inode) -> Result<Arc<Self>, isize> {
+    pub fn lower(fs: &super::ext4::Ext4Fs, inode: &super::ext4::Inode) -> SysResult<Arc<Self>> {
         let identity = fs.inode_identity(inode);
         let mut links = LOWER_LINKS.exclusive_access();
         if let Some(link) = links.get(&identity).and_then(Weak::upgrade) {
@@ -69,7 +71,7 @@ impl Symlink {
         Ok(link)
     }
 
-    pub fn reserve_copy_up(&self) -> Result<Option<SymlinkCharge>, isize> {
+    pub fn reserve_copy_up(&self) -> SysResult<Option<SymlinkCharge>> {
         if self.charge.exclusive_access().is_some() {
             Ok(None)
         } else {
@@ -108,7 +110,7 @@ impl File for Symlink {
         0
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -9
+        Errno::EBADF.as_neg_isize()
     }
     fn link_target(&self) -> Option<&[u8]> {
         Some(&self.target)
@@ -133,7 +135,7 @@ impl File for Symlink {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         super::overlay::apply_xattr_map(&mut self.xattrs.exclusive_access(), name, set_val, remove)
     }
 }

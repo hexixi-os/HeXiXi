@@ -3,6 +3,8 @@
 //! Architecture-specific `mcontext` register/FPU layouts and frame sizes live in
 //! `hx-arch::ArchSignalFrame`.
 
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{SignalAction, SignalInfo, SA_ONSTACK, SA_SIGINFO, SIGSTUB_VA, UNBLOCKABLE};
 use crate::arch::{ArchSignalFrame, CurrentArch, TrapFrameOps};
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer, USER_END};
@@ -70,7 +72,7 @@ impl AltStack {
         put(output, 16, self.size);
     }
 
-    fn decode(input: &[u8], restoring: bool) -> Result<Self, isize> {
+    fn decode(input: &[u8], restoring: bool) -> SysResult<Self> {
         let mut flags = u32::from_ne_bytes(input[8..12].try_into().unwrap());
         if restoring {
             flags &= !SS_ONSTACK;
@@ -79,19 +81,19 @@ impl AltStack {
             return Ok(Self::default());
         }
         if flags & !SS_AUTODISARM != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let base = word(input, 0);
         let size = word(input, 16);
         if size < MINSIGSTKSZ {
-            return Err(-12);
+            return Err(Errno::ENOMEM);
         }
         if base
             .checked_add(size)
             .filter(|&end| end <= USER_END)
             .is_none()
         {
-            return Err(-14);
+            return Err(Errno::EFAULT);
         }
         Ok(Self {
             base,
@@ -101,21 +103,21 @@ impl AltStack {
     }
 }
 
-pub fn sys_sigaltstack(new: usize, old: usize) -> isize {
+pub fn sys_sigaltstack(new: usize, old: usize) -> SysResult {
     let token = current_user_token();
     let task = current_task().unwrap();
     let previous = task.inner_exclusive_access().alt_stack;
     let sp = current_trap_cx().sp();
     let next = if new != 0 {
         let Some(input) = copy_in(token, new, 24) else {
-            return -14;
+            return Err(Errno::EFAULT);
         };
         if previous.contains(sp) {
-            return -1;
+            return Err(Errno::EPERM);
         }
         match AltStack::decode(&input, false) {
             Ok(stack) => Some(stack),
-            Err(errno) => return errno,
+            Err(errno) => return Err(errno),
         }
     } else {
         None
@@ -124,13 +126,13 @@ pub fn sys_sigaltstack(new: usize, old: usize) -> isize {
         let mut output = [0; 24];
         previous.encode(&mut output, sp);
         if copy_out(token, old, &output).is_none() {
-            return -14;
+            return Err(Errno::EFAULT);
         }
     }
     if let Some(stack) = next {
         task.inner_exclusive_access().alt_stack = stack;
     }
-    0
+    Ok(0)
 }
 
 pub(super) fn install(action: SignalAction, info: SignalInfo, mask: u64) -> Option<()> {
@@ -189,9 +191,9 @@ fn restore() -> Option<()> {
     Some(())
 }
 
-pub fn sys_rt_sigreturn() -> isize {
+pub fn sys_rt_sigreturn() -> SysResult {
     if restore().is_none() {
         crate::task::exit_current_by_signal(11);
     }
-    0
+    Ok(0)
 }

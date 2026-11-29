@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{errno, page_cache, File, OpenFlags, PersistentFs, PersistentNode};
 use crate::config::PAGE_SIZE;
 use crate::mm::{copy_live_bytes, zero_live_bytes, FrameTracker, PhysPageNumExt, UserBuffer};
@@ -104,7 +106,7 @@ impl PersistentNode {
         }
     }
 
-    fn write_at(&self, offset: usize, input: &[u8]) -> Result<usize, isize> {
+    fn write_at(&self, offset: usize, input: &[u8]) -> SysResult<usize> {
         let old_size = self.inode.size();
         let written = self.inode.try_write_at(offset, input).map_err(errno)?;
         if written == 0 {
@@ -133,7 +135,7 @@ impl PersistentNode {
         Ok(written)
     }
 
-    fn resize(&self, size: usize) -> Result<(), isize> {
+    fn resize(&self, size: usize) -> SysResult<()> {
         let old_size = self.inode.size();
         if size == old_size {
             return Ok(());
@@ -150,7 +152,7 @@ impl PersistentNode {
         Ok(())
     }
 
-    pub(super) fn writeback(&self, offset: usize, length: usize) -> Result<(), isize> {
+    pub(super) fn writeback(&self, offset: usize, length: usize) -> SysResult<()> {
         let len = self.inode.size();
         let mut scratch = Vec::new();
         for (&index, entry) in self
@@ -201,12 +203,12 @@ impl PersistentFile {
         fs: Arc<PersistentFs>,
         node: Arc<PersistentNode>,
         flags: OpenFlags,
-    ) -> Result<Self, isize> {
-        let writer = flags.read_write().1;
+    ) -> SysResult<Self> {
+        let writer = flags.read_write()?.1;
         if writer || flags.contains(OpenFlags::TRUNC) {
             fs.check_writable()?;
             if node.life.exclusive_access().executables != 0 {
-                return Err(-26);
+                return Err(Errno::ETXTBSY);
             }
             if flags.contains(OpenFlags::TRUNC) {
                 node.resize(0)?;
@@ -236,7 +238,7 @@ impl PersistentFile {
         offset - start
     }
 
-    fn write_buffer(&self, offset: usize, buffer: UserBuffer) -> Result<(usize, usize), isize> {
+    fn write_buffer(&self, offset: usize, buffer: UserBuffer) -> SysResult<(usize, usize)> {
         let start = if self.flags.contains(OpenFlags::APPEND) {
             self.size()
         } else {
@@ -273,10 +275,10 @@ impl File for PersistentFile {
         self
     }
     fn readable(&self) -> bool {
-        self.flags.read_write().0
+        self.flags.read_write().map_or(false, |(readable, _)| readable)
     }
     fn writable(&self) -> bool {
-        self.flags.read_write().1
+        self.flags.read_write().map_or(false, |(_, writable)| writable)
     }
     fn stat_identity(&self) -> Option<(u64, u64)> {
         Some(self.node.identity())
@@ -313,7 +315,7 @@ impl File for PersistentFile {
                 }
                 count as isize
             }
-            Err(error) => error,
+            Err(error) => error.as_neg_isize(),
         }
     }
 
@@ -326,29 +328,29 @@ impl File for PersistentFile {
     }
 
     fn write_positioned(&self, offset: usize, buffer: UserBuffer) -> isize {
-        self.write_buffer(offset, buffer).map_or_else(|error| error, |(_, count)| count as isize)
+        self.write_buffer(offset, buffer).map_or_else(Errno::as_neg_isize, |(_, count)| count as isize)
     }
 
     fn set_len(&self, len: usize) -> isize {
         if self.fs.readonly {
-            return -30;
+            return Errno::EROFS.as_neg_isize();
         }
         if !self.writable() {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
-        self.node.resize(len).err().unwrap_or(0)
+        self.node.resize(len).map_or_else(Errno::as_neg_isize, |_| 0)
     }
 
     fn seek(&self, offset: isize) -> isize {
         let start = *self.offset.exclusive_access() as isize;
         start
             .checked_add(offset)
-            .map_or(-75, |position| self.seek_to(position))
+            .map_or(Errno::EOVERFLOW.as_neg_isize(), |position| self.seek_to(position))
     }
 
     fn seek_to(&self, position: isize) -> isize {
         if position < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         *self.offset.exclusive_access() = position as usize;
         position
@@ -358,7 +360,7 @@ impl File for PersistentFile {
         Some((self.fs.space_usage(), self.fs.readonly()))
     }
 
-    fn sync_range(&self, offset: usize, length: usize) -> Result<(), isize> {
+    fn sync_range(&self, offset: usize, length: usize) -> SysResult<()> {
         if self.fs.readonly {
             return Ok(());
         }
@@ -372,7 +374,7 @@ impl File for PersistentFile {
         Ok(())
     }
 
-    fn sync_fs(&self) -> Result<(), isize> {
+    fn sync_fs(&self) -> SysResult<()> {
         self.fs.sync()
     }
 }
@@ -383,10 +385,10 @@ pub struct PersistentExecutable {
 }
 
 impl PersistentExecutable {
-    pub(super) fn open(fs: Arc<PersistentFs>, node: Arc<PersistentNode>) -> Result<Self, isize> {
+    pub(super) fn open(fs: Arc<PersistentFs>, node: Arc<PersistentNode>) -> SysResult<Self> {
         let mut life = node.life.exclusive_access();
         if life.writers != 0 {
-            return Err(-26);
+            return Err(Errno::ETXTBSY);
         } // ETXTBSY
         life.executables += 1;
         drop(life);

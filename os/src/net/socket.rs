@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{Network, ANY, CLOSE_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, NETWORK};
 use crate::fs::File;
 use crate::mm::UserBuffer;
@@ -14,7 +16,6 @@ use smoltcp::{
 pub(crate) const MSG_PEEK: usize = 0x2;
 pub(crate) const MSG_TRUNC: usize = 0x20;
 pub(crate) const MSG_DONTWAIT: usize = 0x40;
-const EAGAIN: isize = -11;
 const MAX_BACKLOG: usize = 8;
 const MAX_UDP_PAYLOAD: usize = 1472;
 
@@ -31,7 +32,7 @@ enum Phase {
     Connecting(usize),
     Connected,
     Reset,
-    Failed(isize),
+    Failed(Errno),
 }
 
 struct State {
@@ -41,7 +42,7 @@ struct State {
     local: Option<IpEndpoint>,
     peer: Option<IpEndpoint>,
     phase: Phase,
-    pending_error: isize,
+    pending_error: Option<Errno>,
     nonblock: bool,
     read_shutdown: bool,
     write_shutdown: bool,
@@ -78,16 +79,16 @@ fn endpoint(port: u16) -> IpEndpoint {
     IpEndpoint::new(ANY, port)
 }
 
-pub(crate) fn wait_for_io() -> Result<(), isize> {
+pub(crate) fn wait_for_io() -> SysResult<()> {
     wait_for_io_until(None)
 }
 
-pub(crate) fn wait_for_io_until(deadline_ns: Option<usize>) -> Result<(), isize> {
+pub(crate) fn wait_for_io_until(deadline_ns: Option<usize>) -> SysResult<()> {
     let now_ms = timer::get_time_ms();
     let current = task::current_task().unwrap();
     if crate::syscall::signal::interrupts_wait(&current, now_ms) {
         crate::syscall::signal::check_alarm();
-        return Err(-4);
+        return Err(Errno::EINTR);
     }
     if let Some(end_ns) = deadline_ns {
         if timer::get_time_ns() >= end_ns {
@@ -95,7 +96,7 @@ pub(crate) fn wait_for_io_until(deadline_ns: Option<usize>) -> Result<(), isize>
         }
     }
     if !task::poll_waiters().register_current_interruptible() {
-        return Err(-4);
+        return Err(Errno::EINTR);
     }
     let wake_ms = if super::has_active_sockets() {
         Some(now_ms.saturating_add(1))
@@ -127,7 +128,7 @@ impl State {
             local: None,
             peer: None,
             phase: Phase::Fresh,
-            pending_error: 0,
+            pending_error: None,
             read_shutdown: false,
             write_shutdown: false,
             no_delay: false,
@@ -143,7 +144,7 @@ impl State {
     fn refresh_tcp(&mut self, net: &mut Network) {
         let socket = net.iface.get_socket::<TcpSocket>(self.handle);
         if let Phase::Connecting(deadline) = self.phase {
-            self.pending_error = match socket.state() {
+            let error = match socket.state() {
                 TcpState::Established | TcpState::CloseWait => {
                     self.phase = Phase::Connected;
                     net.tcp_receive
@@ -151,26 +152,27 @@ impl State {
                     net.preserve_tcp_receive();
                     return;
                 }
-                TcpState::Closed => -111, // ECONNREFUSED
+                TcpState::Closed => Errno::ECONNREFUSED, // ECONNREFUSED
                 _ if timer::get_time_ms() >= deadline => {
                     socket.abort();
-                    -110
+                    Errno::ETIMEDOUT
                 }
                 _ => return,
             };
-            self.phase = Phase::Failed(self.pending_error);
+            self.pending_error = Some(error);
+            self.phase = Phase::Failed(error);
         } else if self.phase == Phase::Connected
             && socket.state() == TcpState::Closed
             && !net.tcp_receive[&self.handle].fin
         {
             self.phase = Phase::Reset;
-            self.pending_error = -104; // ECONNRESET
+            self.pending_error = Some(Errno::ECONNRESET); // ECONNRESET
         }
     }
 
-    fn bind(&mut self, net: &mut Network, kind: Kind, local: IpEndpoint) -> Result<(), isize> {
+    fn bind(&mut self, net: &mut Network, kind: Kind, local: IpEndpoint) -> SysResult<()> {
         if self.bound.is_some() || self.phase != Phase::Fresh {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let local = if kind == Kind::Tcp {
             net.reserve(kind, local)?
@@ -197,9 +199,9 @@ impl State {
 }
 
 impl SocketFile {
-    pub(crate) fn new(kind: Kind, nonblock: bool) -> Result<Arc<Self>, isize> {
+    pub(crate) fn new(kind: Kind, nonblock: bool) -> SysResult<Arc<Self>> {
         let mut network = NETWORK.exclusive_access();
-        let net = network.as_mut().ok_or(-100isize)?;
+        let net = network.as_mut().ok_or(Errno::ENETDOWN)?;
         net.poll();
         Ok(Self::from_state(
             kind,
@@ -232,8 +234,8 @@ impl SocketFile {
         &self,
         flags: usize,
         receiving: bool,
-        mut operation: impl FnMut(&mut Network, &mut State) -> Result<T, isize>,
-    ) -> Result<T, isize> {
+        mut operation: impl FnMut(&mut Network, &mut State) -> SysResult<T>,
+    ) -> SysResult<T> {
         let deadline = {
             let state = self.state.exclusive_access();
             let timeout = if receiving {
@@ -246,7 +248,7 @@ impl SocketFile {
         loop {
             let (result, nonblock) =
                 self.with_state(|net, state| (operation(net, state), state.nonblock));
-            if !matches!(result, Err(EAGAIN))
+            if !matches!(result, Err(Errno::EAGAIN))
                 || nonblock
                 || flags & MSG_DONTWAIT != 0
                 || deadline.map_or(false, |end| timer::get_time_ns() >= end)
@@ -257,24 +259,24 @@ impl SocketFile {
         }
     }
 
-    pub(crate) fn bind(&self, local: IpEndpoint) -> Result<(), isize> {
+    pub(crate) fn bind(&self, local: IpEndpoint) -> SysResult<()> {
         self.with_state(|net, state| state.bind(net, self.kind, local))
     }
 
-    pub(crate) fn listen(&self, backlog: i32) -> Result<(), isize> {
+    pub(crate) fn listen(&self, backlog: i32) -> SysResult<()> {
         if self.kind != Kind::Tcp {
-            return Err(-95);
+            return Err(Errno::EOPNOTSUPP);
         }
         self.with_state(|net, state| {
             if !matches!(state.phase, Phase::Fresh | Phase::Listening) {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             if state.bound.is_none() {
                 state.bind(net, Kind::Tcp, endpoint(0))?;
             }
             let local = state.bound.unwrap();
             if state.phase != Phase::Listening {
-                net.listen(state.handle, local).map_err(|_| -22isize)?;
+                net.listen(state.handle, local).map_err(|_| Errno::EINVAL)?;
                 state.phase = Phase::Listening;
             }
             while state.listeners.len() + 1 < backlog.clamp(1, MAX_BACKLOG as i32) as usize {
@@ -293,17 +295,17 @@ impl SocketFile {
         &self,
         nonblock: bool,
         have_fd: impl Fn() -> bool,
-    ) -> Result<(Arc<Self>, IpEndpoint), isize> {
+    ) -> SysResult<(Arc<Self>, IpEndpoint)> {
         self.wait(0, true, |net, state| {
             if self.kind != Kind::Tcp {
-                return Err(-95);
+                return Err(Errno::EOPNOTSUPP);
             }
             if state.phase != Phase::Listening {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
-            let handle = state.ready_listener(net).ok_or(EAGAIN)?;
+            let handle = state.ready_listener(net).ok_or(Errno::EAGAIN)?;
             if !have_fd() {
-                return Err(-24);
+                return Err(Errno::EMFILE);
             }
             let replacement = net.allocate(Kind::Tcp, state.receive_limit, state.send_limit)?;
             net.listen(replacement, state.bound.unwrap()).unwrap();
@@ -341,13 +343,13 @@ impl SocketFile {
         })
     }
 
-    pub(crate) fn connect(&self, mut peer: IpEndpoint) -> Result<(), isize> {
+    pub(crate) fn connect(&self, mut peer: IpEndpoint) -> SysResult<()> {
         let connect_started = self.with_state(|net, state| {
             if peer.addr.is_unspecified() {
                 peer.addr = super::LOOPBACK.into();
             }
             if peer.port == 0 {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             let source = net.source_for(peer.addr)?;
             if self.kind == Kind::Udp {
@@ -356,7 +358,7 @@ impl SocketFile {
                 }
                 let bound = state.bound.unwrap();
                 if bound.addr == super::LOOPBACK.into() && source != bound.addr {
-                    return Err(-101);
+                    return Err(Errno::ENETUNREACH);
                 }
                 state.local = Some(IpEndpoint::new(
                     if bound.addr.is_unspecified() {
@@ -371,9 +373,9 @@ impl SocketFile {
                 return Ok(false);
             }
             match state.phase {
-                Phase::Connected | Phase::Reset => return Err(-106),
-                Phase::Connecting(_) => return Err(-114),
-                Phase::Listening => return Err(-22),
+                Phase::Connected | Phase::Reset => return Err(Errno::EISCONN),
+                Phase::Connecting(_) => return Err(Errno::EALREADY),
+                Phase::Listening => return Err(Errno::EINVAL),
                 Phase::Fresh | Phase::Failed(_) => {}
             }
             if state.bound.is_none() {
@@ -384,10 +386,10 @@ impl SocketFile {
                 local.addr = source;
             }
             if local.addr == super::LOOPBACK.into() && local.addr != source {
-                return Err(-101);
+                return Err(Errno::ENETUNREACH);
             }
             let (socket, context) = net.iface.get_socket_and_context::<TcpSocket>(state.handle);
-            socket.connect(context, peer, local).map_err(|_| -22isize)?;
+            socket.connect(context, peer, local).map_err(|_| Errno::EINVAL)?;
             socket.set_keep_alive(
                 state
                     .keepalive
@@ -396,12 +398,12 @@ impl SocketFile {
             socket.set_nagle_enabled(!state.no_delay);
             state.local = Some(local);
             state.peer = Some(peer);
-            state.pending_error = 0;
+            state.pending_error = None;
             state.phase =
                 Phase::Connecting(timer::get_time_ms().saturating_add(HANDSHAKE_TIMEOUT_MS));
             net.poll();
             if state.nonblock {
-                return Err(-115);
+                return Err(Errno::EINPROGRESS);
             } // EINPROGRESS
             Ok(true)
         })?;
@@ -409,7 +411,7 @@ impl SocketFile {
             self.wait(0, false, |_net, state| match state.phase {
                 Phase::Connected => Ok(()),
                 Phase::Failed(error) => Err(error),
-                _ => Err(EAGAIN),
+                _ => Err(Errno::EAGAIN),
             })
         } else {
             Ok(())
@@ -420,23 +422,23 @@ impl SocketFile {
         self.with_state(|_net, state| state.local.or(state.bound).unwrap_or(endpoint(0)))
     }
 
-    pub(crate) fn peer(&self) -> Result<IpEndpoint, isize> {
+    pub(crate) fn peer(&self) -> SysResult<IpEndpoint> {
         self.with_state(|_net, state| {
             if self.kind == Kind::Udp || state.phase == Phase::Connected {
-                state.peer.ok_or(-107)
+                state.peer.ok_or(Errno::ENOTCONN)
             } else {
-                Err(-107)
+                Err(Errno::ENOTCONN)
             }
         })
     }
 
-    pub(crate) fn shutdown(&self, how: usize) -> Result<(), isize> {
+    pub(crate) fn shutdown(&self, how: usize) -> SysResult<()> {
         if how > 2 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         self.with_state(|net, state| {
             if state.peer.is_none() || (self.kind == Kind::Tcp && state.phase != Phase::Connected) {
-                return Err(-107);
+                return Err(Errno::ENOTCONN);
             }
             if how != 1 {
                 state.read_shutdown = true;
@@ -457,33 +459,33 @@ impl SocketFile {
         buffer: &UserBuffer,
         flags: usize,
         peer: Option<IpEndpoint>,
-    ) -> Result<usize, isize> {
+    ) -> SysResult<usize> {
         let size = buffer.len();
         self.wait(flags, false, |net, state| {
             if state.write_shutdown {
-                return Err(-32);
+                return Err(Errno::EPIPE);
             }
             let count = match self.kind {
                 Kind::Tcp => {
                     match state.phase {
-                        Phase::Connecting(_) => return Err(EAGAIN),
+                        Phase::Connecting(_) => return Err(Errno::EAGAIN),
                         Phase::Failed(error) => return Err(error),
                         Phase::Connected => {}
-                        _ => return Err(-32),
+                        _ => return Err(Errno::EPIPE),
                     }
                     if peer.is_some() {
-                        return Err(-106);
+                        return Err(Errno::EISCONN);
                     }
                     let socket = net.iface.get_socket::<TcpSocket>(state.handle);
                     if !socket.may_send() {
-                        return Err(-32);
+                        return Err(Errno::EPIPE);
                     }
                     if size == 0 {
                         return Ok(0);
                     }
                     let free = state.send_limit.saturating_sub(socket.send_queue());
                     if !socket.can_send() || free == 0 {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     socket
                         .send(|space| {
@@ -491,15 +493,15 @@ impl SocketFile {
                             copy_in(buffer, &mut space[..count]);
                             (count, count)
                         })
-                        .map_err(|_| -32isize)?
+                        .map_err(|_| Errno::EPIPE)?
                 }
                 Kind::Udp => {
-                    let peer = peer.or(state.peer).ok_or(-89isize)?;
+                    let peer = peer.or(state.peer).ok_or(Errno::EDESTADDRREQ)?;
                     if peer.port == 0 || peer.addr.is_unspecified() {
-                        return Err(-22);
+                        return Err(Errno::EINVAL);
                     }
                     if size > MAX_UDP_PAYLOAD {
-                        return Err(-90);
+                        return Err(Errno::EMSGSIZE);
                     }
                     let source = net.source_for(peer.addr)?;
                     if state.bound.is_none() {
@@ -507,7 +509,7 @@ impl SocketFile {
                     }
                     let local = state.bound.unwrap();
                     if local.addr == super::LOOPBACK.into() && source != local.addr {
-                        return Err(-101);
+                        return Err(Errno::ENETUNREACH);
                     }
                     net.enqueue_datagram(
                         local,
@@ -529,7 +531,7 @@ impl SocketFile {
         &self,
         buffer: &UserBuffer,
         flags: usize,
-    ) -> Result<(usize, Option<IpEndpoint>), isize> {
+    ) -> SysResult<(usize, Option<IpEndpoint>)> {
         let size = buffer.len();
         self.wait(flags, true, |net, state| {
             if state.read_shutdown {
@@ -538,10 +540,10 @@ impl SocketFile {
             let result = match self.kind {
                 Kind::Tcp => {
                     match state.phase {
-                        Phase::Connecting(_) => return Err(EAGAIN),
+                        Phase::Connecting(_) => return Err(Errno::EAGAIN),
                         Phase::Failed(error) => return Err(error),
                         Phase::Connected | Phase::Reset => {}
-                        _ => return Err(-107),
+                        _ => return Err(Errno::ENOTCONN),
                     }
                     if size == 0 {
                         return Ok((0, state.peer));
@@ -558,12 +560,8 @@ impl SocketFile {
                     }
                     let socket = net.iface.get_socket::<TcpSocket>(state.handle);
                     if !socket.can_recv() && (receive.fin || state.phase == Phase::Reset) {
-                        let error = core::mem::take(&mut state.pending_error);
-                        return if error == 0 {
-                            Ok((0, state.peer))
-                        } else {
-                            Err(error)
-                        };
+                        let error = state.pending_error.take();
+                        return error.map_or_else(|| Ok((0, state.peer)), Err);
                     }
                     let read = if flags & MSG_PEEK != 0 {
                         socket.peek(size).map(|data| {
@@ -578,15 +576,15 @@ impl SocketFile {
                         })
                     };
                     let count = match read {
-                        Ok(0) => return Err(EAGAIN),
+                        Ok(0) => return Err(Errno::EAGAIN),
                         Ok(count) => count,
                         Err(Error::Finished) => 0,
-                        Err(_) => return Err(-104),
+                        Err(_) => return Err(Errno::ECONNRESET),
                     };
                     (count, state.peer)
                 }
                 Kind::Udp => {
-                    let local = state.bound.ok_or(EAGAIN)?;
+                    let local = state.bound.ok_or(Errno::EAGAIN)?;
                     net.receive_datagram(
                         local,
                         state.handle,
@@ -604,7 +602,7 @@ impl SocketFile {
                             )
                         },
                     )
-                    .ok_or(EAGAIN)?
+                    .ok_or(Errno::EAGAIN)?
                 }
             };
             net.poll();
@@ -612,7 +610,7 @@ impl SocketFile {
         })
     }
 
-    pub(crate) fn set_option(&self, level: usize, option: usize, value: i32) -> Result<(), isize> {
+    pub(crate) fn set_option(&self, level: usize, option: usize, value: i32) -> SysResult<()> {
         self.with_state(|net, state| match (level, option) {
             (1, 2) => {
                 // SO_REUSEADDR
@@ -657,7 +655,7 @@ impl SocketFile {
                     }
                     (Kind::Tcp, 8, _) if limit == state.receive_limit => {}
                     (Kind::Udp, 7, _) => state.send_limit = limit,
-                    _ => return Err(-95), // These resident rings have fixed sizes.
+                    _ => return Err(Errno::EOPNOTSUPP), // These resident rings have fixed sizes.
                 }
                 Ok(())
             }
@@ -680,7 +678,7 @@ impl SocketFile {
                     .set_nagle_enabled(!state.no_delay);
                 Ok(())
             }
-            _ => Err(-92),
+            _ => Err(Errno::ENOPROTOOPT),
         })
     }
 
@@ -703,11 +701,11 @@ impl SocketFile {
         .unwrap_or(0)
     }
 
-    pub(crate) fn get_option(&self, level: usize, option: usize) -> Result<i32, isize> {
+    pub(crate) fn get_option(&self, level: usize, option: usize) -> SysResult<i32> {
         self.with_state(|_net, state| match (level, option) {
             (1, 2) => Ok(state.reuse_addr as i32),
             (1, 3) => Ok(if self.kind == Kind::Tcp { 1 } else { 2 }), // SO_TYPE
-            (1, 4) => Ok(-core::mem::take(&mut state.pending_error) as i32), // SO_ERROR
+            (1, 4) => Ok(state.pending_error.take().map_or(0, Errno::code)), // SO_ERROR
             (1, 7) => Ok(state.send_limit as i32),
             (1, 8) => Ok(state.receive_limit as i32),
             (1, 9) if self.kind == Kind::Tcp => Ok(state.keepalive as i32),
@@ -716,13 +714,13 @@ impl SocketFile {
             (1, 39) => Ok(2),                                        // SO_DOMAIN
             (6, 1) if self.kind == Kind::Tcp => Ok(state.no_delay as i32),
             (6, 2) if self.kind == Kind::Tcp => Ok(1460), // TCP_MAXSEG for Ethernet IPv4
-            _ => Err(-92),
+            _ => Err(Errno::ENOPROTOOPT),
         })
     }
 
-    pub(crate) fn tcp_info(&self) -> Result<[u8; 232], isize> {
+    pub(crate) fn tcp_info(&self) -> SysResult<[u8; 232]> {
         if self.kind != Kind::Tcp {
-            return Err(-92); // ENOPROTOOPT
+            return Err(Errno::ENOPROTOOPT); // ENOPROTOOPT
         }
         self.with_state(|net, state| {
             let linux_state = match state.phase {
@@ -848,16 +846,16 @@ impl File for SocketFile {
 
     fn read_result(&self, buffer: UserBuffer) -> isize {
         self.receive(&buffer, 0)
-            .map_or_else(|error| error, |(count, _)| count as isize)
+            .map_or_else(Errno::as_neg_isize, |(count, _)| count as isize)
     }
 
     fn write(&self, buffer: UserBuffer) -> isize {
         self.send(&buffer, 0, None).map_or_else(
             |error| {
-                if error == -32 {
+                if error == Errno::EPIPE {
                     crate::syscall::signal::queue_current(13);
                 }
-                error
+                error.as_neg_isize()
             },
             |count| count as isize,
         )
@@ -905,7 +903,7 @@ impl SocketFile {
                     }
                 }
                 Phase::Failed(_) | Phase::Reset => {
-                    IN | OUT | HUP | if state.pending_error != 0 { ERR } else { 0 }
+                    IN | OUT | HUP | if state.pending_error.is_some() { ERR } else { 0 }
                 }
                 Phase::Connected => {
                     let socket = net.iface.get_socket::<TcpSocket>(state.handle);

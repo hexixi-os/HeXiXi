@@ -6,6 +6,7 @@
 //!   at boot or runtime.
 //! - `MOUNTS`: Level 0 [`hx_sync::RwSpinLock`] storing `Arc<dyn KernelFs>` mount instances.
 
+use hx_abi::SysResult;
 use super::vfs::{
     into_kernel_fs, DevFsType, DevVfs, KernelFs, MemFsType, MemMountFs, PersistentFsType,
     ProcFsType, ProcVfs, RootOverlayFs, RootOverlayFsType,
@@ -230,20 +231,20 @@ pub(super) fn magic_for_dev(dev: u64) -> Option<u64> {
     })
 }
 
-pub(super) fn sync_all_mounts() -> Result<(), isize> {
+pub(super) fn sync_all_mounts() -> SysResult<()> {
     let list: Vec<Arc<dyn KernelFs>> = MOUNTS.read().iter().map(|e| Arc::clone(&e.fs)).collect();
     for fs in list {
-        fs.sync().map_err(Errno::as_neg_isize)?;
+        fs.sync()?;
     }
     Ok(())
 }
 
-pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> Result<(), isize> {
+pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> SysResult<()> {
     if !super::has_ext4() {
-        return if fstype == "easyfs" { Err(-19) } else { Ok(()) };
+        return if fstype == "easyfs" { Err(Errno::ENODEV) } else { Ok(()) };
     }
     if fstype == "easyfs" && (target.is_empty() || is_mount_point(target)) {
-        return Err(-16);
+        return Err(Errno::EBUSY);
     }
     if fstype == "easyfs"
         || !(crate::config::legacy_oscomp_image() && super::is_legacy_basic_mnt(target))
@@ -255,7 +256,7 @@ pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> Resul
         const MS_RDONLY: usize = 1;
         const MS_SILENT: usize = 1 << 15;
         if flags & !(MS_RDONLY | MS_SILENT) != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         MountFlags::from_bits_truncate(flags as u32)
     } else {
@@ -269,7 +270,7 @@ pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> Resul
 
     let mounted = FS_REGISTRY
         .mount(fstype, source, dev, mount_flags)
-        .map_err(Errno::as_neg_isize)?;
+        ?;
     let fs = into_kernel_fs(mounted);
     fs.bind_mount_target(target);
 
@@ -284,13 +285,13 @@ pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> Resul
     Ok(())
 }
 
-pub fn umount_fs(target: &str, flags: usize) -> Result<(), isize> {
+pub fn umount_fs(target: &str, flags: usize) -> SysResult<()> {
     const MNT_FORCE: usize = 1;
     const MNT_DETACH: usize = 2;
     const MNT_EXPIRE: usize = 4;
     const UMOUNT_NOFOLLOW: usize = 8;
     if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
-        return Err(-22);
+        return Err(Errno::EINVAL);
     }
     if !super::has_ext4() {
         return Ok(());
@@ -310,24 +311,24 @@ pub fn umount_fs(target: &str, flags: usize) -> Result<(), isize> {
             if !(crate::config::legacy_oscomp_image() && super::is_legacy_basic_mnt(target)) {
                 super::require_directory(target)?;
             }
-            return Err(-22); // EINVAL: not mounted
+            return Err(Errno::EINVAL); // EINVAL: not mounted
         }
     };
     if entry.system {
-        return Err(-16); // EBUSY
+        return Err(Errno::EBUSY); // EBUSY
     }
     let dev = entry.fs.dev_id();
     if flags & MNT_DETACH == 0 && crate::task::mount_is_busy(target, dev) {
-        return Err(-16); // EBUSY
+        return Err(Errno::EBUSY); // EBUSY
     }
     if entry.fs.disallow_force_umount() {
         if flags & (MNT_FORCE | MNT_DETACH | MNT_EXPIRE) != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if has_descendant_mount(target) {
-            return Err(-16);
+            return Err(Errno::EBUSY);
         }
-        entry.fs.sync().map_err(Errno::as_neg_isize)?;
+        entry.fs.sync()?;
     }
     let removed = {
         let mut mounts = MOUNTS.write();

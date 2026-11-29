@@ -69,16 +69,15 @@ impl SecondaryDisk {
         self.readonly
     }
 
-    pub fn flush_disk(&self) -> Result<(), isize> {
-        <Self as BlockDevice>::flush(self).map_err(Errno::as_neg_isize)
+    pub fn flush_disk(&self) -> SysResult<()> {
+        <Self as BlockDevice>::flush(self)
     }
 
-    pub fn read_sector(&self, sector: usize, buf: &mut [u8]) -> Result<(), isize> {
+    pub fn read_sector(&self, sector: usize, buf: &mut [u8]) -> SysResult<()> {
         if buf.len() != SECTOR_SIZE {
-            return Err(Errno::EINVAL.as_neg_isize());
+            return Err(Errno::EINVAL);
         }
         self.read_blocks(sector as u64, buf)
-            .map_err(Errno::as_neg_isize)
     }
 }
 

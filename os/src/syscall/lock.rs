@@ -1,5 +1,8 @@
 //! Advisory file locks (`flock` and `fcntl` POSIX/OFD record locks) and per-description owner/lease state.
 
+use hx_abi::SysResult;
+use super::user_abi::{read_abi, write_abi};
+use hx_abi::{Errno, Flock};
 use crate::fs::File;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::UPSafeCell;
@@ -98,18 +101,18 @@ fn file_identity(file: &Arc<dyn File + Send + Sync>) -> (u64, u64) {
     file.stat_identity().unwrap_or((u64::MAX, ofd_key(file) as u64))
 }
 
-pub fn sys_flock(fd: usize, op: usize) -> isize {
+pub fn sys_flock(fd: usize, op: usize) -> SysResult {
     let file = match super::fs::file_by_fd(fd) {
         Ok(f) => f,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     if file.path_only() {
-        return -9;
+        return Err(Errno::EBADF);
     }
     let nonblock = op & LOCK_NB != 0;
     let cmd = op & !LOCK_NB;
     if !matches!(cmd, LOCK_SH | LOCK_EX | LOCK_UN) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let key = file_identity(&file);
     let me = ofd_key(&file);
@@ -125,7 +128,7 @@ pub fn sys_flock(fd: usize, op: usize) -> isize {
                 wq.wake_all();
             }
         }
-        return 0;
+        return Ok(0);
     }
     let want_ex = cmd == LOCK_EX;
     loop {
@@ -144,14 +147,14 @@ pub fn sys_flock(fd: usize, op: usize) -> isize {
             if !want_ex {
                 wq.wake_all();
             }
-            return 0;
+            return Ok(0);
         }
         if nonblock {
-            return -11; // EWOULDBLOCK / EAGAIN
+            return Err(Errno::EAGAIN); // EWOULDBLOCK / EAGAIN
         }
         let wq = entry.waiters.clone();
         if !wq.register_current_interruptible() {
-            return -4;
+            return Err(Errno::EINTR);
         }
         drop(table);
         block_current_and_run_next();
@@ -160,40 +163,21 @@ pub fn sys_flock(fd: usize, op: usize) -> isize {
         }
         crate::task::check_kill_current();
         if super::signal::current_wait_interrupted() {
-            return -4;
+            return Err(Errno::EINTR);
         }
     }
 }
 
-fn read_flock_struct(arg: usize) -> Result<(i16, i16, i64, i64, i32), isize> {
-    let token = current_user_token();
-    let bufs = translated_byte_buffer(token, arg as *const u8, 32, MapPermission::R).ok_or(-14isize)?;
-    let mut raw = [0u8; 32];
-    for (dst, src) in raw.iter_mut().zip(UserBuffer::new(bufs)) {
-        *dst = src.read();
-    }
-    let l_type = i16::from_ne_bytes([raw[0], raw[1]]);
-    let l_whence = i16::from_ne_bytes([raw[2], raw[3]]);
-    let l_start = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-    let l_len = i64::from_ne_bytes(raw[16..24].try_into().unwrap());
-    let l_pid = i32::from_ne_bytes(raw[24..28].try_into().unwrap());
-    Ok((l_type, l_whence, l_start, l_len, l_pid))
+fn read_flock_struct(arg: usize) -> SysResult<Flock> {
+    read_abi(current_user_token(), arg as *const u8)
 }
 
-fn write_flock_struct(arg: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64, l_pid: i32) -> Result<(), isize> {
-    let token = current_user_token();
-    let bufs = translated_byte_buffer(token, arg as *const u8, 32, MapPermission::W).ok_or(-14isize)?;
-    let mut raw = [0u8; 32];
-    raw[0..2].copy_from_slice(&l_type.to_ne_bytes());
-    raw[2..4].copy_from_slice(&l_whence.to_ne_bytes());
-    raw[8..16].copy_from_slice(&l_start.to_ne_bytes());
-    raw[16..24].copy_from_slice(&l_len.to_ne_bytes());
-    raw[24..28].copy_from_slice(&l_pid.to_ne_bytes());
-    UserBuffer::new(bufs).copy_from(&raw);
-    Ok(())
+fn write_flock_struct(arg: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64, l_pid: i32) -> SysResult<()> {
+    let flock = Flock { l_type, l_whence, l_start, l_len, l_pid, ..Flock::default() };
+    write_abi(current_user_token(), arg as *mut u8, &flock)
 }
 
-fn compute_range(file: &Arc<dyn File + Send + Sync>, whence: i16, start: i64, len: i64) -> Result<(i64, i64), isize> {
+fn compute_range(file: &Arc<dyn File + Send + Sync>, whence: i16, start: i64, len: i64) -> SysResult<(i64, i64)> {
     let base: i64 = match whence {
         0 => 0,
         1 => {
@@ -201,25 +185,25 @@ fn compute_range(file: &Arc<dyn File + Send + Sync>, whence: i16, start: i64, le
             if cur < 0 { 0 } else { cur as i64 }
         }
         2 => file.size() as i64,
-        _ => return Err(-22),
+        _ => return Err(Errno::EINVAL),
     };
-    let s = base.checked_add(start).ok_or(-75isize)?; // EOVERFLOW
+    let s = base.checked_add(start).ok_or(Errno::EOVERFLOW)?; // EOVERFLOW
     if len == 0 {
         if s < 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         Ok((s, i64::MAX))
     } else if len > 0 {
         if s < 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
-        let end = s.checked_add(len - 1).ok_or(-75isize)?;
+        let end = s.checked_add(len - 1).ok_or(Errno::EOVERFLOW)?;
         Ok((s, end))
     } else {
         // Negative l_len locks [s + len, s - 1]
-        let real_start = s.checked_add(len).ok_or(-22isize)?;
+        let real_start = s.checked_add(len).ok_or(Errno::EINVAL)?;
         if real_start < 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         Ok((real_start, s - 1))
     }
@@ -236,20 +220,20 @@ fn conflicts(existing: &RecordLock, owner: OwnerKey, start: i64, end: i64, kind:
     existing.kind == F_WRLCK || kind == F_WRLCK
 }
 
-pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, ofd: bool) -> isize {
+pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, ofd: bool) -> SysResult {
     if file.path_only() {
-        return -9;
+        return Err(Errno::EBADF);
     }
-    let (l_type, l_whence, l_start, l_len, l_pid) = match read_flock_struct(arg) {
+    let Flock { l_type, l_whence, l_start, l_len, l_pid, .. } = match read_flock_struct(arg) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     if !matches!(l_type, F_RDLCK | F_WRLCK) || (ofd && l_pid != 0) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let (start, end) = match compute_range(file, l_whence, l_start, l_len) {
         Ok(r) => r,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let pid = current_process().getpid();
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::PosixPid(pid) };
@@ -270,9 +254,9 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, o
             OwnerKey::PosixPid(_) => r.pid,
             OwnerKey::Ofd(_) => -1,
         };
-        write_flock_struct(arg, r.kind, 0, r.start, len, out_pid).err().unwrap_or(0)
+        write_flock_struct(arg, r.kind, 0, r.start, len, out_pid).map(|()| 0)
     } else {
-        write_flock_struct(arg, F_UNLCK, l_whence, l_start, l_len, l_pid).err().unwrap_or(0)
+        write_flock_struct(arg, F_UNLCK, l_whence, l_start, l_len, l_pid).map(|()| 0)
     }
 }
 
@@ -348,27 +332,27 @@ fn apply_record_change(records: &mut Vec<RecordLock>, owner: OwnerKey, pid: i32,
     *records = merged;
 }
 
-pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, wait: bool, ofd: bool) -> isize {
+pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, wait: bool, ofd: bool) -> SysResult {
     if file.path_only() {
-        return -9;
+        return Err(Errno::EBADF);
     }
-    let (l_type, l_whence, l_start, l_len, l_pid) = match read_flock_struct(arg) {
+    let Flock { l_type, l_whence, l_start, l_len, l_pid, .. } = match read_flock_struct(arg) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     if !matches!(l_type, F_RDLCK | F_WRLCK | F_UNLCK) || (ofd && l_pid != 0) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if l_type == F_RDLCK && !file.readable() {
-        return -9;
+        return Err(Errno::EBADF);
     }
     if l_type == F_WRLCK && !file.writable() {
-        return -9;
+        return Err(Errno::EBADF);
     }
     // POSIX record locks are supported on regular files, devices, pipes, etc., check bad pointer already done
     let (start, end) = match compute_range(file, l_whence, l_start, l_len) {
         Ok(r) => r,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let pid = current_process().getpid();
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::PosixPid(pid) };
@@ -387,7 +371,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
                 wq.wake_all();
             }
         }
-        return 0;
+        return Ok(0);
     }
 
     loop {
@@ -415,15 +399,15 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
                     wq.wake_all();
                 }
             }
-            return 0;
+            return Ok(0);
         }
         if !wait {
-            return -11; // EAGAIN
+            return Err(Errno::EAGAIN); // EAGAIN
         }
         if !ofd {
             let real_blockers: Vec<usize> = blockers.into_iter().filter(|&b| b != usize::MAX).collect();
             if would_deadlock(pid, &real_blockers) {
-                return -35; // EDEADLK
+                return Err(Errno::EDEADLK); // EDEADLK
             }
             WAIT_FOR.exclusive_access().insert(pid, real_blockers);
         }
@@ -431,7 +415,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
         if !wq.register_current_interruptible() {
             drop(table);
             WAIT_FOR.exclusive_access().remove(&pid);
-            return -4;
+            return Err(Errno::EINTR);
         }
         drop(table);
         block_current_and_run_next();
@@ -441,32 +425,32 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
         WAIT_FOR.exclusive_access().remove(&pid);
         crate::task::check_kill_current();
         if super::signal::current_wait_interrupted() {
-            return -4;
+            return Err(Errno::EINTR);
         }
     }
 }
 
-pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usize) -> isize {
+pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usize) -> SysResult {
     if file.path_only() {
-        return -9;
+        return Err(Errno::EBADF);
     }
     let k = ofd_key(file);
     let token = current_user_token();
     match cmd {
         F_GETOWN => {
             let ex = FILE_EXTRA.exclusive_access().get(&k).copied().unwrap_or_default();
-            if ex.owner_type == 2 { -ex.owner_pid as isize } else { ex.owner_pid as isize }
+            if ex.owner_type == 2 { Ok(-ex.owner_pid as usize) } else { Ok(ex.owner_pid as usize) }
         }
         F_SETOWN => {
             let who = arg as i32;
             if who == i32::MIN {
-                return -22;
+                return Err(Errno::EINVAL);
             }
             if who > 0 {
                 if crate::task::pid2process(who as usize).is_none()
                     && crate::task::tid2task(who as usize).is_none()
                 {
-                    return -3; // ESRCH
+                    return Err(Errno::ESRCH); // ESRCH
                 }
             } else if who < 0 {
                 let pgid = (-who) as usize;
@@ -475,7 +459,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                     .filter_map(crate::task::pid2process)
                     .any(|p| p.inner_exclusive_access().pgid.0 == pgid);
                 if !exists {
-                    return -3;
+                    return Err(Errno::ESRCH);
                 }
             }
             let mut map = FILE_EXTRA.exclusive_access();
@@ -487,7 +471,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                 entry.owner_type = 1; // F_OWNER_PID
                 entry.owner_pid = who;
             }
-            0
+            Ok(0)
         }
         F_GETOWN_EX => {
             let ex = FILE_EXTRA.exclusive_access().get(&k).copied().unwrap_or_default();
@@ -495,14 +479,14 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
             raw[0..4].copy_from_slice(&ex.owner_type.to_ne_bytes());
             raw[4..8].copy_from_slice(&ex.owner_pid.to_ne_bytes());
             let Some(bufs) = translated_byte_buffer(token, arg as *const u8, 8, MapPermission::W) else {
-                return -14;
+                return Err(Errno::EFAULT);
             };
             UserBuffer::new(bufs).copy_from(&raw);
-            0
+            Ok(0)
         }
         F_SETOWN_EX => {
             let Some(bufs) = translated_byte_buffer(token, arg as *const u8, 8, MapPermission::R) else {
-                return -14;
+                return Err(Errno::EFAULT);
             };
             let mut raw = [0u8; 8];
             for (d, s) in raw.iter_mut().zip(UserBuffer::new(bufs)) {
@@ -511,7 +495,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
             let otype = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let opid = i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
             if !matches!(otype, 0..=2) || opid < 0 {
-                return -22;
+                return Err(Errno::EINVAL);
             }
             if opid > 0 {
                 let found = match otype {
@@ -525,45 +509,45 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                     _ => false,
                 };
                 if !found {
-                    return -3;
+                    return Err(Errno::ESRCH);
                 }
             }
             let mut map = FILE_EXTRA.exclusive_access();
             let entry = map.entry(k).or_default();
             entry.owner_type = if opid == 0 { 0 } else { otype };
             entry.owner_pid = opid;
-            0
+            Ok(0)
         }
-        F_GETSIG => FILE_EXTRA.exclusive_access().get(&k).map_or(0, |e| e.sig as isize),
+        F_GETSIG => Ok(FILE_EXTRA.exclusive_access().get(&k).map_or(0, |e| e.sig as usize)),
         F_SETSIG => {
             if arg > 64 {
-                return -22;
+                return Err(Errno::EINVAL);
             }
             FILE_EXTRA.exclusive_access().entry(k).or_default().sig = arg as i32;
-            0
+            Ok(0)
         }
-        F_GETLEASE => FILE_EXTRA
+        F_GETLEASE => Ok(FILE_EXTRA
             .exclusive_access()
             .get(&k)
-            .map_or(F_UNLCK as isize, |e| e.lease as isize),
+            .map_or(F_UNLCK as usize, |e| e.lease as usize)),
         F_SETLEASE => {
             let l = arg as i16;
             if !matches!(l, F_RDLCK | F_WRLCK | F_UNLCK) {
-                return -22;
+                return Err(Errno::EINVAL);
             }
             let euid = current_process().inner_exclusive_access().euid;
             let (fuid, _) = file.owner();
             if euid != 0 && euid != fuid {
-                return -1; // EPERM
+                return Err(Errno::EPERM); // EPERM
             }
             // Read lease cannot be placed on a file open for writing (`fcntl27`)
             if l == F_RDLCK && file.writable() {
-                return -11; // EAGAIN
+                return Err(Errno::EAGAIN); // EAGAIN
             }
             FILE_EXTRA.exclusive_access().entry(k).or_default().lease = l;
-            0
+            Ok(0)
         }
-        _ => -22,
+        _ => Err(Errno::EINVAL),
     }
 }
 

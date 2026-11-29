@@ -37,6 +37,7 @@ impl OpenFlags {
     pub const APPEND: Self = Self(0o2000);
     pub const NONBLOCK: Self = Self(0o4000);
     pub const DSYNC: Self = Self(0o10000);
+    pub const ASYNC: Self = Self(0o20000);
     pub const DIRECT: Self = Self(0o40000);
     pub const LARGEFILE: Self = Self(0o100000);
     pub const DIRECTORY: Self = Self(0o200000);
@@ -45,7 +46,8 @@ impl OpenFlags {
     pub const CLOEXEC: Self = Self(0o2000000);
     pub const SYNC: Self = Self(0o4010000);
     pub const PATH: Self = Self(0o10000000);
-    pub const TMPFILE: Self = Self(0o20200000);
+    pub const TMPFILE_BIT: Self = Self(0o20000000);
+    pub const TMPFILE: Self = Self(Self::TMPFILE_BIT.0 | Self::DIRECTORY.0);
 
     #[inline]
     pub const fn empty() -> Self {
@@ -137,6 +139,7 @@ impl AtFlags {
     pub const SYMLINK_FOLLOW: Self = Self(0x400);
     pub const NO_AUTOMOUNT: Self = Self(0x800);
     pub const EMPTY_PATH: Self = Self(0x1000);
+    pub const STATX_SYNC_TYPE: Self = Self(0x6000);
 
     #[inline]
     pub const fn empty() -> Self {
@@ -146,6 +149,15 @@ impl AtFlags {
     #[inline]
     pub const fn from_bits_retain(bits: u32) -> Self {
         Self(bits)
+    }
+
+    /// Validate a register-sized flag argument before narrowing it to its ABI width.
+    pub const fn from_user_bits(bits: usize, allowed: Self) -> Option<Self> {
+        if bits & !(allowed.0 as usize) == 0 {
+            Some(Self(bits as u32))
+        } else {
+            None
+        }
     }
 
     #[inline]

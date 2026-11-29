@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use crate::fs::{File, OpenFlags};
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -12,7 +14,6 @@ use lazy_static::lazy_static;
 
 use super::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
 
-const EAGAIN: isize = -11;
 const DEFAULT_BUF_CAP: usize = 64 * 1024;
 const MAX_BUF_CAP: usize = 256 * 1024;
 const MIN_BUF_CAP: usize = 4 * 1024;
@@ -107,18 +108,18 @@ fn copy_in_vec(buffer: &UserBuffer) -> Vec<u8> {
     out
 }
 
-fn wait_on(queue: &Arc<WaitQueue>, deadline_ns: Option<usize>) -> Result<(), isize> {
+fn wait_on(queue: &Arc<WaitQueue>, deadline_ns: Option<usize>) -> SysResult<()> {
     if crate::syscall::signal::current_wait_interrupted() {
-        return Err(-4);
+        return Err(Errno::EINTR);
     }
     if let Some(end) = deadline_ns {
         if crate::timer::get_time_ns() >= end {
-            return Err(EAGAIN);
+            return Err(Errno::EAGAIN);
         }
     }
     let current = current_task().unwrap();
     if !queue.register_current_interruptible() {
-        return Err(-4);
+        return Err(Errno::EINTR);
     }
     let has_timer = if let Some(end) = deadline_ns {
         let now = crate::timer::get_time_ns();
@@ -135,11 +136,11 @@ fn wait_on(queue: &Arc<WaitQueue>, deadline_ns: Option<usize>) -> Result<(), isi
         crate::timer::remove_timer(current);
     }
     if crate::syscall::signal::current_wait_interrupted() {
-        return Err(-4);
+        return Err(Errno::EINTR);
     }
     if let Some(end) = deadline_ns {
         if crate::timer::get_time_ns() >= end {
-            return Err(EAGAIN);
+            return Err(Errno::EAGAIN);
         }
     }
     Ok(())
@@ -297,14 +298,14 @@ pub struct UnixSocket {
     state: UPSafeCell<UnixState>,
 }
 
-fn resolve_key(addr: &UnixAddress, follow_final: bool) -> Result<UnixKey, isize> {
+fn resolve_key(addr: &UnixAddress, follow_final: bool) -> SysResult<UnixKey> {
     match addr {
-        UnixAddress::Unnamed => Err(-22),
+        UnixAddress::Unnamed => Err(Errno::EINVAL),
         UnixAddress::Abstract(bytes) => Ok(UnixKey::Abstract(bytes.clone())),
         UnixAddress::Path(bytes) => {
-            let raw = core::str::from_utf8(bytes).map_err(|_| -22isize)?;
+            let raw = core::str::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
             if raw.is_empty() {
-                return Err(-2);
+                return Err(Errno::ENOENT);
             }
             let canonical = crate::fs::resolve_path_with(raw, follow_final)?;
             Ok(UnixKey::Path(canonical))
@@ -421,35 +422,35 @@ impl UnixSocket {
         (make(phase_a), make(phase_b))
     }
 
-    pub(crate) fn bind(&self, addr: UnixAddress) -> Result<(), isize> {
+    pub(crate) fn bind(&self, addr: UnixAddress) -> SysResult<()> {
         let mut state = self.state.exclusive_access();
         if state.bound_key.is_some() {
-            return Err(-22); // EINVAL: already bound
+            return Err(Errno::EINVAL); // EINVAL: already bound
         }
         if matches!(addr, UnixAddress::Unnamed) {
             // Linux auto-binds an unnamed abstract address; treat as no-op for now.
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let key = resolve_key(&addr, false)?;
         if let UnixKey::Path(ref canonical) = key {
             if canonical.is_empty() {
-                return Err(-98);
+                return Err(Errno::EADDRINUSE);
             }
             if let UnixAddress::Path(ref raw_bytes) = addr {
                 if raw_bytes.last() == Some(&b'/') {
-                    return Err(if crate::fs::exists(canonical) { -98 } else { -2 });
+                    return Err(if crate::fs::exists(canonical) { Errno::EADDRINUSE } else { Errno::ENOENT });
                 }
             }
             if crate::fs::exists(canonical) {
-                return Err(-98); // EADDRINUSE
+                return Err(Errno::EADDRINUSE); // EADDRINUSE
             }
             match crate::fs::open_dyn_with_mode(
                 canonical,
-                OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::RDWR,
+                OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::RDWR,
                 0o666,
             ) {
                 Ok(_) => {}
-                Err(-17) => return Err(-98), // EEXIST -> EADDRINUSE
+                Err(Errno::EEXIST) => return Err(Errno::EADDRINUSE), // EEXIST -> EADDRINUSE
                 Err(e) => return Err(e),
             }
         }
@@ -461,7 +462,7 @@ impl UnixSocket {
                 UnixBinding::Dgram(w) => w.strong_count() > 0,
             };
             if alive {
-                return Err(-98); // EADDRINUSE
+                return Err(Errno::EADDRINUSE); // EADDRINUSE
             }
         }
         if let UnixPhase::Dgram { ref rx, .. } = state.phase {
@@ -476,13 +477,13 @@ impl UnixSocket {
         Ok(())
     }
 
-    pub(crate) fn listen(&self, backlog: i32) -> Result<(), isize> {
+    pub(crate) fn listen(&self, backlog: i32) -> SysResult<()> {
         if self.kind == UnixKind::Dgram {
-            return Err(-95); // EOPNOTSUPP
+            return Err(Errno::EOPNOTSUPP); // EOPNOTSUPP
         }
         let mut state = self.state.exclusive_access();
         let Some(ref key) = state.bound_key else {
-            return Err(-22); // EINVAL: must bind before listen
+            return Err(Errno::EINVAL); // EINVAL: must bind before listen
         };
         let backlog = backlog.clamp(1, 128) as usize;
         match state.phase {
@@ -510,7 +511,7 @@ impl UnixSocket {
                 listener.exclusive_access().backlog = backlog;
                 Ok(())
             }
-            _ => Err(-22),
+            _ => Err(Errno::EINVAL),
         }
     }
 
@@ -518,15 +519,15 @@ impl UnixSocket {
         &self,
         nonblock: bool,
         has_fd_slot: impl Fn() -> bool,
-    ) -> Result<(Arc<UnixSocket>, UnixAddress), isize> {
+    ) -> SysResult<(Arc<UnixSocket>, UnixAddress)> {
         if self.kind == UnixKind::Dgram {
-            return Err(-95);
+            return Err(Errno::EOPNOTSUPP);
         }
         loop {
             let (listener, self_nonblock, timeout) = {
                 let state = self.state.exclusive_access();
                 let UnixPhase::Listening(ref listener) = state.phase else {
-                    return Err(-22);
+                    return Err(Errno::EINVAL);
                 };
                 (Arc::clone(listener), state.nonblock, state.receive_timeout)
             };
@@ -535,7 +536,7 @@ impl UnixSocket {
                 let mut l = listener.exclusive_access();
                 if !l.queue.is_empty() {
                     if !has_fd_slot() {
-                        return Err(-24); // EMFILE
+                        return Err(Errno::EMFILE); // EMFILE
                     }
                     let (sock, peer) = l.queue.pop_front().unwrap();
                     sock.state.exclusive_access().nonblock = nonblock;
@@ -543,29 +544,29 @@ impl UnixSocket {
                     return Ok((sock, peer));
                 }
                 if l.closed {
-                    return Err(-22);
+                    return Err(Errno::EINVAL);
                 }
                 Arc::clone(&l.acceptors)
             };
             if self_nonblock {
-                return Err(EAGAIN);
+                return Err(Errno::EAGAIN);
             }
             wait_on(&acceptors, deadline)?;
         }
     }
 
-    pub(crate) fn connect(&self, addr: UnixAddress) -> Result<(), isize> {
+    pub(crate) fn connect(&self, addr: UnixAddress) -> SysResult<()> {
         let key = resolve_key(&addr, true)?;
-        let missing_err = |key: &UnixKey| -> isize {
+        let missing_err = |key: &UnixKey| -> Errno {
             match key {
                 UnixKey::Path(p) => {
                     if crate::fs::exists(p) {
-                        -111 // ECONNREFUSED
+                        Errno::ECONNREFUSED // ECONNREFUSED
                     } else {
-                        -2 // ENOENT
+                        Errno::ENOENT // ENOENT
                     }
                 }
-                UnixKey::Abstract(_) => -111, // ECONNREFUSED
+                UnixKey::Abstract(_) => Errno::ECONNREFUSED, // ECONNREFUSED
             }
         };
 
@@ -574,7 +575,7 @@ impl UnixSocket {
                 let reg = UNIX_REGISTRY.exclusive_access();
                 match reg.get(&key) {
                     Some(UnixBinding::Dgram(w)) => w.upgrade().ok_or_else(|| missing_err(&key))?,
-                    Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(-91), // EPROTOTYPE
+                    Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(Errno::EPROTOTYPE), // EPROTOTYPE
                     None => return Err(missing_err(&key)),
                 }
             };
@@ -584,7 +585,7 @@ impl UnixSocket {
                 state.peer_addr = addr;
                 Ok(())
             } else {
-                Err(-22)
+                Err(Errno::EINVAL)
             }
         } else {
             let (self_nonblock, local_addr, send_cap, recv_cap) = {
@@ -592,9 +593,9 @@ impl UnixSocket {
                 match state.phase {
                     UnixPhase::Fresh => {}
                     UnixPhase::StreamConnected { .. } | UnixPhase::SeqConnected { .. } => {
-                        return Err(-106); // EISCONN
+                        return Err(Errno::EISCONN); // EISCONN
                     }
-                    _ => return Err(-22),
+                    _ => return Err(Errno::EINVAL),
                 }
                 (
                     state.nonblock,
@@ -611,8 +612,8 @@ impl UnixSocket {
                         Some(UnixBinding::Listener(w)) => {
                             w.upgrade().ok_or_else(|| missing_err(&key))?
                         }
-                        Some(UnixBinding::Bound(_)) => return Err(-111), // ECONNREFUSED
-                        Some(UnixBinding::Dgram(_)) => return Err(-91), // EPROTOTYPE
+                        Some(UnixBinding::Bound(_)) => return Err(Errno::ECONNREFUSED), // ECONNREFUSED
+                        Some(UnixBinding::Dgram(_)) => return Err(Errno::EPROTOTYPE), // EPROTOTYPE
                         None => return Err(missing_err(&key)),
                     }
                 };
@@ -620,10 +621,10 @@ impl UnixSocket {
                 let connectors = {
                     let mut l = listener.exclusive_access();
                     if l.closed {
-                        return Err(-111); // ECONNREFUSED
+                        return Err(Errno::ECONNREFUSED); // ECONNREFUSED
                     }
                     if l.kind != self.kind {
-                        return Err(-91); // EPROTOTYPE
+                        return Err(Errno::EPROTOTYPE); // EPROTOTYPE
                     }
                     if l.queue.len() < l.backlog {
                         let client_cred = current_cred();
@@ -698,7 +699,7 @@ impl UnixSocket {
                 };
 
                 if self_nonblock {
-                    return Err(EAGAIN);
+                    return Err(Errno::EAGAIN);
                 }
                 wait_on(&connectors, None)?;
             }
@@ -709,24 +710,24 @@ impl UnixSocket {
         self.state.exclusive_access().local_addr.clone()
     }
 
-    pub(crate) fn peer_addr(&self) -> Result<UnixAddress, isize> {
+    pub(crate) fn peer_addr(&self) -> SysResult<UnixAddress> {
         let state = self.state.exclusive_access();
         match state.phase {
             UnixPhase::StreamConnected { .. } | UnixPhase::SeqConnected { .. } => {
                 Ok(state.peer_addr.clone())
             }
             UnixPhase::Dgram { ref tx, .. } if tx.is_some() => Ok(state.peer_addr.clone()),
-            _ => Err(-107), // ENOTCONN
+            _ => Err(Errno::ENOTCONN), // ENOTCONN
         }
     }
 
-    pub(crate) fn shutdown(&self, how: usize) -> Result<(), isize> {
+    pub(crate) fn shutdown(&self, how: usize) -> SysResult<()> {
         if how > 2 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let mut state = self.state.exclusive_access();
         if matches!(state.phase, UnixPhase::Fresh) {
-            return Err(-107); // ENOTCONN
+            return Err(Errno::ENOTCONN); // ENOTCONN
         }
         if how != 1 {
             state.read_shutdown = true;
@@ -781,12 +782,12 @@ impl UnixSocket {
         buffer: &UserBuffer,
         flags: usize,
         dest: Option<UnixAddress>,
-    ) -> Result<usize, isize> {
+    ) -> SysResult<usize> {
         let size = buffer.len();
         let (nonblock, timeout, local_addr) = {
             let state = self.state.exclusive_access();
             if state.write_shutdown {
-                return Err(-32); // EPIPE
+                return Err(Errno::EPIPE); // EPIPE
             }
             (
                 state.nonblock || flags & MSG_DONTWAIT != 0,
@@ -799,20 +800,20 @@ impl UnixSocket {
         match self.kind {
             UnixKind::Stream => {
                 if dest.is_some() {
-                    return Err(-106); // EISCONN / EOPNOTSUPP
+                    return Err(Errno::EISCONN); // EISCONN / EOPNOTSUPP
                 }
                 let tx = {
                     let state = self.state.exclusive_access();
                     match state.phase {
                         UnixPhase::StreamConnected { ref tx, .. } => Arc::clone(tx),
-                        _ => return Err(-32), // EPIPE / ENOTCONN
+                        _ => return Err(Errno::EPIPE), // EPIPE / ENOTCONN
                     }
                 };
                 loop {
                     let writers = {
                         let mut q = tx.exclusive_access();
                         if q.closed_read || q.closed_write {
-                            return Err(-32); // EPIPE
+                            return Err(Errno::EPIPE); // EPIPE
                         }
                         if size == 0 {
                             return Ok(0);
@@ -840,23 +841,23 @@ impl UnixSocket {
                         Arc::clone(&q.writers)
                     };
                     if nonblock {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     wait_on(&writers, deadline)?;
                 }
             }
             UnixKind::SeqPacket => {
                 if dest.is_some() {
-                    return Err(-106);
+                    return Err(Errno::EISCONN);
                 }
                 if size > MAX_DGRAM_BYTES {
-                    return Err(-90); // EMSGSIZE
+                    return Err(Errno::EMSGSIZE); // EMSGSIZE
                 }
                 let tx = {
                     let state = self.state.exclusive_access();
                     match state.phase {
                         UnixPhase::SeqConnected { ref tx, .. } => Arc::clone(tx),
-                        _ => return Err(-32),
+                        _ => return Err(Errno::EPIPE),
                     }
                 };
                 let payload = copy_in_vec(buffer);
@@ -864,7 +865,7 @@ impl UnixSocket {
                     let writers = {
                         let mut q = tx.exclusive_access();
                         if q.closed_read || q.closed_write {
-                            return Err(-32);
+                            return Err(Errno::EPIPE);
                         }
                         if !q.is_full(size) {
                             q.bytes += payload.len();
@@ -877,29 +878,29 @@ impl UnixSocket {
                         Arc::clone(&q.writers)
                     };
                     if nonblock {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     wait_on(&writers, deadline)?;
                 }
             }
             UnixKind::Dgram => {
                 if size > MAX_DGRAM_BYTES {
-                    return Err(-90); // EMSGSIZE
+                    return Err(Errno::EMSGSIZE); // EMSGSIZE
                 }
                 let target_rx = if let Some(dest) = dest {
                     let key = resolve_key(&dest, true)?;
                     let reg = UNIX_REGISTRY.exclusive_access();
                     match reg.get(&key) {
                         Some(UnixBinding::Dgram(w)) => w.upgrade().ok_or_else(|| match &key {
-                            UnixKey::Path(p) if !crate::fs::exists(p) => -2isize,
-                            _ => -111isize,
+                            UnixKey::Path(p) if !crate::fs::exists(p) => Errno::ENOENT,
+                            _ => Errno::ECONNREFUSED,
                         })?,
-                        Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(-91),
+                        Some(UnixBinding::Listener(_) | UnixBinding::Bound(_)) => return Err(Errno::EPROTOTYPE),
                         None => {
                             return Err(match &key {
-                                UnixKey::Path(p) if crate::fs::exists(p) => -111,
-                                UnixKey::Path(_) => -2,
-                                UnixKey::Abstract(_) => -111,
+                                UnixKey::Path(p) if crate::fs::exists(p) => Errno::ECONNREFUSED,
+                                UnixKey::Path(_) => Errno::ENOENT,
+                                UnixKey::Abstract(_) => Errno::ECONNREFUSED,
                             });
                         }
                     }
@@ -909,7 +910,7 @@ impl UnixSocket {
                         UnixPhase::Dgram {
                             tx: Some(ref tx), ..
                         } => Arc::clone(tx),
-                        _ => return Err(-107), // ENOTCONN
+                        _ => return Err(Errno::ENOTCONN), // ENOTCONN
                     }
                 };
                 let payload = copy_in_vec(buffer);
@@ -917,7 +918,7 @@ impl UnixSocket {
                     let writers = {
                         let mut q = target_rx.exclusive_access();
                         if q.closed_read {
-                            return Err(-111); // ECONNREFUSED
+                            return Err(Errno::ECONNREFUSED); // ECONNREFUSED
                         }
                         if !q.is_full(size) {
                             q.bytes += payload.len();
@@ -930,7 +931,7 @@ impl UnixSocket {
                         Arc::clone(&q.writers)
                     };
                     if nonblock {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     wait_on(&writers, deadline)?;
                 }
@@ -942,7 +943,7 @@ impl UnixSocket {
         &self,
         buffer: &UserBuffer,
         flags: usize,
-    ) -> Result<(usize, Option<UnixAddress>), isize> {
+    ) -> SysResult<(usize, Option<UnixAddress>)> {
         let size = buffer.len();
         let (nonblock, timeout) = {
             let state = self.state.exclusive_access();
@@ -962,7 +963,7 @@ impl UnixSocket {
                     let state = self.state.exclusive_access();
                     match state.phase {
                         UnixPhase::StreamConnected { ref rx, .. } => Arc::clone(rx),
-                        _ => return Err(-22), // EINVAL / ENOTCONN
+                        _ => return Err(Errno::EINVAL), // EINVAL / ENOTCONN
                     }
                 };
                 if size == 0 {
@@ -991,7 +992,7 @@ impl UnixSocket {
                         Arc::clone(&q.readers)
                     };
                     if nonblock {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     wait_on(&readers, deadline)?;
                 }
@@ -1002,7 +1003,7 @@ impl UnixSocket {
                     match state.phase {
                         UnixPhase::SeqConnected { ref rx, .. } => (Arc::clone(rx), true),
                         UnixPhase::Dgram { ref rx, .. } => (Arc::clone(rx), false),
-                        _ => return Err(-22),
+                        _ => return Err(Errno::EINVAL),
                     }
                 };
                 loop {
@@ -1039,7 +1040,7 @@ impl UnixSocket {
                         Arc::clone(&q.readers)
                     };
                     if nonblock {
-                        return Err(EAGAIN);
+                        return Err(Errno::EAGAIN);
                     }
                     wait_on(&readers, deadline)?;
                 }
@@ -1066,7 +1067,7 @@ impl UnixSocket {
         .unwrap_or(0)
     }
 
-    pub(crate) fn set_option(&self, level: usize, option: usize, value: i32) -> Result<(), isize> {
+    pub(crate) fn set_option(&self, level: usize, option: usize, value: i32) -> SysResult<()> {
         let mut state = self.state.exclusive_access();
         match (level, option) {
             (1, 2) => {
@@ -1095,11 +1096,11 @@ impl UnixSocket {
                 state.passcred = value != 0;
                 Ok(())
             }
-            _ => Err(-92), // ENOPROTOOPT
+            _ => Err(Errno::ENOPROTOOPT), // ENOPROTOOPT
         }
     }
 
-    pub(crate) fn get_option(&self, level: usize, option: usize) -> Result<i32, isize> {
+    pub(crate) fn get_option(&self, level: usize, option: usize) -> SysResult<i32> {
         let state = self.state.exclusive_access();
         match (level, option) {
             (1, 2) => Ok(state.reuse_addr as i32),
@@ -1111,7 +1112,7 @@ impl UnixSocket {
             (1, 30) => Ok(matches!(state.phase, UnixPhase::Listening(_)) as i32), // SO_ACCEPTCONN
             (1, 38) => Ok(0),                                                    // SO_PROTOCOL
             (1, 39) => Ok(1),                                                    // SO_DOMAIN (AF_UNIX)
-            _ => Err(-92),
+            _ => Err(Errno::ENOPROTOOPT),
         }
     }
 
@@ -1208,15 +1209,15 @@ impl File for UnixSocket {
     }
     fn read_result(&self, buf: UserBuffer) -> isize {
         self.receive(&buf, 0)
-            .map_or_else(|error| error, |(count, _)| count as isize)
+            .map_or_else(Errno::as_neg_isize, |(count, _)| count as isize)
     }
     fn write(&self, buf: UserBuffer) -> isize {
         self.send(&buf, 0, None).map_or_else(
             |error| {
-                if error == -32 {
+                if error == Errno::EPIPE {
                     crate::syscall::signal::queue_current(13);
                 }
-                error
+                error.as_neg_isize()
             },
             |count| count as isize,
         )

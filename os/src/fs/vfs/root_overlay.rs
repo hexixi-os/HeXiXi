@@ -1,3 +1,4 @@
+use hx_abi::Errno;
 use super::ext4_inode::Ext4VfsInode;
 use super::{
     apply_overlay_entry_meta, default_statfs, open_directory, open_fifo_entry, open_overlay,
@@ -94,7 +95,7 @@ impl KernelFs for RootOverlayFs {
         2
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         if is_root_path(rel) {
             return Ok(true);
         }
@@ -106,13 +107,13 @@ impl KernelFs for RootOverlayFs {
                 | OverlayEntry::Special(_),
             ) => return Ok(false),
             Some(OverlayEntry::Directory(_)) => return Ok(true),
-            Some(OverlayEntry::Whiteout) => return Err(-2),
+            Some(OverlayEntry::Whiteout) => return Err(Errno::ENOENT),
             None => {}
         }
-        lower_inode(rel).map(|inode| inode.is_dir()).ok_or(-2)
+        lower_inode(rel).map(|inode| inode.is_dir()).ok_or(Errno::ENOENT)
     }
 
-    fn working_directory(&self, full: &str, _rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, _rel: &str) -> SysResult<DirectoryIdentity> {
         if is_root_path(full) {
             return Ok(DirectoryIdentity::Permanent);
         }
@@ -130,9 +131,9 @@ impl KernelFs for RootOverlayFs {
         flags: OpenFlags,
         permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let create = flags.contains(OpenFlags::CREATE);
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let create = flags.contains(OpenFlags::CREAT);
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let directory = flags.contains(OpenFlags::DIRECTORY);
 
         if is_root_path(full) {
@@ -146,7 +147,7 @@ impl KernelFs for RootOverlayFs {
             }
             Some(OverlayEntry::File(data)) => {
                 if exclusive || directory {
-                    return Err(if exclusive { -17 } else { -20 });
+                    return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
                 }
                 return open_overlay(data, flags, status);
             }
@@ -156,11 +157,11 @@ impl KernelFs for RootOverlayFs {
             Some(OverlayEntry::Special(spec)) => {
                 return open_special_entry(spec, flags, status, exclusive, directory);
             }
-            Some(OverlayEntry::Symlink(_)) => return Err(if exclusive { -17 } else { -40 }),
+            Some(OverlayEntry::Symlink(_)) => return Err(if exclusive { Errno::EEXIST } else { Errno::ELOOP }),
             _ => {}
         }
 
-        let fs = EXT4.as_ref().ok_or(-2isize)?;
+        let fs = EXT4.as_ref().ok_or(Errno::ENOENT)?;
         let inode = if upper.is_none() {
             lower_inode(full)
         } else {
@@ -168,10 +169,10 @@ impl KernelFs for RootOverlayFs {
         };
         if let Some(inode) = inode {
             if exclusive {
-                return Err(-17);
+                return Err(Errno::EEXIST);
             }
             if inode.is_symlink() {
-                return Err(-40);
+                return Err(Errno::ELOOP);
             }
             if inode.is_dir() {
                 return open_directory(full, flags, DirectoryIdentity::Lower, status);
@@ -187,7 +188,7 @@ impl KernelFs for RootOverlayFs {
                         status,
                     );
                 }
-                return Err(-20);
+                return Err(Errno::ENOTDIR);
             }
             if !flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
                 return Ok(Arc::new(Ext4File::new_with_status(
@@ -197,7 +198,7 @@ impl KernelFs for RootOverlayFs {
                 )));
             }
             if !inode.is_file() {
-                return Err(-30);
+                return Err(Errno::EROFS);
             }
             let perms = inode.mode & 0o7777;
             let lower = (!flags.contains(OpenFlags::TRUNC))
@@ -206,7 +207,7 @@ impl KernelFs for RootOverlayFs {
         }
         require_parent_directories(full)?;
         if !create || directory {
-            return Err(-2);
+            return Err(Errno::ENOENT);
         }
         let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, permissions, false);
         open_overlay(
@@ -216,7 +217,7 @@ impl KernelFs for RootOverlayFs {
         )
     }
 
-    fn open_for_stat(&self, full: &str, rel: &str) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    fn open_for_stat(&self, full: &str, rel: &str) -> SysResult<Arc<dyn File + Send + Sync>> {
         match overlay_get(full) {
             Some(OverlayEntry::Fifo(fifo)) => return Ok(Arc::new(FifoStatFile(fifo))),
             Some(OverlayEntry::Special(spec)) => {
@@ -232,31 +233,31 @@ impl KernelFs for RootOverlayFs {
         permissions: u16,
         flags: OpenFlags,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
         open_overlay(overlay_new_file(None, false, permissions)?, flags, status)
     }
 
-    fn open_executable(&self, full: &str, _rel: &str) -> Result<Executable, isize> {
+    fn open_executable(&self, full: &str, _rel: &str) -> SysResult<Executable> {
         match overlay_get(full) {
             Some(OverlayEntry::File(data)) => {
                 return data.exclusive_access().snapshot().map(Executable::Overlay);
             }
             Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => {
-                return Err(-13);
+                return Err(Errno::EACCES);
             }
-            Some(OverlayEntry::Symlink(_)) => return Err(-40),
-            Some(OverlayEntry::Whiteout) => return Err(-2),
+            Some(OverlayEntry::Symlink(_)) => return Err(Errno::ELOOP),
+            Some(OverlayEntry::Whiteout) => return Err(Errno::ENOENT),
             None => {}
         }
-        let fs = EXT4.as_ref().ok_or(-2isize)?;
-        let inode = lower_inode(full).ok_or(-2isize)?;
+        let fs = EXT4.as_ref().ok_or(Errno::ENOENT)?;
+        let inode = lower_inode(full).ok_or(Errno::ENOENT)?;
         if !inode.is_file() {
-            return Err(-13);
+            return Err(Errno::EACCES);
         }
         Ok(Executable::Disk(Ext4File::new(Arc::clone(fs), inode)))
     }
 
-    fn find_symlink(&self, rel: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+    fn find_symlink(&self, rel: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
         if let Some(upper) = overlay_get(rel) {
             return Ok(match upper {
                 OverlayEntry::Symlink(link) => Some(link),
@@ -266,43 +267,43 @@ impl KernelFs for RootOverlayFs {
         Ok(lower_symlink(rel)?.map(|link| link as Arc<dyn File + Send + Sync>))
     }
 
-    fn symlink(&self, full: &str, _rel: &str, target: Vec<u8>) -> Result<(), isize> {
+    fn symlink(&self, full: &str, _rel: &str, target: Vec<u8>) -> SysResult<()> {
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         overlay_symlink(full, target)
     }
 
-    fn mkdir(&self, full: &str, _rel: &str, permissions: u16) -> Result<(), isize> {
+    fn mkdir(&self, full: &str, _rel: &str, permissions: u16) -> SysResult<()> {
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, permissions, true);
         overlay_mkdir_with_gid(full, perms, gid_ovr)
     }
 
-    fn mknod(&self, full: &str, _rel: &str, mode: u16, rdev: (u32, u32)) -> Result<(), isize> {
+    fn mknod(&self, full: &str, _rel: &str, mode: u16, rdev: (u32, u32)) -> SysResult<()> {
         require_parent_directories(full)?;
         if exists(full) {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         let ftype = mode & 0o170000;
         let (perms, gid_ovr) = parent_inherited_gid_and_mode(full, mode & 0o7777, false);
         overlay_mknod(full, ftype | perms, rdev, gid_ovr)
     }
 
-    fn link(&self, old_full: &str, _old_rel: &str, new_full: &str, _new_rel: &str) -> Result<(), isize> {
+    fn link(&self, old_full: &str, _old_rel: &str, new_full: &str, _new_rel: &str) -> SysResult<()> {
         let entry = match overlay_get(old_full) {
-            Some(OverlayEntry::Directory(_)) => return Err(-1),
-            Some(OverlayEntry::Whiteout) => return Err(-2),
+            Some(OverlayEntry::Directory(_)) => return Err(Errno::EPERM),
+            Some(OverlayEntry::Whiteout) => return Err(Errno::ENOENT),
             Some(entry) => entry,
             None => {
-                let fs = EXT4.as_ref().ok_or(-2isize)?;
-                let inode = lower_inode(old_full).ok_or(-2isize)?;
+                let fs = EXT4.as_ref().ok_or(Errno::ENOENT)?;
+                let inode = lower_inode(old_full).ok_or(Errno::ENOENT)?;
                 if inode.is_dir() {
-                    return Err(-1);
+                    return Err(Errno::EPERM);
                 }
                 if inode.is_symlink() {
                     let link = Symlink::lower(fs, &inode)?;
@@ -318,25 +319,25 @@ impl KernelFs for RootOverlayFs {
                     )?;
                     OverlayEntry::File(data)
                 } else {
-                    return Err(-1);
+                    return Err(Errno::EPERM);
                 }
             }
         };
         overlay_link(new_full, entry)
     }
 
-    fn unlink(&self, full: &str, _rel: &str, remove_directory: bool) -> Result<(), isize> {
+    fn unlink(&self, full: &str, _rel: &str, remove_directory: bool) -> SysResult<()> {
         require_parent_directories(full)?;
         let is_directory = path_is_directory(full)?;
         match (is_directory, remove_directory) {
-            (true, false) => return Err(-21), // EISDIR
-            (false, true) => return Err(-20), // ENOTDIR
+            (true, false) => return Err(Errno::EISDIR), // EISDIR
+            (false, true) => return Err(Errno::ENOTDIR), // ENOTDIR
             (true, true) => {
                 if list_dir_path(full)
                     .iter()
                     .any(|(child, _, _)| child != "." && child != "..")
                 {
-                    return Err(-39); // ENOTEMPTY
+                    return Err(Errno::ENOTEMPTY); // ENOTEMPTY
                 }
             }
             (false, false) => {}
@@ -361,15 +362,15 @@ impl KernelFs for RootOverlayFs {
         _new_rel: &str,
         is_directory: bool,
         _no_replace: bool,
-    ) -> Result<(), isize> {
-        let fs = EXT4.as_ref().ok_or(-18isize)?;
+    ) -> SysResult<()> {
+        let fs = EXT4.as_ref().ok_or(Errno::EXDEV)?;
         let hide_lower = lower_inode(old_full).is_some();
         let mut copied_link = None;
         let source = match overlay_get(old_full) {
             Some(entry) => entry,
-            None if is_directory => return Err(-18),
+            None if is_directory => return Err(Errno::EXDEV),
             None => {
-                let inode = lower_inode(old_full).ok_or(-30isize)?;
+                let inode = lower_inode(old_full).ok_or(Errno::EROFS)?;
                 if inode.is_symlink() {
                     let link = Symlink::lower(fs, &inode)?;
                     if let Some(charge) = link.reserve_copy_up()? {
@@ -384,7 +385,7 @@ impl KernelFs for RootOverlayFs {
                         permissions,
                     )?)
                 } else {
-                    return Err(-30);
+                    return Err(Errno::EROFS);
                 }
             }
         };
@@ -441,13 +442,13 @@ impl KernelFs for RootOverlayFs {
         entries
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         if let Some(entry) = overlay_get(rel) {
             return overlay_entry_mode_owner(&entry);
         }
         lower_inode(rel)
             .map(|inode| (inode.mode, inode.uid, inode.gid))
-            .ok_or(-2)
+            .ok_or(Errno::ENOENT)
     }
 
     fn mutate_path_meta(
@@ -455,12 +456,12 @@ impl KernelFs for RootOverlayFs {
         full: &str,
         _rel: &str,
         update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         if let Some(entry) = overlay_get(full) {
             return apply_overlay_entry_meta(&entry, update);
         }
-        let fs = EXT4.as_ref().ok_or(-2isize)?;
-        let inode = lower_inode(full).ok_or(-2isize)?;
+        let fs = EXT4.as_ref().ok_or(Errno::ENOENT)?;
+        let inode = lower_inode(full).ok_or(Errno::ENOENT)?;
         let (m, nu, ng) = update(inode.mode, inode.uid, inode.gid)?;
         if inode.is_file() {
             let data = overlay_create(
@@ -484,12 +485,12 @@ impl KernelFs for RootOverlayFs {
             return Ok(());
         }
         if inode.is_symlink() && m.is_some() {
-            return Err(-95);
+            return Err(Errno::EOPNOTSUPP);
         }
         Ok(())
     }
 
-    fn copy_up_for_meta(&self, full: &str, _rel: &str) -> Result<(), isize> {
+    fn copy_up_for_meta(&self, full: &str, _rel: &str) -> SysResult<()> {
         if overlay_get(full).is_none() {
             if let Some(fs) = EXT4.as_ref() {
                 if let Some(inode) = lower_inode(full).filter(ext4::Inode::is_file) {

@@ -1,3 +1,4 @@
+use hx_abi::Errno;
 use super::File;
 use crate::drivers::block::EasyFsBlockAdapter;
 use crate::drivers::BLOCK_DEVICE;
@@ -5,7 +6,7 @@ use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use bitflags::*;
+use hx_abi::OpenFlags;
 use easy_fs::{EasyFileSystem, Inode};
 use lazy_static::*;
 
@@ -59,34 +60,6 @@ pub fn list_apps() {
     println!("**************/")
 }
 
-bitflags! {
-    pub struct OpenFlags: u32 {
-        const RDONLY = 0;
-        const WRONLY = 1 << 0;
-        const RDWR = 1 << 1;
-        const CREATE = 1 << 9;
-        const TRUNC = 1 << 10;
-        const EXCL = 1 << 11;
-        const DIRECTORY = 1 << 12;
-        const APPEND = 1 << 13;
-        const TMPFILE = 1 << 14;
-    }
-}
-
-impl OpenFlags {
-    /// Do not check validity for simplicity
-    /// Return (readable, writable)
-    pub fn read_write(&self) -> (bool, bool) {
-        if self.is_empty() {
-            (true, false)
-        } else if self.contains(Self::WRONLY) {
-            (false, true)
-        } else {
-            (true, true)
-        }
-    }
-}
-
 lazy_static! {
     /// 已 unlink 的文件名（easy-fs 不支持删除目录项，用墓碑模拟）
     static ref UNLINKED: crate::sync::UPSafeCell<alloc::collections::BTreeSet<alloc::string::String>> =
@@ -112,8 +85,8 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     if is_unlinked(name) {
         return None;
     }
-    let (readable, writable) = flags.read_write();
-    if flags.contains(OpenFlags::CREATE) {
+    let (readable, writable) = flags.read_write().ok()?;
+    if flags.contains(OpenFlags::CREAT) {
         if let Some(inode) = ROOT_INODE.find(name) {
             // clear size
             inode.clear();
@@ -175,7 +148,7 @@ impl File for OSInode {
                 inner.inode.try_write_at_sync(offset + count, slice)
             }) {
                 Ok(written) => written,
-                Err(error) if count == 0 => return super::persistent::errno(error),
+                Err(error) if count == 0 => return super::persistent::errno(error).as_neg_isize(),
                 Err(_) => break,
             };
             count += written;
@@ -218,13 +191,13 @@ impl File for OSInode {
     }
     fn seek_to(&self, pos: isize) -> isize {
         if pos < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         self.inner.exclusive_access().offset = pos as usize;
         pos
     }
     fn seek(&self, delta: isize) -> isize {
         let cur = self.inner.exclusive_access().offset as isize;
-        cur.checked_add(delta).map_or(-75, |pos| self.seek_to(pos))
+        cur.checked_add(delta).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
 }

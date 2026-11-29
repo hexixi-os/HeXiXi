@@ -1,3 +1,5 @@
+mod user_abi;
+use hx_abi::{Errno, SysResult};
 const SYSCALL_SETXATTR: usize = 5;
 const SYSCALL_FREMOVEXATTR: usize = 16;
 const SYSCALL_EVENTFD2: usize = 19;
@@ -274,6 +276,10 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         LAST_SYSCALL_IDX.store(i, core::sync::atomic::Ordering::Relaxed);
         LAST_SYSCALLS[i].store(syscall_id, core::sync::atomic::Ordering::Relaxed);
     }
+    Errno::to_ret(dispatch(syscall_id, args))
+}
+
+fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
     match syscall_id {
         SYSCALL_SETXATTR..=SYSCALL_FREMOVEXATTR => sys_xattr(syscall_id, args),
         SYSCALL_EVENTFD2 => eventfd::sys_eventfd2(args[0] as u32, args[1] as u32),
@@ -348,7 +354,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_TIMERFD_CREATE => eventfd::sys_timerfd_create(args[0] as i32, args[1] as u32),
         SYSCALL_TIMERFD_SETTIME => eventfd::sys_timerfd_settime(args[0], args[1] as u32, args[2], args[3]),
         SYSCALL_TIMERFD_GETTIME => eventfd::sys_timerfd_gettime(args[0], args[1]),
-        SYSCALL_ACCT => if crate::task::current_process().inner_exclusive_access().euid != 0 { -1 } else { -38 },
+        SYSCALL_ACCT => if crate::task::current_process().inner_exclusive_access().euid != 0 { Err(Errno::EPERM) } else { Err(Errno::ENOSYS) },
         SYSCALL_WAITID => sys_waitid(args[0], args[1], args[2], args[3], args[4]),
         SYSCALL_MSGGET => sysvipc::sys_msgget(args[0] as i32, args[1]),
         SYSCALL_MSGCTL => sysvipc::sys_msgctl(args[0] as i32, args[1] as i32, args[2]),
@@ -364,7 +370,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_SHMDT => sysvipc::sys_shmdt(args[0]),
         SYSCALL_FADVISE64 => sys_fadvise64(args[0], args[1] as i64, args[2] as i64, args[3]),
         SYSCALL_MINCORE => sys_mincore(args[0], args[1], args[2] as *mut u8),
-        SYSCALL_GET_MEMPOLICY | 171 | 266 => -38,
+        SYSCALL_GET_MEMPOLICY | 171 | 266 => Err(Errno::ENOSYS),
         SYSCALL_MEMFD_CREATE => eventfd::sys_memfd_create(args[0] as *const u8, args[1] as u32),
         SYSCALL_EXECVEAT => sys_execveat(
             args[0] as isize,
@@ -401,12 +407,12 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_CAPSET => sys_capset(args[0] as *mut u32, args[1] as *const u32),
         SYSCALL_PERSONALITY => {
             let p = args[0] as u32;
-            if p == u32::MAX || (p & 0xff) == 0 || (p & 0xff) == 8 { 0 } else { -22 }
+            if p == u32::MAX || (p & 0xff) == 0 || (p & 0xff) == 8 { Ok(0) } else { Err(Errno::EINVAL) }
         }
         SYSCALL_SET_ROBUST_LIST => futex::sys_set_robust_list(args[0], args[1]),
         SYSCALL_SIGALTSTACK => signal::sys_sigaltstack(args[0], args[1]),
         SYSCALL_GET_ROBUST_LIST => futex::sys_get_robust_list(args[0] as i32, args[1], args[2]),
-        SYSCALL_REBOOT => if crate::task::current_process().inner_exclusive_access().euid != 0 { -1 } else { -22 },
+        SYSCALL_REBOOT => if crate::task::current_process().inner_exclusive_access().euid != 0 { Err(Errno::EPERM) } else { Err(Errno::EINVAL) },
         SYSCALL_SETHOSTNAME => sys_sethostname(args[0] as *const u8, args[1]),
         SYSCALL_SETDOMAINNAME => sys_setdomainname(args[0] as *const u8, args[1]),
         SYSCALL_GETRUSAGE => sys_getrusage(args[0] as i32, args[1] as *mut u8),
@@ -432,7 +438,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
                 || crate::mm::try_write_user(token, cpu, crate::arch::hart_id() as u32).is_some();
             let node = node.is_null()
                 || crate::mm::try_write_user(token, node, 0u32).is_some();
-            if cpu && node { 0 } else { -14 }
+            if cpu && node { Ok(0) } else { Err(Errno::EFAULT) }
         }
         SYSCALL_UMASK => sys_umask(args[0] as u32),
         SYSCALL_PRCTL => sys_prctl(args[0], args[1], args[2], args[3], args[4]),
@@ -459,7 +465,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_GETSID => sys_getsid(args[0] as i32),
         SYSCALL_TKILL => signal::sys_thread_kill(None, args[0], args[1]),
         SYSCALL_TGKILL => signal::sys_thread_kill(Some(args[0]), args[1], args[2]),
-        SYSCALL_RT_TGSIGQUEUEINFO => -38, // Queued siginfo delivery is not supported.
+        SYSCALL_RT_TGSIGQUEUEINFO => Err(Errno::ENOSYS), // Queued siginfo delivery is not supported.
         SYSCALL_SENDFILE => sys_sendfile(args[0], args[1], args[2] as *mut i64, args[3]),
         SYSCALL_NEWFSTATAT => sys_newfstatat(
             args[0] as isize,
@@ -470,7 +476,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_STATX => sys_statx(
             args[0] as isize, args[1] as *const u8, args[2], args[3] as u32, args[4] as *mut u8,
         ),
-        SYSCALL_SYNC => crate::fs::sync_mounts().err().unwrap_or(0),
+        SYSCALL_SYNC => crate::fs::sync_mounts().map(|()| 0),
         SYSCALL_FSYNC | SYSCALL_FDATASYNC | SYSCALL_SYNCFS => {
             sys_fsync(args[0], syscall_id == SYSCALL_SYNCFS)
         }
@@ -496,7 +502,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_GETEUID => sys_geteuid(),
         SYSCALL_GETGID => sys_getgid(),
         SYSCALL_GETEGID => sys_getegid(),
-        SYSCALL_GETTID_LINUX => crate::task::current_task().unwrap().linux_tid() as isize,
+        SYSCALL_GETTID_LINUX => Ok(crate::task::current_task().unwrap().linux_tid()),
         SYSCALL_SYSINFO => sys_sysinfo(args[0] as *mut u8),
         SYSCALL_DUP_LEGACY => sys_dup(args[0]),
         SYSCALL_DUP => sys_dup3(args[0], args[1], args[2] as u32),
@@ -528,7 +534,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         SYSCALL_SLEEP => sys_nanosleep(args[0], args[1]),
         SYSCALL_GETITIMER => signal::sys_getitimer(args[0], args[1] as *mut u8),
-        SYSCALL_SYSLOG => 0,
+        SYSCALL_SYSLOG => Ok(0),
         SYSCALL_SETITIMER => signal::sys_setitimer(args[0], args[1] as *const u8, args[2] as *mut u8),
         SYSCALL_RT_SIGRETURN => signal::sys_rt_sigreturn(),
         SYSCALL_CLOCK_SETTIME => sys_clock_settime(args[0] as i32, args[1] as *const u8),
@@ -552,7 +558,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_MLOCK2 => sys_mlock2(args[0], args[1], args[2] as u32),
         SYSCALL_MUNLOCK => sys_munlock(args[0], args[1]),
         SYSCALL_MLOCKALL => sys_mlockall(args[0] as u32),
-        SYSCALL_MUNLOCKALL => 0,
+        SYSCALL_MUNLOCKALL => Ok(0),
         SYSCALL_GET_TIME => sys_gettimeofday(args[0] as *mut u8, args[1] as *mut u8),
         SYSCALL_BRK => sys_brk(args[0]),
         SYSCALL_MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
@@ -571,7 +577,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32, args[2]),
         SYSCALL_THREAD_CREATE => sys_thread_create(args[0], args[1]),
         SYSCALL_GETTID => sys_gettid(),
-        SYSCALL_WAITTID => sys_waittid(args[0]) as isize,
+        SYSCALL_WAITTID => Ok(sys_waittid(args[0]) as isize as usize),
         SYSCALL_MUTEX_CREATE => sys_mutex_create(args[0] == 1),
         SYSCALL_MUTEX_LOCK => sys_mutex_lock(args[0]),
         SYSCALL_MUTEX_UNLOCK => sys_mutex_unlock(args[0]),
@@ -590,7 +596,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
                     syscall_id, args[0], args[1], args[2]
                 );
             }
-            -38 // ENOSYS
+            Err(Errno::ENOSYS)
         }
     }
 }

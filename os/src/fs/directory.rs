@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{
     overlay::{directory_identity, OverlayDirectory},
     persistent::{PersistentFs, PersistentNode},
@@ -115,7 +117,7 @@ impl File for DirectoryFile {
                 0
             }
             DirectoryIdentity::Persistent(fs, _) => {
-                if fs.readonly() { -30 } else { 0 }
+                if fs.readonly() { Errno::EROFS.as_neg_isize() } else { 0 }
             }
             _ => 0,
         }
@@ -126,21 +128,21 @@ impl File for DirectoryFile {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<alloc::vec::Vec<u8>, isize> {
+    ) -> SysResult<alloc::vec::Vec<u8>> {
         match &self.location.identity {
             DirectoryIdentity::Upper(dir) => {
                 super::overlay::apply_xattr_map(&mut dir.xattrs.exclusive_access(), name, set_val, remove)
             }
             DirectoryIdentity::Lower | DirectoryIdentity::Permanent => {
                 if set_val.is_some() || remove {
-                    Err(-95)
+                    Err(Errno::EOPNOTSUPP)
                 } else if name.is_empty() {
                     Ok(alloc::vec::Vec::new())
                 } else {
-                    Err(-61)
+                    Err(Errno::ENODATA)
                 }
             }
-            _ => Err(-95),
+            _ => Err(Errno::EOPNOTSUPP),
         }
     }
 
@@ -149,7 +151,7 @@ impl File for DirectoryFile {
     }
 
     fn write(&self, _buf: UserBuffer) -> isize {
-        -21 // EISDIR
+        Errno::EISDIR.as_neg_isize() // EISDIR
     }
 
     fn directory(&self) -> Option<&DirectoryFile> {
@@ -177,9 +179,9 @@ impl File for DirectoryFile {
                 0
             }
             DirectoryIdentity::Persistent(fs, _) => {
-                if fs.readonly() { -30 } else { 0 }
+                if fs.readonly() { Errno::EROFS.as_neg_isize() } else { 0 }
             }
-            _ => -30,
+            _ => Errno::EROFS.as_neg_isize(),
         }
     }
 
@@ -190,9 +192,9 @@ impl File for DirectoryFile {
                 0
             }
             DirectoryIdentity::Persistent(fs, _) => {
-                if fs.readonly() { -30 } else { 0 }
+                if fs.readonly() { Errno::EROFS.as_neg_isize() } else { 0 }
             }
-            _ => -30,
+            _ => Errno::EROFS.as_neg_isize(),
         }
     }
 
@@ -219,14 +221,14 @@ impl File for DirectoryFile {
         }
     }
 
-    fn sync_range(&self, _offset: usize, _length: usize) -> Result<(), isize> {
+    fn sync_range(&self, _offset: usize, _length: usize) -> SysResult<()> {
         if let DirectoryIdentity::Persistent(fs, _) = &self.location.identity { fs.sync()?; }
         Ok(())
     }
 
     fn seek_to(&self, position: isize) -> isize {
         if position < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         self.set_position(position as usize);
         position
@@ -234,6 +236,6 @@ impl File for DirectoryFile {
 
     fn seek(&self, delta: isize) -> isize {
         let cur = self.position() as isize;
-        cur.checked_add(delta).map_or(-75, |pos| self.seek_to(pos))
+        cur.checked_add(delta).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
 }

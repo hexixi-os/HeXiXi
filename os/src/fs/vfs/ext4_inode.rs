@@ -3,7 +3,7 @@ use crate::fs::page_cache::InodePageCache;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use hx_abi::{Errno, OpenFlags as AbiOpenFlags, SeekFrom, SysResult};
+use hx_abi::{Errno, OpenFlags, SeekFrom, SysResult};
 use hx_sync::IrqSpinLock;
 use hx_vfs_core::{Dentry, DirEntry, FileType, Inode, InodeMeta, OpenFile, PageCacheView};
 
@@ -107,7 +107,7 @@ impl Inode for Ext4VfsInode {
     fn open(
         self: Arc<Self>,
         dentry: Option<Arc<Dentry>>,
-        flags: AbiOpenFlags,
+        flags: OpenFlags,
     ) -> SysResult<Arc<dyn OpenFile>> {
         let (_, writable) = flags.read_write()?;
         if writable {
@@ -116,7 +116,9 @@ impl Inode for Ext4VfsInode {
         Ok(Arc::new(Ext4VfsOpenFile {
             dentry,
             inode: self,
-            flags: IrqSpinLock::new(flags),
+            flags: IrqSpinLock::new(
+                flags & !(OpenFlags::CLOEXEC | OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::NOCTTY | OpenFlags::TRUNC),
+            ),
             offset: IrqSpinLock::new(0),
         }))
     }
@@ -129,7 +131,7 @@ impl Inode for Ext4VfsInode {
 struct Ext4VfsOpenFile {
     dentry: Option<Arc<Dentry>>,
     inode: Arc<Ext4VfsInode>,
-    flags: IrqSpinLock<AbiOpenFlags>,
+    flags: IrqSpinLock<OpenFlags>,
     offset: IrqSpinLock<usize>,
 }
 
@@ -142,12 +144,15 @@ impl OpenFile for Ext4VfsOpenFile {
         Some(Arc::clone(&self.inode) as Arc<dyn Inode>)
     }
 
-    fn flags(&self) -> AbiOpenFlags {
+    fn flags(&self) -> OpenFlags {
         *self.flags.lock()
     }
 
-    fn set_flags(&self, flags: AbiOpenFlags) -> SysResult<()> {
-        *self.flags.lock() = flags;
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        let mutable = OpenFlags::APPEND | OpenFlags::NONBLOCK | OpenFlags::ASYNC
+            | OpenFlags::DIRECT | OpenFlags::NOATIME;
+        let mut current = self.flags.lock();
+        *current = (*current & !mutable) | (flags & mutable);
         Ok(())
     }
 

@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{MapPermission, VirtPageNum, USER_END};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::Executable;
@@ -5,7 +7,6 @@ use crate::syscall::signal::{SIGCTX_VA, SIGSTUB_VA};
 use alloc::{string::String, vec, vec::Vec};
 use core::ops::Range;
 
-const ENOEXEC: isize = -8;
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const MAX_PROGRAM_TABLE_SIZE: usize = 64 * 1024;
@@ -46,7 +47,7 @@ pub struct ElfImage {
 }
 
 impl ElfImage {
-    pub(super) fn parse(source: Executable) -> Result<(Self, ElfHeaders), isize> {
+    pub(super) fn parse(source: Executable) -> SysResult<(Self, ElfHeaders)> {
         let mut header = [0; ELF_HEADER_SIZE];
         if source.read_at(0, &mut header) != header.len()
             || header[..7] != *b"\x7fELF\x02\x01\x01"
@@ -56,7 +57,7 @@ impl ElfImage {
             || u16_at(&header, 52) as usize != ELF_HEADER_SIZE
             || u16_at(&header, 54) as usize != PROGRAM_HEADER_SIZE
         {
-            return Err(ENOEXEC);
+            return Err(Errno::ENOEXEC);
         }
         let entry = word_at(&header, 24);
         let phoff = word_at(&header, 32);
@@ -69,11 +70,11 @@ impl ElfImage {
                 .filter(|&end| end <= source.len())
                 .is_none()
         {
-            return Err(ENOEXEC);
+            return Err(Errno::ENOEXEC);
         }
         let mut programs = vec![0; phlen];
         if source.read_at(phoff, &mut programs) != phlen {
-            return Err(ENOEXEC);
+            return Err(Errno::ENOEXEC);
         }
 
         let mut segments = Vec::new();
@@ -91,16 +92,16 @@ impl ElfImage {
                         .checked_add(file_size)
                         .map_or(true, |end| end > source.len())
                 {
-                    return Err(ENOEXEC);
+                    return Err(Errno::ENOEXEC);
                 }
                 let mut path = vec![0; file_size];
                 if source.read_at(offset, &mut path) != file_size
                     || path.pop() != Some(0)
                     || path.contains(&0)
                 {
-                    return Err(ENOEXEC);
+                    return Err(Errno::ENOEXEC);
                 }
-                interpreter = Some(String::from_utf8(path).map_err(|_| ENOEXEC)?);
+                interpreter = Some(String::from_utf8(path).map_err(|_| Errno::ENOEXEC)?);
             }
             if kind != PT_LOAD {
                 continue;
@@ -109,7 +110,7 @@ impl ElfImage {
             let mem_size = word_at(program, 40);
             let alignment = word_at(program, 48);
             if file_size > mem_size {
-                return Err(ENOEXEC);
+                return Err(Errno::ENOEXEC);
             }
             if mem_size == 0 {
                 continue;
@@ -117,7 +118,7 @@ impl ElfImage {
             let end = start
                 .checked_add(mem_size)
                 .filter(|&end| end <= USER_END)
-                .ok_or(ENOEXEC)?;
+                .ok_or(Errno::ENOEXEC)?;
             if file_size != 0
                 && (start % PAGE_SIZE != offset % PAGE_SIZE
                     || offset
@@ -125,12 +126,12 @@ impl ElfImage {
                         .filter(|&end| end <= source.len())
                         .is_none())
             {
-                return Err(ENOEXEC);
+                return Err(Errno::ENOEXEC);
             }
             if alignment > 1
                 && (!alignment.is_power_of_two() || start % alignment != offset % alignment)
             {
-                return Err(ENOEXEC);
+                return Err(Errno::ENOEXEC);
             }
             load_alignment = load_alignment.max(alignment);
             let flags = u32_at(program, 4);
@@ -166,7 +167,7 @@ impl ElfImage {
                     && segment.permissions.contains(MapPermission::X)
             })
         {
-            return Err(ENOEXEC);
+            return Err(Errno::ENOEXEC);
         }
         Ok((
             Self {
@@ -191,11 +192,11 @@ impl ElfImage {
         &mut self,
         headers: &mut ElfHeaders,
         minimum_bias: usize,
-    ) -> Result<usize, isize> {
+    ) -> SysResult<usize> {
         let bias = if self.position_independent {
             minimum_bias
                 .checked_add(self.alignment - 1)
-                .ok_or(ENOEXEC)?
+                .ok_or(Errno::ENOEXEC)?
                 & !(self.alignment - 1)
         } else {
             0
@@ -205,11 +206,11 @@ impl ElfImage {
                 .end
                 .checked_add(bias)
                 .filter(|&end| end <= USER_END)
-                .ok_or(ENOEXEC)?;
+                .ok_or(Errno::ENOEXEC)?;
             segment.start += bias;
             segment.file_end += bias;
             if segment.start < SIGCTX_VA + PAGE_SIZE && segment.end > SIGSTUB_VA {
-                return Err(ENOEXEC);
+                return Err(Errno::ENOEXEC);
             }
         }
         headers.entry += bias;
@@ -218,7 +219,7 @@ impl ElfImage {
         Ok(bias)
     }
 
-    pub(super) fn stack_base(&self) -> Result<usize, isize> {
+    pub(super) fn stack_base(&self) -> SysResult<usize> {
         // The parser requires an executable segment containing the entry point.
         let mut base = page_ceil(self.segments.last().unwrap().end) + PAGE_SIZE;
         if base < SIGCTX_VA + PAGE_SIZE && base + USER_STACK_SIZE > SIGSTUB_VA {
@@ -226,7 +227,7 @@ impl ElfImage {
         }
         (base + USER_STACK_SIZE + PAGE_SIZE <= USER_END)
             .then_some(base)
-            .ok_or(ENOEXEC)
+            .ok_or(Errno::ENOEXEC)
     }
 
     pub(super) fn is_official_basic(&self, path: &str, headers: &ElfHeaders) -> bool {

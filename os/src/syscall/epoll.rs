@@ -1,3 +1,6 @@
+use hx_abi::SysResult;
+use super::user_abi::{abi_bytes, read_abi};
+use hx_abi::{EpollEvent, Errno};
 use super::fs::{file_by_fd, poll_deadline, poll_file, poll_wait, with_io_file};
 use super::net::install;
 use crate::fs::File;
@@ -19,7 +22,7 @@ const EPOLLET: u32 = 1 << 31;
 const IN_EVENTS: u32 = 1 | 8 | 16 | 0x40 | 0x2000;
 const OUT_EVENTS: u32 = 4 | 0x100;
 const SUPPORTED_EVENTS: u32 = 0x2000 | 0x1ff | EPOLLONESHOT | EPOLLET;
-const EVENT_SIZE: usize = 16;
+const EVENT_SIZE: usize = core::mem::size_of::<EpollEvent>();
 const MAX_WATCHES: usize = 1024;
 
 struct Watch {
@@ -80,14 +83,14 @@ impl Epoll {
         fd: usize,
         target: Arc<dyn File + Send + Sync>,
         pointer: usize,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD)
             || target.as_any().is::<Epoll>()
         {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if target.pollable().is_none() {
-            return Err(-1);
+            return Err(Errno::EPERM);
         }
         let target = Arc::downgrade(&target);
         let mut watches = self.watches.exclusive_access();
@@ -96,20 +99,14 @@ impl Epoll {
             .iter()
             .position(|watch| watch.fd == fd && watch.file.ptr_eq(&target));
         if op == EPOLL_CTL_DEL {
-            watches.remove(existing.ok_or(-2isize)?);
+            watches.remove(existing.ok_or(Errno::ENOENT)?);
             return Ok(());
         }
         let token = current_user_token();
-        let user =
-            translated_byte_buffer(token, pointer as *const u8, EVENT_SIZE, MapPermission::R)
-                .ok_or(-14isize)?;
-        // RV64 and LA64 both place the 64-bit data field at offset eight.
-        let mut bytes = UserBuffer::new(user).into_iter().map(|byte| byte.read());
-        let events = u32::from_ne_bytes(core::array::from_fn(|_| bytes.next().unwrap()));
-        let mut data_bytes = bytes.skip(4);
-        let data = u64::from_ne_bytes(core::array::from_fn(|_| data_bytes.next().unwrap()));
+        let EpollEvent { events, data, .. } =
+            read_abi(token, pointer as *const u8)?;
         if events & !SUPPORTED_EVENTS != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let watch = Watch {
             fd,
@@ -123,21 +120,21 @@ impl Epoll {
             last_out_gen: 0,
         };
         match op {
-            EPOLL_CTL_ADD if existing.is_some() => Err(-17),
-            EPOLL_CTL_ADD if watches.len() >= MAX_WATCHES => Err(-28),
+            EPOLL_CTL_ADD if existing.is_some() => Err(Errno::EEXIST),
+            EPOLL_CTL_ADD if watches.len() >= MAX_WATCHES => Err(Errno::ENOSPC),
             EPOLL_CTL_ADD => {
                 watches.push_back(watch);
                 Ok(())
             }
             EPOLL_CTL_MOD => {
-                watches[existing.ok_or(-2isize)?] = watch;
+                watches[existing.ok_or(Errno::ENOENT)?] = watch;
                 Ok(())
             }
-            _ => Err(-22),
+            _ => Err(Errno::EINVAL),
         }
     }
 
-    fn collect(&self, pointer: usize, max_events: usize) -> Result<usize, isize> {
+    fn collect(&self, pointer: usize, max_events: usize) -> SysResult<usize> {
         let token = current_user_token();
         let mut watches = self.watches.exclusive_access();
         watches.retain(|watch| watch.file.strong_count() != 0);
@@ -165,12 +162,10 @@ impl Epoll {
                 ) {
                     Some(buffer) => UserBuffer::new(buffer),
                     None if written != 0 => break,
-                    None => return Err(-14),
+                    None => return Err(Errno::EFAULT),
                 };
-                let mut event = [0; EVENT_SIZE];
-                event[..4].copy_from_slice(&active.to_ne_bytes());
-                event[8..].copy_from_slice(&watch.data.to_ne_bytes());
-                buffer.copy_from(&event);
+                let event = EpollEvent { events: active, data: watch.data, reserved: 0 };
+                buffer.copy_from(abi_bytes(&event));
                 written += 1;
                 if watch.events & EPOLLET != 0 {
                     watch.edge_reported = true;
@@ -202,7 +197,7 @@ impl File for Epoll {
         0
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
     fn poll_readable(&self) -> bool {
         self.watches
@@ -218,40 +213,39 @@ impl File for Epoll {
     }
 }
 
-pub(super) fn create([flags, ..]: [usize; 6]) -> isize {
+pub(super) fn create([flags, ..]: [usize; 6]) -> SysResult {
     if flags & !EPOLL_CLOEXEC != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let epoll = Arc::new(Epoll {
         watches: unsafe { UPSafeCell::new(VecDeque::new()) },
     });
-    install(epoll, flags != 0).map_or_else(|error| error, |fd| fd as isize)
+    install(epoll, flags != 0)
 }
 
-pub(super) fn ctl([epfd, op, fd, pointer, ..]: [usize; 6]) -> isize {
+pub(super) fn ctl([epfd, op, fd, pointer, ..]: [usize; 6]) -> SysResult {
     (|| {
         let epoll = file_by_fd(epfd)?;
         let target = file_by_fd(fd)?;
         epoll
             .as_any()
             .downcast_ref::<Epoll>()
-            .ok_or(-22isize)?
+            .ok_or(Errno::EINVAL)?
             .ctl(op, fd, target, pointer)
     })()
-    .err()
-    .unwrap_or(0)
+    .map(|_| 0)
 }
 
 pub(super) fn wait(
     [fd, pointer, max, timeout, mask, mask_size]: [usize; 6],
     timespec: bool,
-) -> isize {
+) -> SysResult {
     let result = (|| {
         if max == 0 || max > i32::MAX as usize / EVENT_SIZE {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if pointer == 0 || pointer.checked_add(max * EVENT_SIZE).is_none() {
-            return Err(-14);
+            return Err(Errno::EFAULT);
         }
         let deadline = if timespec {
             poll_deadline(timeout)?
@@ -263,11 +257,11 @@ pub(super) fn wait(
             })
         };
         with_io_file(file_by_fd(fd)?, |file| {
-            let epoll = file.as_any().downcast_ref::<Epoll>().ok_or(-22isize)?;
+            let epoll = file.as_any().downcast_ref::<Epoll>().ok_or(Errno::EINVAL)?;
             super::signal::with_signal_mask(mask, mask_size, || {
                 poll_wait(deadline, || epoll.collect(pointer, max))
             })
         })
     })();
-    result.map_or_else(|error| error, |count| count as isize)
+    result
 }

@@ -1,5 +1,7 @@
 mod file;
 
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{open_directory, page_cache, DirectoryIdentity, File, OpenFlags};
 use crate::drivers::block::{secondary_disk, EasyFsBlockAdapter, SecondaryDisk};
 use crate::sync::UPSafeCell;
@@ -20,18 +22,18 @@ const MS_SILENT: usize = 1 << 15;
 const DEVICE_BASE: u64 = 1 << 25;
 static ACTIVE: UPSafeCell<Option<Weak<PersistentFs>>> = unsafe { UPSafeCell::new(None) };
 
-pub(super) fn errno(error: FsError) -> isize {
+pub(super) fn errno(error: FsError) -> Errno {
     match error {
-        FsError::Invalid => -22,
-        FsError::NoSpace => -28,
-        FsError::Exists => -17,
-        FsError::NotFound => -2,
-        FsError::NotDirectory => -20,
-        FsError::IsDirectory => -21,
-        FsError::NotEmpty => -39,
-        FsError::NameTooLong => -36,
-        FsError::FileTooLarge => -27,
-        FsError::CrossDevice => -18,
+        FsError::Invalid => Errno::EINVAL,
+        FsError::NoSpace => Errno::ENOSPC,
+        FsError::Exists => Errno::EEXIST,
+        FsError::NotFound => Errno::ENOENT,
+        FsError::NotDirectory => Errno::ENOTDIR,
+        FsError::IsDirectory => Errno::EISDIR,
+        FsError::NotEmpty => Errno::ENOTEMPTY,
+        FsError::NameTooLong => Errno::ENAMETOOLONG,
+        FsError::FileTooLarge => Errno::EFBIG,
+        FsError::CrossDevice => Errno::EXDEV,
     }
 }
 
@@ -83,12 +85,12 @@ impl Drop for PersistentNode {
 }
 
 impl PersistentFs {
-    pub(super) fn mount(source: &str, flags: usize) -> Result<Arc<Self>, isize> {
+    pub(super) fn mount(source: &str, flags: usize) -> SysResult<Arc<Self>> {
         if source != "/dev/vdb" {
-            return Err(-19);
+            return Err(Errno::ENODEV);
         }
         if flags & !(MS_RDONLY | MS_SILENT) != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if ACTIVE
             .exclusive_access()
@@ -96,17 +98,17 @@ impl PersistentFs {
             .and_then(Weak::upgrade)
             .is_some()
         {
-            return Err(-16);
+            return Err(Errno::EBUSY);
         }
-        let disk = secondary_disk().ok_or(-19isize)?;
+        let disk = secondary_disk().ok_or(Errno::ENODEV)?;
         let readonly = flags & MS_RDONLY != 0;
         if !readonly && disk.readonly() {
-            return Err(-30);
+            return Err(Errno::EROFS);
         }
         let mut header = [0; easy_fs::BLOCK_SZ];
         disk.read_sector(0, &mut header)?;
         if u32::from_le_bytes(header[..4].try_into().unwrap()) != MAGIC as u32 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let device: Arc<dyn BlockDevice> = EasyFsBlockAdapter::new(disk.clone());
         let filesystem =
@@ -123,14 +125,14 @@ impl PersistentFs {
         Ok(fs)
     }
 
-    pub(super) fn sync_active() -> Result<(), isize> {
+    pub(super) fn sync_active() -> SysResult<()> {
         let active = ACTIVE.exclusive_access().as_ref().and_then(Weak::upgrade);
         active.map_or(Ok(()), |fs| fs.sync())
     }
 
-    fn check_writable(&self) -> Result<(), isize> {
+    fn check_writable(&self) -> SysResult<()> {
         if self.readonly {
-            Err(-30)
+            Err(Errno::EROFS)
         } else {
             Ok(())
         }
@@ -150,25 +152,25 @@ impl PersistentFs {
         self.root.id() + 1
     }
 
-    fn lookup(&self, relative: &str) -> Result<Arc<Inode>, isize> {
+    fn lookup(&self, relative: &str) -> SysResult<Arc<Inode>> {
         let mut node = self.root.clone();
         for part in relative.split('/').filter(|part| !part.is_empty()) {
             if !node.is_dir() {
-                return Err(-20);
+                return Err(Errno::ENOTDIR);
             }
-            node = node.find(part).ok_or(-2isize)?;
+            node = node.find(part).ok_or(Errno::ENOENT)?;
         }
         Ok(node)
     }
 
-    fn parent<'a>(&self, path: &'a str) -> Result<(Arc<Inode>, &'a str), isize> {
+    fn parent<'a>(&self, path: &'a str) -> SysResult<(Arc<Inode>, &'a str)> {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         if name.is_empty() {
-            return Err(-16);
+            return Err(Errno::EBUSY);
         }
         let node = self.lookup(parent)?;
         if !node.is_dir() {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         Ok((node, name))
     }
@@ -195,7 +197,7 @@ impl PersistentFs {
             .clone()
     }
 
-    pub(super) fn is_directory(&self, relative: &str) -> Result<bool, isize> {
+    pub(super) fn is_directory(&self, relative: &str) -> SysResult<bool> {
         self.lookup(relative).map(|node| node.is_dir())
     }
 
@@ -203,10 +205,10 @@ impl PersistentFs {
         self: &Arc<Self>,
         relative: &str,
         full: &str,
-    ) -> Result<DirectoryIdentity, isize> {
+    ) -> SysResult<DirectoryIdentity> {
         let inode = self.lookup(relative)?;
         if !inode.is_dir() {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         Ok(DirectoryIdentity::Persistent(
             self.clone(),
@@ -219,13 +221,13 @@ impl PersistentFs {
         relative: &str,
         full: &str,
         flags: OpenFlags,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let inode = match self.lookup(relative) {
-            Ok(_) if exclusive => return Err(-17),
+            Ok(_) if exclusive => return Err(Errno::EEXIST),
             Ok(inode) => inode,
-            Err(-2)
-                if flags.contains(OpenFlags::CREATE) && !flags.contains(OpenFlags::DIRECTORY) =>
+            Err(Errno::ENOENT)
+                if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) =>
             {
                 self.check_writable()?;
                 let (parent, name) = self.parent(relative)?;
@@ -242,7 +244,7 @@ impl PersistentFs {
             );
         }
         if flags.contains(OpenFlags::DIRECTORY) {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         Ok(Arc::new(PersistentFile::open(
             self.clone(),
@@ -255,18 +257,18 @@ impl PersistentFs {
         self: &Arc<Self>,
         relative: &str,
         full: &str,
-    ) -> Result<PersistentExecutable, isize> {
+    ) -> SysResult<PersistentExecutable> {
         let inode = self.lookup(relative)?;
         if inode.is_dir() {
-            return Err(-13);
+            return Err(Errno::EACCES);
         }
         PersistentExecutable::open(self.clone(), self.node(inode, full))
     }
 
-    pub(super) fn mkdir(&self, relative: &str) -> Result<(), isize> {
+    pub(super) fn mkdir(&self, relative: &str) -> SysResult<()> {
         self.check_writable()?;
         if relative.is_empty() {
-            return Err(-17);
+            return Err(Errno::EEXIST);
         }
         let (parent, name) = self.parent(relative)?;
         parent.try_create(name, true).map(|_| ()).map_err(errno)
@@ -281,7 +283,7 @@ impl PersistentFs {
         }
     }
 
-    pub(super) fn unlink(&self, relative: &str, directory: bool) -> Result<(), isize> {
+    pub(super) fn unlink(&self, relative: &str, directory: bool) -> SysResult<()> {
         self.check_writable()?;
         let (parent, name) = self.parent(relative)?;
         self.detach(parent.unlink(name, directory).map_err(errno)?);
@@ -295,7 +297,7 @@ impl PersistentFs {
         old_full: &str,
         new_full: &str,
         no_replace: bool,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         self.check_writable()?;
         let (old_parent, old_name) = self.parent(old)?;
         let (new_parent, new_name) = self.parent(new)?;
@@ -341,7 +343,7 @@ impl PersistentFs {
         entries
     }
 
-    fn barrier(&self) -> Result<(), isize> {
+    fn barrier(&self) -> SysResult<()> {
         if self.readonly {
             return Ok(());
         }
@@ -349,7 +351,7 @@ impl PersistentFs {
         self.disk.flush_disk()
     }
 
-    pub(super) fn sync(&self) -> Result<(), isize> {
+    pub(super) fn sync(&self) -> SysResult<()> {
         if self.readonly {
             return Ok(());
         }

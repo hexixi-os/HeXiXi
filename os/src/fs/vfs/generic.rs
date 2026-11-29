@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use hx_abi::{Errno, OpenFlags as AbiOpenFlags, StatFs, SysResult};
+use hx_abi::{Errno, StatFs, SysResult};
 use hx_vfs_core::{Dentry, FileSystem, FileType, MetaPatch};
 
 // ============================================================================
@@ -19,18 +19,17 @@ use hx_vfs_core::{Dentry, FileSystem, FileType, MetaPatch};
 pub(super) struct GenericVfsFs(pub(super) Arc<dyn FileSystem>);
 
 impl GenericVfsFs {
-    fn resolve_dentry(&self, rel: &str, follow_final: bool) -> Result<Arc<Dentry>, isize> {
+    fn resolve_dentry(&self, rel: &str, follow_final: bool) -> SysResult<Arc<Dentry>> {
         let root = self.0.root_dentry();
         if rel.is_empty() {
             return Ok(root);
         }
         hx_vfs_core::resolve_path(&root, &root, rel, follow_final)
-            .map_err(Errno::as_neg_isize)
     }
 
-    fn resolve_parent_dentry(&self, rel: &str) -> Result<(Arc<Dentry>, String), isize> {
+    fn resolve_parent_dentry(&self, rel: &str) -> SysResult<(Arc<Dentry>, String)> {
         let root = self.0.root_dentry();
-        hx_vfs_core::resolve_parent(&root, &root, rel).map_err(Errno::as_neg_isize)
+        hx_vfs_core::resolve_parent(&root, &root, rel)
     }
 }
 
@@ -80,16 +79,16 @@ impl KernelFs for GenericVfsFs {
             .map_or(1, |inode| inode.ino() as u32)
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         let dentry = self.resolve_dentry(rel, false)?;
-        let inode = dentry.inode().ok_or(-2isize)?;
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let inode = dentry.inode().ok_or(Errno::ENOENT)?;
+        let meta = inode.metadata()?;
         Ok(meta.kind == FileType::Directory)
     }
 
-    fn working_directory(&self, full: &str, rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, rel: &str) -> SysResult<DirectoryIdentity> {
         if !self.path_is_directory(rel)? {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         let _ = full;
         Ok(DirectoryIdentity::Permanent)
@@ -102,65 +101,52 @@ impl KernelFs for GenericVfsFs {
         flags: OpenFlags,
         permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        let create = flags.contains(OpenFlags::CREATE);
-        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        let create = flags.contains(OpenFlags::CREAT);
+        let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let directory = flags.contains(OpenFlags::DIRECTORY);
 
         let dentry = match self.resolve_dentry(rel, false) {
-            Ok(_) if exclusive => return Err(-17),
+            Ok(_) if exclusive => return Err(Errno::EEXIST),
             Ok(d) => d,
-            Err(-2) if create && !directory => {
+            Err(Errno::ENOENT) if create && !directory => {
                 let (parent, name) = self.resolve_parent_dentry(rel)?;
                 parent
                     .create_child(&name, FileType::Regular, permissions)
-                    .map_err(Errno::as_neg_isize)?
+                    ?
             }
             Err(e) => return Err(e),
         };
-        let inode = dentry.inode().ok_or(-2isize)?;
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let inode = dentry.inode().ok_or(Errno::ENOENT)?;
+        let meta = inode.metadata()?;
         if meta.kind == FileType::Directory {
             return open_directory(full, flags, DirectoryIdentity::Permanent, status);
         }
         if directory {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         if meta.kind == FileType::Symlink {
-            return Err(-40);
-        }
-        let mut abi_flags = if flags.contains(OpenFlags::RDWR) {
-            AbiOpenFlags::RDWR
-        } else if flags.contains(OpenFlags::WRONLY) {
-            AbiOpenFlags::WRONLY
-        } else {
-            AbiOpenFlags::RDONLY
-        };
-        if flags.contains(OpenFlags::TRUNC) {
-            abi_flags |= AbiOpenFlags::TRUNC;
-        }
-        if flags.contains(OpenFlags::APPEND) {
-            abi_flags |= AbiOpenFlags::APPEND;
+            return Err(Errno::ELOOP);
         }
         let opened = inode
-            .open(Some(dentry), abi_flags)
-            .map_err(Errno::as_neg_isize)?;
+            .open(Some(dentry), flags)
+            ?;
         Ok(Arc::new(VfsOpenFile::new(opened)))
     }
 
-    fn open_executable(&self, _full: &str, rel: &str) -> Result<Executable, isize> {
+    fn open_executable(&self, _full: &str, rel: &str) -> SysResult<Executable> {
         let dentry = self.resolve_dentry(rel, true)?;
-        let inode = dentry.inode().ok_or(-2isize)?;
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let inode = dentry.inode().ok_or(Errno::ENOENT)?;
+        let meta = inode.metadata()?;
         if meta.kind != FileType::Regular {
-            return Err(-13);
+            return Err(Errno::EACCES);
         }
         let mut data = alloc::vec![0u8; meta.size as usize];
         let mut off = 0usize;
         while off < data.len() {
             let n = inode
                 .read_at(off, &mut data[off..])
-                .map_err(Errno::as_neg_isize)?;
+                ?;
             if n == 0 {
                 break;
             }
@@ -170,52 +156,48 @@ impl KernelFs for GenericVfsFs {
         Ok(Executable::Snapshot(data))
     }
 
-    fn find_symlink(&self, rel: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+    fn find_symlink(&self, rel: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
         let Ok(dentry) = self.resolve_dentry(rel, false) else {
             return Ok(None);
         };
         let Some(inode) = dentry.inode() else {
             return Ok(None);
         };
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let meta = inode.metadata()?;
         if meta.kind == FileType::Symlink {
-            let target = inode.readlink().map_err(Errno::as_neg_isize)?;
+            let target = inode.readlink()?;
             return Ok(Some(Arc::new(Symlink::new(target.into_bytes(), None, None))));
         }
         Ok(None)
     }
 
-    fn symlink(&self, _full: &str, rel: &str, target: Vec<u8>) -> Result<(), isize> {
-        let target_str = core::str::from_utf8(&target).map_err(|_| -22isize)?;
+    fn symlink(&self, _full: &str, rel: &str, target: Vec<u8>) -> SysResult<()> {
+        let target_str = core::str::from_utf8(&target).map_err(|_| Errno::EINVAL)?;
         let (parent, name) = self.resolve_parent_dentry(rel)?;
         parent
             .symlink_child(&name, target_str)
             .map(|_| ())
-            .map_err(Errno::as_neg_isize)
     }
 
-    fn mkdir(&self, _full: &str, rel: &str, permissions: u16) -> Result<(), isize> {
+    fn mkdir(&self, _full: &str, rel: &str, permissions: u16) -> SysResult<()> {
         let (parent, name) = self.resolve_parent_dentry(rel)?;
         parent
             .create_child(&name, FileType::Directory, permissions)
             .map(|_| ())
-            .map_err(Errno::as_neg_isize)
     }
 
-    fn link(&self, _old_full: &str, old_rel: &str, _new_full: &str, new_rel: &str) -> Result<(), isize> {
+    fn link(&self, _old_full: &str, old_rel: &str, _new_full: &str, new_rel: &str) -> SysResult<()> {
         let target = self.resolve_dentry(old_rel, false)?;
         let (parent, name) = self.resolve_parent_dentry(new_rel)?;
         parent
             .link_child(&name, &target)
             .map(|_| ())
-            .map_err(Errno::as_neg_isize)
     }
 
-    fn unlink(&self, _full: &str, rel: &str, remove_directory: bool) -> Result<(), isize> {
+    fn unlink(&self, _full: &str, rel: &str, remove_directory: bool) -> SysResult<()> {
         let (parent, name) = self.resolve_parent_dentry(rel)?;
         parent
             .unlink_child(&name, remove_directory)
-            .map_err(Errno::as_neg_isize)
     }
 
     fn rename(
@@ -226,12 +208,11 @@ impl KernelFs for GenericVfsFs {
         new_rel: &str,
         _is_directory: bool,
         _no_replace: bool,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let (old_parent, old_name) = self.resolve_parent_dentry(old_rel)?;
         let (new_parent, new_name) = self.resolve_parent_dentry(new_rel)?;
         old_parent
             .rename_child(&old_name, &new_parent, &new_name)
-            .map_err(Errno::as_neg_isize)
     }
 
     fn list_dir(&self, _full: &str, rel: &str) -> Vec<(String, u32, u8)> {
@@ -249,10 +230,10 @@ impl KernelFs for GenericVfsFs {
             .collect()
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         let dentry = self.resolve_dentry(rel, false)?;
-        let inode = dentry.inode().ok_or(-2isize)?;
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let inode = dentry.inode().ok_or(Errno::ENOENT)?;
+        let meta = inode.metadata()?;
         Ok((meta.mode, meta.uid, meta.gid))
     }
 
@@ -261,10 +242,10 @@ impl KernelFs for GenericVfsFs {
         _full: &str,
         rel: &str,
         update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let dentry = self.resolve_dentry(rel, false)?;
-        let inode = dentry.inode().ok_or(-2isize)?;
-        let meta = inode.metadata().map_err(Errno::as_neg_isize)?;
+        let inode = dentry.inode().ok_or(Errno::ENOENT)?;
+        let meta = inode.metadata()?;
         let (mode, uid, gid) = update(meta.mode, meta.uid, meta.gid)?;
         inode
             .set_metadata(MetaPatch {
@@ -273,6 +254,5 @@ impl KernelFs for GenericVfsFs {
                 gid,
                 ..MetaPatch::default()
             })
-            .map_err(Errno::as_neg_isize)
     }
 }

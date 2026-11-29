@@ -41,11 +41,11 @@ pub(crate) struct PendingExec {
     prepared: Counters,
 }
 
-pub(crate) fn measure(path: *const u8, load: impl FnOnce() -> isize) -> isize {
+pub(crate) fn measure(path: *const u8, load: impl FnOnce() -> hx_abi::SysResult) -> hx_abi::SysResult {
     let path = translated_path(current_user_token(), path).unwrap_or_default();
     let start = Counters::now();
     let result = load();
-    if result >= 0 {
+    if result.is_ok() {
         let prepared = Counters::now().since(&start);
         current_process().inner_exclusive_access().pending_exec = Some(PendingExec {
             path,

@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
 use super::vma::{PageFault, VmaBacking, VmaSpace, USER_END};
@@ -101,7 +103,7 @@ impl MemorySet {
         }
     }
 
-    pub(crate) fn sync_mapped_files(&self, range: &Range<VirtPageNum>) -> Result<(), isize> {
+    pub(crate) fn sync_mapped_files(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
         self.vmas.sync_files(range)
     }
 
@@ -132,7 +134,7 @@ impl MemorySet {
         self.vmas.has_shared_writable_mapping(identity)
     }
 
-    pub(crate) fn mincore_vec(&self, range: Range<VirtPageNum>) -> Result<Vec<u8>, isize> {
+    pub(crate) fn mincore_vec(&self, range: Range<VirtPageNum>) -> SysResult<Vec<u8>> {
         self.check_user_range(&range, MapPermission::empty())?;
         let mut out = Vec::with_capacity(range.end.0 - range.start.0);
         for raw in range.start.0..range.end.0 {
@@ -144,7 +146,7 @@ impl MemorySet {
         Ok(out)
     }
 
-    pub(crate) fn populate_range(&mut self, range: Range<VirtPageNum>) -> Result<(), isize> {
+    pub(crate) fn populate_range(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
         self.check_user_range(&range, MapPermission::empty())?;
         for raw in range.start.0..range.end.0 {
             let vpn = VirtPageNum(raw);
@@ -160,7 +162,7 @@ impl MemorySet {
                     continue;
                 };
                 if !matches!(self.vmas.fault(&mut self.page_table, vpn, access), PageFault::Resolved) {
-                    return Err(-12);
+                    return Err(Errno::ENOMEM);
                 }
             }
         }
@@ -171,10 +173,10 @@ impl MemorySet {
         self.vmas.is_shared_at(vpn)
     }
 
-    pub fn munmap(&mut self, range: Range<VirtPageNum>) -> Result<(), isize> {
+    pub fn munmap(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
         // ELF segments and task resources follow their existing allocation lifecycle.
         if self.framed_overlap_end(&range).is_some() || self.vmas.overlaps_executable(&range) {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let mut tables = Vec::new();
         let retired = self.vmas.unmap(&mut self.page_table, range, &mut tables);
@@ -190,11 +192,11 @@ impl MemorySet {
         fixed_dest: Option<VirtPageNum>,
         may_move: bool,
         mmap_base: VirtPageNum,
-    ) -> Result<VirtPageNum, isize> {
+    ) -> SysResult<VirtPageNum> {
         if let Some(dest) = fixed_dest {
             let target = dest..VirtPageNum(dest.0 + new_pages);
             if self.framed_overlap_end(&target).is_some() || self.vmas.overlaps_executable(&target) {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
         }
         let framed = &self.areas;
@@ -266,7 +268,7 @@ impl MemorySet {
         &self,
         range: &Range<VirtPageNum>,
         permissions: MapPermission,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let mut cursor = range.start;
         while cursor < range.end {
             cursor = if let Some(end) = self.vmas.covered_until(cursor, permissions) {
@@ -276,13 +278,13 @@ impl MemorySet {
                     area.map_perm.contains(MapPermission::U)
                         && area.vpn_range.get_start() <= cursor
                         && cursor < area.vpn_range.get_end()
-                }).map(|area| area.vpn_range.get_end()).ok_or(-12isize)?
+                }).map(|area| area.vpn_range.get_end()).ok_or(Errno::ENOMEM)?
             };
         }
         Ok(())
     }
 
-    pub fn madvise(&self, range: Range<VirtPageNum>, advice: usize) -> Result<(), isize> {
+    pub fn madvise(&self, range: Range<VirtPageNum>, advice: usize) -> SysResult<()> {
         self.check_user_range(&range, MapPermission::U)?;
         if matches!(advice, 9 | 18 | 19) {
             if self.areas.iter().any(|area| {
@@ -290,14 +292,14 @@ impl MemorySet {
                     && area.vpn_range.get_start() <= range.start
                     && range.end <= area.vpn_range.get_end()
             }) {
-                return if advice == 9 { Err(-22) } else { Ok(()) };
+                return if advice == 9 { Err(Errno::EINVAL) } else { Ok(()) };
             }
             self.vmas.madvise_check(range, advice)?;
         }
         Ok(())
     }
 
-    pub fn mprotect(&mut self, range: Range<VirtPageNum>, permissions: MapPermission) -> Result<(), isize> {
+    pub fn mprotect(&mut self, range: Range<VirtPageNum>, permissions: MapPermission) -> SysResult<()> {
         self.check_user_range(&range, permissions)?;
         self.vmas.protect(&mut self.page_table, range.clone(), permissions);
         for area in &mut self.areas {
@@ -382,17 +384,15 @@ impl MemorySet {
         }
         memory_set
     }
-    pub fn from_elf(source: Executable) -> Result<(Self, ElfHeaders), isize> {
+    pub fn from_elf(source: Executable) -> SysResult<(Self, ElfHeaders)> {
         Self::load_elf(source, None)
     }
 
-    pub fn from_exec(source: Executable, path: &str) -> Result<(Self, ElfHeaders), isize> {
+    pub fn from_exec(source: Executable, path: &str) -> SysResult<(Self, ElfHeaders)> {
         Self::load_elf(source, Some(path))
     }
 
-    fn load_elf(source: Executable, path: Option<&str>) -> Result<(Self, ElfHeaders), isize> {
-        const ENOEXEC: isize = -8;
-        const ELIBBAD: isize = -80;
+    fn load_elf(source: Executable, path: Option<&str>) -> SysResult<(Self, ElfHeaders)> {
         const PIE_BASE: usize = 0x0400_0000;
         const INTERPRETER_BASE: usize = 0x4000_0000;
         const HEAP_GAP: usize = 0x0400_0000;
@@ -400,7 +400,7 @@ impl MemorySet {
         let (mut image, mut headers) = ElfImage::parse(source)?;
         let interpreter = match (path, headers.interpreter.as_deref()) {
             (_, None) => None,
-            (None, Some(_)) => return Err(ENOEXEC), // Kernel-started init is static.
+            (None, Some(_)) => return Err(Errno::ENOEXEC), // Kernel-started init is static.
             (Some(path), Some(interpreter)) => {
                 if crate::config::legacy_oscomp_image()
                     && image.is_official_basic(path, &headers)
@@ -409,14 +409,14 @@ impl MemorySet {
                 } else {
                     match resolve_path(interpreter).and_then(|p| open_executable(&p)) {
                         Ok(source) => Some(source),
-                        Err(-2) if crate::config::legacy_oscomp_image() => {
-                            let name = interpreter.rsplit('/').next().ok_or(ENOEXEC)?;
+                        Err(Errno::ENOENT) if crate::config::legacy_oscomp_image() => {
+                            let name = interpreter.rsplit('/').next().ok_or(Errno::ENOEXEC)?;
                             let source = if path.starts_with("musl/") && name.starts_with("ld-musl-") {
                                 open_executable("musl/lib/libc.so")?
                             } else if path.starts_with("glibc/") && name.starts_with("ld-linux-") {
                                 open_executable(&alloc::format!("glibc/lib/{}", name))?
                             } else {
-                                return Err(-2);
+                                return Err(Errno::ENOENT);
                             };
                             Some(source)
                         }
@@ -433,11 +433,11 @@ impl MemorySet {
         memory_set.map_elf_image(image);
         if let Some(source) = interpreter {
             if headers.program_addr.is_none() {
-                return Err(ENOEXEC);
+                return Err(Errno::ENOEXEC);
             }
-            let (mut loader, mut loader_headers) = ElfImage::parse(source).map_err(|_| ELIBBAD)?;
+            let (mut loader, mut loader_headers) = ElfImage::parse(source).map_err(|_| Errno::ELIBBAD)?;
             if loader_headers.interpreter.is_some() {
-                return Err(ELIBBAD);
+                return Err(Errno::ELIBBAD);
             }
             let stack_start = (headers.stack_base - PAGE_SIZE) / PAGE_SIZE;
             let stack_end = headers.stack_base + USER_STACK_SIZE + PAGE_SIZE;
@@ -445,12 +445,12 @@ impl MemorySet {
             let minimum_bias = INTERPRETER_BASE.max(stack_end + HEAP_GAP);
             headers.interpreter_base = loader
                 .load_at(&mut loader_headers, minimum_bias)
-                .map_err(|_| ELIBBAD)?;
+                .map_err(|_| Errno::ELIBBAD)?;
             if loader.areas().iter().any(|(range, _)| {
                 !memory_set.vacant(range)
                     || (range.start.0 < stack_end / PAGE_SIZE && range.end.0 > stack_start)
             }) {
-                return Err(ELIBBAD);
+                return Err(Errno::ELIBBAD);
             }
             headers.start_entry = loader_headers.entry;
             memory_set.map_elf_image(loader);
@@ -469,11 +469,10 @@ impl MemorySet {
             );
         }
     }
-    pub fn fork(&mut self) -> Result<Self, isize> {
-        const ENOMEM: isize = -12;
-        let mut child = Self::try_new_bare().ok_or(ENOMEM)?;
+    pub fn fork(&mut self) -> SysResult<Self> {
+        let mut child = Self::try_new_bare().ok_or(Errno::ENOMEM)?;
         if !child.try_map_trampoline() {
-            return Err(ENOMEM);
+            return Err(Errno::ENOMEM);
         }
 
         for area in &self.areas {
@@ -484,16 +483,16 @@ impl MemorySet {
                     page.resident.share_private()
                 } else {
                     // Trap contexts are written through direct kernel mappings.
-                    page.resident.private_copy().map_err(|_| ENOMEM)?
+                    page.resident.private_copy().map_err(|_| Errno::ENOMEM)?
                 };
                 if !child.page_table.try_map(vpn, resident.frame.ppn, resident.flags(page.permissions)) {
-                    return Err(ENOMEM);
+                    return Err(Errno::ENOMEM);
                 }
                 new_area.data_frames.insert(vpn, FramedPage { resident, permissions: page.permissions });
             }
             child.areas.push(new_area);
         }
-        child.vmas = self.vmas.fork_child(&mut child.page_table).ok_or(ENOMEM)?;
+        child.vmas = self.vmas.fork_child(&mut child.page_table).ok_or(Errno::ENOMEM)?;
 
         // Commit the parent's write protection only after the child's mappings succeeded.
         for area in &mut self.areas {

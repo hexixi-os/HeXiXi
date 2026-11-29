@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::user_access::{copy_live_bytes, zero_live_bytes, UserValue};
 use super::{
     frame_alloc, FrameTracker, MapPermission, PageFault, PhysAddr, PhysAddrExt, PhysPageNum,
@@ -247,43 +249,35 @@ pub(crate) fn translated_byte_prefix(
 }
 
 /// Require a NUL terminator before returning a path to a filesystem operation.
-pub fn translated_path(token: usize, ptr: *const u8) -> Result<String, isize> {
-    String::from_utf8(translated_c_bytes(token, ptr)?).map_err(|_| -84)
+pub fn translated_path(token: usize, ptr: *const u8) -> SysResult<String> {
+    String::from_utf8(translated_c_bytes(token, ptr)?).map_err(|_| Errno::EILSEQ)
 }
 
-pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> Result<Vec<u8>, isize> {
-    read_user_string(token, ptr, Vec::push).map_err(|(_, errno)| errno)
-}
-
-fn read_user_string<T: Default>(
-    token: usize,
-    ptr: *const u8,
-    mut push: impl FnMut(&mut T, u8),
-) -> Result<T, (T, isize)> {
+pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> SysResult<Vec<u8>> {
     const PATH_MAX: usize = 4096;
     let page_table = PageTable::from_token(token);
-    let mut string = T::default();
+    let mut string = Vec::new();
     let mut va = ptr as usize;
     let mut page_base = 0;
     for _ in 0..PATH_MAX {
         let offset = va % PAGE_SIZE;
         if page_base == 0 || offset == 0 {
             let Some(ppn) = resolve_user_page(&page_table, va, MapPermission::R) else {
-                return Err((string, -14)); // EFAULT
+                return Err(Errno::EFAULT); // EFAULT
             };
             page_base = match checked_phys_addr(token, va, ppn.into()) {
                 Some(pa) => pa.kernel_address(),
-                None => return Err((string, -14)),
+                None => return Err(Errno::EFAULT),
             };
         }
         let ch = unsafe { u8::load((page_base + offset) as *const u8) };
         if ch == 0 {
             return Ok(string);
         }
-        push(&mut string, ch);
+        string.push(ch);
         va += 1;
     }
-    Err((string, -36)) // ENAMETOOLONG
+    Err(Errno::ENAMETOOLONG) // ENAMETOOLONG
 }
 
 fn typed_user_addr<T>(token: usize, va: usize, access: MapPermission) -> Option<PhysAddr> {

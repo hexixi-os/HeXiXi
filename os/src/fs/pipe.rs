@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::File;
 use crate::mm::{UserBuffer, UserBufferIterator};
 use crate::sync::UPSafeCell;
@@ -24,12 +26,12 @@ impl Pipe {
         readable: bool,
         writable: bool,
         status_flags: u32,
-    ) -> Result<Arc<Self>, isize> {
+    ) -> SysResult<Arc<Self>> {
         let nonblock = status_flags & O_NONBLOCK != 0;
         if writable && !readable && nonblock {
             let ring = buffer.exclusive_access();
             if ring.readers_open == 0 {
-                return Err(-6); // ENXIO: O_WRONLY | O_NONBLOCK with no reader
+                return Err(Errno::ENXIO); // ENXIO: O_WRONLY | O_NONBLOCK with no reader
             }
         }
         {
@@ -70,7 +72,7 @@ impl Pipe {
                     if writable {
                         ring.writers_open -= 1;
                     }
-                    return Err(-4); // EINTR
+                    return Err(Errno::EINTR); // EINTR
                 }
                 drop(ring);
                 block_current_and_run_next();
@@ -86,7 +88,7 @@ impl Pipe {
                     if writable {
                         ring.writers_open -= 1;
                     }
-                    return Err(-4);
+                    return Err(Errno::EINTR);
                 }
             }
         }
@@ -107,21 +109,21 @@ impl Pipe {
         self.buffer.exclusive_access().available_read()
     }
 
-    pub fn set_pipe_size(&self, requested: usize, privileged: bool) -> isize {
+    pub fn set_pipe_size(&self, requested: usize, privileged: bool) -> SysResult {
         if requested > i32::MAX as usize {
-            return -22;
+            return Err(Errno::EINVAL);
         }
         let rounded = requested.max(PIPE_BUF).next_power_of_two();
         if !privileged && rounded > MAX_PIPE_SZ {
-            return -1; // EPERM
+            return Err(Errno::EPERM); // EPERM
         }
         if rounded > 4 * 1024 * 1024 {
-            return -12; // ENOMEM cap to protect kernel heap
+            return Err(Errno::ENOMEM); // ENOMEM cap to protect kernel heap
         }
         let mut ring = self.buffer.exclusive_access();
         let avail = ring.available_read();
         if rounded < avail {
-            return -16; // EBUSY
+            return Err(Errno::EBUSY); // EBUSY
         }
         if rounded != ring.arr.len() {
             let mut next = alloc::vec![0u8; rounded].into_boxed_slice();
@@ -145,7 +147,7 @@ impl Pipe {
             };
             ring.writers.wake_all();
         }
-        rounded as isize
+        Ok(rounded)
     }
 
     /// Move bytes under both pipe borrows. Release them before waiting.
@@ -166,7 +168,7 @@ impl Pipe {
                 drop(output_ring);
                 drop(input_ring);
                 crate::syscall::signal::queue_current(13);
-                return -32;
+                return Errno::EPIPE.as_neg_isize();
             } else {
                 let count = available.min(output_ring.available_write()).min(scratch.len());
                 if count > 0 {
@@ -181,10 +183,10 @@ impl Pipe {
                 &output_ring.writers
             };
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             if !waiters.register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             drop(output_ring);
             drop(input_ring);
@@ -194,7 +196,7 @@ impl Pipe {
             }
             crate::task::check_kill_current();
             if crate::syscall::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
@@ -218,7 +220,7 @@ impl Pipe {
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return -32;
+                return Errno::EPIPE.as_neg_isize();
             }
             let count = ring.available_write().min(scratch.len());
             if count > 0 {
@@ -231,10 +233,10 @@ impl Pipe {
                 return copied;
             }
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             if !ring.writers.register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             drop(ring);
             block_current_and_run_next();
@@ -243,14 +245,14 @@ impl Pipe {
             }
             crate::task::check_kill_current();
             if crate::syscall::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
 
     pub fn peek_kernel(&self, dst: &mut [u8], force_nonblock: bool) -> isize {
         if !self.readable {
-            return -9;
+            return Errno::EBADF.as_neg_isize();
         }
         if dst.is_empty() {
             return 0;
@@ -268,10 +270,10 @@ impl Pipe {
                 return 0;
             }
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             if !ring.readers.register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             drop(ring);
             block_current_and_run_next();
@@ -280,21 +282,21 @@ impl Pipe {
             }
             crate::task::check_kill_current();
             if crate::syscall::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
 
     pub fn write_kernel(&self, src: &[u8], force_nonblock: bool) -> isize {
         if !self.writable {
-            return -9;
+            return Errno::EBADF.as_neg_isize();
         }
         if src.is_empty() {
             let ring = self.buffer.exclusive_access();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return -32;
+                return Errno::EPIPE.as_neg_isize();
             }
             return 0;
         }
@@ -305,16 +307,16 @@ impl Pipe {
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return if written == 0 { -32 } else { written as isize };
+                return if written == 0 { Errno::EPIPE.as_neg_isize() } else { written as isize };
             }
             let avail = ring.available_write();
             let rem = src.len() - written;
             if avail == 0 || (nonblock && rem <= PIPE_BUF && avail < rem) {
                 if nonblock {
-                    return if written == 0 { -11 } else { written as isize };
+                    return if written == 0 { Errno::EAGAIN.as_neg_isize() } else { written as isize };
                 }
                 if !ring.writers.register_current_interruptible() {
-                    return if written == 0 { -4 } else { written as isize };
+                    return if written == 0 { Errno::EINTR.as_neg_isize() } else { written as isize };
                 }
                 drop(ring);
                 block_current_and_run_next();
@@ -323,7 +325,7 @@ impl Pipe {
                 }
                 crate::task::check_kill_current();
                 if crate::syscall::signal::current_wait_interrupted() {
-                    return if written == 0 { -4 } else { written as isize };
+                    return if written == 0 { Errno::EINTR.as_neg_isize() } else { written as isize };
                 }
                 continue;
             }
@@ -647,10 +649,10 @@ impl File for Pipe {
                 return 0;
             }
             if nonblock {
-                return -11; // EAGAIN
+                return Errno::EAGAIN.as_neg_isize(); // EAGAIN
             }
             if !ring.readers.register_current_interruptible() {
-                return -4; // EINTR
+                return Errno::EINTR.as_neg_isize(); // EINTR
             }
             drop(ring);
             buf_iter = block_pipe_io(buf_iter);
@@ -665,7 +667,7 @@ impl File for Pipe {
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return -32;
+                return Errno::EPIPE.as_neg_isize();
             }
             return 0;
         }
@@ -677,7 +679,7 @@ impl File for Pipe {
             if ring.all_read_ends_closed() {
                 crate::syscall::signal::queue_current(13); // SIGPIPE
                 return if write_size == 0 {
-                    -32
+                    Errno::EPIPE.as_neg_isize()
                 } else {
                     write_size as isize
                 };
@@ -687,14 +689,14 @@ impl File for Pipe {
             if available == 0 || (nonblock && rem <= PIPE_BUF && available < rem) {
                 if nonblock {
                     return if write_size == 0 {
-                        -11 // EAGAIN
+                        Errno::EAGAIN.as_neg_isize() // EAGAIN
                     } else {
                         write_size as isize
                     };
                 }
                 if !ring.writers.register_current_interruptible() {
                     return if write_size == 0 {
-                        -4
+                        Errno::EINTR.as_neg_isize()
                     } else {
                         write_size as isize
                     };

@@ -2,9 +2,12 @@
 //! `eventfd2(19)`, `signalfd4(74)`, `timerfd_create(85)`, `timerfd_settime(86)`,
 //! `timerfd_gettime(87)`, and `memfd_create(279)`.
 
+use hx_abi::SysResult;
+use super::user_abi::{read_abi, write_abi};
+use hx_abi::{Errno, ITimerSpec, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_REALTIME_ALARM};
 use super::net::install;
 use crate::fs::{overlay, File};
-use crate::mm::{translated_byte_buffer, translated_path, try_read_user, try_write_user, MapPermission, UserBuffer};
+use crate::mm::{translated_path, try_read_user, try_write_user, UserBuffer};
 use crate::sync::UPSafeCell;
 use crate::task::{block_current_and_run_next, current_process, current_task, current_user_token, WaitQueue};
 use alloc::collections::BTreeMap;
@@ -93,7 +96,7 @@ impl File for EventFdFile {
     }
     fn read_result(&self, buf: UserBuffer) -> isize {
         if buf.len() < 8 {
-            return -22; // EINVAL
+            return Errno::EINVAL.as_neg_isize(); // EINVAL
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
@@ -116,10 +119,10 @@ impl File for EventFdFile {
                 return 8;
             }
             if nonblock {
-                return -11; // EAGAIN
+                return Errno::EAGAIN.as_neg_isize(); // EAGAIN
             }
             if !inner.readers.register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             drop(inner);
             block_current_and_run_next();
@@ -128,13 +131,13 @@ impl File for EventFdFile {
             }
             crate::task::check_kill_current();
             if super::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
     fn write(&self, buf: UserBuffer) -> isize {
         if buf.len() < 8 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         let mut raw = [0u8; 8];
         for (d, s) in raw.iter_mut().zip(buf.into_iter()) {
@@ -142,7 +145,7 @@ impl File for EventFdFile {
         }
         let add = u64::from_ne_bytes(raw);
         if add == u64::MAX {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
@@ -161,10 +164,10 @@ impl File for EventFdFile {
                 return 8;
             }
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             if !inner.writers.register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             drop(inner);
             block_current_and_run_next();
@@ -173,15 +176,15 @@ impl File for EventFdFile {
             }
             crate::task::check_kill_current();
             if super::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
 }
 
-pub fn sys_eventfd2(initval: u32, flags: u32) -> isize {
+pub fn sys_eventfd2(initval: u32, flags: u32) -> SysResult {
     if flags & !(EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK) != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let file = Arc::new(EventFdFile {
         semaphore: flags & EFD_SEMAPHORE != 0,
@@ -196,7 +199,7 @@ pub fn sys_eventfd2(initval: u32, flags: u32) -> isize {
             })
         },
     });
-    install(file, flags & EFD_CLOEXEC != 0).map_or_else(|e| e, |fd| fd as isize)
+    install(file, flags & EFD_CLOEXEC != 0)
 }
 
 const TFD_CLOEXEC: u32 = 0o2000000;
@@ -260,7 +263,7 @@ pub(crate) fn check_timerfds() {
 
 impl TimerFdFile {
     fn now_ns(&self) -> u64 {
-        if matches!(self.clockid, 0 | 8) {
+        if matches!(self.clockid, CLOCK_REALTIME | CLOCK_REALTIME_ALARM) {
             crate::timer::get_realtime_ns()
         } else {
             crate::timer::get_time_ns() as u64
@@ -289,7 +292,7 @@ impl TimerFdFile {
         }
         let now = self.now_ns();
         if now < inner.deadline_ns {
-            let wait_mono = if matches!(self.clockid, 0 | 8) {
+            let wait_mono = if matches!(self.clockid, CLOCK_REALTIME | CLOCK_REALTIME_ALARM) {
                 let delta = inner.deadline_ns - now;
                 (crate::timer::get_time_ns() as u64).saturating_add(delta)
             } else {
@@ -370,7 +373,7 @@ impl File for TimerFdFile {
     }
     fn read_result(&self, buf: UserBuffer) -> isize {
         if buf.len() < 8 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & TFD_NONBLOCK != 0;
         loop {
@@ -380,24 +383,24 @@ impl File for TimerFdFile {
                 return 8;
             }
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             match next_mono {
                 Some(deadline) => {
                     if let Err(e) = crate::net::wait_for_io_until(Some(deadline as usize)) {
-                        return e;
+                        return e.as_neg_isize();
                     }
                 }
                 None => {
                     if let Err(e) = crate::net::wait_for_io_until(None) {
-                        return e;
+                        return e.as_neg_isize();
                     }
                 }
             }
         }
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
 }
 
@@ -405,13 +408,13 @@ fn downcast_timerfd(file: &Arc<dyn File + Send + Sync>) -> Option<&TimerFdFile> 
     file.as_any().downcast_ref::<TimerFdFile>()
 }
 
-pub fn sys_timerfd_create(clockid: i32, flags: u32) -> isize {
+pub fn sys_timerfd_create(clockid: i32, flags: u32) -> SysResult {
     // CLOCK_REALTIME(0), CLOCK_MONOTONIC(1), CLOCK_BOOTTIME(7), CLOCK_REALTIME_ALARM(8), CLOCK_BOOTTIME_ALARM(9)
-    if !matches!(clockid, 0 | 1 | 7 | 8 | 9) {
-        return -22;
+    if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) {
+        return Err(Errno::EINVAL);
     }
     if flags & !(TFD_CLOEXEC | TFD_NONBLOCK) != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let file = Arc::new(TimerFdFile {
         clockid,
@@ -425,57 +428,44 @@ pub fn sys_timerfd_create(clockid: i32, flags: u32) -> isize {
             })
         },
     });
-    install(file, flags & TFD_CLOEXEC != 0).map_or_else(|e| e, |fd| fd as isize)
+    install(file, flags & TFD_CLOEXEC != 0)
 }
 
-fn read_itimerspec(ptr: usize) -> Result<(u64, u64), isize> {
-    let token = current_user_token();
-    let bufs = translated_byte_buffer(token, ptr as *const u8, 32, MapPermission::R).ok_or(-14isize)?;
-    let mut raw = [0u8; 32];
-    for (d, s) in raw.iter_mut().zip(UserBuffer::new(bufs)) {
-        *d = s.read();
-    }
-    let isec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
-    let insec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-    let vsec = i64::from_ne_bytes(raw[16..24].try_into().unwrap());
-    let vnsec = i64::from_ne_bytes(raw[24..32].try_into().unwrap());
-    if isec < 0 || !(0..1_000_000_000).contains(&insec) || vsec < 0 || !(0..1_000_000_000).contains(&vnsec) {
-        return Err(-22);
-    }
-    let interval = (isec as u64).saturating_mul(1_000_000_000).saturating_add(insec as u64);
-    let value = (vsec as u64).saturating_mul(1_000_000_000).saturating_add(vnsec as u64);
-    Ok((interval, value))
+fn read_itimerspec(ptr: usize) -> SysResult<(u64, u64)> {
+    let timer = read_abi::<ITimerSpec>(current_user_token(), ptr as *const u8)
+        ?;
+    let nanos = |time: Timespec| match time.to_nanos_checked() {
+        Err(Errno::EOVERFLOW) => Ok(u64::MAX),
+        result => result,
+    };
+    Ok((nanos(timer.it_interval)?, nanos(timer.it_value)?))
 }
 
-fn write_itimerspec(ptr: usize, interval_ns: u64, rem_ns: u64) -> Result<(), isize> {
-    let token = current_user_token();
-    let bufs = translated_byte_buffer(token, ptr as *const u8, 32, MapPermission::W).ok_or(-14isize)?;
-    let mut raw = [0u8; 32];
-    raw[0..8].copy_from_slice(&((interval_ns / 1_000_000_000) as i64).to_ne_bytes());
-    raw[8..16].copy_from_slice(&((interval_ns % 1_000_000_000) as i64).to_ne_bytes());
-    raw[16..24].copy_from_slice(&((rem_ns / 1_000_000_000) as i64).to_ne_bytes());
-    raw[24..32].copy_from_slice(&((rem_ns % 1_000_000_000) as i64).to_ne_bytes());
-    UserBuffer::new(bufs).copy_from(&raw);
-    Ok(())
+fn write_itimerspec(ptr: usize, interval_ns: u64, rem_ns: u64) -> SysResult<()> {
+    let timer = ITimerSpec {
+        it_interval: Timespec::from_nanos(interval_ns),
+        it_value: Timespec::from_nanos(rem_ns),
+    };
+    write_abi(current_user_token(), ptr as *mut u8, &timer)
 }
 
-pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize) -> isize {
+pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize) -> SysResult {
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if new_val == 0 {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     let file = match super::fs::file_by_fd(fd) {
         Ok(f) => f,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let Some(tfd) = downcast_timerfd(&file) else {
-        return -22;
+        return Err(Errno::EINVAL);
     };
     let (new_interval, new_value) = match read_itimerspec(new_val) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let now = tfd.now_ns();
     if old_val != 0 {
@@ -488,7 +478,7 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
         let prev_int = inner.interval_ns;
         drop(inner);
         if let Err(e) = write_itimerspec(old_val, prev_int, rem) {
-            return e;
+            return Err(e);
         }
     }
     let mut inner = tfd.inner.exclusive_access();
@@ -515,19 +505,19 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
         crate::timer::arm_within_ms(timerfd_delay_ms(deadline_ns.saturating_sub(now)));
     }
     crate::task::wake_poll_waiters();
-    0
+    Ok(0)
 }
 
-pub fn sys_timerfd_gettime(fd: usize, curr_val: usize) -> isize {
+pub fn sys_timerfd_gettime(fd: usize, curr_val: usize) -> SysResult {
     if curr_val == 0 {
-        return -14;
+        return Err(Errno::EFAULT);
     }
     let file = match super::fs::file_by_fd(fd) {
         Ok(f) => f,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let Some(tfd) = downcast_timerfd(&file) else {
-        return -22;
+        return Err(Errno::EINVAL);
     };
     let now = tfd.now_ns();
     let (interval, rem) = {
@@ -546,7 +536,7 @@ pub fn sys_timerfd_gettime(fd: usize, curr_val: usize) -> isize {
         };
         (inner.interval_ns, r)
     };
-    write_itimerspec(curr_val, interval, rem).err().unwrap_or(0)
+    write_itimerspec(curr_val, interval, rem).map(|_| 0)
 }
 
 const SFD_CLOEXEC: u32 = 0o2000000;
@@ -620,7 +610,7 @@ impl File for SignalFdFile {
     }
     fn read_result(&self, buf: UserBuffer) -> isize {
         if buf.len() < 128 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & SFD_NONBLOCK != 0;
         let max_items = buf.len() / 128;
@@ -644,10 +634,10 @@ impl File for SignalFdFile {
                 return out.len() as isize;
             }
             if nonblock {
-                return -11;
+                return Errno::EAGAIN.as_neg_isize();
             }
             if !crate::task::poll_waiters().register_current_interruptible() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
             block_current_and_run_next();
             if let Some(t) = current_task() {
@@ -655,22 +645,22 @@ impl File for SignalFdFile {
             }
             crate::task::check_kill_current();
             if super::signal::current_wait_interrupted() {
-                return -4;
+                return Errno::EINTR.as_neg_isize();
             }
         }
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
 }
 
-pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) -> isize {
+pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) -> SysResult {
     if sizemask != 8 || flags & !(SFD_CLOEXEC | SFD_NONBLOCK) != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let token = current_user_token();
     let Some(mask) = try_read_user(token, mask_ptr as *const u64) else {
-        return -14;
+        return Err(Errno::EFAULT);
     };
     let mask = mask & !UNBLOCKABLE;
     if fd == -1 {
@@ -678,52 +668,52 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
             mask: unsafe { UPSafeCell::new(mask) },
             flags: AtomicU32::new(flags & SFD_NONBLOCK),
         });
-        install(file, flags & SFD_CLOEXEC != 0).map_or_else(|e| e, |new_fd| new_fd as isize)
+        install(file, flags & SFD_CLOEXEC != 0)
     } else {
         if fd < 0 {
-            return -9;
+            return Err(Errno::EBADF);
         }
         let Ok(existing) = super::fs::file_by_fd(fd as usize) else {
-            return -9;
+            return Err(Errno::EBADF);
         };
         let Some(sfd) = existing.as_any().downcast_ref::<SignalFdFile>() else {
-            return -22;
+            return Err(Errno::EINVAL);
         };
         *sfd.mask.exclusive_access() = mask;
         crate::task::wake_poll_waiters();
-        fd
+        Ok(fd as usize)
     }
 }
 
-pub fn sys_memfd_create(uname: *const u8, flags: u32) -> isize {
+pub fn sys_memfd_create(uname: *const u8, flags: u32) -> SysResult {
     const MFD_CLOEXEC: u32 = 0x0001;
     const MFD_ALLOW_SEALING: u32 = 0x0002;
     const MFD_HUGETLB: u32 = 0x0004;
     const MFD_NOEXEC_SEAL: u32 = 0x0008;
     const MFD_EXEC: u32 = 0x0010;
     if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if flags & (MFD_NOEXEC_SEAL | MFD_EXEC) == (MFD_NOEXEC_SEAL | MFD_EXEC) {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     if flags & MFD_HUGETLB != 0 {
-        return -38; // ENOSYS / no hugetlb
+        return Err(Errno::ENOSYS); // ENOSYS / no hugetlb
     }
     let token = current_user_token();
     let name = match translated_path(token, uname) {
         Ok(s) => s,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     // Linux limits memfd name to 249 bytes (excluding "memfd:" prefix + NUL in 256 bytes)
     if name.len() > 249 {
-        return -22;
+        return Err(Errno::EINVAL);
     }
     let allow_sealing = flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0;
     let file = match overlay::new_memfd_file(allow_sealing) {
         Ok(f) => f,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
     let _ = try_write_user::<u8>;
-    install(file, flags & MFD_CLOEXEC != 0).map_or_else(|e| e, |fd| fd as isize)
+    install(file, flags & MFD_CLOEXEC != 0)
 }

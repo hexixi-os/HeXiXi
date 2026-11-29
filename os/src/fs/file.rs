@@ -1,3 +1,4 @@
+use hx_abi::SysResult;
 use super::overlay::{self, FifoNode};
 use super::{DirectoryFile, Pipe};
 use crate::mm::{FrameTracker, UserBuffer};
@@ -6,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::Ordering;
-use hx_abi::{Errno, OpenFlags as AbiOpenFlags, SeekFrom};
+use hx_abi::{Errno, OpenFlags, SeekFrom};
 use hx_sync::{PollEvents, Pollable};
 use hx_vfs_core::{FileType, OpenFile};
 
@@ -50,15 +51,15 @@ pub trait File: Send + Sync + Any {
         None
     }
     fn add_seals(&self, _add: u32) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
     fn xattr_op(
         &self,
         _name: &str,
         _set_val: Option<(&[u8], usize)>,
         _remove: bool,
-    ) -> Result<Vec<u8>, isize> {
-        Err(-95)
+    ) -> SysResult<Vec<u8>> {
+        Err(Errno::EOPNOTSUPP)
     }
     fn poll_events(&self) -> u16 {
         if let Some(p) = self.pollable() {
@@ -77,10 +78,10 @@ pub trait File: Send + Sync + Any {
     fn space_usage(&self) -> Option<(easy_fs::SpaceUsage, bool)> {
         None
     }
-    fn sync_range(&self, _offset: usize, _length: usize) -> Result<(), isize> {
+    fn sync_range(&self, _offset: usize, _length: usize) -> SysResult<()> {
         Ok(())
     }
-    fn sync_fs(&self) -> Result<(), isize> {
+    fn sync_fs(&self) -> SysResult<()> {
         self.sync_range(0, usize::MAX)
     }
     fn directory(&self) -> Option<&DirectoryFile> {
@@ -97,13 +98,13 @@ pub trait File: Send + Sync + Any {
         (0, 0)
     }
     fn set_mode(&self, _perm: u16) -> isize {
-        -30
+        Errno::EROFS.as_neg_isize()
     }
     fn set_owner(&self, _uid: Option<u32>, _gid: Option<u32>) -> isize {
-        -30
+        Errno::EROFS.as_neg_isize()
     }
     fn punch_hole(&self, _offset: usize, _len: usize) -> isize {
-        -95
+        Errno::EOPNOTSUPP.as_neg_isize()
     }
     fn is_tty(&self) -> bool {
         false
@@ -146,22 +147,22 @@ pub trait File: Send + Sync + Any {
         false
     }
     fn read_positioned(&self, _offset: usize, _buf: UserBuffer) -> isize {
-        -29
+        Errno::ESPIPE.as_neg_isize()
     }
     fn write_positioned(&self, _offset: usize, _buf: UserBuffer) -> isize {
-        -29
+        Errno::ESPIPE.as_neg_isize()
     }
     /// 调整读写偏移（相对当前），返回新偏移
     fn seek(&self, _offset: isize) -> isize {
-        -29
+        Errno::ESPIPE.as_neg_isize()
     }
     /// 绝对定位（SEEK_SET / SEEK_END），返回新偏移
     fn seek_to(&self, _pos: isize) -> isize {
-        -29
+        Errno::ESPIPE.as_neg_isize()
     }
     /// 修改文件长度（truncate/ftruncate），返回 0 成功
     fn set_len(&self, _len: usize) -> isize {
-        -22
+        Errno::EINVAL.as_neg_isize()
     }
     /// 非阻塞探测：是否有数据可读（select/pselect 用；普通文件恒为 true）
     fn poll_readable(&self) -> bool {
@@ -189,7 +190,7 @@ impl File for PathFile {
         0
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -9
+        Errno::EBADF.as_neg_isize()
     }
     fn directory(&self) -> Option<&DirectoryFile> {
         self.0.directory()
@@ -295,7 +296,7 @@ impl File for VfsOpenFile {
     }
 
     fn set_status_flags(&self, flags: u32) {
-        let _ = self.0.set_flags(AbiOpenFlags::from_bits_retain(flags));
+        let _ = self.0.set_flags(OpenFlags::from_bits_retain(flags));
     }
 
     fn mode(&self) -> u16 {
@@ -393,9 +394,9 @@ impl File for VfsOpenFile {
         }
     }
 
-    fn sync_range(&self, _offset: usize, _length: usize) -> Result<(), isize> {
+    fn sync_range(&self, _offset: usize, _length: usize) -> SysResult<()> {
         if let Some(inode) = self.0.inode() {
-            inode.sync_data().map_err(Errno::as_neg_isize)?;
+            inode.sync_data()?;
         }
         Ok(())
     }
@@ -506,7 +507,7 @@ impl File for NamedFifoFile {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         overlay::apply_xattr_map(&mut self.node.xattrs.exclusive_access(), name, set_val, remove)
     }
 }

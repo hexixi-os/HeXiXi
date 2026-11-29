@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::elf::ElfImage;
 use super::resident::{alloc_page, ResidentPage};
 use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
@@ -180,12 +182,12 @@ impl VmaSpace {
         &self,
         vpn: VirtPageNum,
         permissions: MapPermission,
-    ) -> Option<Result<VirtPageNum, isize>> {
+    ) -> Option<SysResult<VirtPageNum>> {
         Self::covering(&self.areas, vpn).map(|(_, area)| {
             if area.backing.allows(permissions) {
                 Ok(area.end)
             } else {
-                Err(-13)
+                Err(Errno::EACCES)
             }
         })
     }
@@ -216,7 +218,7 @@ impl VmaSpace {
         })
     }
 
-    pub(super) fn sync_files(&self, range: &Range<VirtPageNum>) -> Result<(), isize> {
+    pub(super) fn sync_files(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
         for (&start, area) in self.areas.range(..range.end) {
             if area.end <= range.start { continue; }
             if let VmaBacking::File { file, offset, shared: true } = &area.backing {
@@ -383,28 +385,28 @@ impl VmaSpace {
         vacant_at: impl FnOnce(VirtPageNum, usize) -> Option<Range<VirtPageNum>>,
         check_vacant: impl Fn(&Range<VirtPageNum>) -> bool,
         tables: &mut Vec<FrameTracker>,
-    ) -> Result<(VirtPageNum, Vec<Arc<FrameTracker>>), isize> {
+    ) -> SysResult<(VirtPageNum, Vec<Arc<FrameTracker>>)> {
         let old_pages = old_range.end.0 - old_range.start.0;
         let check_end = VirtPageNum(old_range.start.0 + old_pages.max(1));
         // Verify [old_range.start, check_end) is contiguously mapped with uniform VMA properties.
-        let (first_start, first_area) = Self::covering(&self.areas, old_range.start).ok_or(-14isize)?;
+        let (first_start, first_area) = Self::covering(&self.areas, old_range.start).ok_or(Errno::EFAULT)?;
         let perms = first_area.permissions;
         let mut base_backing = first_area.backing.clone();
         base_backing.advance((old_range.start.0 - first_start.0) * PAGE_SIZE);
         if matches!(base_backing, VmaBacking::Executable { .. }) {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let mut cursor = first_area.end;
         while cursor < check_end {
-            let (_, next) = Self::covering(&self.areas, cursor).ok_or(-14isize)?;
+            let (_, next) = Self::covering(&self.areas, cursor).ok_or(Errno::EFAULT)?;
             if next.permissions != perms {
-                return Err(-14);
+                return Err(Errno::EFAULT);
             }
             cursor = next.end;
         }
         if old_pages == 0 {
             if !base_backing.is_shared() || (!may_move && fixed_dest.is_none()) {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             let dest = if let Some(dest) = fixed_dest {
                 let target = dest..VirtPageNum(dest.0 + new_pages);
@@ -412,7 +414,7 @@ impl VmaSpace {
                 self.insert(target, perms, base_backing);
                 return Ok((dest, retired));
             } else {
-                vacant_at(old_range.start, new_pages).ok_or(-12isize)?
+                vacant_at(old_range.start, new_pages).ok_or(Errno::ENOMEM)?
             };
             let start = dest.start;
             self.insert(dest, perms, base_backing);
@@ -437,14 +439,14 @@ impl VmaSpace {
                 return Ok((old_range.start, Vec::new()));
             }
             if !may_move {
-                return Err(-12);
+                return Err(Errno::ENOMEM);
             }
         }
 
         let target = if let Some(dest) = fixed_dest {
             dest..VirtPageNum(dest.0 + new_pages)
         } else {
-            vacant_at(old_range.end, new_pages).ok_or(-12isize)?
+            vacant_at(old_range.end, new_pages).ok_or(Errno::ENOMEM)?
         };
         let copy_pages = old_pages.min(new_pages);
         let old_vpns: Vec<_> = self.pages.range(old_range.clone()).map(|(&vpn, _)| vpn).collect();
@@ -457,7 +459,7 @@ impl VmaSpace {
                 for &prepared in &move_vpns[..index] {
                     table.reclaim_empty_path(dest_for(prepared), tables);
                 }
-                return Err(-12);
+                return Err(Errno::ENOMEM);
             }
         }
 
@@ -526,26 +528,26 @@ impl VmaSpace {
         }
     }
 
-    pub(super) fn madvise_check(&self, range: Range<VirtPageNum>, advice: usize) -> Result<(), isize> {
+    pub(super) fn madvise_check(&self, range: Range<VirtPageNum>, advice: usize) -> SysResult<()> {
         let mut cursor = range.start;
         while cursor < range.end {
             let Some((_, area)) = self.areas.range(..=cursor).next_back() else {
-                return Err(-12); // ENOMEM
+                return Err(Errno::ENOMEM); // ENOMEM
             };
             if area.end <= cursor {
-                return Err(-12); // ENOMEM
+                return Err(Errno::ENOMEM); // ENOMEM
             }
             if advice == 9 {
                 if !area.backing.is_shared() {
-                    return Err(-22);
+                    return Err(Errno::EINVAL);
                 }
                 if !area.permissions.contains(MapPermission::W) {
-                    return Err(-13);
+                    return Err(Errno::EACCES);
                 }
             } else if (advice == 18 || advice == 19)
                 && (area.backing.is_shared() || !matches!(area.backing, VmaBacking::Anonymous))
             {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             cursor = area.end;
         }

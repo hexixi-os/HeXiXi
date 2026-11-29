@@ -17,6 +17,7 @@ const O_RDWR: usize = 2;
 const O_DIRECTORY: usize = 0o200000;
 const O_NOFOLLOW: usize = 0o400000;
 const O_PATH: usize = 0o10000000;
+const O_TMPFILE: usize = 0o20200000;
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
 const MAP_SHARED: usize = 1;
@@ -296,6 +297,15 @@ fn test_mounts_and_tmpfs() {
     assert_ne!(tmp_dev, vartmp_dev);
     assert_ne!(tmp_dev, shm_dev);
     assert_ne!(vartmp_dev, shm_dev);
+
+    let dir = open_at(CWD, "/tmp\0", O_DIRECTORY);
+    assert!(dir >= 0);
+    assert_eq!(close(dir as usize), 0);
+    let anonymous = open_at(CWD, "/tmp\0", O_TMPFILE | O_RDWR);
+    assert!(anonymous >= 0);
+    assert_eq!(write(anonymous as usize, b"tmpfile"), 7);
+    assert_eq!(close(anonymous as usize), 0);
+    assert_eq!(open_at(CWD, "/tmp\0", O_TMPFILE & !O_DIRECTORY | O_RDWR), -22);
 
     let tmp_file = open_at(CWD, "/tmp/cross\0", O_CREAT | O_EXCL | O_RDWR);
     assert!(tmp_file >= 0);

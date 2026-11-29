@@ -19,12 +19,15 @@ mod stdio;
 mod symlink;
 mod vfs;
 
+use hx_abi::Errno;
+use hx_abi::SysResult;
 pub(crate) use devfs::DEV_DEVICE;
 use directory::DirectoryIdentity;
 pub use directory::{DirectoryFile, DirectoryLocation};
 pub use executable::{open_executable, Executable};
 pub use file::{as_pipe, File, PathFile};
-pub use inode::{list_apps, mark_unlinked, open_file, root_names, OpenFlags};
+pub use inode::{list_apps, mark_unlinked, open_file, root_names};
+pub use hx_abi::OpenFlags;
 use mount::{
     child_mounts, filesystems_snapshot, is_mount_point, magic_for_dev, mount_tmpfs_at_boot,
     mounts_snapshot, resolve_mount, sync_all_mounts, EXT4_MAGIC,
@@ -57,17 +60,17 @@ pub fn has_ext4() -> bool {
     EXT4.is_some()
 }
 
-pub fn path_is_directory(name: &str) -> Result<bool, isize> {
+pub fn path_is_directory(name: &str) -> SysResult<bool> {
     if is_root_path(name) {
         return Ok(true);
     }
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.path_is_directory(rel);
     }
-    open_file(name, OpenFlags::RDONLY).map(|_| false).ok_or(-2)
+    open_file(name, OpenFlags::RDONLY).map(|_| false).ok_or(Errno::ENOENT)
 }
 
-pub fn working_directory(name: &str) -> Result<DirectoryLocation, isize> {
+pub fn working_directory(name: &str) -> SysResult<DirectoryLocation> {
     let identity = if let Some((mount, rel)) = resolve_mount(name) {
         mount.fs.working_directory(name, rel)?
     } else {
@@ -78,7 +81,7 @@ pub fn working_directory(name: &str) -> Result<DirectoryLocation, isize> {
 }
 
 /// 打开文件供 stat/faccessat/xattr 元数据查询使用（对 FIFO / S_IFSOCK 不阻塞且不返回 ENXIO）
-pub fn open_for_stat(name: &str) -> Result<Arc<dyn File + Send + Sync>, isize> {
+pub fn open_for_stat(name: &str) -> SysResult<Arc<dyn File + Send + Sync>> {
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.open_for_stat(name, rel);
     }
@@ -86,7 +89,7 @@ pub fn open_for_stat(name: &str) -> Result<Arc<dyn File + Send + Sync>, isize> {
 }
 
 /// 打开文件并返回统一的 File 对象（供系统调用使用）
-pub fn open_dyn(name: &str, flags: OpenFlags) -> Result<Arc<dyn File + Send + Sync>, isize> {
+pub fn open_dyn(name: &str, flags: OpenFlags) -> SysResult<Arc<dyn File + Send + Sync>> {
     open_dyn_with_mode(name, flags, 0o644)
 }
 
@@ -94,7 +97,7 @@ pub fn open_dyn_with_mode(
     name: &str,
     flags: OpenFlags,
     permissions: u16,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
+) -> SysResult<Arc<dyn File + Send + Sync>> {
     open_dyn_with_status(name, flags, permissions, 0)
 }
 
@@ -103,20 +106,20 @@ pub fn open_dyn_with_status(
     flags: OpenFlags,
     permissions: u16,
     status: u32,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
-    let create = flags.contains(OpenFlags::CREATE);
-    let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCL);
+) -> SysResult<Arc<dyn File + Send + Sync>> {
+    let create = flags.contains(OpenFlags::CREAT);
+    let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
     let directory = flags.contains(OpenFlags::DIRECTORY);
 
     if flags.contains(OpenFlags::TMPFILE) {
         if !flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR) || create {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         require_directory(name)?;
         if !has_ext4() {
-            return Err(-95);
+            return Err(Errno::EOPNOTSUPP);
         }
-        let (mount, _) = resolve_mount(name).ok_or(-95isize)?;
+        let (mount, _) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
         return mount.fs.open_tmpfile(permissions, flags, status);
     }
 
@@ -130,35 +133,35 @@ pub fn open_dyn_with_status(
 
     let file_exists = || open_file(name, OpenFlags::RDONLY).is_some();
     if directory {
-        return Err(if file_exists() { -20 } else { -2 });
+        return Err(if file_exists() { Errno::ENOTDIR } else { Errno::ENOENT });
     }
     if exclusive && file_exists() {
-        return Err(-17);
+        return Err(Errno::EEXIST);
     }
     open_file(name, flags)
         .map(|i| i as Arc<dyn File + Send + Sync>)
-        .ok_or(-2)
+        .ok_or(Errno::ENOENT)
 }
 
 pub fn exists(name: &str) -> bool {
     path_is_directory(name).is_ok() || virtual_file(name).is_some()
 }
 
-pub fn find_symlink(name: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+pub fn find_symlink(name: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.find_symlink(rel);
     }
     Ok(None)
 }
 
-pub fn symlink(name: &str, target: Vec<u8>) -> Result<(), isize> {
+pub fn symlink(name: &str, target: Vec<u8>) -> SysResult<()> {
     if target.is_empty() {
-        return Err(-2);
+        return Err(Errno::ENOENT);
     }
     if !has_ext4() {
-        return Err(-95);
+        return Err(Errno::EOPNOTSUPP);
     }
-    let (mount, rel) = resolve_mount(name).ok_or(-95isize)?;
+    let (mount, rel) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
     mount.fs.symlink(name, rel, target)
 }
 
@@ -189,44 +192,44 @@ pub fn init_runtime_dirs() {
     }
 }
 
-pub fn mkdir(name: &str, permissions: u16) -> Result<(), isize> {
+pub fn mkdir(name: &str, permissions: u16) -> SysResult<()> {
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.mkdir(name, rel, permissions);
     }
     // easy-fs 本身只有扁平目录，保留模拟实现。
-    open_file(name, OpenFlags::CREATE | OpenFlags::RDONLY)
+    open_file(name, OpenFlags::CREAT | OpenFlags::RDONLY)
         .map(|_| ())
-        .ok_or(-1)
+        .ok_or(Errno::EPERM)
 }
 
-pub fn mknod_path(name: &str, mode: u16, rdev: (u32, u32)) -> Result<(), isize> {
+pub fn mknod_path(name: &str, mode: u16, rdev: (u32, u32)) -> SysResult<()> {
     if !has_ext4() {
-        return Err(-95);
+        return Err(Errno::EOPNOTSUPP);
     }
     let ftype = mode & 0o170000;
     if !matches!(ftype, 0 | 0o100000 | 0o010000 | 0o020000 | 0o060000 | 0o140000) {
-        return Err(-22);
+        return Err(Errno::EINVAL);
     }
-    let (mount, rel) = resolve_mount(name).ok_or(-95isize)?;
+    let (mount, rel) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
     mount.fs.mknod(name, rel, mode, rdev)
 }
 
-pub fn link_path(old: &str, new: &str) -> Result<(), isize> {
+pub fn link_path(old: &str, new: &str) -> SysResult<()> {
     if !has_ext4() {
-        return Err(-95);
+        return Err(Errno::EOPNOTSUPP);
     }
     if is_root_path(old) || is_root_path(new) {
-        return Err(-1);
+        return Err(Errno::EPERM);
     }
     require_parent_directories(old)?;
     require_parent_directories(new)?;
-    let (old_mount, old_rel) = resolve_mount(old).ok_or(-18isize)?;
-    let (new_mount, new_rel) = resolve_mount(new).ok_or(-18isize)?;
+    let (old_mount, old_rel) = resolve_mount(old).ok_or(Errno::EXDEV)?;
+    let (new_mount, new_rel) = resolve_mount(new).ok_or(Errno::EXDEV)?;
     if old_mount.id != new_mount.id {
-        return Err(-18); // EXDEV
+        return Err(Errno::EXDEV); // EXDEV
     }
     if exists(new) || find_symlink(new)?.is_some() {
-        return Err(-17); // EEXIST
+        return Err(Errno::EEXIST); // EEXIST
     }
     old_mount.fs.link(old, old_rel, new, new_rel)
 }
@@ -237,7 +240,7 @@ pub fn xattr_path_op(
     attr: &str,
     set_val: Option<(&[u8], usize)>,
     remove: bool,
-) -> Result<Vec<u8>, isize> {
+) -> SysResult<Vec<u8>> {
     if !follow {
         if let Some(link) = find_symlink(name)? {
             return link.xattr_op(attr, set_val, remove);
@@ -256,7 +259,7 @@ pub fn set_path_timestamps(
     follow: bool,
     atime: Option<(i64, i64)>,
     mtime: Option<(i64, i64)>,
-) -> Result<(), isize> {
+) -> SysResult<()> {
     if !follow {
         if find_symlink(name)?.is_some() {
             return Ok(());
@@ -267,53 +270,53 @@ pub fn set_path_timestamps(
     }
     let rc = open_for_stat(name)?.set_timestamps(atime, mtime);
     if rc < 0 {
-        Err(rc)
+        Err(Errno::from_ret(rc).unwrap_err())
     } else {
         Ok(())
     }
 }
 
-pub fn unlink(name: &str, remove_directory: bool) -> Result<(), isize> {
+pub fn unlink(name: &str, remove_directory: bool) -> SysResult<()> {
     if is_root_path(name) || is_mount_point(name) {
-        return Err(if remove_directory { -16 } else { -21 });
+        return Err(if remove_directory { Errno::EBUSY } else { Errno::EISDIR });
     }
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.unlink(name, rel, remove_directory);
     }
     if remove_directory {
-        return Err(-20);
+        return Err(Errno::ENOTDIR);
     }
     if !exists(name) {
-        return Err(-2);
+        return Err(Errno::ENOENT);
     }
     mark_unlinked(name);
     Ok(())
 }
 
-pub fn rename_overlay(old: &str, new: &str, no_replace: bool) -> Result<(), isize> {
+pub fn rename_overlay(old: &str, new: &str, no_replace: bool) -> SysResult<()> {
     if !has_ext4() {
-        return Err(-18);
+        return Err(Errno::EXDEV);
     }
     if [old, new]
         .iter()
         .any(|path| is_root_path(path) || is_mount_point(path))
     {
-        return Err(-16);
+        return Err(Errno::EBUSY);
     }
     if path::is_virtual_namespace(old) || path::is_virtual_namespace(new) {
-        return Err(-30);
+        return Err(Errno::EROFS);
     }
     require_parent_directories(old)?;
     require_parent_directories(new)?;
     let is_directory = path_is_directory(old)?;
     let destination = path_is_directory(new).ok();
     if no_replace && destination.is_some() {
-        return Err(-17);
+        return Err(Errno::EEXIST);
     }
-    let (old_mount, old_rel) = resolve_mount(old).ok_or(-18isize)?;
-    let (new_mount, new_rel) = resolve_mount(new).ok_or(-18isize)?;
+    let (old_mount, old_rel) = resolve_mount(old).ok_or(Errno::EXDEV)?;
+    let (new_mount, new_rel) = resolve_mount(new).ok_or(Errno::EXDEV)?;
     if old_mount.id != new_mount.id {
-        return Err(-18); // EXDEV across mounts
+        return Err(Errno::EXDEV); // EXDEV across mounts
     }
     if old == new {
         return Ok(());
@@ -323,20 +326,20 @@ pub fn rename_overlay(old: &str, new: &str, no_replace: bool) -> Result<(), isiz
             .strip_prefix(old)
             .map_or(false, |suffix| suffix.starts_with('/'))
         {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if destination == Some(false) {
-            return Err(-20);
+            return Err(Errno::ENOTDIR);
         }
         if destination == Some(true)
             && list_dir_path(new)
                 .iter()
                 .any(|(child, _, _)| child != "." && child != "..")
         {
-            return Err(-39);
+            return Err(Errno::ENOTEMPTY);
         }
     } else if destination == Some(true) {
-        return Err(-21);
+        return Err(Errno::EISDIR);
     }
 
     old_mount
@@ -344,7 +347,7 @@ pub fn rename_overlay(old: &str, new: &str, no_replace: bool) -> Result<(), isiz
         .rename(old, old_rel, new, new_rel, is_directory, no_replace)
 }
 
-pub(crate) fn sync_mounts() -> Result<(), isize> {
+pub(crate) fn sync_mounts() -> SysResult<()> {
     sync_all_mounts()?;
     persistent::PersistentFs::sync_active()
 }
@@ -471,7 +474,7 @@ pub fn list_dir_path(name: &str) -> Vec<(String, u32, u8)> {
     entries
 }
 
-pub fn path_mode_owner(name: &str) -> Result<(u16, u32, u32), isize> {
+pub fn path_mode_owner(name: &str) -> SysResult<(u16, u32, u32)> {
     if is_root_path(name) {
         return Ok((0o40755, 0, 0));
     }
@@ -480,13 +483,13 @@ pub fn path_mode_owner(name: &str) -> Result<(u16, u32, u32), isize> {
     }
     open_file(name, OpenFlags::RDONLY)
         .map(|_| (0o100755, 0, 0))
-        .ok_or(-2)
+        .ok_or(Errno::ENOENT)
 }
 
 pub fn mutate_path_meta(
     name: &str,
-    update: impl FnOnce(u16, u32, u32) -> Result<(Option<u16>, Option<u32>, Option<u32>), isize>,
-) -> Result<(), isize> {
+    update: impl FnOnce(u16, u32, u32) -> SysResult<(Option<u16>, Option<u32>, Option<u32>)>,
+) -> SysResult<()> {
     if is_root_path(name) {
         let _ = update(0o40755, 0, 0)?;
         return Ok(());
@@ -497,7 +500,7 @@ pub fn mutate_path_meta(
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.mutate_path_meta(name, rel, &mut adapter);
     }
-    let _ = open_file(name, OpenFlags::RDONLY).ok_or(-2isize)?;
+    let _ = open_file(name, OpenFlags::RDONLY).ok_or(Errno::ENOENT)?;
     let _ = adapter(0o100755, 0, 0)?;
     Ok(())
 }

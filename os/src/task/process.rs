@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::id::{try_kstack_alloc, RecycleAllocator};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock, WaitQueue};
@@ -94,7 +96,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) cpu_soft_deadline_us: u64,
     pub(crate) cpu_hard_deadline_us: u64,
     /// 每个信号号的用户 handler（0 = SIG_DFL，1 = SIG_IGN）
-    pub signal_actions: [crate::syscall::signal::SignalAction; 64],
+    pub signal_actions: [hx_abi::SignalAction; 64],
     /// 待投递信号位图（bit = signo）
     pub signal_pending: u64,
     pub(crate) signal_info: crate::syscall::signal::PendingInfo,
@@ -106,7 +108,7 @@ pub struct ProcessControlBlockInner {
 }
 
 impl ProcessControlBlockInner {
-    pub(crate) fn unmap(&mut self, range: Range<VirtPageNum>, pid: usize) -> Result<(), isize> {
+    pub(crate) fn unmap(&mut self, range: Range<VirtPageNum>, pid: usize) -> SysResult<()> {
         self.memory_set.munmap(range.clone())?;
         self.forget_shm_range(&range, pid);
         Ok(())
@@ -179,9 +181,9 @@ impl ProcessControlBlockInner {
         Some(fd)
     }
 
-    pub fn ensure_fd_slot(&mut self, fd: usize) -> Result<(), isize> {
+    pub fn ensure_fd_slot(&mut self, fd: usize) -> SysResult<()> {
         if fd >= self.fd_table.len() {
-            self.fd_table.try_reserve(fd + 1 - self.fd_table.len()).map_err(|_| -12isize)?;
+            self.fd_table.try_reserve(fd + 1 - self.fd_table.len()).map_err(|_| Errno::ENOMEM)?;
             self.fd_table.resize(fd + 1, None);
         }
         Ok(())
@@ -209,14 +211,14 @@ impl ProcessControlBlockInner {
 }
 
 impl ProcessControlBlock {
-    pub(crate) fn group_in_session(pgid: usize, sid: usize) -> Result<Arc<PidHandle>, isize> {
+    pub(crate) fn group_in_session(pgid: usize, sid: usize) -> SysResult<Arc<PidHandle>> {
         for process in super::process_ids().into_iter().filter_map(super::pid2process) {
             let inner = process.inner_exclusive_access();
             if inner.pgid.0 == pgid {
-                return if inner.sid.0 == sid { Ok(inner.pgid.clone()) } else { Err(-1) };
+                return if inner.sid.0 == sid { Ok(inner.pgid.clone()) } else { Err(Errno::EPERM) };
             }
         }
-        Err(-3)
+        Err(Errno::ESRCH)
     }
 
     pub(crate) fn affinity_hart(&self) -> usize {
@@ -405,12 +407,12 @@ impl ProcessControlBlock {
         exec_name: &str,
         args: Vec<Vec<u8>>,
         envs: Vec<Vec<u8>>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         const AUXV_ENTRIES: usize = 16;
         if self.inner_exclusive_access().tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
         {
-            return Err(-16); // EBUSY
+            return Err(Errno::EBUSY); // EBUSY
         }
         let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
         let new_token = memory_set.token();
@@ -418,18 +420,18 @@ impl ProcessControlBlock {
         // A fixed-address interpreter can already occupy the usual heap start.
         let heap_base = memory_set
             .find_vacant((heap_start / PAGE_SIZE).into(), 1)
-            .ok_or(-12isize)?
+            .ok_or(Errno::ENOMEM)?
             .start.0 * PAGE_SIZE;
         let string_bytes = args.iter().chain(&envs).try_fold(0usize, |total, s| {
             total.checked_add(s.len() + 1)
-        }).ok_or(-7isize)?;
+        }).ok_or(Errno::E2BIG)?;
         let stack_words = 3 + args.len() + envs.len() + AUXV_ENTRIES * 2;
         // Leave room for AT_RANDOM and the two alignment adjustments.
         let phdr_copy_bytes = if elf.program_addr.is_some() { 0 } else { elf.programs.len() };
         let fixed_bytes = phdr_copy_bytes + stack_words * core::mem::size_of::<usize>()
             + exec_name.len() + 1 + 16 + 7 + 15;
         if fixed_bytes > USER_STACK_SIZE || string_bytes > USER_STACK_SIZE - fixed_bytes {
-            return Err(-7); // E2BIG
+            return Err(Errno::E2BIG); // E2BIG
         }
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
         self.flush_tty();
@@ -608,7 +610,7 @@ impl ProcessControlBlock {
         stack: usize,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
-    ) -> Result<usize, isize> {
+    ) -> SysResult<usize> {
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
         self.flush_tty();
@@ -616,12 +618,12 @@ impl ProcessControlBlock {
         if parent.tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
         {
-            return Err(-11); // EAGAIN
+            return Err(Errno::EAGAIN); // EAGAIN
         }
         let mut new_fd_table = Vec::new();
-        new_fd_table.try_reserve_exact(parent.fd_table.len()).map_err(|_| -12isize)?;
+        new_fd_table.try_reserve_exact(parent.fd_table.len()).map_err(|_| Errno::ENOMEM)?;
         new_fd_table.extend(parent.fd_table.iter().cloned());
-        let kstack = try_kstack_alloc().ok_or(-12isize)?;
+        let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
         let memory_set = parent.memory_set.fork()?;
         let pid = Arc::new(pid_alloc());
         let shm_cloned = parent.shm_attachments.clone();

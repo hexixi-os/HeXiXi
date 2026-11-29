@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{ext4::Ext4File, pipe::PipeRingBuffer, symlink::Symlink, File, OpenFlags};
 use crate::config::PAGE_SIZE;
 use crate::mm::{
@@ -43,23 +45,23 @@ pub(super) fn apply_xattr_map(
     name: &str,
     set_val: Option<(&[u8], usize)>,
     remove: bool,
-) -> Result<Vec<u8>, isize> {
+) -> SysResult<Vec<u8>> {
     if remove {
-        return map.remove(name).map(|_| Vec::new()).ok_or(-61); // ENODATA
+        return map.remove(name).map(|_| Vec::new()).ok_or(Errno::ENODATA); // ENODATA
     }
     if let Some((val, flags)) = set_val {
         if flags & !3 != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         let exists = map.contains_key(name);
         if flags == 1 && exists {
-            return Err(-17); // XATTR_CREATE -> EEXIST
+            return Err(Errno::EEXIST); // XATTR_CREATE -> EEXIST
         }
         if flags == 2 && !exists {
-            return Err(-61); // XATTR_REPLACE -> ENODATA
+            return Err(Errno::ENODATA); // XATTR_REPLACE -> ENODATA
         }
         if map.len() >= 64 && !exists {
-            return Err(-28);
+            return Err(Errno::ENOSPC);
         }
         map.insert(String::from(name), Vec::from(val));
         return Ok(Vec::new());
@@ -72,7 +74,7 @@ pub(super) fn apply_xattr_map(
         }
         return Ok(list);
     }
-    map.get(name).cloned().ok_or(-61) // ENODATA
+    map.get(name).cloned().ok_or(Errno::ENODATA) // ENODATA
 }
 
 fn data_page_limit() -> usize {
@@ -291,7 +293,7 @@ impl File for SpecialFile {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         apply_xattr_map(&mut self.node.xattrs.exclusive_access(), name, set_val, remove)
     }
 }
@@ -312,7 +314,7 @@ impl File for FifoStatFile {
         0
     }
     fn write(&self, _: UserBuffer) -> isize {
-        -9
+        Errno::EBADF.as_neg_isize()
     }
     fn mode(&self) -> u16 {
         self.0.mode.load(Ordering::Relaxed)
@@ -348,7 +350,7 @@ impl File for FifoStatFile {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         apply_xattr_map(&mut self.0.xattrs.exclusive_access(), name, set_val, remove)
     }
 }
@@ -400,14 +402,14 @@ pub(super) struct SymlinkCharge {
 }
 
 impl SymlinkCharge {
-    pub(super) fn new(bytes: usize) -> Result<Self, isize> {
+    pub(super) fn new(bytes: usize) -> SysResult<Self> {
         let inode = InodeCharge::new()?;
         SYMLINK_BYTES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes)
                     .filter(|&total| total <= MAX_PATH_BYTES)
             })
-            .map_err(|_| -28isize)?;
+            .map_err(|_| Errno::ENOSPC)?;
         Ok(Self {
             bytes,
             _inode: inode,
@@ -422,12 +424,12 @@ impl Drop for SymlinkCharge {
 }
 
 impl InodeCharge {
-    fn new() -> Result<Self, isize> {
+    fn new() -> SysResult<Self> {
         OVERLAY_INODES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < MAX_ENTRIES).then(|| count + 1)
             })
-            .map_err(|_| -28isize)?;
+            .map_err(|_| Errno::ENOSPC)?;
         Ok(Self)
     }
 }
@@ -445,18 +447,18 @@ struct Namespace {
 }
 
 impl Namespace {
-    fn check_capacity(&self, count: usize, bytes: usize) -> Result<(), isize> {
+    fn check_capacity(&self, count: usize, bytes: usize) -> SysResult<()> {
         let other_bytes = TOTAL_PATH_BYTES
             .load(Ordering::Relaxed)
             .saturating_sub(self.path_bytes);
         if count > MAX_ENTRIES || other_bytes.saturating_add(bytes) > MAX_PATH_BYTES {
-            Err(-28)
+            Err(Errno::ENOSPC)
         } else {
             Ok(())
         }
     }
 
-    fn check_insert(&self, path: &str) -> Result<(), isize> {
+    fn check_insert(&self, path: &str) -> SysResult<()> {
         let extra = usize::from(!self.entries.contains_key(path));
         self.check_capacity(
             self.entries.len() + extra,
@@ -539,7 +541,7 @@ impl MemFs {
         }
     }
 
-    pub(super) fn new_mountable(mount_prefix: &str, magic: u64) -> Result<Arc<Self>, isize> {
+    pub(super) fn new_mountable(mount_prefix: &str, magic: u64) -> SysResult<Arc<Self>> {
         let charge = InodeCharge::new()?;
         let dev = next_device();
         let mounted = Arc::new(AtomicBool::new(true));
@@ -605,7 +607,7 @@ impl MemFs {
         self.entries.exclusive_access().entries.get(name).cloned()
     }
 
-    pub(super) fn new_file(&self, lower: Option<Ext4File>, linked: bool, permissions: u16) -> Result<OverlayData, isize> {
+    pub(super) fn new_file(&self, lower: Option<Ext4File>, linked: bool, permissions: u16) -> SysResult<OverlayData> {
         new_file_with_dev(self.dev, lower, linked, permissions, None, None)
     }
 
@@ -615,7 +617,7 @@ impl MemFs {
         lower: Option<Ext4File>,
         permissions: u16,
         gid_override: Option<u32>,
-    ) -> Result<OverlayData, isize> {
+    ) -> SysResult<OverlayData> {
         let mut entries = self.entries.exclusive_access();
         if let Some(OverlayEntry::File(data)) = entries.entries.get(name) {
             return Ok(data.clone());
@@ -631,7 +633,7 @@ impl MemFs {
         name: &str,
         permissions: u16,
         gid_override: Option<u32>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let (fsuid, fsgid) = current_fsuid_fsgid();
         let gid = gid_override.unwrap_or(fsgid);
         let ts = now_ts();
@@ -661,7 +663,7 @@ impl MemFs {
         mode: u16,
         rdev: (u32, u32),
         gid_override: Option<u32>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let ftype = mode & 0o170000;
         let perms = mode & 0o7777;
         if ftype == 0 || ftype == 0o100000 {
@@ -705,7 +707,7 @@ impl MemFs {
         Ok(())
     }
 
-    pub(super) fn link_entry(&self, new_name: &str, entry: OverlayEntry) -> Result<(), isize> {
+    pub(super) fn link_entry(&self, new_name: &str, entry: OverlayEntry) -> SysResult<()> {
         let mut entries = self.entries.exclusive_access();
         entries.check_insert(new_name)?;
         match &entry {
@@ -725,14 +727,14 @@ impl MemFs {
             OverlayEntry::Symlink(link) => {
                 link.add_link();
             }
-            OverlayEntry::Directory(_) => return Err(-1), // EPERM
-            OverlayEntry::Whiteout => return Err(-2),
+            OverlayEntry::Directory(_) => return Err(Errno::EPERM), // EPERM
+            OverlayEntry::Whiteout => return Err(Errno::ENOENT),
         }
         entries.insert(String::from(new_name), entry);
         Ok(())
     }
 
-    pub(super) fn symlink(&self, name: &str, target: Vec<u8>) -> Result<(), isize> {
+    pub(super) fn symlink(&self, name: &str, target: Vec<u8>) -> SysResult<()> {
         let mut entries = self.entries.exclusive_access();
         entries.check_insert(name)?;
         let charge = SymlinkCharge::new(target.len())?;
@@ -745,7 +747,7 @@ impl MemFs {
         Ok(())
     }
 
-    pub(super) fn unlink(&self, name: &str, hide_lower: bool, directory: bool) -> Result<(), isize> {
+    pub(super) fn unlink(&self, name: &str, hide_lower: bool, directory: bool) -> SysResult<()> {
         let mut entries = self.entries.exclusive_access();
         let children = if directory {
             child_paths(&entries.entries, name)
@@ -775,7 +777,7 @@ impl MemFs {
         new: &str,
         source: OverlayEntry,
         hide_lower: bool,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let mut entries = self.entries.exclusive_access();
         let removes_source = usize::from(entries.entries.contains_key(old));
         let adds_destination = usize::from(!entries.entries.contains_key(new));
@@ -797,7 +799,7 @@ impl MemFs {
                 .iter()
                 .any(|path| prefix_extra + new.len() + path.len() - old.len() >= 4096)
             {
-                return Err(-36);
+                return Err(Errno::ENAMETOOLONG);
             }
             let replaced_bytes = destination_children.iter().map(String::len).sum::<usize>();
             entries.check_capacity(
@@ -853,7 +855,7 @@ pub(super) fn overlay_get(name: &str) -> Option<OverlayEntry> {
     OVERLAY.get(name)
 }
 
-pub(super) fn overlay_create(name: &str, lower: Option<Ext4File>, permissions: u16) -> Result<OverlayData, isize> {
+pub(super) fn overlay_create(name: &str, lower: Option<Ext4File>, permissions: u16) -> SysResult<OverlayData> {
     OVERLAY.create_with_gid(name, lower, permissions, None)
 }
 
@@ -862,21 +864,21 @@ pub(super) fn overlay_create_with_gid(
     lower: Option<Ext4File>,
     permissions: u16,
     gid_override: Option<u32>,
-) -> Result<OverlayData, isize> {
+) -> SysResult<OverlayData> {
     OVERLAY.create_with_gid(name, lower, permissions, gid_override)
 }
 
-pub(super) fn new_file(lower: Option<Ext4File>, linked: bool, permissions: u16) -> Result<OverlayData, isize> {
+pub(super) fn new_file(lower: Option<Ext4File>, linked: bool, permissions: u16) -> SysResult<OverlayData> {
     new_file_with_dev(OVERLAY_DEVICE, lower, linked, permissions, None, None)
 }
 
-pub(crate) fn new_memfd_file(allow_sealing: bool) -> Result<Arc<dyn File + Send + Sync>, isize> {
+pub(crate) fn new_memfd_file(allow_sealing: bool) -> SysResult<Arc<dyn File + Send + Sync>> {
     let initial_seals = Some(if allow_sealing { 0 } else { F_SEAL_SEAL });
     let data = new_file_with_dev(OVERLAY_DEVICE, None, false, 0o777, None, initial_seals)?;
     Ok(Arc::new(OverlayFile::new(data, OpenFlags::RDWR)))
 }
 
-pub(crate) fn new_shm_backing(size: usize) -> Result<Arc<dyn File + Send + Sync>, isize> {
+pub(crate) fn new_shm_backing(size: usize) -> SysResult<Arc<dyn File + Send + Sync>> {
     let data = new_file_with_dev(OVERLAY_DEVICE, None, false, 0o666, None, None)?;
     resize(&data, size);
     Ok(Arc::new(OverlayFile::new(data, OpenFlags::RDWR)))
@@ -889,7 +891,7 @@ fn new_file_with_dev(
     permissions: u16,
     gid_override: Option<u32>,
     seals: Option<u32>,
-) -> Result<OverlayData, isize> {
+) -> SysResult<OverlayData> {
     let charge = InodeCharge::new()?;
     let len = lower.as_ref().map_or(0, Ext4File::len);
     let (uid, mut gid) = match lower.as_ref() {
@@ -926,19 +928,19 @@ fn new_file_with_dev(
     }))
 }
 
-pub(super) fn overlay_mkdir_with_gid(name: &str, permissions: u16, gid_override: Option<u32>) -> Result<(), isize> {
+pub(super) fn overlay_mkdir_with_gid(name: &str, permissions: u16, gid_override: Option<u32>) -> SysResult<()> {
     OVERLAY.mkdir_with_gid(name, permissions, gid_override)
 }
 
-pub(super) fn overlay_mknod(name: &str, mode: u16, rdev: (u32, u32), gid_override: Option<u32>) -> Result<(), isize> {
+pub(super) fn overlay_mknod(name: &str, mode: u16, rdev: (u32, u32), gid_override: Option<u32>) -> SysResult<()> {
     OVERLAY.mknod(name, mode, rdev, gid_override)
 }
 
-pub(super) fn overlay_link(new_name: &str, entry: OverlayEntry) -> Result<(), isize> {
+pub(super) fn overlay_link(new_name: &str, entry: OverlayEntry) -> SysResult<()> {
     OVERLAY.link_entry(new_name, entry)
 }
 
-pub(super) fn overlay_symlink(name: &str, target: Vec<u8>) -> Result<(), isize> {
+pub(super) fn overlay_symlink(name: &str, target: Vec<u8>) -> SysResult<()> {
     OVERLAY.symlink(name, target)
 }
 
@@ -977,7 +979,7 @@ fn child_paths(entries: &BTreeMap<String, OverlayEntry>, name: &str) -> Vec<Stri
         .collect()
 }
 
-pub(super) fn overlay_unlink(name: &str, hide_lower: bool, directory: bool) -> Result<(), isize> {
+pub(super) fn overlay_unlink(name: &str, hide_lower: bool, directory: bool) -> SysResult<()> {
     OVERLAY.unlink(name, hide_lower, directory)
 }
 
@@ -986,7 +988,7 @@ pub(super) fn overlay_rename(
     new: &str,
     source: OverlayEntry,
     hide_lower: bool,
-) -> Result<(), isize> {
+) -> SysResult<()> {
     OVERLAY.rename(old, new, source, hide_lower)
 }
 
@@ -1059,7 +1061,7 @@ impl OverlayContents {
         self.contents.len
     }
 
-    pub(super) fn snapshot(&self) -> Result<FileData, isize> {
+    pub(super) fn snapshot(&self) -> SysResult<FileData> {
         self.contents.snapshot()
     }
 }
@@ -1101,10 +1103,10 @@ impl FileData {
         Some(page)
     }
 
-    fn snapshot(&self) -> Result<Self, isize> {
+    fn snapshot(&self) -> SysResult<Self> {
         let mut pages = BTreeMap::new();
         for (&index, source) in &self.pages {
-            let page = alloc_overlay_page().ok_or(-12isize)?;
+            let page = alloc_overlay_page().ok_or(Errno::ENOMEM)?;
             unsafe { copy_live_bytes(source.ppn.bytes_ptr(), page.ppn.bytes_ptr(), PAGE_SIZE) };
             pages.insert(index, page);
         }
@@ -1229,15 +1231,12 @@ impl OverlayFile {
         offset - start
     }
 
-    fn write_buffer(&self, start: usize, buf: UserBuffer, positioned: bool) -> Result<(usize, usize), isize> {
-        const EPERM: isize = -1;
-        const EFBIG: isize = -27;
-        const ENOSPC: isize = -28;
+    fn write_buffer(&self, start: usize, buf: UserBuffer, positioned: bool) -> SysResult<(usize, usize)> {
 
         let mut d = self.data.exclusive_access();
         if let Some(seals) = d.seals {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                return Err(EPERM);
+                return Err(Errno::EPERM);
             }
         }
         let append = !positioned && (self.status.load(Ordering::Relaxed) & 0o2000 != 0);
@@ -1245,7 +1244,7 @@ impl OverlayFile {
         let total_req: usize = buf.buffers.iter().map(|c| c.len()).sum();
         if let Some(seals) = d.seals {
             if seals & F_SEAL_GROW != 0 && position.saturating_add(total_req) > d.contents.len {
-                return Err(EPERM);
+                return Err(Errno::EPERM);
             }
         }
         let first = position;
@@ -1257,13 +1256,13 @@ impl OverlayFile {
             let count = len.min((isize::MAX as usize).saturating_sub(position));
             if count == 0 {
                 if position == first {
-                    return Err(EFBIG);
+                    return Err(Errno::EFBIG);
                 }
                 break;
             }
             let n = unsafe { d.contents.copy_in(position, chunk.as_ptr(), count) };
             if n == 0 && position == first {
-                return Err(ENOSPC);
+                return Err(Errno::ENOSPC);
             }
             position += n;
             if n < len {
@@ -1337,33 +1336,33 @@ impl File for OverlayFile {
 
     fn add_seals(&self, add: u32) -> isize {
         if add & !F_SEAL_ALL != 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         if !self.writable() {
-            return -1; // EPERM
+            return Errno::EPERM.as_neg_isize(); // EPERM
         }
         let (cur, id) = {
             let d = self.data.exclusive_access();
             let Some(cur) = d.seals else {
-                return -22;
+                return Errno::EINVAL.as_neg_isize();
             };
             if cur & F_SEAL_SEAL != 0 {
-                return -1; // EPERM
+                return Errno::EPERM.as_neg_isize(); // EPERM
             }
             (cur, d.identity())
         };
         // Drop data borrow before scanning VMAs (which calls stat_identity on mapped files).
         if add & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 {
             if crate::task::has_shared_writable_mapping(id) {
-                return -16; // EBUSY
+                return Errno::EBUSY.as_neg_isize(); // EBUSY
             }
         }
         let mut d = self.data.exclusive_access();
         let Some(cur) = d.seals else {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         };
         if cur & F_SEAL_SEAL != 0 {
-            return -1;
+            return Errno::EPERM.as_neg_isize();
         }
         d.seals = Some(cur | add);
         0
@@ -1374,7 +1373,7 @@ impl File for OverlayFile {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         let mut d = self.data.exclusive_access();
         let res = apply_xattr_map(&mut d.xattrs, name, set_val, remove);
         if (set_val.is_some() || remove) && res.is_ok() {
@@ -1407,12 +1406,12 @@ impl File for OverlayFile {
 
     fn punch_hole(&self, offset: usize, len: usize) -> isize {
         if !self.writable() {
-            return -9;
+            return Errno::EBADF.as_neg_isize();
         }
         let mut d = self.data.exclusive_access();
         if let Some(seals) = d.seals {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                return -1;
+                return Errno::EPERM.as_neg_isize();
             }
         }
         let file_len = d.contents.len;
@@ -1426,7 +1425,7 @@ impl File for OverlayFile {
             let chunk = (end - pos).min(zeros.len());
             let n = unsafe { d.contents.copy_in(pos, zeros.as_ptr(), chunk) };
             if n == 0 {
-                return -28;
+                return Errno::ENOSPC.as_neg_isize();
             }
             pos += n;
         }
@@ -1468,7 +1467,7 @@ impl File for OverlayFile {
                 }
                 count as isize
             }
-            Err(error) => error,
+            Err(error) => error.as_neg_isize(),
         }
     }
 
@@ -1482,7 +1481,7 @@ impl File for OverlayFile {
 
     fn write_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
         self.write_buffer(offset, buf, true)
-            .map_or_else(|error| error, |(_, count)| count as isize)
+            .map_or_else(Errno::as_neg_isize, |(_, count)| count as isize)
     }
 
     fn size(&self) -> usize {
@@ -1491,19 +1490,19 @@ impl File for OverlayFile {
 
     fn set_len(&self, len: usize) -> isize {
         if !self.writable() {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         {
             let d = self.data.exclusive_access();
             if let Some(seals) = d.seals {
                 if seals & F_SEAL_WRITE != 0 {
-                    return -1;
+                    return Errno::EPERM.as_neg_isize();
                 }
                 if seals & F_SEAL_SHRINK != 0 && len < d.contents.len {
-                    return -1;
+                    return Errno::EPERM.as_neg_isize();
                 }
                 if seals & F_SEAL_GROW != 0 && len > d.contents.len {
-                    return -1;
+                    return Errno::EPERM.as_neg_isize();
                 }
             }
         }
@@ -1513,7 +1512,7 @@ impl File for OverlayFile {
 
     fn seek_to(&self, pos: isize) -> isize {
         if pos < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         *self.offset.exclusive_access() = pos as usize;
         pos
@@ -1523,7 +1522,7 @@ impl File for OverlayFile {
         let position = *self.offset.exclusive_access() as isize;
         position
             .checked_add(delta)
-            .map_or(-75, |pos| self.seek_to(pos))
+            .map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
 
     fn mapping_size(&self) -> Option<usize> {

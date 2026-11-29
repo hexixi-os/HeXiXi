@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{Kind, Network, UDP_BUFFER};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use smoltcp::{iface::SocketHandle, socket::UdpSocket, wire::IpEndpoint};
@@ -59,7 +61,7 @@ impl Network {
         handle: SocketHandle,
         local: IpEndpoint,
         reuse_addr: bool,
-    ) -> Result<IpEndpoint, isize> {
+    ) -> SysResult<IpEndpoint> {
         if local.port != 0 {
             if let Some(group) = self
                 .udp_groups
@@ -67,7 +69,7 @@ impl Network {
                 .find(|group| group.local == local)
             {
                 if !reuse_addr || group.sockets.iter().any(|member| !member.reuse_addr) {
-                    return Err(-98);
+                    return Err(Errno::EADDRINUSE);
                 }
                 group.sockets.push(UdpMember::new(handle, reuse_addr));
                 return Ok(local);
@@ -81,7 +83,7 @@ impl Network {
             .is_err()
         {
             self.unreserve(Kind::Udp, local);
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         if local.addr.is_unspecified() {
             self.iface.device_mut().track_wildcard_udp(local.port, true);
@@ -176,12 +178,12 @@ impl Network {
         size: usize,
         send_limit: usize,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let member = self.udp_member(local, handle);
         if member.outgoing.len() == MAX_DATAGRAMS
             || member.outgoing_charge + size.max(1) > send_limit
         {
-            return Err(-11); // EAGAIN
+            return Err(Errno::EAGAIN); // EAGAIN
         }
         let mut datagram = Datagram {
             payload: vec![0; size],

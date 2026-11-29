@@ -26,8 +26,7 @@ pub(in crate::fs) struct PersistentVfs {
 
 impl PersistentVfs {
     fn mount_inner(source: &str, flags: MountFlags) -> SysResult<Arc<Self>> {
-        let inner = PersistentFs::mount(source, flags.bits() as usize)
-            .map_err(|e| Errno::from_ret(e).err().unwrap_or(Errno::EIO))?;
+        let inner = PersistentFs::mount(source, flags.bits() as usize)?;
         let fs_id = page_cache::new_fs_id();
         let root_inode: Arc<dyn Inode> = Arc::new(StaticRootInode {
             ino: u64::from(inner.root_ino()),
@@ -76,7 +75,6 @@ impl FileSystem for PersistentVfs {
     fn sync(&self) -> SysResult<()> {
         self.inner
             .sync()
-            .map_err(|e| Errno::from_ret(e).err().unwrap_or(Errno::EIO))
     }
     fn is_read_only(&self) -> bool {
         self.inner.readonly()
@@ -100,11 +98,11 @@ impl KernelFs for PersistentVfs {
         Some((self.inner.space_usage(), self.inner.readonly()))
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize> {
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool> {
         self.inner.is_directory(rel)
     }
 
-    fn working_directory(&self, full: &str, rel: &str) -> Result<DirectoryIdentity, isize> {
+    fn working_directory(&self, full: &str, rel: &str) -> SysResult<DirectoryIdentity> {
         self.inner.directory(rel, full)
     }
 
@@ -115,31 +113,31 @@ impl KernelFs for PersistentVfs {
         flags: OpenFlags,
         _permissions: u16,
         _status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
         self.inner.open(rel, full, flags)
     }
 
-    fn open_executable(&self, full: &str, rel: &str) -> Result<Executable, isize> {
+    fn open_executable(&self, full: &str, rel: &str) -> SysResult<Executable> {
         self.inner.executable(rel, full).map(Executable::Persistent)
     }
 
-    fn symlink(&self, _full: &str, _rel: &str, _target: Vec<u8>) -> Result<(), isize> {
-        Err(-95)
+    fn symlink(&self, _full: &str, _rel: &str, _target: Vec<u8>) -> SysResult<()> {
+        Err(Errno::EOPNOTSUPP)
     }
 
-    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> Result<(), isize> {
+    fn mkdir(&self, _full: &str, rel: &str, _permissions: u16) -> SysResult<()> {
         self.inner.mkdir(rel)
     }
 
-    fn mknod(&self, _full: &str, _rel: &str, _mode: u16, _rdev: (u32, u32)) -> Result<(), isize> {
-        Err(-95)
+    fn mknod(&self, _full: &str, _rel: &str, _mode: u16, _rdev: (u32, u32)) -> SysResult<()> {
+        Err(Errno::EOPNOTSUPP)
     }
 
-    fn link(&self, _old_full: &str, _old_rel: &str, _new_full: &str, _new_rel: &str) -> Result<(), isize> {
-        Err(-95)
+    fn link(&self, _old_full: &str, _old_rel: &str, _new_full: &str, _new_rel: &str) -> SysResult<()> {
+        Err(Errno::EOPNOTSUPP)
     }
 
-    fn unlink(&self, _full: &str, rel: &str, remove_directory: bool) -> Result<(), isize> {
+    fn unlink(&self, _full: &str, rel: &str, remove_directory: bool) -> SysResult<()> {
         self.inner.unlink(rel, remove_directory)
     }
 
@@ -151,9 +149,9 @@ impl KernelFs for PersistentVfs {
         new_rel: &str,
         _is_directory: bool,
         no_replace: bool,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         if has_descendant_mount(old_full) || has_descendant_mount(new_full) {
-            return Err(-16);
+            return Err(Errno::EBUSY);
         }
         self.inner
             .rename(old_rel, new_rel, old_full, new_full, no_replace)
@@ -163,7 +161,7 @@ impl KernelFs for PersistentVfs {
         self.inner.entries(rel)
     }
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize> {
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)> {
         self.inner
             .is_directory(rel)
             .map(|d| (if d { 0o40755 } else { 0o100644 }, 0, 0))
@@ -174,10 +172,10 @@ impl KernelFs for PersistentVfs {
         _full: &str,
         rel: &str,
         update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize> {
+    ) -> SysResult<()> {
         let is_dir = self.inner.is_directory(rel)?;
         if self.inner.readonly() {
-            return Err(-30);
+            return Err(Errno::EROFS);
         }
         let _ = update(if is_dir { 0o40755 } else { 0o100644 }, 0, 0)?;
         Ok(())

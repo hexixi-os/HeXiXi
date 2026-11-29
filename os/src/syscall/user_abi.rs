@@ -1,0 +1,57 @@
+use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
+use core::{mem::size_of, slice};
+use hx_abi::{
+    EpollEvent, Errno, Flock, ITimerSpec, ITimerVal, IoVec, Rusage, Stat, StatFs, Statx, SysInfo,
+    SysResult, Timespec, Timeval, UtsName,
+};
+
+/// A native-endian ABI value containing only initialized integer bytes.
+///
+/// # Safety
+///
+/// The type must accept all byte patterns and have no implicit padding.
+pub(super) unsafe trait AbiValue: Copy + Default {}
+
+macro_rules! abi_values {
+    ($($ty:ty),+ $(,)?) => {$(unsafe impl AbiValue for $ty {})+};
+}
+
+abi_values!(
+    EpollEvent, Flock, IoVec, ITimerSpec, ITimerVal, Rusage, Stat, StatFs, Statx, SysInfo,
+    Timespec, Timeval, UtsName,
+);
+
+pub(super) fn read_abi<T: AbiValue>(token: usize, ptr: *const u8) -> SysResult<T> {
+    let buffers = translated_byte_buffer(token, ptr, size_of::<T>(), MapPermission::R)
+        .ok_or(Errno::EFAULT)?;
+    let mut value = T::default();
+    // AbiValue ensures all bytes may be overwritten by any user-provided value.
+    let bytes = unsafe { slice::from_raw_parts_mut((&mut value as *mut T).cast(), size_of::<T>()) };
+    UserBuffer::new(buffers).into_iter().copy_to_slice(bytes);
+    Ok(value)
+}
+
+pub(super) fn abi_bytes<T: AbiValue>(value: &T) -> &[u8] {
+    // All bytes of an AbiValue are initialized, including explicit reserved fields.
+    unsafe { slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
+}
+
+pub(super) fn write_abi<T: AbiValue>(token: usize, ptr: *mut u8, value: &T) -> SysResult<()> {
+    write_user_bytes(token, ptr, abi_bytes(value))
+}
+
+pub(super) fn write_user_bytes(token: usize, ptr: *mut u8, bytes: &[u8]) -> SysResult<()> {
+    let buffers =
+        translated_byte_buffer(token, ptr, bytes.len(), MapPermission::W).ok_or(Errno::EFAULT)?;
+    UserBuffer::new(buffers).copy_from(bytes);
+    Ok(())
+}
+
+/// Read a nonnegative timeout, saturating durations beyond the kernel clock range.
+pub(super) fn read_timeout_ns(token: usize, ptr: *const u8) -> SysResult<u64> {
+    let value = read_abi::<Timespec>(token, ptr)?;
+    match value.to_nanos_checked() {
+        Err(Errno::EOVERFLOW) => Ok(u64::MAX),
+        result => result,
+    }
+}

@@ -2,6 +2,8 @@
 //!
 //! 目前支持：超级块、连续布局的块组描述符、inode、extent 树和目录项遍历。
 
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::page_cache::{self, Access, FilePageKey, ReadStream};
 use crate::config::PAGE_SIZE;
 use crate::drivers::block::BLOCK_DEVICE;
@@ -287,17 +289,17 @@ impl Ext4Fs {
         out
     }
 
-    pub(super) fn read_symlink(&self, inode: &Inode) -> Result<Vec<u8>, isize> {
+    pub(super) fn read_symlink(&self, inode: &Inode) -> SysResult<Vec<u8>> {
         if !(1..4096).contains(&inode.size) {
-            return Err(-5);
+            return Err(Errno::EIO);
         }
         let size = inode.size as usize;
         let target = if inode.inline_symlink {
-            inode.blocks.get(..size).ok_or(-5isize)?.to_vec()
+            inode.blocks.get(..size).ok_or(Errno::EIO)?.to_vec()
         } else {
             self.read_file(inode)
         };
-        if target.contains(&0) { Err(-5) } else { Ok(target) }
+        if target.contains(&0) { Err(Errno::EIO) } else { Ok(target) }
     }
 
     pub(super) fn inode_identity(&self, inode: &Inode) -> (u64, u64) {
@@ -555,13 +557,13 @@ impl File for Ext4File {
         name: &str,
         set_val: Option<(&[u8], usize)>,
         remove: bool,
-    ) -> Result<Vec<u8>, isize> {
+    ) -> SysResult<Vec<u8>> {
         if set_val.is_some() || remove {
-            Err(-95)
+            Err(Errno::EOPNOTSUPP)
         } else if name.is_empty() {
             Ok(Vec::new())
         } else {
-            Err(-61)
+            Err(Errno::ENODATA)
         }
     }
     fn read(&self, buf: UserBuffer) -> usize {
@@ -588,14 +590,14 @@ impl File for Ext4File {
     }
     fn seek_to(&self, pos: isize) -> isize {
         if pos < 0 {
-            return -22;
+            return Errno::EINVAL.as_neg_isize();
         }
         *self.offset.exclusive_access() = pos as usize;
         pos
     }
     fn seek(&self, offset: isize) -> isize {
         let cur = *self.offset.exclusive_access() as isize;
-        cur.checked_add(offset).map_or(-75, |pos| self.seek_to(pos))
+        cur.checked_add(offset).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
     }
     fn write(&self, _buf: UserBuffer) -> isize {
         panic!("EXT4 root is read-only");

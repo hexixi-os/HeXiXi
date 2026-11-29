@@ -27,12 +27,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::Ordering;
-use hx_abi::{Errno, OpenFlags as AbiOpenFlags, StatFs, SysResult};
+use hx_abi::{Errno, StatFs, SysResult};
 use hx_vfs_core::{Dentry, FileSystem, FileType, Inode, InodeMeta, OpenFile};
 
 
 pub(in crate::fs) type MetaUpdater<'a> =
-    dyn FnMut(u16, u32, u32) -> Result<(Option<u16>, Option<u32>, Option<u32>), isize> + 'a;
+    dyn FnMut(u16, u32, u32) -> SysResult<(Option<u16>, Option<u32>, Option<u32>)> + 'a;
 
 /// Kernel filesystem dispatch trait extending [`hx_vfs_core::FileSystem`].
 ///
@@ -62,9 +62,9 @@ pub(in crate::fs) trait KernelFs: FileSystem {
         None
     }
 
-    fn path_is_directory(&self, rel: &str) -> Result<bool, isize>;
+    fn path_is_directory(&self, rel: &str) -> SysResult<bool>;
 
-    fn working_directory(&self, full: &str, rel: &str) -> Result<DirectoryIdentity, isize>;
+    fn working_directory(&self, full: &str, rel: &str) -> SysResult<DirectoryIdentity>;
 
     fn open_file(
         &self,
@@ -73,9 +73,9 @@ pub(in crate::fs) trait KernelFs: FileSystem {
         flags: OpenFlags,
         permissions: u16,
         status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize>;
+    ) -> SysResult<Arc<dyn File + Send + Sync>>;
 
-    fn open_for_stat(&self, full: &str, rel: &str) -> Result<Arc<dyn File + Send + Sync>, isize> {
+    fn open_for_stat(&self, full: &str, rel: &str) -> SysResult<Arc<dyn File + Send + Sync>> {
         self.open_file(full, rel, OpenFlags::RDONLY, 0o644, 0)
     }
 
@@ -84,36 +84,36 @@ pub(in crate::fs) trait KernelFs: FileSystem {
         _permissions: u16,
         _flags: OpenFlags,
         _status: u32,
-    ) -> Result<Arc<dyn File + Send + Sync>, isize> {
-        Err(-95)
+    ) -> SysResult<Arc<dyn File + Send + Sync>> {
+        Err(Errno::EOPNOTSUPP)
     }
 
-    fn open_executable(&self, _full: &str, _rel: &str) -> Result<Executable, isize> {
-        Err(-13)
+    fn open_executable(&self, _full: &str, _rel: &str) -> SysResult<Executable> {
+        Err(Errno::EACCES)
     }
 
-    fn find_symlink(&self, _rel: &str) -> Result<Option<Arc<dyn File + Send + Sync>>, isize> {
+    fn find_symlink(&self, _rel: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
         Ok(None)
     }
 
-    fn symlink(&self, _full: &str, _rel: &str, _target: Vec<u8>) -> Result<(), isize> {
-        Err(-30)
+    fn symlink(&self, _full: &str, _rel: &str, _target: Vec<u8>) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 
-    fn mkdir(&self, _full: &str, _rel: &str, _permissions: u16) -> Result<(), isize> {
-        Err(-30)
+    fn mkdir(&self, _full: &str, _rel: &str, _permissions: u16) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 
-    fn mknod(&self, _full: &str, _rel: &str, _mode: u16, _rdev: (u32, u32)) -> Result<(), isize> {
-        Err(-30)
+    fn mknod(&self, _full: &str, _rel: &str, _mode: u16, _rdev: (u32, u32)) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 
-    fn link(&self, _old_full: &str, _old_rel: &str, _new_full: &str, _new_rel: &str) -> Result<(), isize> {
-        Err(-1)
+    fn link(&self, _old_full: &str, _old_rel: &str, _new_full: &str, _new_rel: &str) -> SysResult<()> {
+        Err(Errno::EPERM)
     }
 
-    fn unlink(&self, _full: &str, _rel: &str, _remove_directory: bool) -> Result<(), isize> {
-        Err(-30)
+    fn unlink(&self, _full: &str, _rel: &str, _remove_directory: bool) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 
     fn rename(
@@ -124,22 +124,22 @@ pub(in crate::fs) trait KernelFs: FileSystem {
         _new_rel: &str,
         _is_directory: bool,
         _no_replace: bool,
-    ) -> Result<(), isize> {
-        Err(-30)
+    ) -> SysResult<()> {
+        Err(Errno::EROFS)
     }
 
     fn list_dir(&self, full: &str, rel: &str) -> Vec<(String, u32, u8)>;
 
-    fn path_mode_owner(&self, rel: &str) -> Result<(u16, u32, u32), isize>;
+    fn path_mode_owner(&self, rel: &str) -> SysResult<(u16, u32, u32)>;
 
     fn mutate_path_meta(
         &self,
         full: &str,
         rel: &str,
         update: &mut MetaUpdater<'_>,
-    ) -> Result<(), isize>;
+    ) -> SysResult<()>;
 
-    fn copy_up_for_meta(&self, _full: &str, _rel: &str) -> Result<(), isize> {
+    fn copy_up_for_meta(&self, _full: &str, _rel: &str) -> SysResult<()> {
         Ok(())
     }
 
@@ -156,13 +156,13 @@ pub(in crate::fs) fn open_overlay(
     data: OverlayData,
     flags: OpenFlags,
     status: u32,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
+) -> SysResult<Arc<dyn File + Send + Sync>> {
     if flags.contains(OpenFlags::TRUNC) {
         {
             let d = data.exclusive_access();
             if let Some(s) = d.seals {
                 if s & 0x8 != 0 || (s & 0x2 != 0 && d.len() > 0) {
-                    return Err(-1);
+                    return Err(Errno::EPERM);
                 }
             }
         }
@@ -177,9 +177,9 @@ pub(in crate::fs) fn open_fifo_entry(
     status: u32,
     exclusive: bool,
     directory: bool,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
+) -> SysResult<Arc<dyn File + Send + Sync>> {
     if exclusive || directory {
-        return Err(if exclusive { -17 } else { -20 });
+        return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
     }
     let readable = !flags.contains(OpenFlags::WRONLY);
     let writable = flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR);
@@ -193,13 +193,13 @@ pub(in crate::fs) fn open_special_entry(
     status: u32,
     exclusive: bool,
     directory: bool,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
+) -> SysResult<Arc<dyn File + Send + Sync>> {
     if exclusive || directory {
-        return Err(if exclusive { -17 } else { -20 });
+        return Err(if exclusive { Errno::EEXIST } else { Errno::ENOTDIR });
     }
     let ftype = spec.mode.load(Ordering::Relaxed) & 0o170000;
     if ftype == 0o140000 {
-        return Err(-6); // ENXIO on S_IFSOCK
+        return Err(Errno::ENXIO); // ENXIO on S_IFSOCK
     }
     let readable = !flags.contains(OpenFlags::WRONLY);
     let writable = flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR);
@@ -211,12 +211,12 @@ pub(in crate::fs) fn open_directory(
     flags: OpenFlags,
     identity: DirectoryIdentity,
     status: u32,
-) -> Result<Arc<dyn File + Send + Sync>, isize> {
-    if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL) {
-        return Err(-17);
+) -> SysResult<Arc<dyn File + Send + Sync>> {
+    if flags.contains(OpenFlags::CREAT | OpenFlags::EXCL) {
+        return Err(Errno::EEXIST);
     }
     if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
-        return Err(-21); // EISDIR
+        return Err(Errno::EISDIR); // EISDIR
     }
     let dir = DirectoryFile::new(name, identity);
     if status != 0 {
@@ -251,7 +251,7 @@ fn proc_rel_path(rel: &str) -> String {
 fn apply_overlay_entry_meta(
     entry: &OverlayEntry,
     update: &mut MetaUpdater<'_>,
-) -> Result<(), isize> {
+) -> SysResult<()> {
     match entry {
         OverlayEntry::File(data) => {
             let mut d = data.exclusive_access();
@@ -319,17 +319,17 @@ fn apply_overlay_entry_meta(
             let (lu, lg) = link.owner();
             let (m, nu, ng) = update(0o120777, lu, lg)?;
             if m.is_some() {
-                Err(-95)
+                Err(Errno::EOPNOTSUPP)
             } else {
                 link.set_owner_ids(nu, ng);
                 Ok(())
             }
         }
-        OverlayEntry::Whiteout => Err(-2),
+        OverlayEntry::Whiteout => Err(Errno::ENOENT),
     }
 }
 
-fn overlay_entry_mode_owner(entry: &OverlayEntry) -> Result<(u16, u32, u32), isize> {
+fn overlay_entry_mode_owner(entry: &OverlayEntry) -> SysResult<(u16, u32, u32)> {
     match entry {
         OverlayEntry::File(data) => {
             let d = data.exclusive_access();
@@ -353,7 +353,7 @@ fn overlay_entry_mode_owner(entry: &OverlayEntry) -> Result<(u16, u32, u32), isi
             let (u, g) = link.owner();
             Ok((0o120777, u, g))
         }
-        OverlayEntry::Whiteout => Err(-2),
+        OverlayEntry::Whiteout => Err(Errno::ENOENT),
     }
 }
 
@@ -379,7 +379,7 @@ impl Inode for StaticRootInode {
     fn open(
         self: Arc<Self>,
         _dentry: Option<Arc<Dentry>>,
-        _flags: AbiOpenFlags,
+        _flags: OpenFlags,
     ) -> SysResult<Arc<dyn OpenFile>> {
         Err(Errno::EISDIR)
     }

@@ -1,3 +1,5 @@
+use hx_abi::Errno;
+use hx_abi::SysResult;
 use super::{
     ext4::Ext4File,
     mount::resolve_mount,
@@ -61,11 +63,11 @@ impl Executable {
     }
 }
 
-pub fn open_executable(name: &str) -> Result<Executable, isize> {
+pub fn open_executable(name: &str) -> SysResult<Executable> {
     if let Some((mount, rel)) = resolve_mount(name) {
         return mount.fs.open_executable(name, rel);
     }
     open_file(name, OpenFlags::RDONLY)
         .map(|file| Executable::Snapshot(file.read_all()))
-        .ok_or(-2)
+        .ok_or(Errno::ENOENT)
 }
