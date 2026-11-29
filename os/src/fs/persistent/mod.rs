@@ -1,7 +1,7 @@
 mod file;
 
 use super::{open_directory, page_cache, DirectoryIdentity, File, OpenFlags};
-use crate::drivers::block::{secondary_disk, SecondaryDisk};
+use crate::drivers::block::{secondary_disk, EasyFsBlockAdapter, SecondaryDisk};
 use crate::sync::UPSafeCell;
 use alloc::{
     collections::BTreeMap,
@@ -108,7 +108,7 @@ impl PersistentFs {
         if u32::from_le_bytes(header[..4].try_into().unwrap()) != MAGIC as u32 {
             return Err(-22);
         }
-        let device: Arc<dyn BlockDevice> = disk.clone();
+        let device: Arc<dyn BlockDevice> = EasyFsBlockAdapter::new(disk.clone());
         let filesystem =
             EasyFileSystem::try_open(device.clone(), disk.capacity()).map_err(errno)?;
         let fs = Arc::new(Self {
@@ -346,7 +346,7 @@ impl PersistentFs {
             return Ok(());
         }
         block_cache_sync_device(&self.device);
-        self.disk.flush()
+        self.disk.flush_disk()
     }
 
     pub(super) fn sync(&self) -> Result<(), isize> {

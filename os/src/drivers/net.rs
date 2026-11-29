@@ -2,9 +2,12 @@ mod queue;
 
 use super::virtio_hal::VirtioHal;
 use crate::config::PAGE_SIZE;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::hint::spin_loop;
 use core::mem::ManuallyDrop;
+use hx_abi::{Errno, SysResult};
+use hx_driver_core::NetDevice;
+use hx_sync::IrqSpinLock;
 use queue::{NetQueue, BUFFER_SIZE, QUEUE_SIZE};
 use virtio_pci::{
     transport::{DeviceStatus, DeviceType, Transport},
@@ -106,15 +109,28 @@ impl VirtioNet {
         self.mac
     }
 
-    pub fn receive(&mut self) -> Option<Vec<u8>> {
+    pub fn can_receive(&self) -> bool {
+        self.rx.has_ready()
+    }
+
+    pub fn receive_into(&mut self, buf: &mut [u8]) -> SysResult<usize> {
         self.transport.ack_interrupt();
-        let (index, length) = self.rx.complete()?;
-        let frame = (self.header_size..=BUFFER_SIZE)
-            .contains(&length)
-            .then(|| self.rx.buffer(index)[self.header_size..length].to_vec());
+        let (index, length) = self.rx.complete().ok_or(Errno::EAGAIN)?;
+        let result = if (self.header_size..=BUFFER_SIZE).contains(&length) {
+            let payload_len = length - self.header_size;
+            if payload_len > buf.len() {
+                Err(Errno::EINVAL)
+            } else {
+                let frame = &self.rx.buffer(index)[self.header_size..length];
+                buf[..payload_len].copy_from_slice(frame);
+                Ok(payload_len)
+            }
+        } else {
+            Err(Errno::EIO)
+        };
         self.rx.submit(index, BUFFER_SIZE, true);
         self.transport.notify(RX_QUEUE);
-        frame
+        result
     }
 
     pub fn can_send(&mut self) -> bool {
@@ -146,6 +162,53 @@ impl VirtioNet {
             if self.tx.complete().is_none() {
                 break;
             }
+        }
+    }
+}
+
+// `VirtioNet` owns its MMIO/PCI transport and DMA rings; `VirtioNetDevice` serializes access
+// with a Level 5 `IrqSpinLock`.
+unsafe impl Send for VirtioNet {}
+
+/// Level 5 `IrqSpinLock`-protected VirtIO network driver implementing [`hx_driver_core::NetDevice`].
+pub struct VirtioNetDevice {
+    mac: [u8; 6],
+    inner: IrqSpinLock<VirtioNet>,
+}
+
+impl VirtioNetDevice {
+    pub fn probe() -> Option<Arc<dyn NetDevice>> {
+        let nic = VirtioNet::probe()?;
+        let mac = nic.mac_address();
+        Some(Arc::new(Self {
+            mac,
+            inner: IrqSpinLock::new(nic),
+        }))
+    }
+}
+
+impl NetDevice for VirtioNetDevice {
+    fn mac_address(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn can_receive(&self) -> bool {
+        self.inner.lock().can_receive()
+    }
+
+    fn can_transmit(&self) -> bool {
+        self.inner.lock().can_send()
+    }
+
+    fn receive(&self, buf: &mut [u8]) -> SysResult<usize> {
+        self.inner.lock().receive_into(buf)
+    }
+
+    fn transmit(&self, packet: &[u8]) -> SysResult<()> {
+        if self.inner.lock().send(packet) {
+            Ok(())
+        } else {
+            Err(Errno::EAGAIN)
         }
     }
 }

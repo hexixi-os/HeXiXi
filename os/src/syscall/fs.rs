@@ -299,7 +299,7 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
                 return Ok(());
             }
             FIONREAD => {
-                let avail = if let Some(p) = file.pipe() {
+                let avail = if let Some(p) = fs::as_pipe(file.as_ref()) {
                     p.available_read_bytes() as i32
                 } else if file.supports_positioned_io() {
                     let pos = file.seek(0).max(0) as usize;
@@ -1265,13 +1265,13 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
             Ok(file) if file.path_only() => -9,
             Ok(file) => {
                 let privileged = current_process().inner_exclusive_access().euid == 0;
-                file.pipe().map_or(-22, |p| p.set_pipe_size(arg, privileged))
+                fs::as_pipe(file.as_ref()).map_or(-22, |p| p.set_pipe_size(arg, privileged))
             }
             Err(e) => e,
         },
         F_GETPIPE_SZ => match file_by_fd(fd) {
             Ok(file) if file.path_only() => -9,
-            Ok(file) => file.pipe().map_or(-22, |p| p.pipe_size() as isize),
+            Ok(file) => fs::as_pipe(file.as_ref()).map_or(-22, |p| p.pipe_size() as isize),
             Err(e) => e,
         },
         F_ADD_SEALS => match file_by_fd(fd) {
@@ -2047,7 +2047,7 @@ pub fn sys_fadvise64(fd: usize, _offset: i64, len: i64, advice: usize) -> isize 
     if file.path_only() {
         return -9;
     }
-    if file.pipe().is_some() {
+    if fs::as_pipe(file.as_ref()).is_some() {
         return -29; // ESPIPE
     }
     if len < 0 || advice > 5 {
@@ -2064,7 +2064,7 @@ pub fn sys_sync_file_range(fd: usize, offset: i64, nbytes: i64, flags: u32) -> i
     if file.path_only() {
         return -9;
     }
-    if file.pipe().is_some() {
+    if fs::as_pipe(file.as_ref()).is_some() {
         return -29; // ESPIPE
     }
     if offset < 0 || nbytes < 0 || flags & !7 != 0 || offset.checked_add(nbytes).is_none() {
@@ -2131,8 +2131,8 @@ pub fn sys_splice(
         if out_file.status_flags() & 0o2000 != 0 {
             return Err(-22); // O_APPEND on out_fd -> EINVAL in splice
         }
-        let in_pipe = in_file.pipe();
-        let out_pipe = out_file.pipe();
+        let in_pipe = fs::as_pipe(in_file.as_ref());
+        let out_pipe = fs::as_pipe(out_file.as_ref());
         if in_pipe.is_none() && out_pipe.is_none() {
             return Err(-22);
         }
@@ -2251,7 +2251,7 @@ pub fn sys_vmsplice(fd: usize, iov: *const u8, nr_segs: usize, flags: u32) -> is
     }
     let result = (|| -> Result<isize, isize> {
         let file = file_by_fd(fd)?;
-        if file.path_only() || file.pipe().is_none() || !file.writable() {
+        if file.path_only() || fs::as_pipe(file.as_ref()).is_none() || !file.writable() {
             return Err(-9); // EBADF
         }
         let token = current_user_token();
@@ -2291,7 +2291,7 @@ pub fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: u32) -> isize {
         if in_file.path_only() || !in_file.readable() || out_file.path_only() || !out_file.writable() {
             return Err(-9);
         }
-        let (Some(pi), Some(po)) = (in_file.pipe(), out_file.pipe()) else {
+        let (Some(pi), Some(po)) = (fs::as_pipe(in_file.as_ref()), fs::as_pipe(out_file.as_ref())) else {
             return Err(-22); // EINVAL on non-pipe
         };
         if pi.same_buffer(po) {

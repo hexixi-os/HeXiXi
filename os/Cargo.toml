@@ -14,8 +14,10 @@ log = "=0.4.17"
 easy-fs = { path = "../easy-fs" }
 hx-abi = { path = "../crates/hx-abi" }
 hx-arch = { path = "../crates/hx-arch" }
+hx-driver-core = { path = "../crates/hx-driver-core" }
 hx-mm-types = { path = "../crates/hx-mm-types" }
 hx-sync = { path = "../crates/hx-sync" }
+hx-vfs-core = { path = "../crates/hx-vfs-core" }
 virtio-pci = { package = "virtio-drivers", version = "=0.7.0" }
 smoltcp = { version = "=0.8.2", default-features = false, features = [
     "alloc",

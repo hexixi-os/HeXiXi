@@ -1,9 +1,12 @@
-use crate::drivers::net::VirtioNet;
+use crate::drivers::net::VirtioNetDevice;
 use alloc::{
     collections::{BTreeSet, VecDeque},
+    sync::Arc,
     vec,
     vec::Vec,
 };
+use hx_abi::Errno;
+use hx_driver_core::NetDevice;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
@@ -18,7 +21,7 @@ const POLL_BUDGET: usize = 32;
 const LOCAL_QUEUE_LIMIT: usize = 64;
 
 pub(super) struct EthernetDevice {
-    nic: Option<VirtioNet>,
+    nic: Option<Arc<dyn NetDevice>>,
     pub mac: EthernetAddress,
     local: VecDeque<Vec<u8>>,
     wildcard_udp: BTreeSet<u16>,
@@ -27,10 +30,10 @@ pub(super) struct EthernetDevice {
 
 impl EthernetDevice {
     pub fn new() -> Self {
-        let nic = VirtioNet::probe();
+        let nic = VirtioNetDevice::probe();
         let mac = EthernetAddress(
             nic.as_ref()
-                .map_or([2, 0, 0, 0, 0, 1], VirtioNet::mac_address),
+                .map_or([2, 0, 0, 0, 0, 1], |dev| dev.mac_address()),
         );
         Self {
             nic,
@@ -144,15 +147,24 @@ impl<'a> Device<'a> for EthernetDevice {
             return Some((Receive(bytes), Transmit(self)));
         }
         while self.rx_budget != 0 {
-            let nic = self.nic.as_mut()?;
+            let nic = self.nic.as_ref()?;
             // smoltcp can send an immediate reply through the token for this frame.
-            if !nic.can_send() {
+            if !nic.can_transmit() {
                 return None;
             }
-            let bytes = nic.receive()?;
+            let mut frame = vec![0u8; 2048];
+            let len = match nic.receive(&mut frame) {
+                Ok(n) => n,
+                Err(Errno::EAGAIN) => return None,
+                Err(_) => {
+                    self.rx_budget -= 1;
+                    continue;
+                }
+            };
+            frame.truncate(len);
             self.rx_budget -= 1;
-            if Self::from_wire(&bytes) {
-                return Some((Receive(bytes), Transmit(self)));
+            if Self::from_wire(&frame) {
+                return Some((Receive(frame), Transmit(self)));
             }
         }
         None
@@ -198,7 +210,11 @@ impl TxToken for Transmit<'_> {
                 return Err(smoltcp::Error::Exhausted);
             }
             device.local.push_back(bytes);
-        } else if !device.nic.as_mut().map_or(false, |nic| nic.send(&bytes)) {
+        } else if !device
+            .nic
+            .as_ref()
+            .map_or(false, |nic| nic.transmit(&bytes).is_ok())
+        {
             return Err(smoltcp::Error::Exhausted);
         }
         Ok(result)

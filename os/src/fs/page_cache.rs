@@ -350,3 +350,175 @@ pub(super) fn discard_fs(fs: usize) {
         cache.history.discard_fs(fs);
     }
 }
+
+/// Physical [`FrameTracker`] backing adapter for [`hx_vfs_core::CachedPage`].
+pub struct FramePageBacking {
+    frame: Arc<FrameTracker>,
+}
+
+impl FramePageBacking {
+    pub fn new(frame: Arc<FrameTracker>) -> Self {
+        Self { frame }
+    }
+
+    #[allow(dead_code)]
+    pub fn frame(&self) -> &Arc<FrameTracker> {
+        &self.frame
+    }
+}
+
+impl hx_vfs_core::CachedPageBacking for FramePageBacking {
+    fn ppn(&self) -> Option<hx_mm_types::PhysPageNum> {
+        Some(self.frame.ppn)
+    }
+
+    fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> usize {
+        if offset >= PAGE_SIZE || dst.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(PAGE_SIZE - offset);
+        let bytes = self.frame.ppn.get_bytes_array();
+        dst[..n].copy_from_slice(&bytes[offset..offset + n]);
+        n
+    }
+
+    fn write_bytes(&self, offset: usize, src: &[u8]) -> usize {
+        if offset >= PAGE_SIZE || src.is_empty() {
+            return 0;
+        }
+        let n = src.len().min(PAGE_SIZE - offset);
+        let bytes = self.frame.ppn.get_bytes_array();
+        bytes[offset..offset + n].copy_from_slice(&src[..n]);
+        n
+    }
+
+    fn zero_range(&self, offset: usize, len: usize) {
+        if offset >= PAGE_SIZE || len == 0 {
+            return;
+        }
+        let n = len.min(PAGE_SIZE - offset);
+        let bytes = self.frame.ppn.get_bytes_array();
+        bytes[offset..offset + n].fill(0);
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// Unified [`hx_vfs_core::PageCacheView`] implementation backed by the global `lru`/`adaptive`/`none`
+/// physical frame page cache (`docs/ARCHITECTURE.md` §3.5).
+pub struct InodePageCache {
+    fs_id: usize,
+    inode_id: u32,
+    loader: alloc::boxed::Box<dyn Fn(u64, &mut [u8]) + Send + Sync>,
+    flusher: Option<alloc::boxed::Box<dyn Fn(u64, &[u8]) -> hx_abi::SysResult<()> + Send + Sync>>,
+    dirty_pages: hx_sync::IrqSpinLock<alloc::collections::BTreeSet<u64>>,
+}
+
+impl InodePageCache {
+    pub fn new(
+        fs_id: usize,
+        inode_id: u32,
+        loader: impl Fn(u64, &mut [u8]) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            fs_id,
+            inode_id,
+            loader: alloc::boxed::Box::new(loader),
+            flusher: None,
+            dirty_pages: hx_sync::IrqSpinLock::new(alloc::collections::BTreeSet::new()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_flusher(
+        mut self,
+        flusher: impl Fn(u64, &[u8]) -> hx_abi::SysResult<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.flusher = Some(alloc::boxed::Box::new(flusher));
+        self
+    }
+}
+
+impl hx_vfs_core::PageCacheView for InodePageCache {
+    fn get_or_load_page(
+        &self,
+        page_idx: u64,
+        access: hx_vfs_core::CacheAccess,
+    ) -> hx_abi::SysResult<Arc<hx_vfs_core::CachedPage>> {
+        let key = FilePageKey {
+            fs: self.fs_id,
+            inode: self.inode_id,
+            index: page_idx,
+        };
+        let mapped_access = match access {
+            hx_vfs_core::CacheAccess::Fault | hx_vfs_core::CacheAccess::Write => Access::Fault,
+            hx_vfs_core::CacheAccess::Read {
+                sequential,
+                continuing_page,
+            } => Access::Read {
+                sequential,
+                continuing_page,
+            },
+        };
+        let frame = get_or_load(key, mapped_access, |buf| (self.loader)(page_idx, buf))
+            .ok_or(hx_abi::Errno::ENOMEM)?;
+        let page = hx_vfs_core::CachedPage::from_backing(
+            page_idx,
+            Arc::new(FramePageBacking::new(frame)),
+        );
+        if self.dirty_pages.lock().contains(&page_idx) {
+            page.mark_dirty();
+        }
+        Ok(Arc::new(page))
+    }
+
+    fn mark_dirty(&self, page_idx: u64) {
+        self.dirty_pages.lock().insert(page_idx);
+    }
+
+    fn flush_range(&self, start_page: u64, end_page: u64) -> hx_abi::SysResult<()> {
+        let to_flush: alloc::vec::Vec<u64> = self
+            .dirty_pages
+            .lock()
+            .range(start_page..end_page)
+            .copied()
+            .collect();
+        for page_idx in to_flush {
+            let key = FilePageKey {
+                fs: self.fs_id,
+                inode: self.inode_id,
+                index: page_idx,
+            };
+            if let Some(frame) = existing(key) {
+                if let Some(flusher) = &self.flusher {
+                    flusher(page_idx, frame.ppn.get_bytes_array())?;
+                }
+            }
+            self.dirty_pages.lock().remove(&page_idx);
+        }
+        Ok(())
+    }
+
+    fn truncate_from(&self, first_drop_page: u64) {
+        self.dirty_pages
+            .lock()
+            .retain(|&page_idx| page_idx < first_drop_page);
+        discard_inode_pages(self.fs_id, self.inode_id, first_drop_page);
+    }
+
+    fn stats(&self) -> Option<hx_vfs_core::PageCacheStats> {
+        let s = statistics();
+        Some(hx_vfs_core::PageCacheStats {
+            hits: s.hits,
+            misses: s.misses,
+            evictions: s.evictions,
+            bypasses: s.bypasses,
+            refaults: s.refaults,
+            resident_pages: s.resident_pages,
+            pinned_pages: s.pinned_pages,
+            history_entries: s.history_entries,
+        })
+    }
+}

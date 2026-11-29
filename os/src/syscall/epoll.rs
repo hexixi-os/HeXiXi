@@ -81,11 +81,12 @@ impl Epoll {
         target: Arc<dyn File + Send + Sync>,
         pointer: usize,
     ) -> Result<(), isize> {
-        if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD) || target.epoll().is_some()
+        if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD)
+            || target.as_any().is::<Epoll>()
         {
             return Err(-22);
         }
-        if !target.epollable() {
+        if target.pollable().is_none() {
             return Err(-1);
         }
         let target = Arc::downgrade(&target);
@@ -188,6 +189,9 @@ impl Epoll {
 }
 
 impl File for Epoll {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn readable(&self) -> bool {
         false
     }
@@ -212,9 +216,6 @@ impl File for Epoll {
     fn poll_events(&self) -> u16 {
         self.poll_readable() as u16
     }
-    fn epoll(&self) -> Option<&Epoll> {
-        Some(self)
-    }
 }
 
 pub(super) fn create([flags, ..]: [usize; 6]) -> isize {
@@ -231,7 +232,11 @@ pub(super) fn ctl([epfd, op, fd, pointer, ..]: [usize; 6]) -> isize {
     (|| {
         let epoll = file_by_fd(epfd)?;
         let target = file_by_fd(fd)?;
-        epoll.epoll().ok_or(-22isize)?.ctl(op, fd, target, pointer)
+        epoll
+            .as_any()
+            .downcast_ref::<Epoll>()
+            .ok_or(-22isize)?
+            .ctl(op, fd, target, pointer)
     })()
     .err()
     .unwrap_or(0)
@@ -258,7 +263,7 @@ pub(super) fn wait(
             })
         };
         with_io_file(file_by_fd(fd)?, |file| {
-            let epoll = file.epoll().ok_or(-22isize)?;
+            let epoll = file.as_any().downcast_ref::<Epoll>().ok_or(-22isize)?;
             super::signal::with_signal_mask(mask, mask_size, || {
                 poll_wait(deadline, || epoll.collect(pointer, max))
             })

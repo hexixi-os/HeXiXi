@@ -30,14 +30,50 @@ pub struct EventFdFile {
     inner: UPSafeCell<EventFdInner>,
 }
 
+impl hx_sync::Pollable for EventFdFile {
+    fn poll(
+        &self,
+        events: hx_sync::PollEvents,
+        _waiter: Option<(
+            &Arc<dyn hx_sync::WakeCallback>,
+            &mut alloc::vec::Vec<hx_sync::WaitToken>,
+        )>,
+    ) -> hx_sync::PollEvents {
+        let inner = self.inner.exclusive_access();
+        let mut ev = hx_sync::PollEvents::empty();
+        if inner.counter > 0 {
+            ev |= hx_sync::PollEvents::IN;
+        }
+        if inner.counter < u64::MAX - 1 {
+            ev |= hx_sync::PollEvents::OUT;
+        }
+        if inner.counter == u64::MAX {
+            ev |= hx_sync::PollEvents::ERR;
+        }
+        let mask = events
+            | hx_sync::PollEvents::ERR
+            | hx_sync::PollEvents::HUP
+            | hx_sync::PollEvents::NVAL;
+        ev & mask
+    }
+
+    fn poll_generations(&self) -> (u64, u64) {
+        let inner = self.inner.exclusive_access();
+        (inner.read_gen, inner.write_gen)
+    }
+}
+
 impl File for EventFdFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
+    }
     fn readable(&self) -> bool {
         true
     }
     fn writable(&self) -> bool {
-        true
-    }
-    fn epollable(&self) -> bool {
         true
     }
     fn status_flags(&self) -> u32 {
@@ -51,24 +87,6 @@ impl File for EventFdFile {
     }
     fn poll_writable(&self) -> bool {
         self.inner.exclusive_access().counter < u64::MAX - 1
-    }
-    fn poll_events(&self) -> u16 {
-        let inner = self.inner.exclusive_access();
-        let mut ev = 0u16;
-        if inner.counter > 0 {
-            ev |= 1; // POLLIN
-        }
-        if inner.counter < u64::MAX - 1 {
-            ev |= 4; // POLLOUT
-        }
-        if inner.counter == u64::MAX {
-            ev |= 8; // POLLERR
-        }
-        ev
-    }
-    fn poll_generations(&self) -> (u64, u64) {
-        let inner = self.inner.exclusive_access();
-        (inner.read_gen, inner.write_gen)
     }
     fn read(&self, buf: UserBuffer) -> usize {
         self.read_result(buf).max(0) as usize
@@ -212,7 +230,7 @@ pub(crate) fn next_timerfd_ms() -> Option<usize> {
     let armed = ARMED_TIMERFDS.exclusive_access();
     let remaining = armed.values().filter_map(|weak| {
         let file = weak.upgrade()?;
-        let timer = file.timerfd()?;
+        let timer = file.as_any().downcast_ref::<TimerFdFile>()?;
         let inner = timer.inner.exclusive_access();
         (inner.deadline_ns != 0 && !inner.expiry_notified)
             .then(|| inner.deadline_ns.saturating_sub(timer.now_ns()))
@@ -224,7 +242,7 @@ pub(crate) fn check_timerfds() {
     let mut ready = false;
     ARMED_TIMERFDS.exclusive_access().retain(|_, weak| {
         let Some(file) = weak.upgrade() else { return false };
-        let timer = file.timerfd().unwrap();
+        let timer = file.as_any().downcast_ref::<TimerFdFile>().unwrap();
         let mut inner = timer.inner.exclusive_access();
         if inner.deadline_ns == 0 {
             return false;
@@ -295,18 +313,45 @@ impl TimerFdFile {
     }
 }
 
+impl hx_sync::Pollable for TimerFdFile {
+    fn poll(
+        &self,
+        events: hx_sync::PollEvents,
+        _waiter: Option<(
+            &Arc<dyn hx_sync::WakeCallback>,
+            &mut alloc::vec::Vec<hx_sync::WaitToken>,
+        )>,
+    ) -> hx_sync::PollEvents {
+        if self.expirations_peek() > 0 && events.contains(hx_sync::PollEvents::IN) {
+            hx_sync::PollEvents::IN
+        } else {
+            hx_sync::PollEvents::empty()
+        }
+    }
+
+    fn poll_generations(&self) -> (u64, u64) {
+        let inner = self.inner.exclusive_access();
+        let exp = if inner.deadline_ns != 0 && self.now_ns() >= inner.deadline_ns {
+            1
+        } else {
+            0
+        };
+        (inner.set_gen.wrapping_add(exp), 0)
+    }
+}
+
 impl File for TimerFdFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
+    }
     fn readable(&self) -> bool {
         true
     }
     fn writable(&self) -> bool {
         false
-    }
-    fn epollable(&self) -> bool {
-        true
-    }
-    fn timerfd(&self) -> Option<&TimerFdFile> {
-        Some(self)
     }
     fn status_flags(&self) -> u32 {
         self.flags.load(Ordering::Relaxed)
@@ -319,14 +364,6 @@ impl File for TimerFdFile {
     }
     fn poll_writable(&self) -> bool {
         false
-    }
-    fn poll_events(&self) -> u16 {
-        if self.expirations_peek() > 0 { 1 } else { 0 }
-    }
-    fn poll_generations(&self) -> (u64, u64) {
-        let inner = self.inner.exclusive_access();
-        let exp = if inner.deadline_ns != 0 && self.now_ns() >= inner.deadline_ns { 1 } else { 0 };
-        (inner.set_gen.wrapping_add(exp), 0)
     }
     fn read(&self, buf: UserBuffer) -> usize {
         self.read_result(buf).max(0) as usize
@@ -365,8 +402,7 @@ impl File for TimerFdFile {
 }
 
 fn downcast_timerfd(file: &Arc<dyn File + Send + Sync>) -> Option<&TimerFdFile> {
-    // Identify TimerFdFile via trait helper
-    file.timerfd()
+    file.as_any().downcast_ref::<TimerFdFile>()
 }
 
 pub fn sys_timerfd_create(clockid: i32, flags: u32) -> isize {
@@ -537,18 +573,35 @@ impl SignalFdFile {
     }
 }
 
+impl hx_sync::Pollable for SignalFdFile {
+    fn poll(
+        &self,
+        events: hx_sync::PollEvents,
+        _waiter: Option<(
+            &Arc<dyn hx_sync::WakeCallback>,
+            &mut alloc::vec::Vec<hx_sync::WaitToken>,
+        )>,
+    ) -> hx_sync::PollEvents {
+        if self.has_pending() && events.contains(hx_sync::PollEvents::IN) {
+            hx_sync::PollEvents::IN
+        } else {
+            hx_sync::PollEvents::empty()
+        }
+    }
+}
+
 impl File for SignalFdFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
+    }
     fn readable(&self) -> bool {
         true
     }
     fn writable(&self) -> bool {
         false
-    }
-    fn epollable(&self) -> bool {
-        true
-    }
-    fn signalfd(&self) -> Option<&SignalFdFile> {
-        Some(self)
     }
     fn status_flags(&self) -> u32 {
         self.flags.load(Ordering::Relaxed)
@@ -561,9 +614,6 @@ impl File for SignalFdFile {
     }
     fn poll_writable(&self) -> bool {
         false
-    }
-    fn poll_events(&self) -> u16 {
-        if self.has_pending() { 1 } else { 0 }
     }
     fn read(&self, buf: UserBuffer) -> usize {
         self.read_result(buf).max(0) as usize
@@ -636,7 +686,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
         let Ok(existing) = super::fs::file_by_fd(fd as usize) else {
             return -9;
         };
-        let Some(sfd) = existing.signalfd() else {
+        let Some(sfd) = existing.as_any().downcast_ref::<SignalFdFile>() else {
             return -22;
         };
         *sfd.mask.exclusive_access() = mask;

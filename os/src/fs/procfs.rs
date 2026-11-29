@@ -146,7 +146,7 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
                 }
             }
         }
-        if file.socket().is_some() || file.unix_socket().is_some() {
+        if file.mode() & 0o170000 == 0o140000 {
             return Some(format!("socket:[{}]", fd).into_bytes());
         }
         return Some(format!("anon_inode:[fd-{}]", fd).into_bytes());

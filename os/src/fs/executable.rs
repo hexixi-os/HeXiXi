@@ -1,7 +1,10 @@
 use super::{
-    ext4::Ext4File, lower_inode,
-    mount::{resolve_mount, MountBackend},
-    open_file, overlay::FileData, overlay_get, persistent::PersistentExecutable, OpenFlags, OverlayEntry, EXT4,
+    ext4::Ext4File,
+    mount::resolve_mount,
+    open_file,
+    overlay::FileData,
+    persistent::PersistentExecutable,
+    OpenFlags,
 };
 use crate::mm::FrameTracker;
 use alloc::{sync::Arc, vec::Vec};
@@ -43,7 +46,10 @@ impl Executable {
     }
 
     pub(crate) fn device_id(&self) -> Option<u64> {
-        match self { Self::Persistent(file) => Some(file.dev()), _ => None }
+        match self {
+            Self::Persistent(file) => Some(file.dev()),
+            _ => None,
+        }
     }
 
     pub(crate) fn cached_page(&self, offset: usize) -> Option<Arc<FrameTracker>> {
@@ -57,45 +63,9 @@ impl Executable {
 
 pub fn open_executable(name: &str) -> Result<Executable, isize> {
     if let Some((mount, rel)) = resolve_mount(name) {
-        match mount.backend {
-            MountBackend::Procfs | MountBackend::Devfs => return Err(-13),
-            MountBackend::Memfs(fs) => {
-                if rel.is_empty() {
-                    return Err(-13);
-                }
-                return match fs.get(rel) {
-                    Some(OverlayEntry::File(data)) => {
-                        data.exclusive_access().snapshot().map(Executable::Overlay)
-                    }
-                    Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => Err(-13),
-                    Some(OverlayEntry::Symlink(_)) => Err(-40),
-                    Some(OverlayEntry::Whiteout) | None => Err(-2),
-                };
-            }
-            MountBackend::Persistent(fs) => return fs.executable(rel, name).map(Executable::Persistent),
-            MountBackend::RootOverlay => {}
-        }
+        return mount.fs.open_executable(name, rel);
     }
-
-    match overlay_get(name) {
-        Some(OverlayEntry::File(data)) => {
-            return data.exclusive_access().snapshot().map(Executable::Overlay);
-        }
-        Some(OverlayEntry::Directory(_) | OverlayEntry::Fifo(_) | OverlayEntry::Special(_)) => return Err(-13),
-        Some(OverlayEntry::Symlink(_)) => return Err(-40),
-        Some(OverlayEntry::Whiteout) => return Err(-2),
-        None => {}
-    }
-
-    if let Some(fs) = EXT4.as_ref() {
-        let inode = lower_inode(name).ok_or(-2isize)?;
-        if !inode.is_file() {
-            return Err(-13);
-        }
-        Ok(Executable::Disk(Ext4File::new(Arc::clone(fs), inode)))
-    } else {
-        open_file(name, OpenFlags::RDONLY)
-            .map(|file| Executable::Snapshot(file.read_all()))
-            .ok_or(-2)
-    }
+    open_file(name, OpenFlags::RDONLY)
+        .map(|file| Executable::Snapshot(file.read_all()))
+        .ok_or(-2)
 }

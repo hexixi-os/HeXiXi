@@ -81,6 +81,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hx-driver-core"
+version = "0.1.0"
+dependencies = [
+ "hx-abi",
+]
+
+[[package]]
 name = "hx-mm-types"
 version = "0.1.0"
 dependencies = [
@@ -93,6 +100,17 @@ version = "0.1.0"
 dependencies = [
  "bitflags 1.3.2",
  "hx-abi",
+]
+
+[[package]]
+name = "hx-vfs-core"
+version = "0.1.0"
+dependencies = [
+ "bitflags 1.3.2",
+ "hx-abi",
+ "hx-driver-core",
+ "hx-mm-types",
+ "hx-sync",
 ]
 
 [[package]]
@@ -134,8 +152,10 @@ dependencies = [
  "easy-fs",
  "hx-abi",
  "hx-arch",
+ "hx-driver-core",
  "hx-mm-types",
  "hx-sync",
+ "hx-vfs-core",
  "lazy_static",
  "log",
  "smoltcp",

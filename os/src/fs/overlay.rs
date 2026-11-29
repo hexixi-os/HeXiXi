@@ -98,7 +98,7 @@ pub(super) struct OverlayDirectory {
     uid: AtomicU32,
     gid: AtomicU32,
     dev: u64,
-    mount_prefix: String,
+    mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
     mounted: Arc<AtomicBool>,
     detached: AtomicBool,
     pub(super) path: UPSafeCell<String>,
@@ -149,12 +149,13 @@ impl OverlayDirectory {
 
     pub(super) fn full_path(&self) -> String {
         let rel = self.path.exclusive_access();
-        if self.mount_prefix.is_empty() {
+        let prefix = self.mount_prefix.lock();
+        if prefix.is_empty() {
             rel.clone()
         } else if rel.is_empty() {
-            self.mount_prefix.clone()
+            prefix.clone()
         } else {
-            alloc::format!("{}/{}", self.mount_prefix, rel.as_str())
+            alloc::format!("{}/{}", prefix.as_str(), rel.as_str())
         }
     }
 
@@ -208,6 +209,9 @@ impl SpecialFile {
 }
 
 impl File for SpecialFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn readable(&self) -> bool {
         self.readable
     }
@@ -295,6 +299,9 @@ impl File for SpecialFile {
 pub(super) struct FifoStatFile(pub(super) Arc<FifoNode>);
 
 impl File for FifoStatFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn readable(&self) -> bool {
         false
     }
@@ -497,7 +504,7 @@ impl Drop for Namespace {
 pub(crate) struct MemFs {
     dev: u64,
     magic: u64,
-    mount_prefix: String,
+    mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
     mounted: Arc<AtomicBool>,
     root: Arc<OverlayDirectory>,
     entries: UPSafeCell<Namespace>,
@@ -506,13 +513,14 @@ pub(crate) struct MemFs {
 impl MemFs {
     fn new_root_overlay() -> Self {
         let mounted = Arc::new(AtomicBool::new(true));
+        let mount_prefix = Arc::new(hx_sync::IrqSpinLock::new(String::new()));
         let ts = now_ts();
         let root = Arc::new(OverlayDirectory {
             mode: AtomicU16::new(0o40755),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             dev: OVERLAY_DEVICE,
-            mount_prefix: String::new(),
+            mount_prefix: Arc::clone(&mount_prefix),
             mounted: Arc::clone(&mounted),
             detached: AtomicBool::new(false),
             path: unsafe { UPSafeCell::new(String::new()) },
@@ -524,7 +532,7 @@ impl MemFs {
         Self {
             dev: OVERLAY_DEVICE,
             magic: 0xef53,
-            mount_prefix: String::new(),
+            mount_prefix,
             mounted,
             root,
             entries: unsafe { UPSafeCell::new(Namespace::default()) },
@@ -535,6 +543,7 @@ impl MemFs {
         let charge = InodeCharge::new()?;
         let dev = next_device();
         let mounted = Arc::new(AtomicBool::new(true));
+        let prefix = Arc::new(hx_sync::IrqSpinLock::new(String::from(mount_prefix)));
         let root_mode = if magic == 0x0102_1994 { 0o41777 } else { 0o40755 };
         let (fsuid, fsgid) = current_fsuid_fsgid();
         let ts = now_ts();
@@ -543,7 +552,7 @@ impl MemFs {
             uid: AtomicU32::new(fsuid),
             gid: AtomicU32::new(fsgid),
             dev,
-            mount_prefix: String::from(mount_prefix),
+            mount_prefix: Arc::clone(&prefix),
             mounted: Arc::clone(&mounted),
             detached: AtomicBool::new(false),
             path: unsafe { UPSafeCell::new(String::new()) },
@@ -555,11 +564,17 @@ impl MemFs {
         Ok(Arc::new(Self {
             dev,
             magic,
-            mount_prefix: String::from(mount_prefix),
+            mount_prefix: prefix,
             mounted,
             root,
             entries: unsafe { UPSafeCell::new(Namespace::default()) },
         }))
+    }
+
+    pub(super) fn set_mount_prefix(&self, mount_prefix: &str) {
+        let mut p = self.mount_prefix.lock();
+        p.clear();
+        p.push_str(mount_prefix);
     }
 
     pub(super) fn dev(&self) -> u64 {
@@ -627,7 +642,7 @@ impl MemFs {
             uid: AtomicU32::new(fsuid),
             gid: AtomicU32::new(gid),
             dev: self.dev,
-            mount_prefix: self.mount_prefix.clone(),
+            mount_prefix: Arc::clone(&self.mount_prefix),
             mounted: Arc::clone(&self.mounted),
             detached: AtomicBool::new(false),
             path: unsafe { UPSafeCell::new(String::from(name)) },
@@ -772,10 +787,11 @@ impl MemFs {
         if let OverlayEntry::Directory(dir) = &source {
             let destination_children = child_paths(&entries.entries, new);
             let paths = child_paths(&entries.entries, old);
-            let prefix_extra = if self.mount_prefix.is_empty() {
+            let prefix_len = self.mount_prefix.lock().len();
+            let prefix_extra = if prefix_len == 0 {
                 0
             } else {
-                self.mount_prefix.len() + 1
+                prefix_len + 1
             };
             if paths
                 .iter()
@@ -1271,6 +1287,10 @@ impl OverlayFile {
 }
 
 impl File for OverlayFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn mode(&self) -> u16 {
         self.data.exclusive_access().mode
     }

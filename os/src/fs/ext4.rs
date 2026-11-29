@@ -41,13 +41,27 @@ fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// 从磁盘字节偏移读入缓冲区，只访问覆盖请求范围的扇区。
+/// 从磁盘字节偏移读入缓冲区，优先使用多扇区批量读（最大 4 KiB），只访问覆盖请求范围的扇区。
 fn read_at(mut offset: u64, mut buf: &mut [u8]) {
     let mut sector = SectorBuffer([0; SECTOR_SIZE]);
     while !buf.is_empty() {
         let start = (offset % SECTOR_SIZE as u64) as usize;
+        if start == 0 && buf.len() >= SECTOR_SIZE {
+            let max_bytes = buf.len().min(PAGE_SIZE);
+            let sectors = max_bytes / SECTOR_SIZE;
+            let aligned_len = sectors * SECTOR_SIZE;
+            BLOCK_DEVICE
+                .read_blocks(offset / SECTOR_SIZE as u64, &mut buf[..aligned_len])
+                .expect("EXT4 block device read failed");
+            SECTORS_READ.fetch_add(sectors, Ordering::Relaxed);
+            buf = &mut buf[aligned_len..];
+            offset += aligned_len as u64;
+            continue;
+        }
         let len = buf.len().min(SECTOR_SIZE - start);
-        BLOCK_DEVICE.read_block((offset / SECTOR_SIZE as u64) as usize, &mut sector.0);
+        BLOCK_DEVICE
+            .read_blocks(offset / SECTOR_SIZE as u64, &mut sector.0)
+            .expect("EXT4 block device read failed");
         SECTORS_READ.fetch_add(1, Ordering::Relaxed);
         buf[..len].copy_from_slice(&sector.0[start..start + len]);
         buf = &mut buf[len..];
@@ -301,7 +315,7 @@ impl Ext4Fs {
         })
     }
 
-    fn read_cached_at(
+    pub(super) fn read_cached_at(
         &self,
         inode: &Inode,
         mut offset: u64,
@@ -332,6 +346,15 @@ impl Ext4Fs {
             remaining = rest;
         }
         len
+    }
+
+    pub(super) fn fs_id(&self) -> usize {
+        self.id
+    }
+
+    pub(super) fn load_raw_page(&self, inode: &Inode, page_idx: u64, buf: &mut [u8]) {
+        buf.fill(0);
+        self.read_file_at(inode, page_idx * PAGE_SIZE as u64, buf);
     }
 
     pub fn list_dir(&self, inode: &Inode) -> Vec<(String, u32, u8)> {
@@ -494,6 +517,10 @@ impl Ext4File {
 }
 
 impl File for Ext4File {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn mode(&self) -> u16 {
         self.inode.mode
     }

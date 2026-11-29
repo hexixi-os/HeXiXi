@@ -805,7 +805,36 @@ impl Drop for SocketFile {
     }
 }
 
+impl hx_sync::Pollable for SocketFile {
+    fn poll(
+        &self,
+        events: hx_sync::PollEvents,
+        _waiter: Option<(
+            &alloc::sync::Arc<dyn hx_sync::WakeCallback>,
+            &mut alloc::vec::Vec<hx_sync::WaitToken>,
+        )>,
+    ) -> hx_sync::PollEvents {
+        let raw = self.poll_events_raw();
+        let ready = hx_sync::PollEvents::from_bits_truncate(raw as u32);
+        let mask = events
+            | hx_sync::PollEvents::ERR
+            | hx_sync::PollEvents::HUP
+            | hx_sync::PollEvents::NVAL;
+        ready & mask
+    }
+
+    fn poll_generations(&self) -> (u64, u64) {
+        self.poll_generations_raw()
+    }
+}
+
 impl File for SocketFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
+    }
     fn readable(&self) -> bool {
         true
     }
@@ -837,9 +866,6 @@ impl File for SocketFile {
     fn mode(&self) -> u16 {
         0o140777
     }
-    fn socket(&self) -> Option<&SocketFile> {
-        Some(self)
-    }
 
     fn status_flags(&self) -> u32 {
         2 | if self.state.exclusive_access().nonblock {
@@ -854,13 +880,15 @@ impl File for SocketFile {
     }
 
     fn poll_readable(&self) -> bool {
-        self.poll_events() & 1 != 0
+        self.poll_events_raw() & 1 != 0
     }
     fn poll_writable(&self) -> bool {
-        self.poll_events() & 4 != 0
+        self.poll_events_raw() & 4 != 0
     }
+}
 
-    fn poll_events(&self) -> u16 {
+impl SocketFile {
+    fn poll_events_raw(&self) -> u16 {
         const IN: u16 = 1;
         const OUT: u16 = 4;
         const ERR: u16 = 8;
@@ -914,7 +942,7 @@ impl File for SocketFile {
         })
     }
 
-    fn poll_generations(&self) -> (u64, u64) {
+    fn poll_generations_raw(&self) -> (u64, u64) {
         self.with_state(|net, state| match self.kind {
             Kind::Tcp => match state.phase {
                 Phase::Connected => net

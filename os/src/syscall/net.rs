@@ -132,14 +132,16 @@ fn on_any_socket<T>(
     if file.path_only() {
         return Err(-9); // EBADF
     }
-    if file.socket().is_none() && file.unix_socket().is_none() {
+    if !file.as_any().is::<SocketFile>() && !file.as_any().is::<UnixSocket>() {
         return Err(-88); // ENOTSOCK
     }
     with_io_file(file, |file| {
-        if let Some(inet) = file.socket() {
+        if let Some(inet) = file.as_any().downcast_ref::<SocketFile>() {
             action(AnySocket::Inet(inet))
         } else {
-            action(AnySocket::Unix(file.unix_socket().unwrap()))
+            action(AnySocket::Unix(
+                file.as_any().downcast_ref::<UnixSocket>().unwrap(),
+            ))
         }
     })
 }

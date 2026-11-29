@@ -1,8 +1,23 @@
-use super::{overlay::MemFs, persistent::{self, PersistentFs}};
-use crate::sync::UPSafeCell;
+//! Dynamic VFS mount table and [`FileSystemRegistry`] (`docs/ARCHITECTURE.md` §3.5).
+//!
+//! Replaces the closed `enum MountBackend` and legacy `UPSafeCell` with:
+//! - [`FS_REGISTRY`]: dynamic [`hx_vfs_core::FileSystemRegistry`] allowing any [`FileSystemType`]
+//!   (`ext4`, `tmpfs`, `proc`, `devtmpfs`, `easyfs`, `overlay`, or PR-30 writable EXT4) to register
+//!   at boot or runtime.
+//! - `MOUNTS`: Level 0 [`hx_sync::RwSpinLock`] storing `Arc<dyn KernelFs>` mount instances.
+
+use super::vfs::{
+    into_kernel_fs, DevFsType, DevVfs, KernelFs, MemFsType, MemMountFs, PersistentFsType,
+    ProcFsType, ProcVfs, RootOverlayFs, RootOverlayFsType,
+};
+use crate::drivers::block::secondary_disk;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_abi::Errno;
+use hx_driver_core::BlockDevice;
+use hx_sync::RwSpinLock;
+use hx_vfs_core::{FileSystemRegistry, FileSystemType, MountFlags};
 use lazy_static::lazy_static;
 
 pub const EXT4_MAGIC: u64 = 0xef53;
@@ -17,34 +32,31 @@ fn next_mount_id() -> usize {
 }
 
 #[derive(Clone)]
-pub(super) enum MountBackend {
-    RootOverlay,
-    Procfs,
-    Devfs,
-    Memfs(Arc<MemFs>),
-    Persistent(Arc<PersistentFs>),
-}
-
-#[derive(Clone)]
 pub(super) struct MountEntry {
     pub id: usize,
     pub source: String,
     pub target: String,
     pub fstype: String,
-    pub backend: MountBackend,
+    pub fs: Arc<dyn KernelFs>,
     pub system: bool,
 }
 
 impl MountEntry {
     pub fn magic(&self) -> u64 {
-        match &self.backend {
-            MountBackend::RootOverlay => EXT4_MAGIC,
-            MountBackend::Procfs => PROC_MAGIC,
-            MountBackend::Devfs => TMPFS_MAGIC,
-            MountBackend::Memfs(fs) => fs.magic(),
-            MountBackend::Persistent(_) => persistent::MAGIC,
-        }
+        self.fs.magic()
     }
+}
+
+fn build_registry() -> FileSystemRegistry {
+    let registry = FileSystemRegistry::new();
+    let _ = registry.register(Arc::new(ProcFsType));
+    let _ = registry.register(Arc::new(DevFsType));
+    let _ = registry.register(Arc::new(MemFsType::tmpfs()));
+    let _ = registry.register(Arc::new(MemFsType::vfat()));
+    let _ = registry.register(Arc::new(MemFsType::ext4()));
+    let _ = registry.register(Arc::new(PersistentFsType));
+    let _ = registry.register(Arc::new(RootOverlayFsType));
+    registry
 }
 
 fn default_mounts() -> Vec<MountEntry> {
@@ -55,7 +67,7 @@ fn default_mounts() -> Vec<MountEntry> {
             source: String::from("/dev/root"),
             target: String::new(),
             fstype: String::from("ext4"),
-            backend: MountBackend::RootOverlay,
+            fs: RootOverlayFs::new(),
             system: true,
         });
     }
@@ -64,7 +76,7 @@ fn default_mounts() -> Vec<MountEntry> {
         source: String::from("proc"),
         target: String::from("proc"),
         fstype: String::from("proc"),
-        backend: MountBackend::Procfs,
+        fs: ProcVfs::new(),
         system: true,
     });
     mounts.push(MountEntry {
@@ -72,14 +84,23 @@ fn default_mounts() -> Vec<MountEntry> {
         source: String::from("devtmpfs"),
         target: String::from("dev"),
         fstype: String::from("devtmpfs"),
-        backend: MountBackend::Devfs,
+        fs: DevVfs::new(),
         system: true,
     });
     mounts
 }
 
 lazy_static! {
-    static ref MOUNTS: UPSafeCell<Vec<MountEntry>> = unsafe { UPSafeCell::new(default_mounts()) };
+    /// Dynamic registry of mountable filesystem drivers (`FileSystemType`).
+    pub static ref FS_REGISTRY: FileSystemRegistry = build_registry();
+    /// Level 0 mount table protected by `RwSpinLock`.
+    static ref MOUNTS: RwSpinLock<Vec<MountEntry>> = RwSpinLock::new(default_mounts());
+}
+
+/// Registers an additional or overriding [`FileSystemType`] dynamically (e.g. PR-30 writable EXT4).
+#[allow(dead_code)]
+pub fn register_filesystem(fs_type: Arc<dyn FileSystemType>) {
+    FS_REGISTRY.register_or_replace(fs_type);
 }
 
 fn split_mount_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
@@ -94,7 +115,7 @@ fn split_mount_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
 }
 
 pub(super) fn resolve_mount(path: &str) -> Option<(MountEntry, &str)> {
-    let mounts = MOUNTS.exclusive_access();
+    let mounts = MOUNTS.read();
     let mut best: Option<(usize, &MountEntry, &str)> = None;
     for (index, entry) in mounts.iter().enumerate() {
         if let Some(rel) = split_mount_target(path, &entry.target) {
@@ -114,15 +135,15 @@ pub(super) fn resolve_mount(path: &str) -> Option<(MountEntry, &str)> {
 }
 
 pub(super) fn is_mount_point(path: &str) -> bool {
-    MOUNTS
-        .exclusive_access()
-        .iter()
-        .any(|entry| entry.target == path)
+    MOUNTS.read().iter().any(|entry| entry.target == path)
 }
 
 pub(super) fn has_descendant_mount(path: &str) -> bool {
-    MOUNTS.exclusive_access().iter().any(|entry| {
-        entry.target.strip_prefix(path).map_or(false, |remaining| remaining.starts_with('/'))
+    MOUNTS.read().iter().any(|entry| {
+        entry
+            .target
+            .strip_prefix(path)
+            .map_or(false, |remaining| remaining.starts_with('/'))
     })
 }
 
@@ -130,24 +151,25 @@ pub(super) fn mount_tmpfs_at_boot(target: &str) {
     if is_mount_point(target) {
         return;
     }
-    if let Ok(fs) = MemFs::new_mountable(target, TMPFS_MAGIC) {
-        MOUNTS.exclusive_access().push(MountEntry {
+    if let Ok(fs) = MemMountFs::new("tmpfs", target, TMPFS_MAGIC) {
+        MOUNTS.write().push(MountEntry {
             id: next_mount_id(),
             source: String::from("tmpfs"),
             target: String::from(target),
             fstype: String::from("tmpfs"),
-            backend: MountBackend::Memfs(fs),
+            fs,
             system: false,
         });
     }
 }
 
 pub(super) fn child_mounts(dir: &str) -> Vec<(String, u32)> {
-    let mounts = MOUNTS.exclusive_access();
+    let mounts = MOUNTS.read();
     let mut out: Vec<(String, u32)> = Vec::new();
     for entry in mounts.iter() {
         let child = if dir.is_empty() {
-            (!entry.target.is_empty() && !entry.target.contains('/')).then_some(entry.target.as_str())
+            (!entry.target.is_empty() && !entry.target.contains('/'))
+                .then_some(entry.target.as_str())
         } else {
             entry
                 .target
@@ -156,13 +178,7 @@ pub(super) fn child_mounts(dir: &str) -> Vec<(String, u32)> {
                 .filter(|rest| !rest.is_empty() && !rest.contains('/'))
         };
         if let Some(name) = child {
-            let ino = match &entry.backend {
-                MountBackend::RootOverlay => 2,
-                MountBackend::Procfs => 99,
-                MountBackend::Devfs => 300,
-                MountBackend::Memfs(fs) => fs.root_ino(),
-                MountBackend::Persistent(fs) => fs.root_ino(),
-            };
+            let ino = entry.fs.root_ino();
             if let Some(existing) = out.iter_mut().find(|(existing, _)| existing == name) {
                 existing.1 = ino;
             } else {
@@ -174,7 +190,7 @@ pub(super) fn child_mounts(dir: &str) -> Vec<(String, u32)> {
 }
 
 pub(super) fn mounts_snapshot() -> Vec<u8> {
-    let mounts = MOUNTS.exclusive_access();
+    let mounts = MOUNTS.read();
     let mut text = String::new();
     for entry in mounts.iter() {
         let target = if entry.target.is_empty() {
@@ -182,46 +198,87 @@ pub(super) fn mounts_snapshot() -> Vec<u8> {
         } else {
             alloc::format!("/{}", entry.target)
         };
-        let access = if matches!(&entry.backend, MountBackend::Persistent(fs) if fs.readonly()) { "ro" } else { "rw" };
-        let _ = writeln!(text, "{} {} {} {},relatime 0 0", entry.source, target, entry.fstype, access);
+        let access = if entry.fs.is_read_only() { "ro" } else { "rw" };
+        let _ = writeln!(
+            text,
+            "{} {} {} {},relatime 0 0",
+            entry.source, target, entry.fstype, access
+        );
+    }
+    text.into_bytes()
+}
+
+pub(super) fn filesystems_snapshot() -> Vec<u8> {
+    let mut text = String::new();
+    for (name, requires_dev) in FS_REGISTRY.registered_filesystems() {
+        if requires_dev {
+            let _ = writeln!(text, "\t{}", name);
+        } else {
+            let _ = writeln!(text, "nodev\t{}", name);
+        }
     }
     text.into_bytes()
 }
 
 pub(super) fn magic_for_dev(dev: u64) -> Option<u64> {
-    MOUNTS.exclusive_access().iter().find_map(|entry| match &entry.backend {
-        MountBackend::Memfs(fs) if fs.dev() == dev => Some(fs.magic()),
-        MountBackend::Persistent(fs) if fs.dev() == dev => Some(persistent::MAGIC),
-        _ => None,
+    MOUNTS.read().iter().find_map(|entry| {
+        if entry.fs.dev_id() == Some(dev) {
+            Some(entry.fs.magic())
+        } else {
+            None
+        }
     })
+}
+
+pub(super) fn sync_all_mounts() -> Result<(), isize> {
+    let list: Vec<Arc<dyn KernelFs>> = MOUNTS.read().iter().map(|e| Arc::clone(&e.fs)).collect();
+    for fs in list {
+        fs.sync().map_err(Errno::as_neg_isize)?;
+    }
+    Ok(())
 }
 
 pub fn mount_fs(source: &str, target: &str, fstype: &str, flags: usize) -> Result<(), isize> {
     if !super::has_ext4() {
         return if fstype == "easyfs" { Err(-19) } else { Ok(()) };
     }
-    if fstype == "easyfs" && (target.is_empty() || is_mount_point(target)) { return Err(-16); }
+    if fstype == "easyfs" && (target.is_empty() || is_mount_point(target)) {
+        return Err(-16);
+    }
     if fstype == "easyfs"
         || !(crate::config::legacy_oscomp_image() && super::is_legacy_basic_mnt(target))
     {
         super::require_directory(target)?;
     }
     let source = if source.is_empty() { "none" } else { source };
-    let backend = match fstype {
-        "easyfs" => MountBackend::Persistent(PersistentFs::mount(source, flags)?),
-        "tmpfs" | "ramfs" => MountBackend::Memfs(MemFs::new_mountable(target, TMPFS_MAGIC)?),
-        "vfat" | "msdos" => MountBackend::Memfs(MemFs::new_mountable(target, MSDOS_MAGIC)?),
-        "ext4" | "ext2" => MountBackend::Memfs(MemFs::new_mountable(target, EXT4_MAGIC)?),
-        "proc" => MountBackend::Procfs,
-        "devtmpfs" | "devfs" => MountBackend::Devfs,
-        _ => return Err(-19), // ENODEV
+    let mount_flags = if fstype == "easyfs" {
+        const MS_RDONLY: usize = 1;
+        const MS_SILENT: usize = 1 << 15;
+        if flags & !(MS_RDONLY | MS_SILENT) != 0 {
+            return Err(-22);
+        }
+        MountFlags::from_bits_truncate(flags as u32)
+    } else {
+        MountFlags::from_bits_truncate(flags as u32)
     };
-    MOUNTS.exclusive_access().push(MountEntry {
+    let dev: Option<Arc<dyn BlockDevice>> = if source == "/dev/vdb" {
+        secondary_disk().map(|d| d as Arc<dyn BlockDevice>)
+    } else {
+        None
+    };
+
+    let mounted = FS_REGISTRY
+        .mount(fstype, source, dev, mount_flags)
+        .map_err(Errno::as_neg_isize)?;
+    let fs = into_kernel_fs(mounted);
+    fs.bind_mount_target(target);
+
+    MOUNTS.write().push(MountEntry {
         id: next_mount_id(),
         source: String::from(source),
         target: String::from(target),
         fstype: String::from(fstype),
-        backend,
+        fs,
         system: false,
     });
     Ok(())
@@ -239,7 +296,7 @@ pub fn umount_fs(target: &str, flags: usize) -> Result<(), isize> {
         return Ok(());
     }
     let candidate = {
-        let mounts = MOUNTS.exclusive_access();
+        let mounts = MOUNTS.read();
         mounts
             .iter()
             .enumerate()
@@ -259,33 +316,29 @@ pub fn umount_fs(target: &str, flags: usize) -> Result<(), isize> {
     if entry.system {
         return Err(-16); // EBUSY
     }
-    let dev = match &entry.backend {
-        MountBackend::Memfs(fs) => Some(fs.dev()),
-        MountBackend::Persistent(fs) => Some(fs.dev()),
-        _ => None,
-    };
+    let dev = entry.fs.dev_id();
     if flags & MNT_DETACH == 0 && crate::task::mount_is_busy(target, dev) {
         return Err(-16); // EBUSY
     }
-    if let MountBackend::Persistent(fs) = &entry.backend {
-        if flags & (MNT_FORCE | MNT_DETACH | MNT_EXPIRE) != 0 { return Err(-22); }
-        if has_descendant_mount(target) { return Err(-16); }
-        fs.sync()?;
+    if entry.fs.disallow_force_umount() {
+        if flags & (MNT_FORCE | MNT_DETACH | MNT_EXPIRE) != 0 {
+            return Err(-22);
+        }
+        if has_descendant_mount(target) {
+            return Err(-16);
+        }
+        entry.fs.sync().map_err(Errno::as_neg_isize)?;
     }
     let removed = {
-        let mut mounts = MOUNTS.exclusive_access();
+        let mut mounts = MOUNTS.write();
         if index < mounts.len() && mounts[index].id == entry.id {
             Some(mounts.remove(index))
         } else {
             None
         }
     };
-    if let Some(MountEntry {
-        backend: MountBackend::Memfs(fs),
-        ..
-    }) = removed
-    {
-        fs.unmount();
+    if let Some(removed_entry) = removed {
+        let _ = removed_entry.fs.unmount();
     }
     Ok(())
 }

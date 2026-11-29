@@ -1,9 +1,11 @@
-use super::BlockDevice;
-use crate::{drivers::virtio_hal::VirtioHal, sync::UPSafeCell};
+use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
+use crate::drivers::virtio_hal::VirtioHal;
 use alloc::sync::Arc;
+use hx_abi::{Errno, SysResult};
+use hx_sync::IrqSpinLock;
 use lazy_static::lazy_static;
 use virtio_pci::{
-    device::blk::{VirtIOBlk, SECTOR_SIZE},
+    device::blk::VirtIOBlk,
     transport::{DeviceType, Transport},
     Error,
 };
@@ -14,19 +16,18 @@ use virtio_pci::transport::mmio::MmioTransport as BlockTransport;
 use virtio_pci::transport::pci::PciTransport as BlockTransport;
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
-const EIO: isize = -5;
-const EINVAL: isize = -22;
-const EROFS: isize = -30;
-const EOPNOTSUPP: isize = -95;
 
 pub struct SecondaryDisk {
-    block: UPSafeCell<VirtIOBlk<VirtioHal, BlockTransport>>,
+    block: IrqSpinLock<VirtIOBlk<VirtioHal, BlockTransport>>,
+    capacity: u64,
+    readonly: bool,
     supports_flush: bool,
 }
 
-// The transport refers to global MMIO and the driver owns its DMA memory.
-// The kernel serializes access through UPSafeCell.
+// The transport refers to global MMIO/PCI and the driver owns its DMA memory.
+// All access is serialized through a Level 5 `IrqSpinLock`.
 unsafe impl Send for SecondaryDisk {}
+unsafe impl Sync for SecondaryDisk {}
 
 lazy_static! {
     static ref SECONDARY_DISK: Option<Arc<SecondaryDisk>> = SecondaryDisk::probe().map(Arc::new);
@@ -42,10 +43,16 @@ impl SecondaryDisk {
         // The library would report success for an unnegotiated FLUSH.
         let supports_flush = transport.read_device_features() & VIRTIO_BLK_F_FLUSH != 0;
         match VirtIOBlk::new(transport) {
-            Ok(block) => Some(Self {
-                block: unsafe { UPSafeCell::new(block) },
-                supports_flush,
-            }),
+            Ok(block) => {
+                let capacity = block.capacity();
+                let readonly = block.readonly();
+                Some(Self {
+                    block: IrqSpinLock::new(block),
+                    capacity,
+                    readonly,
+                    supports_flush,
+                })
+            }
             Err(error) => {
                 log::warn!("VirtIO secondary disk initialization failed: {:?}", error);
                 None
@@ -53,67 +60,73 @@ impl SecondaryDisk {
         }
     }
 
-    /// The capacity is measured in 512-byte sectors.
+    /// Capacity measured in 512-byte sectors.
     pub fn capacity(&self) -> u64 {
-        self.block.exclusive_access().capacity()
+        self.capacity
     }
 
     pub fn readonly(&self) -> bool {
-        self.block.exclusive_access().readonly()
+        self.readonly
     }
 
-    pub fn flush(&self) -> Result<(), isize> {
-        if !self.supports_flush {
-            return Err(EOPNOTSUPP);
-        }
-        self.block.exclusive_access().flush().map_err(block_error)
+    pub fn flush_disk(&self) -> Result<(), isize> {
+        <Self as BlockDevice>::flush(self).map_err(Errno::as_neg_isize)
     }
 
     pub fn read_sector(&self, sector: usize, buf: &mut [u8]) -> Result<(), isize> {
-        self.check_sector(sector, buf.len())?;
-        self.block
-            .exclusive_access()
-            .read_blocks(sector, buf)
-            .map_err(block_error)
-    }
-
-    pub fn write_sector(&self, sector: usize, buf: &[u8]) -> Result<(), isize> {
-        self.check_sector(sector, buf.len())?;
-        let mut block = self.block.exclusive_access();
-        if block.readonly() {
-            return Err(EROFS);
+        if buf.len() != SECTOR_SIZE {
+            return Err(Errno::EINVAL.as_neg_isize());
         }
-        block.write_blocks(sector, buf).map_err(block_error)
-    }
-
-    fn check_sector(&self, sector: usize, len: usize) -> Result<(), isize> {
-        if len != SECTOR_SIZE {
-            return Err(EINVAL);
-        }
-        if sector as u64 >= self.capacity() {
-            return Err(EIO);
-        }
-        Ok(())
+        self.read_blocks(sector as u64, buf)
+            .map_err(Errno::as_neg_isize)
     }
 }
 
 impl BlockDevice for SecondaryDisk {
-    fn read_block(&self, block_id: usize, buf: &mut [u8]) {
-        self.read_sector(block_id, buf)
-            .expect("VirtIO secondary disk read failed");
+    fn block_size(&self) -> usize {
+        SECTOR_SIZE
     }
 
-    fn write_block(&self, block_id: usize, buf: &[u8]) {
-        self.write_sector(block_id, buf)
-            .expect("VirtIO secondary disk write failed");
+    fn num_blocks(&self) -> u64 {
+        self.capacity
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.readonly
+    }
+
+    fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()> {
+        validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
+        self.block
+            .lock()
+            .read_blocks(start_block as usize, buf)
+            .map_err(block_errno)
+    }
+
+    fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()> {
+        validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
+        let mut block = self.block.lock();
+        if self.readonly || block.readonly() {
+            return Err(Errno::EROFS);
+        }
+        block
+            .write_blocks(start_block as usize, buf)
+            .map_err(block_errno)
+    }
+
+    fn flush(&self) -> SysResult<()> {
+        if !self.supports_flush {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.block.lock().flush().map_err(block_errno)
     }
 }
 
-fn block_error(error: Error) -> isize {
+fn block_errno(error: Error) -> Errno {
     log::warn!("VirtIO secondary disk request failed: {:?}", error);
     match error {
-        Error::Unsupported => EOPNOTSUPP,
-        _ => EIO,
+        Error::Unsupported => Errno::EOPNOTSUPP,
+        _ => Errno::EIO,
     }
 }
 

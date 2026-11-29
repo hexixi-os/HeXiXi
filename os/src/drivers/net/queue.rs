@@ -129,6 +129,15 @@ impl NetQueue {
         fence(Ordering::SeqCst);
     }
 
+    pub(super) fn has_ready(&self) -> bool {
+        if self.failed {
+            return false;
+        }
+        let memory = self.memory.as_ptr();
+        let device_index = unsafe { addr_of!((*memory).used.index).read_volatile() };
+        u16::from_le(device_index) != self.used_index
+    }
+
     pub(super) fn complete(&mut self) -> Option<(usize, usize)> {
         if self.failed {
             return None;

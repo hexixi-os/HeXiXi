@@ -269,6 +269,9 @@ impl Drop for PersistentFile {
 }
 
 impl File for PersistentFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn readable(&self) -> bool {
         self.flags.read_write().0
     }

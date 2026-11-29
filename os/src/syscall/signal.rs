@@ -446,7 +446,9 @@ fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
 fn wake_signal_fd_readers(inner: &ProcessControlBlockInner, signo: usize) {
     let bit = signal_bit(signo);
     if inner.fd_table.iter().flatten().any(|file| {
-        file.signalfd().map_or(false, |signalfd| signalfd.watches(bit))
+        file.as_any()
+            .downcast_ref::<super::eventfd::SignalFdFile>()
+            .map_or(false, |signalfd| signalfd.watches(bit))
     }) {
         crate::task::wake_poll_waiters();
     }

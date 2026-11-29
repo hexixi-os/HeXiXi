@@ -41,6 +41,10 @@ pub fn fill_random(buf: &UserBuffer) -> usize {
 pub struct RandomFile(pub u64);
 
 impl File for RandomFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn mode(&self) -> u16 {
         0o20666
     }

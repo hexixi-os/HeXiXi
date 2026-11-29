@@ -1,4 +1,5 @@
 use super::File;
+use crate::drivers::block::EasyFsBlockAdapter;
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -45,7 +46,7 @@ impl OSInode {
 
 lazy_static! {
     pub static ref ROOT_INODE: Arc<Inode> = {
-        let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
+        let efs = EasyFileSystem::open(EasyFsBlockAdapter::new(BLOCK_DEVICE.clone()));
         Arc::new(EasyFileSystem::root_inode(&efs))
     };
 }
@@ -134,6 +135,9 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
 }
 
 impl File for OSInode {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn readable(&self) -> bool {
         self.readable
     }

@@ -543,7 +543,53 @@ fn block_pipe_io(buffer: UserBufferIterator) -> UserBufferIterator {
         .0
 }
 
+impl hx_sync::Pollable for Pipe {
+    fn poll(
+        &self,
+        events: hx_sync::PollEvents,
+        _waiter: Option<(
+            &Arc<dyn hx_sync::WakeCallback>,
+            &mut alloc::vec::Vec<hx_sync::WaitToken>,
+        )>,
+    ) -> hx_sync::PollEvents {
+        let ring = self.buffer.exclusive_access();
+        let mut ev = hx_sync::PollEvents::empty();
+        if self.readable {
+            if ring.available_read() != 0 {
+                ev |= hx_sync::PollEvents::IN;
+            }
+            if ring.all_write_ends_closed() {
+                ev |= hx_sync::PollEvents::HUP;
+            }
+        }
+        if self.writable {
+            if ring.available_write() != 0 {
+                ev |= hx_sync::PollEvents::OUT;
+            }
+            if ring.all_read_ends_closed() {
+                ev |= hx_sync::PollEvents::ERR;
+            }
+        }
+        let mask = events
+            | hx_sync::PollEvents::ERR
+            | hx_sync::PollEvents::HUP
+            | hx_sync::PollEvents::NVAL;
+        ev & mask
+    }
+
+    fn poll_generations(&self) -> (u64, u64) {
+        let ring = self.buffer.exclusive_access();
+        (ring.read_gen, ring.write_gen)
+    }
+}
+
 impl File for Pipe {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
+    }
     fn mode(&self) -> u16 {
         0o010600 // S_IFIFO | 0600
     }
@@ -552,9 +598,6 @@ impl File for Pipe {
     }
     fn writable(&self) -> bool {
         self.writable
-    }
-    fn pipe(&self) -> Option<&Pipe> {
-        Some(self)
     }
     fn status_flags(&self) -> u32 {
         let acc = match (self.readable, self.writable) {
@@ -574,36 +617,6 @@ impl File for Pipe {
     }
     fn poll_writable(&self) -> bool {
         self.buffer.exclusive_access().available_write() > 0
-    }
-    fn epollable(&self) -> bool {
-        true
-    }
-
-    fn poll_events(&self) -> u16 {
-        let ring = self.buffer.exclusive_access();
-        let mut ev = 0u16;
-        if self.readable {
-            if ring.available_read() != 0 {
-                ev |= 1;
-            }
-            if ring.all_write_ends_closed() {
-                ev |= 16;
-            }
-        }
-        if self.writable {
-            if ring.available_write() != 0 {
-                ev |= 4;
-            }
-            if ring.all_read_ends_closed() {
-                ev |= 8;
-            }
-        }
-        ev
-    }
-
-    fn poll_generations(&self) -> (u64, u64) {
-        let ring = self.buffer.exclusive_access();
-        (ring.read_gen, ring.write_gen)
     }
 
     fn read(&self, buf: UserBuffer) -> usize {

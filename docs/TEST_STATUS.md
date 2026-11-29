@@ -169,6 +169,26 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 
 3. **专项回归**（QEMU 10.1.0）：`test_fork_cow.sh`、`test_mmap_vma.sh`、`test_loongarch_boot.sh` 与 `test_smp.sh`（RV64 双核）全部通过。
 
+### PR-29 核心基座 S3：`hx-driver-core` 与 `hx-vfs-core` 五层 VFS 基座复测
+
+以 `e04bc861`（PR-28）为基线，抽出 Layer 0 `crates/hx-driver-core`（`#![forbid(unsafe_code)]`，含 4 KiB 多扇区 `BlockDevice`/`flush`、`NetDevice`、`CharDevice`、`IrqHandler`）与 Layer 0 `crates/hx-vfs-core`（`#![forbid(unsafe_code)]`，含 `FileSystemType`/`FileSystemRegistry`、`FileSystem`、`Dentry`、`Inode`、`OpenFile`、`PageCacheView` 与路径解析器），解除主内核对 `easy_fs::BlockDevice` 的直接耦合（仅留极薄 `EasyFsBlockAdapter`），移除 `File` Trait 上 6 个反向耦合方法改由 `as_any()` + `hx_sync::Pollable` 接入，用动态 `FS_REGISTRY` + `KernelFs` 替代封闭 `enum MountBackend`，并将 `os/src/fs/mod.rs` 从 2,270 行瘦身至 503 行，设计细节见 [多扇区设备与五层 VFS 基座设计](design/vfs.md)。
+
+1. **零告警构建与宿主机单测**：
+   - `make all`、`make all SMP=1`、`make kernel-la`（`--locked`）三套目标均 **0 条告警**通过，根目录评测产物 `./kernel-rv` 与 `./kernel-la` 契约不变。
+   - `cargo test -p hx-driver-core -p hx-vfs-core -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p easy-fs` 宿主机单测 **45/45** 全绿：`hx-driver-core` **3/3**、`hx-vfs-core` **5/5**、`hx-abi` **6/6**、`hx-sync` **11/11**、`hx-mm-types` **7/7**、`hx-arch` **4/4**、`easy-fs` **9/9**；评测脚本 Python 单测 **9/9** 通过。
+2. **官方 2025 初赛原盘复测**（macOS 原生 QEMU 11.1.3，1 GiB RAM，`--legacy-image --strict`，全部正常退出，0 次内核 panic）：
+
+| 平台与模式 | 测试组 | musl | glibc | 耗时（musl / glibc） |
+|---|---|---:|---:|---|
+| RISC-V64 单核（`--smp 1`） | `basic` | **102/102** | **102/102** | 1.44 s / 1.44 s |
+| LoongArch64 单核（`--smp 1`） | `basic` | **102/102** | **102/102** | 1.22 s / 1.21 s |
+| RISC-V64 双核（`SMP=1`，`--smp 2`，连续 5 次） | `basic` | **5/5 次 102/102** | **5/5 次 102/102** | 1.44~1.49 s / 1.49~1.50 s |
+| RISC-V64 单核（`--smp 1`） | `busybox` | **54/55** | **54/55** | 3.39 s / 3.45 s |
+| LoongArch64 单核（`--smp 1`） | `busybox` | **54/55** | **54/55** | 2.04 s / 2.04 s |
+| RISC-V64 双核（`SMP=1`，`--smp 2`） | `busybox` | **54/55** | **54/55** | 3.43 s / 3.50 s |
+
+3. **专项回归**（QEMU 10.1.0）：`test_vfs_abi.sh`（RV64 单核/双核 + LA64 单核）、`test_overlay_fs.sh`、`test_persistent_fs.sh`（RV64 单核/双核 + LA64 单核）、`test_page_cache_policy.sh reuse`（`lru`：`hits=256 misses=128 sectors=1024`，与基线一致）、`test_net_abi.sh --virtio`（RV64 单核/双核 + LA64 单核）、`test_pipe_wait.sh`（RV64 单核/双核 + LA64 单核）与 `test_smp.sh`（RV64 双核）全部通过。
+
 ### 网络测例（`iperf` / `netperf`）
 
 - **Netperf 2.7.0**：使用独立 EXT4 盘（含按架构静态构建的 `netperf` / `netserver`），RISC-V64 与 LoongArch64 单核均 **5/5**（UDP/TCP stream、RR、CRR）。
@@ -190,7 +210,7 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 | `test_pthread_abi.sh` | 动态 musl / glibc 各 16×8 并发线程及动态 glibc BusyBox |
 | `test_elf_dynamic.sh` / `test_elf_demand.sh` | musl/glibc PIE 与高地址非 PIE `PT_INTERP` 动态装载、按需加载、共享页缓存与 `mprotect` |
 | `test_fork_cow.sh` / `test_mmap_vma.sh` / `test_basic_abi.sh` | `fork` CoW、六参数 `mmap`/VMA 拆分、`MAP_FIXED`、跨 EOF `SIGBUS` 与基础 ABI |
-| `hx-abi` / `hx-sync` / `hx-mm-types` / `hx-arch` 宿主测试 | Linux ABI 错误码/结构体布局、每核嵌套关中断锁/读写锁/可睡眠锁/`PerCpu`/回调式 `WaitQueue`、地址页号与三层页表 OOM 回滚、RV64/LA64 PTE 与信号 `mcontext` 编解码（6/6 + 11/11 + 7/7 + 4/4） |
+| `hx-abi` / `hx-sync` / `hx-mm-types` / `hx-arch` / `hx-driver-core` / `hx-vfs-core` 宿主测试 | Linux ABI 错误码/结构体布局、每核嵌套关中断锁/读写锁/可睡眠锁/`PerCpu`/回调式 `WaitQueue`、地址页号与三层页表 OOM 回滚、RV64/LA64 PTE 与信号 `mcontext` 编解码、4 KiB 多扇区块设备与网卡/字符/IRQ 契约、动态 FS 注册挂载/路径解析/符号链接 `ELOOP`/`rename`/硬链接/`PageCacheView`（6/6 + 11/11 + 7/7 + 4/4 + 3/3 + 5/5） |
 | `test_ext4.sh` & EasyFS 宿主测试 | EXT4 宿主测例 + `easy-fs` 宿主测试 9/9（空间统计、满盘回滚、重命名、截断与盘间缓存隔离） |
 | easy-fs `usertests` | RV64 单核/双核：29 正常用例 + 8 预期失败用例 + 1,000 轮管道测试全部通过 |
 

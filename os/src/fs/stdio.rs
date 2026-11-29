@@ -13,6 +13,9 @@ pub struct Stdout;
 pub struct ConsoleFile(pub bool, pub bool, pub u64);
 
 impl File for ConsoleFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn is_tty(&self) -> bool {
         true
     }
@@ -37,6 +40,9 @@ impl File for ConsoleFile {
 }
 
 impl File for Stdin {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn mode(&self) -> u16 {
         0o20666
     }
@@ -75,6 +81,9 @@ impl File for Stdin {
 }
 
 impl File for Stdout {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
     fn mode(&self) -> u16 {
         0o20666
     }

@@ -1,0 +1,12 @@
+[package]
+name = "hx-vfs-core"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 0 five-layer VFS and unified PageCacheView contracts"
+
+[dependencies]
+bitflags = "1.2.1"
+hx-abi = { path = "../hx-abi" }
+hx-driver-core = { path = "../hx-driver-core" }
+hx-mm-types = { path = "../hx-mm-types" }
+hx-sync = { path = "../hx-sync" }
