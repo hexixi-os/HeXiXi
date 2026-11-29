@@ -21,7 +21,7 @@ pub fn init_heap() {
     extern "C" {
         fn ekernel();
     }
-    let start = (super::PhysAddr::from(ekernel as *const () as usize).0 + 0xFFF) & !0xFFF;
+    let start = (crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0 + 0xFFF) & !0xFFF;
     let ram_end = crate::mm::frame_allocator::ram_end();
     let avail = ram_end.saturating_sub(start);
     let size = ((avail / 2).clamp(0x400_0000, 0x2000_0000)) & !0xFFF;

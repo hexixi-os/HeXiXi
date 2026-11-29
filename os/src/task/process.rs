@@ -6,6 +6,7 @@ use crate::fs::{DirectoryLocation, Executable, File, Stdin, Stdout};
 use crate::mm::{write_user, MemorySet, VirtPageNum, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::syscall::sysvipc::{shm_detach_id, ShmAttachment};
+use crate::arch::TrapFrameOps;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::sync::{Arc, Weak};
 use alloc::string::String;
@@ -734,11 +735,11 @@ impl ProcessControlBlock {
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
         *trap_cx = parent_cx;
-        trap_cx.kernel_sp = task.kstack.get_top();
+        trap_cx.set_kernel_sp(task.kstack.get_top());
         if stack != 0 {
-            trap_cx.x[crate::arch::REG_SP] = stack;
+            trap_cx.set_sp(stack);
         }
-        trap_cx.x[crate::arch::REG_A0] = 0;
+        trap_cx.set_return_value(0);
         drop(task_inner);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         // add this thread to scheduler

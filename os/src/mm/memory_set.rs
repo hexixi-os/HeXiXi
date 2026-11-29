@@ -1,15 +1,10 @@
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
-use super::FrameTracker;
-use super::{PTEFlags, PageTable, PageTableEntry};
-#[cfg(target_arch = "riscv64")]
-use super::PhysAddr;
-use super::{PhysPageNum, VirtAddr, VirtPageNum};
-use super::{StepByOne, VPNRange};
 use super::vma::{PageFault, VmaBacking, VmaSpace, USER_END};
-#[cfg(target_arch = "riscv64")]
-use crate::config::{MMIO, TRAMPOLINE};
-use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
+use super::{FrameTracker, MapPermission, PTEFlags, PageTable, PageTableEntry};
+use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
+use crate::arch::{ArchMmu, CurrentArch};
+use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
 use crate::fs::{open_executable, resolve_path, Executable};
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
@@ -17,20 +12,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 use lazy_static::*;
-
-#[cfg(target_arch = "riscv64")]
-extern "C" {
-    fn stext();
-    fn etext();
-    fn srodata();
-    fn erodata();
-    fn sdata();
-    fn edata();
-    fn sbss_with_stack();
-    fn ebss();
-    fn ekernel();
-    fn strampoline();
-}
 
 lazy_static! {
     pub static ref KERNEL_SPACE: Arc<UPSafeCell<MemorySet>> =
@@ -371,97 +352,30 @@ impl MemorySet {
         assert!(self.try_map_trampoline(), "out of page-table frames for the trampoline");
     }
 
-    #[cfg(target_arch = "loongarch64")]
     fn try_map_trampoline(&mut self) -> bool {
-        true
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    fn try_map_trampoline(&mut self) -> bool {
-        self.page_table.try_map(
-            VirtAddr::from(TRAMPOLINE).into(),
-            PhysAddr::from(strampoline as usize).into(),
-            PTEFlags::R | PTEFlags::X,
-        )
-    }
-    #[cfg(target_arch = "loongarch64")]
-    pub fn new_kernel() -> Self {
-        // The boot DMW maps kernel RAM. PGDH is used for framed kernel stacks.
-        Self::new_bare()
+        match CurrentArch::trampoline_paddr() {
+            Some(pa) => self.page_table.try_map(
+                VirtAddr::from(TRAMPOLINE).into(),
+                pa.into(),
+                PTEFlags::R | PTEFlags::X,
+            ),
+            None => true,
+        }
     }
 
     /// Without kernel stacks.
-    #[cfg(target_arch = "riscv64")]
     pub fn new_kernel() -> Self {
         let mut memory_set = Self::new_bare();
-        // map trampoline
         memory_set.map_trampoline();
-        // map kernel sections
-        println!(".text [{:#x}, {:#x})", stext as usize, etext as usize);
-        println!(".rodata [{:#x}, {:#x})", srodata as usize, erodata as usize);
-        println!(".data [{:#x}, {:#x})", sdata as usize, edata as usize);
-        println!(
-            ".bss [{:#x}, {:#x})",
-            sbss_with_stack as usize, ebss as usize
-        );
-        println!("mapping .text section");
-        memory_set.push(
-            MapArea::new(
-                (stext as usize).into(),
-                (etext as usize).into(),
-                MapType::Identical,
-                MapPermission::R | MapPermission::X,
-            ),
-            None,
-        );
-        println!("mapping .rodata section");
-        memory_set.push(
-            MapArea::new(
-                (srodata as usize).into(),
-                (erodata as usize).into(),
-                MapType::Identical,
-                MapPermission::R,
-            ),
-            None,
-        );
-        println!("mapping .data section");
-        memory_set.push(
-            MapArea::new(
-                (sdata as usize).into(),
-                (edata as usize).into(),
-                MapType::Identical,
-                MapPermission::R | MapPermission::W,
-            ),
-            None,
-        );
-        println!("mapping .bss section");
-        memory_set.push(
-            MapArea::new(
-                (sbss_with_stack as usize).into(),
-                (ebss as usize).into(),
-                MapType::Identical,
-                MapPermission::R | MapPermission::W,
-            ),
-            None,
-        );
-        println!("mapping physical memory");
-        memory_set.push(
-            MapArea::new(
-                (ekernel as usize).into(),
-                crate::mm::frame_allocator::ram_end().into(),
-                MapType::Identical,
-                MapPermission::R | MapPermission::W,
-            ),
-            None,
-        );
-        println!("mapping memory-mapped registers");
-        for pair in MMIO {
+        let regions = CurrentArch::kernel_regions(crate::mm::frame_allocator::ram_end());
+        for region in regions.iter() {
+            println!("mapping {} [{:#x}, {:#x})", region.name, region.start, region.end);
             memory_set.push(
                 MapArea::new(
-                    (*pair).0.into(),
-                    ((*pair).0 + (*pair).1).into(),
+                    region.start.into(),
+                    region.end.into(),
                     MapType::Identical,
-                    MapPermission::R | MapPermission::W,
+                    region.perm,
                 ),
                 None,
             );
@@ -602,16 +516,18 @@ impl MemorySet {
     pub fn recycle_data_pages(&mut self) {
         self.vmas = VmaSpace::default();
         self.areas.clear();
-        #[cfg(target_arch = "loongarch64")]
-        crate::arch::local_flush_tlb();
+        if CurrentArch::FLUSH_TLB_ON_DROP {
+            crate::arch::local_flush_tlb();
+        }
     }
 }
 
-#[cfg(target_arch = "loongarch64")]
 impl Drop for MemorySet {
     fn drop(&mut self) {
         // Guard against reusing a freed root page table PPN with stale ASID-0 TLB entries.
-        crate::arch::local_flush_tlb();
+        if CurrentArch::FLUSH_TLB_ON_DROP {
+            crate::arch::local_flush_tlb();
+        }
     }
 }
 
@@ -714,15 +630,6 @@ pub enum MapType {
     Framed,
 }
 
-bitflags! {
-    pub struct MapPermission: u8 {
-        const R = 1 << 1;
-        const W = 1 << 2;
-        const X = 1 << 3;
-        const U = 1 << 4;
-    }
-}
-
 /// 用户态缺页入口：找到当前进程，交给它的 MemorySet 处理。
 pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault {
     if stval >= USER_END {
@@ -734,12 +641,14 @@ pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault 
     inner.memory_set.handle_page_fault(vpn, access)
 }
 
-#[cfg(target_arch = "riscv64")]
 pub fn remap_test() {
+    let Some(bounds) = CurrentArch::kernel_section_bounds() else {
+        return;
+    };
     let kernel_space = KERNEL_SPACE.exclusive_access();
-    let mid_text: VirtAddr = ((stext as usize + etext as usize) / 2).into();
-    let mid_rodata: VirtAddr = ((srodata as usize + erodata as usize) / 2).into();
-    let mid_data: VirtAddr = ((sdata as usize + edata as usize) / 2).into();
+    let mid_text: VirtAddr = ((bounds.text.0 + bounds.text.1) / 2).into();
+    let mid_rodata: VirtAddr = ((bounds.rodata.0 + bounds.rodata.1) / 2).into();
+    let mid_data: VirtAddr = ((bounds.data.0 + bounds.data.1) / 2).into();
     assert!(!kernel_space
         .page_table
         .translate(mid_text.floor())

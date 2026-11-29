@@ -72,6 +72,22 @@ name = "hx-abi"
 version = "0.1.0"
 
 [[package]]
+name = "hx-arch"
+version = "0.1.0"
+dependencies = [
+ "hx-abi",
+ "hx-mm-types",
+ "riscv",
+]
+
+[[package]]
+name = "hx-mm-types"
+version = "0.1.0"
+dependencies = [
+ "bitflags 1.3.2",
+]
+
+[[package]]
 name = "hx-sync"
 version = "0.1.0"
 dependencies = [
@@ -117,10 +133,11 @@ dependencies = [
  "buddy_system_allocator",
  "easy-fs",
  "hx-abi",
+ "hx-arch",
+ "hx-mm-types",
  "hx-sync",
  "lazy_static",
  "log",
- "riscv",
  "smoltcp",
  "virtio-drivers 0.1.0",
  "virtio-drivers 0.7.0",

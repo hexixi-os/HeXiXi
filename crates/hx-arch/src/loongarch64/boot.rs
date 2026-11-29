@@ -1,5 +1,7 @@
+//! QEMU LoongArch64 `fw_cfg` boot parameter reader.
+
 use super::mmio_address;
-use crate::fdt::BootInfo;
+use crate::boot::BootInfo;
 
 // QEMU 8.2 does not pass a command line to a directly loaded LoongArch ELF.
 // The harness supplies test options as named fw_cfg entries.

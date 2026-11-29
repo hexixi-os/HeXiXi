@@ -1,0 +1,8 @@
+[package]
+name = "hx-mm-types"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 0 architecture-independent memory address, flag, range, and page-table traversal types"
+
+[dependencies]
+bitflags = "1.2.1"

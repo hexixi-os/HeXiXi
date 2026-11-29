@@ -1,6 +1,6 @@
 use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
-    translated_byte_buffer, translated_path, MapPermission, UserBuffer,
+    translated_byte_buffer, translated_path, MapPermission, PhysPageNumExt, UserBuffer,
 };
 use crate::task::{current_process, current_user_token};
 use alloc::{string::String, sync::Arc, vec::Vec};

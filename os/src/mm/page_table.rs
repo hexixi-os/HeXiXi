@@ -1,26 +1,14 @@
 use super::user_access::{copy_live_bytes, zero_live_bytes, UserValue};
 use super::{
-    frame_alloc, FrameTracker, MapPermission, PageFault, PhysAddr, PhysPageNum, VirtAddr,
-    VirtPageNum, USER_END,
+    frame_alloc, FrameTracker, MapPermission, PageFault, PhysAddr, PhysAddrExt, PhysPageNum,
+    PhysPageNumExt, VirtAddr, VirtPageNum, USER_END,
 };
 use crate::config::PAGE_SIZE;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use bitflags::*;
 
-bitflags! {
-    pub struct PTEFlags: u8 {
-        const V = 1 << 0;
-        const R = 1 << 1;
-        const W = 1 << 2;
-        const X = 1 << 3;
-        const U = 1 << 4;
-        const G = 1 << 5;
-        const A = 1 << 6;
-        const D = 1 << 7;
-    }
-}
+pub use hx_mm_types::PTEFlags;
 
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -54,9 +42,6 @@ impl PageTableEntry {
     }
     pub fn is_valid(&self) -> bool {
         (self.flags() & PTEFlags::V) != PTEFlags::empty()
-    }
-    pub fn readable(&self) -> bool {
-        (self.flags() & PTEFlags::R) != PTEFlags::empty()
     }
     pub fn writable(&self) -> bool {
         (self.flags() & PTEFlags::W) != PTEFlags::empty()
@@ -221,7 +206,7 @@ fn phys_addr_sane(pa: usize) -> bool {
     extern "C" {
         fn ekernel();
     }
-    let start = PhysAddr::from(ekernel as *const () as usize).0;
+    let start = crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0;
     let end = crate::mm::ram_end();
     pa >= start && pa < end
 }

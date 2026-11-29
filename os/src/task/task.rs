@@ -3,7 +3,7 @@ use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock
 use crate::fs::SuspendedPipeIo;
 use crate::trap::TrapContext;
 use crate::{
-    mm::{FrameTracker, PhysPageNum},
+    mm::{FrameTracker, PhysPageNum, PhysPageNumExt},
     sync::UPSafeCell,
 };
 use alloc::sync::{Arc, Weak};

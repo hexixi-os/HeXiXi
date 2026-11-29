@@ -1,6 +1,6 @@
 use super::{
     copy_live_bytes, frame_alloc, FrameTracker, MapPermission, PTEFlags, PageFault, PageTable,
-    VirtPageNum,
+    PhysPageNumExt, VirtPageNum,
 };
 use crate::config::PAGE_SIZE;
 use alloc::sync::Arc;

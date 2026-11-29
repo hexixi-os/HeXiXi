@@ -6,7 +6,7 @@ use super::page_cache::{self, Access, FilePageKey, ReadStream};
 use crate::config::PAGE_SIZE;
 use crate::drivers::block::BLOCK_DEVICE;
 use crate::fs::File;
-use crate::mm::{FrameTracker, UserBuffer};
+use crate::mm::{FrameTracker, PhysPageNumExt, UserBuffer};
 use crate::sync::UPSafeCell;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;

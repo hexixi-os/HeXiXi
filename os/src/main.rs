@@ -1,16 +1,8 @@
 #![no_std]
 #![no_main]
-#![cfg_attr(target_arch = "riscv64", feature(panic_info_message))]
 #![feature(alloc_error_handler)]
-#![cfg_attr(feature = "smp", feature(asm_const))]
-
-#[cfg(all(feature = "smp", not(target_arch = "riscv64")))]
-compile_error!("SMP is supported on RISC-V QEMU virt");
 
 extern crate alloc;
-
-#[macro_use]
-extern crate bitflags;
 
 #[cfg(target_arch = "riscv64")]
 #[path = "boards/qemu.rs"]
@@ -27,7 +19,6 @@ mod config;
 mod drivers;
 #[cfg(feature = "elf_startup_stats")]
 mod exec_stats;
-mod fdt;
 #[cfg(feature = "elf_startup_stats")]
 mod fork_stats;
 mod fs;
@@ -52,6 +43,19 @@ fn clear_bss() {
     }
 }
 
+#[cfg(feature = "smp")]
+fn secondary_cpu_main(kernel_token: usize) -> ! {
+    arch::activate_kernel_table(kernel_token);
+    trap::init();
+    trap::enable_timer_interrupt();
+    timer::set_next_trigger();
+    let hart = arch::hart_id();
+    arch::mark_cpu_online(hart);
+    sync::enter_kernel();
+    println!("[smp] hart {} online", hart);
+    task::run_tasks()
+}
+
 #[no_mangle]
 pub fn rust_main() -> ! {
     clear_bss();
@@ -59,7 +63,6 @@ pub fn rust_main() -> ! {
     sync::enter_kernel();
     println!("[kernel] Hello, world!");
     let boot = arch::boot_info();
-    #[cfg(target_arch = "riscv64")]
     if let Some(freq) = boot.timebase_freq {
         arch::set_timer_frequency(freq);
     }
@@ -74,13 +77,15 @@ pub fn rust_main() -> ! {
         None => println!("[kernel] Using default RAM end: {:#x}", config::MEMORY_END),
     }
     mm::init();
-    #[cfg(target_arch = "riscv64")]
     mm::remap_test();
     trap::init();
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
     #[cfg(feature = "smp")]
-    arch::boot_smp(boot.hart_mask);
+    {
+        println!("[smp] hart {} online (boot)", arch::hart_id());
+        arch::boot_smp(boot.hart_mask, mm::kernel_token(), secondary_cpu_main);
+    }
     let is_ext4 = fs::ext4::probe();
     if !is_ext4 {
         fs::list_apps();

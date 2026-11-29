@@ -1,15 +1,14 @@
-mod context;
-
-use crate::arch::{self, TrapCause, REG_A0, REG_FP, REG_SP, REG_SYSCALL};
+use crate::arch::{self, TrapCause, TrapFrameOps};
 use crate::syscall::syscall;
 use crate::task::{check_signals_of_current, current_trap_cx};
 use crate::timer::{check_timer, set_next_trigger};
 
 pub fn init() {
-    arch::install_kernel_trap();
+    arch::install_kernel_trap(trap_from_kernel as *const () as usize);
 }
 
 pub use arch::enable_timer_interrupt;
+pub use arch::TrapContext;
 
 /// 用户态非法访问诊断。是否杀进程由调用方决定：
 /// 用户注册了 SIGSEGV handler 时应该投递 handler（lat_sig 的 prot 用例就靠这个）。
@@ -19,11 +18,11 @@ fn report_user_fault(cause: TrapCause, stval: usize) {
         "[fault] pid={} {:?} sepc={:#x} stval={:#x} sp={:#x} ra={:#x} s0={:#x}",
         crate::task::current_process().getpid(),
         cause,
-        cx.sepc,
+        cx.pc(),
         stval,
-        cx.x[REG_SP],
-        cx.x[1],
-        cx.x[REG_FP]
+        cx.sp(),
+        cx.ra(),
+        cx.fp()
     );
 }
 
@@ -36,7 +35,7 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
-    arch::install_kernel_trap();
+    arch::install_kernel_trap(trap_from_kernel as *const () as usize);
     crate::sync::enter_kernel();
     // 在别人的内核栈上析构已退出线程（不能在自己的栈上析构）
     crate::task::drain_recycled_tasks();
@@ -47,14 +46,9 @@ pub fn trap_handler() -> ! {
             // jump to next instruction anyway
             let (id, args, syscall_pc) = {
                 let cx = current_trap_cx();
-                let syscall_pc = cx.sepc;
-                cx.sepc += 4;
-                // get system call return value
-                (
-                    cx.x[REG_SYSCALL],
-                    cx.x[REG_A0..REG_A0 + 6].try_into().unwrap(),
-                    syscall_pc,
-                )
+                let syscall_pc = cx.pc();
+                cx.set_pc(syscall_pc + 4);
+                (cx.syscall_id(), cx.syscall_args(), syscall_pc)
             };
             let result = syscall(id, args);
             // cx is changed during sys_exec, so we have to fetch it again
@@ -73,7 +67,7 @@ pub fn trap_handler() -> ! {
             );
             if !replaced_context || result < 0 {
                 // Successful execve and rt_sigreturn have installed the full context.
-                cx.x[REG_A0] = result as usize;
+                cx.set_return_value(result as usize);
             }
             if result == -4 && crate::syscall::restartable_syscall(id, args) {
                 restart = Some(crate::syscall::signal::Restart {
@@ -105,11 +99,9 @@ pub fn trap_handler() -> ! {
         TrapCause::IllegalInstruction => {
             handle_user_fault(cause, pc, 4, 1);
         }
-        #[cfg(target_arch = "loongarch64")]
         TrapCause::Breakpoint => handle_user_fault(cause, pc, 5, 1),
-        #[cfg(target_arch = "loongarch64")]
         TrapCause::FloatingPoint => handle_user_fault(cause, pc, 8, 1),
-        TrapCause::Timer => {
+        TrapCause::TimerInterrupt => {
             check_timer();
             set_next_trigger();
             // 时间片轮转：仅在就绪队列有其它可运行任务且当前任务已运行足够时间片时让出 CPU，
@@ -117,6 +109,9 @@ pub fn trap_handler() -> ! {
             if crate::task::has_ready_task() && crate::task::current_slice_elapsed() {
                 crate::task::suspend_current_and_run_next();
             }
+        }
+        TrapCause::ExternalInterrupt(_) | TrapCause::SoftwareInterrupt => {
+            // Reserved for PR-32 external IRQ dispatch and SMP IPI handling.
         }
         TrapCause::Unknown(raw) => {
             panic!("Unsupported trap {:#x}, stval = {:#x}!", raw, address);
@@ -146,7 +141,14 @@ pub fn trap_return() -> ! {
         let _ = crate::mm::try_write_user(user_token, address as *mut i32, task.linux_tid() as i32);
     }
     drop(task);
-    unsafe { arch::return_to_user(trap_cx, trap_cx_user_va, user_token) }
+    unsafe {
+        arch::return_to_user(
+            trap_cx,
+            trap_cx_user_va,
+            user_token,
+            crate::sync::leave_kernel,
+        )
+    }
 }
 
 #[no_mangle]
@@ -186,5 +188,3 @@ pub fn trap_from_kernel() -> ! {
     let _ = write!(c, "\n");
     panic!("a trap {:?} from kernel!", cause);
 }
-
-pub use context::TrapContext;

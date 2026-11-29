@@ -70,3 +70,15 @@ pub(super) fn remote_sfence_vma(hart_mask: usize) -> Result<(), isize> {
     const RFENCE: usize = 0x5246_4e43;
     call(RFENCE, 1, [hart_mask, 0, 0, usize::MAX])
 }
+
+#[cfg(feature = "smp")]
+pub(super) fn remote_sfence_vma_page(hart_mask: usize, va: usize) -> Result<(), isize> {
+    const RFENCE: usize = 0x5246_4e43;
+    call(RFENCE, 1, [hart_mask, 0, va, hx_mm_types::PAGE_SIZE])
+}
+
+#[cfg(feature = "smp")]
+pub(super) fn send_ipi(hart_mask: usize) -> Result<(), isize> {
+    const SPI: usize = 0x0073_5049;
+    call(SPI, 0, [hart_mask, 0, 0, 0])
+}

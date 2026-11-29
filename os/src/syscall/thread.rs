@@ -1,4 +1,5 @@
 use crate::{
+    arch::TrapFrameOps,
     mm::kernel_token,
     task::{add_task, current_task, TaskControlBlock},
     trap::{trap_handler, TrapContext},
@@ -38,7 +39,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
         new_task.kstack.get_top(),
         trap_handler as *const () as usize,
     );
-    (*new_task_trap_cx).x[crate::arch::REG_A0] = arg;
+    new_task_trap_cx.set_arg(0, arg);
     new_task_tid as isize
 }
 pub fn sys_gettid() -> isize {
@@ -186,14 +187,14 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     let new_cx = new_task_inner.get_trap_cx();
     *new_cx = parent_cx;
     // 关键：内核栈必须是新线程自己的，否则切换过去会踩父线程的栈
-    new_cx.kernel_sp = new_task.kstack.get_top();
+    new_cx.set_kernel_sp(new_task.kstack.get_top());
     // 子线程从 ecall 之后继续，返回 0；栈/线程指针由调用者给出
     // libc may have placed a start record at this exact stack address.
-    new_cx.x[crate::arch::REG_SP] = stack;
+    new_cx.set_sp(stack);
     if flags & CLONE_SETTLS != 0 {
-        new_cx.x[crate::arch::REG_TP] = tls;
+        new_cx.set_tls(tls);
     }
-    new_cx.x[crate::arch::REG_A0] = 0;
+    new_cx.set_return_value(0);
     drop(new_task_inner);
     add_task(new_task);
     linux_tid as isize

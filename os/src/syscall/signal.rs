@@ -72,7 +72,7 @@ pub fn setup_signal_pages(memory_set: &mut MemorySet) {
         memory_set.insert_data_page(
             VirtAddr::from(SIGSTUB_VA),
             MapPermission::U | MapPermission::R | MapPermission::X,
-            &crate::arch::SIGRETURN_CODE,
+            crate::arch::SIGRETURN_CODE,
         );
     }
     let ctx_vpn = VirtAddr::from(SIGCTX_VA).floor();
@@ -770,9 +770,10 @@ pub(crate) struct Restart {
 
 impl Restart {
     fn apply(self) {
+        use crate::arch::TrapFrameOps;
         let cx = crate::task::current_trap_cx();
-        cx.sepc = self.pc;
-        cx.x[crate::arch::REG_A0..crate::arch::REG_A0 + 6].copy_from_slice(&self.args);
+        cx.set_pc(self.pc);
+        cx.set_syscall_args(&self.args);
     }
 }
 

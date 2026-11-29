@@ -13,6 +13,8 @@ bitflags = "1.2.1"
 log = "=0.4.17"
 easy-fs = { path = "../easy-fs" }
 hx-abi = { path = "../crates/hx-abi" }
+hx-arch = { path = "../crates/hx-arch" }
+hx-mm-types = { path = "../crates/hx-mm-types" }
 hx-sync = { path = "../crates/hx-sync" }
 virtio-pci = { package = "virtio-drivers", version = "=0.7.0" }
 smoltcp = { version = "=0.8.2", default-features = false, features = [
@@ -25,11 +27,10 @@ smoltcp = { version = "=0.8.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
-riscv = { git = "https://gitee.com/rcore-os/riscv", features = ["inline-asm"] }
 virtio-drivers = { git = "https://gitee.com/rcore-os/virtio-drivers", rev = "4ee80e5" }
 
 [features]
-smp = []
+smp = ["hx-arch/smp"]
 oscomp_runner = []
 elf_startup_stats = []
 sched_switch_stats = []

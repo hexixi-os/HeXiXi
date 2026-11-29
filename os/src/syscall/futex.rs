@@ -1,4 +1,4 @@
-use crate::mm::{futex_phys_addr, try_read_user, UserValue, VirtAddr};
+use crate::mm::{futex_phys_addr, try_read_user, PhysAddrExt, UserValue, VirtAddr};
 use crate::sync::UPSafeCell;
 use crate::task::{
     block_current_and_run_next, current_process, current_task, current_user_token,

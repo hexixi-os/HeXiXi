@@ -1,9 +1,12 @@
 //! Linux LP64 rt_sigframe for RV64 and LA64. Only user registers cross this ABI.
+//!
+//! Architecture-specific `mcontext` register/FPU layouts and frame sizes live in
+//! `hx-arch::ArchSignalFrame`.
+
 use super::{SignalAction, SignalInfo, SA_ONSTACK, SA_SIGINFO, SIGSTUB_VA, UNBLOCKABLE};
-use crate::arch::{REG_A0, REG_SP};
+use crate::arch::{ArchSignalFrame, CurrentArch, TrapFrameOps};
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer, USER_END};
 use crate::task::{current_task, current_trap_cx, current_user_token};
-use crate::trap::TrapContext;
 use alloc::{vec, vec::Vec};
 
 pub(super) const INFO_SIZE: usize = 128;
@@ -12,20 +15,17 @@ const STACK: usize = UCONTEXT + 16;
 const MASK: usize = UCONTEXT + 40;
 // sigset_t and its reserved space occupy 128 bytes; sigcontext is 16-byte aligned.
 const MCONTEXT: usize = UCONTEXT + 176;
-#[cfg(target_arch = "riscv64")]
-const FRAME_SIZE: usize = MCONTEXT + 32 * 8 + 528;
-#[cfg(target_arch = "loongarch64")]
-const FP_EXT: usize = MCONTEXT + 272;
-#[cfg(target_arch = "loongarch64")]
-const FRAME_SIZE: usize = FP_EXT + 288 + 16;
-#[cfg(target_arch = "riscv64")]
-const MINSIGSTKSZ: usize = 2048;
-#[cfg(target_arch = "loongarch64")]
-const MINSIGSTKSZ: usize = 4096;
+const FRAME_SIZE: usize = CurrentArch::FRAME_SIZE;
+const MINSIGSTKSZ: usize = CurrentArch::MINSIGSTKSZ;
 
 pub(super) fn copy_in(token: usize, address: usize, len: usize) -> Option<Vec<u8>> {
     let pages = translated_byte_buffer(token, address as *const u8, len, MapPermission::R)?;
-    Some(UserBuffer::new(pages).into_iter().map(|byte| byte.read()).collect())
+    Some(
+        UserBuffer::new(pages)
+            .into_iter()
+            .map(|byte| byte.read())
+            .collect(),
+    )
 }
 
 pub(super) fn copy_out(token: usize, address: usize, bytes: &[u8]) -> Option<()> {
@@ -86,10 +86,18 @@ impl AltStack {
         if size < MINSIGSTKSZ {
             return Err(-12);
         }
-        if base.checked_add(size).filter(|&end| end <= USER_END).is_none() {
+        if base
+            .checked_add(size)
+            .filter(|&end| end <= USER_END)
+            .is_none()
+        {
             return Err(-14);
         }
-        Ok(Self { base, size, autodisarm: flags & SS_AUTODISARM != 0 })
+        Ok(Self {
+            base,
+            size,
+            autodisarm: flags & SS_AUTODISARM != 0,
+        })
     }
 }
 
@@ -97,9 +105,11 @@ pub fn sys_sigaltstack(new: usize, old: usize) -> isize {
     let token = current_user_token();
     let task = current_task().unwrap();
     let previous = task.inner_exclusive_access().alt_stack;
-    let sp = current_trap_cx().x[REG_SP];
+    let sp = current_trap_cx().sp();
     let next = if new != 0 {
-        let Some(input) = copy_in(token, new, 24) else { return -14 };
+        let Some(input) = copy_in(token, new, 24) else {
+            return -14;
+        };
         if previous.contains(sp) {
             return -1;
         }
@@ -127,9 +137,13 @@ pub(super) fn install(action: SignalAction, info: SignalInfo, mask: u64) -> Opti
     let task = current_task().unwrap();
     let stack = task.inner_exclusive_access().alt_stack;
     let cx = current_trap_cx();
-    let old_sp = cx.x[REG_SP];
+    let old_sp = cx.sp();
     let use_alt = action.flags & SA_ONSTACK != 0 && stack.size != 0;
-    let top = if use_alt && !stack.contains(old_sp) { stack.base + stack.size } else { old_sp };
+    let top = if use_alt && !stack.contains(old_sp) {
+        stack.base + stack.size
+    } else {
+        old_sp
+    };
     let sp = top.checked_sub(FRAME_SIZE)? & !15;
     if (use_alt || stack.contains(old_sp)) && sp < stack.base {
         return None;
@@ -139,47 +153,24 @@ pub(super) fn install(action: SignalAction, info: SignalInfo, mask: u64) -> Opti
     info.encode(&mut bytes[..INFO_SIZE]);
     stack.encode(&mut bytes[STACK..MASK], old_sp);
     put(&mut bytes, MASK, mask as usize);
-    put(&mut bytes, MCONTEXT, cx.sepc);
-    save_registers(&mut bytes, cx);
+    CurrentArch::encode_mcontext(cx, &mut bytes[MCONTEXT..]);
     copy_out(current_user_token(), sp, &bytes)?;
     if stack.autodisarm {
         task.inner_exclusive_access().alt_stack = AltStack::default();
     }
-    cx.sepc = action.handler;
-    cx.x[REG_SP] = sp;
-    cx.x[1] = SIGSTUB_VA;
-    cx.x[REG_A0] = info.signo;
+    cx.set_pc(action.handler);
+    cx.set_sp(sp);
+    cx.set_ra(SIGSTUB_VA);
+    cx.set_arg(0, info.signo);
     if action.flags & SA_SIGINFO != 0 {
-        cx.x[REG_A0 + 1] = sp;
-        cx.x[REG_A0 + 2] = sp + UCONTEXT;
+        cx.set_arg(1, sp);
+        cx.set_arg(2, sp + UCONTEXT);
     }
     Some(())
 }
 
-#[cfg(target_arch = "riscv64")]
-fn save_registers(bytes: &mut [u8], cx: &TrapContext) {
-    for i in 1..32 {
-        put(bytes, MCONTEXT + i * 8, cx.x[i]);
-    }
-}
-
-#[cfg(target_arch = "loongarch64")]
-fn save_registers(bytes: &mut [u8], cx: &TrapContext) {
-    for i in 1..32 {
-        put(bytes, MCONTEXT + (i + 1) * 8, cx.x[i]);
-    }
-    put(bytes, MCONTEXT + 33 * 8, 1); // SC_USED_FP
-    put(bytes, FP_EXT, 0x46505501 | (288 << 32)); // FPU_CTX_MAGIC, extent including header
-    for (i, &register) in cx.f.iter().enumerate() {
-        put(bytes, FP_EXT + 16 + i * 8, register);
-    }
-    put(bytes, FP_EXT + 272, cx.fcc);
-    put(bytes, FP_EXT + 280, cx.fcsr);
-    // The zeroed 16-byte header following this context terminates the extension list.
-}
-
 fn restore() -> Option<()> {
-    let sp = current_trap_cx().x[REG_SP];
+    let sp = current_trap_cx().sp();
     if sp % 16 != 0 {
         return None;
     }
@@ -190,25 +181,7 @@ fn restore() -> Option<()> {
         return None;
     }
     let cx = current_trap_cx();
-    #[cfg(target_arch = "loongarch64")]
-    {
-        if word(&bytes, FP_EXT) != (0x46505501 | (288 << 32)) {
-            return None;
-        }
-        for i in 1..32 {
-            cx.x[i] = word(&bytes, MCONTEXT + (i + 1) * 8);
-        }
-        for i in 0..32 {
-            cx.f[i] = word(&bytes, FP_EXT + 16 + i * 8);
-        }
-        cx.fcc = word(&bytes, FP_EXT + 272) & 0xff;
-        cx.fcsr = word(&bytes, FP_EXT + 280) as u32 as usize;
-    }
-    #[cfg(target_arch = "riscv64")]
-    for i in 1..32 {
-        cx.x[i] = word(&bytes, MCONTEXT + i * 8);
-    }
-    cx.sepc = pc;
+    CurrentArch::decode_mcontext(&bytes[MCONTEXT..], cx).ok()?;
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();
     inner.signal_mask = word(&bytes, MASK) as u64 & !UNBLOCKABLE;

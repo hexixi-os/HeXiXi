@@ -1,7 +1,8 @@
 use super::{ext4::Ext4File, pipe::PipeRingBuffer, symlink::Symlink, File, OpenFlags};
 use crate::config::PAGE_SIZE;
 use crate::mm::{
-    copy_live_bytes, frame_alloc_charged, ram_end, zero_live_bytes, FrameTracker, UserBuffer,
+    copy_live_bytes, frame_alloc_charged, ram_end, zero_live_bytes, FrameTracker, PhysPageNumExt,
+    UserBuffer,
 };
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;

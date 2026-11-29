@@ -25,12 +25,7 @@ fn panic(info: &PanicInfo) -> ! {
     if let Some(location) = info.location() {
         let _ = write!(c, " at {}:{}", location.file(), location.line());
     }
-    #[cfg(target_arch = "riscv64")]
-    if let Some(message) = info.message() {
-        let _ = write!(c, " msg={}", message);
-    }
-    #[cfg(target_arch = "loongarch64")]
-    let _ = write!(c, " msg={}", info.message());
+    crate::arch::write_panic_message(&mut c, info);
     let _ = write!(c, "\n[kernel] last syscalls:");
     for i in 0..8 {
         let v = crate::syscall::LAST_SYSCALLS[i].load(core::sync::atomic::Ordering::Relaxed);

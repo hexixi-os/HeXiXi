@@ -136,10 +136,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
                 "[kernel] Idle process exit with exit_code {} ...",
                 exit_code
             );
-            #[cfg(target_arch = "loongarch64")]
-            crate::arch::shutdown();
-            #[cfg(target_arch = "riscv64")]
-            crate::board::qemu_exit(exit_code == 0);
+            crate::arch::shutdown_with_status(exit_code == 0);
         }
         let mut process_inner = process.inner_exclusive_access();
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);

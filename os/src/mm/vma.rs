@@ -1,6 +1,6 @@
 use super::elf::ElfImage;
 use super::resident::{alloc_page, ResidentPage};
-use super::{FrameTracker, MapPermission, PageTable, VirtPageNum};
+use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
 use crate::{config::PAGE_SIZE, fs::File, sync::UPSafeCell};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::Range;

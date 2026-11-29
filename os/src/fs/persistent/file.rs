@@ -1,6 +1,6 @@
 use super::{errno, page_cache, File, OpenFlags, PersistentFs, PersistentNode};
 use crate::config::PAGE_SIZE;
-use crate::mm::{copy_live_bytes, zero_live_bytes, FrameTracker, UserBuffer};
+use crate::mm::{copy_live_bytes, zero_live_bytes, FrameTracker, PhysPageNumExt, UserBuffer};
 use crate::sync::UPSafeCell;
 use alloc::{
     sync::{Arc, Weak},

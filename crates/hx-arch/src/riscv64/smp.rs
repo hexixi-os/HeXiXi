@@ -1,30 +1,34 @@
-use super::{activate_kernel_table, read_ticks, sbi, timer_frequency};
-use crate::println;
+use super::{read_ticks, sbi, timer_frequency};
+use crate::traits::MAX_CPUS;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-pub const MAX_HARTS: usize = 8;
+pub const MAX_HARTS: usize = MAX_CPUS;
 const SUPPORTED_HARTS: usize = (1 << MAX_HARTS) - 1;
 
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
+static NEXT_HART: AtomicUsize = AtomicUsize::new(0);
+static SECONDARY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn online_hart_mask() -> usize {
+pub fn online_hart_mask() -> usize {
     ONLINE.load(Ordering::Acquire)
 }
-static NEXT_HART: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn boot(configured: usize) {
+pub fn mark_cpu_online(hart: usize) {
+    ONLINE.fetch_or(1 << hart, Ordering::Release);
+}
+
+pub fn boot(configured: usize, kernel_token: usize, secondary_entry: fn(usize) -> !) {
     extern "C" {
         fn _start_secondary();
     }
+    SECONDARY_ENTRY.store(secondary_entry as usize, Ordering::Release);
     let boot_hart = super::hart_id();
     let local = 1 << boot_hart;
     let requested = (configured & SUPPORTED_HARTS) | local;
     ONLINE.store(local, Ordering::Release);
-    println!("[smp] hart {} online (boot)", boot_hart);
-    let token = crate::mm::kernel_token();
     for hart in 0..MAX_HARTS {
         if (requested & !local) & (1 << hart) != 0 {
-            sbi::hart_start(hart, _start_secondary as usize, token)
+            sbi::hart_start(hart, _start_secondary as usize, kernel_token)
                 .unwrap_or_else(|error| panic!("SBI hart_start({}) returned {}", hart, error));
         }
     }
@@ -47,18 +51,13 @@ pub(crate) fn boot(configured: usize) {
 
 #[no_mangle]
 extern "C" fn rust_secondary(kernel_token: usize) -> ! {
-    activate_kernel_table(kernel_token);
-    crate::trap::init();
-    crate::trap::enable_timer_interrupt();
-    crate::timer::set_next_trigger();
-    let hart = super::hart_id();
-    ONLINE.fetch_or(1 << hart, Ordering::Release);
-    crate::sync::enter_kernel();
-    println!("[smp] hart {} online", hart);
-    crate::task::run_tasks()
+    let raw = SECONDARY_ENTRY.load(Ordering::Acquire);
+    assert_ne!(raw, 0, "secondary CPU entry not registered");
+    let entry: fn(usize) -> ! = unsafe { core::mem::transmute(raw) };
+    entry(kernel_token)
 }
 
-pub(crate) fn next_hart() -> usize {
+pub fn next_hart() -> usize {
     let mut mask = ONLINE.load(Ordering::Acquire);
     let slot = NEXT_HART.fetch_add(1, Ordering::Relaxed) % mask.count_ones() as usize;
     for _ in 0..slot {
@@ -67,11 +66,20 @@ pub(crate) fn next_hart() -> usize {
     mask.trailing_zeros() as usize
 }
 
-pub(super) fn flush_remote() {
+pub(super) fn flush_remote(va: Option<usize>) {
     let remote = ONLINE.load(Ordering::Acquire) & !(1 << super::hart_id());
     if remote != 0 {
-        // OpenSBI acknowledges completion on the target harts before returning.
-        sbi::remote_sfence_vma(remote)
-            .unwrap_or_else(|error| panic!("SBI remote_sfence_vma returned {}", error));
+        let res = match va {
+            Some(addr) => sbi::remote_sfence_vma_page(remote, addr),
+            None => sbi::remote_sfence_vma(remote),
+        };
+        res.unwrap_or_else(|error| panic!("SBI remote_sfence_vma returned {}", error));
+    }
+}
+
+pub(super) fn send_ipi(cpu_mask: usize) {
+    let target = cpu_mask & ONLINE.load(Ordering::Acquire);
+    if target != 0 {
+        let _ = sbi::send_ipi(target);
     }
 }

@@ -1,5 +1,5 @@
 use crate::config::PAGE_SIZE;
-use crate::mm::{frame_alloc, FrameTracker};
+use crate::mm::{frame_alloc, FrameTracker, PhysPageNumExt};
 use crate::sync::UPSafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::{
