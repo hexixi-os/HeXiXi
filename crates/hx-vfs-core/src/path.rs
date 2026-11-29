@@ -5,6 +5,12 @@ use hx_abi::{Errno, SysResult};
 
 use crate::{Dentry, FileType, MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX};
 
+/// A successful name walk, with the parent and basename available for creation.
+pub enum PathLookup {
+    Existing(Arc<Dentry>),
+    Missing { parent: Arc<Dentry>, name: String },
+}
+
 /// Resolves `path` starting from `root` (for leading `'/'`) or `cwd` (relative paths).
 ///
 /// Handles `.`, `..` (including mountpoint exit), trailing `/` (requiring directory),
@@ -15,6 +21,19 @@ pub fn resolve_path(
     path: &str,
     follow_final: bool,
 ) -> SysResult<Arc<Dentry>> {
+    match resolve_lookup(root, cwd, path, follow_final)? {
+        PathLookup::Existing(dentry) => Ok(dentry),
+        PathLookup::Missing { .. } => Err(Errno::ENOENT),
+    }
+}
+
+/// Resolves existing parents and returns a missing final component to create callers.
+pub fn resolve_lookup(
+    root: &Arc<Dentry>,
+    cwd: &Arc<Dentry>,
+    path: &str,
+    follow_final: bool,
+) -> SysResult<PathLookup> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
@@ -54,8 +73,14 @@ pub fn resolve_path(
             return Err(Errno::ENAMETOOLONG);
         }
 
-        let next = current.lookup_child(&part)?;
         let is_final = remaining.is_empty();
+        let next = match current.lookup_child(&part) {
+            Ok(next) => next,
+            Err(Errno::ENOENT) if is_final => {
+                return Ok(PathLookup::Missing { parent: current, name: part });
+            }
+            Err(err) => return Err(err),
+        };
         let should_follow = !is_final || follow_final || must_be_dir;
 
         if let Some(inode) = next.inode() {
@@ -65,7 +90,8 @@ pub fn resolve_path(
                 if followed > MAX_SYMLINK_DEPTH {
                     return Err(Errno::ELOOP);
                 }
-                let target = inode.readlink()?;
+                let target_bytes = inode.readlink_bytes()?;
+                let target = core::str::from_utf8(&target_bytes).map_err(|_| Errno::EILSEQ)?;
                 if target.is_empty() {
                     return Err(Errno::ENOENT);
                 }
@@ -95,7 +121,7 @@ pub fn resolve_path(
         }
     }
 
-    Ok(current)
+    Ok(PathLookup::Existing(current))
 }
 
 /// Resolves the parent directory of `path` and returns `(parent_dentry, final_component)`.

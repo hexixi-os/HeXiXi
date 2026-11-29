@@ -1,11 +1,15 @@
 use crate::config::PAGE_SIZE;
-use crate::mm::{frame_alloc, FrameTracker, PhysPageNumExt};
+use crate::mm::{copy_live_bytes, frame_alloc, FrameTracker, PhysPageNumExt};
 use crate::sync::IrqSpinLock;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Weak},
+    vec::Vec,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_abi::{Errno, SysResult};
+use hx_vfs_core::{CacheAccess, CachedPage, PageCacheStats, PageCacheView};
 
 static NEXT_FS_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -50,42 +54,12 @@ pub(super) struct FilePageKey {
     pub index: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Access {
-    Fault,
-    Read {
-        sequential: bool,
-        continuing_page: bool,
-    },
+fn is_sequential(access: CacheAccess) -> bool {
+    matches!(access, CacheAccess::Read { sequential: true, .. })
 }
 
-impl Access {
-    pub(super) fn read() -> Self {
-        Self::Read {
-            sequential: false,
-            continuing_page: false,
-        }
-    }
-
-    fn is_sequential(self) -> bool {
-        matches!(
-            self,
-            Self::Read {
-                sequential: true,
-                ..
-            }
-        )
-    }
-
-    fn continues_page(self) -> bool {
-        matches!(
-            self,
-            Self::Read {
-                continuing_page: true,
-                ..
-            }
-        )
-    }
+fn continues_page(access: CacheAccess) -> bool {
+    matches!(access, CacheAccess::Read { continuing_page: true, .. })
 }
 
 #[derive(Default)]
@@ -95,9 +69,9 @@ pub(super) struct ReadStream {
 }
 
 impl ReadStream {
-    pub(super) fn access(&mut self, offset: u64, length: usize) -> Access {
+    pub(super) fn access(&mut self, offset: u64, length: usize) -> CacheAccess {
         if POLICY != Policy::Adaptive {
-            return Access::read();
+            return CacheAccess::read();
         }
         let page = offset / PAGE_SIZE as u64;
         let continuing_page = match self.last {
@@ -113,23 +87,11 @@ impl ReadStream {
             }
         };
         self.last = Some((page, offset + length as u64));
-        Access::Read {
+        CacheAccess::Read {
             sequential: self.pages >= SCAN_PAGES,
             continuing_page,
         }
     }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct CacheStats {
-    pub hits: usize,
-    pub misses: usize,
-    pub evictions: usize,
-    pub bypasses: usize,
-    pub refaults: usize,
-    pub resident_pages: usize,
-    pub pinned_pages: usize,
-    pub history_entries: usize,
 }
 
 struct Entry {
@@ -166,9 +128,9 @@ impl History {
         self.order.push_back((key, stamp));
     }
 
-    fn observe(&mut self, key: FilePageKey, access: Access) -> Option<Departure> {
+    fn observe(&mut self, key: FilePageKey, access: CacheAccess) -> Option<Departure> {
         let &(_, reason) = self.entries.get(&key)?;
-        if reason == Departure::Bypassed && access.continues_page() {
+        if reason == Departure::Bypassed && continues_page(access) {
             // A second buffer slice from the same streamed page is not reuse.
             return None;
         }
@@ -186,7 +148,7 @@ impl History {
 struct PageCache {
     entries: BTreeMap<FilePageKey, Entry>,
     history: History,
-    stats: CacheStats,
+    stats: PageCacheStats,
     clock: u64,
 }
 
@@ -250,8 +212,8 @@ impl PageCache {
         frame
     }
 
-    fn statistics(&self) -> CacheStats {
-        CacheStats {
+    fn statistics(&self) -> PageCacheStats {
+        PageCacheStats {
             resident_pages: self.entries.len(),
             pinned_pages: self
                 .entries
@@ -264,24 +226,24 @@ impl PageCache {
     }
 }
 
-pub(super) fn statistics() -> CacheStats {
+pub(super) fn statistics() -> PageCacheStats {
     CACHE
         .lock()
         .as_ref()
-        .map_or_else(CacheStats::default, PageCache::statistics)
+        .map_or_else(PageCacheStats::default, PageCache::statistics)
 }
 
 pub(super) fn get_or_load(
     key: FilePageKey,
-    access: Access,
+    access: CacheAccess,
     load: impl FnOnce(&mut [u8]),
-) -> Option<Arc<FrameTracker>> {
+) -> SysResult<Option<Arc<FrameTracker>>> {
     let retain = {
         let mut state = CACHE.lock();
         let cache = state.get_or_insert_with(PageCache::default);
         if let Some(hit) = cache.touch(key) {
             cache.stats.hits = cache.stats.hits.saturating_add(1);
-            return Some(hit);
+            return Ok(Some(hit));
         }
         cache.stats.misses = cache.stats.misses.saturating_add(1);
         let reused = cache.history.observe(key, access);
@@ -289,13 +251,13 @@ pub(super) fn get_or_load(
             cache.stats.refaults = cache.stats.refaults.saturating_add(1);
         }
         let bypass_scan = POLICY == Policy::Adaptive
-            && access.is_sequential()
+            && is_sequential(access)
             && cache.entries.len() >= CAPACITY
             && reused.is_none();
         if POLICY == Policy::None || bypass_scan {
             cache.bypass(key);
-            if matches!(access, Access::Read { .. }) {
-                return None; // The caller reads its byte range directly.
+            if matches!(access, CacheAccess::Read { .. }) {
+                return Ok(None); // The caller reads its byte range directly.
             }
             false
         } else {
@@ -310,14 +272,14 @@ pub(super) fn get_or_load(
             if retain {
                 CACHE.lock().as_mut().unwrap().bypass(key);
             }
-            return None;
+            return Err(Errno::ENOMEM);
         }
     };
     load(frame.ppn.get_bytes_array());
     if retain {
-        Some(CACHE.lock().as_mut().unwrap().admit(key, frame))
+        Ok(Some(CACHE.lock().as_mut().unwrap().admit(key, frame)))
     } else {
-        Some(frame)
+        Ok(Some(frame))
     }
 }
 
@@ -406,14 +368,21 @@ impl hx_vfs_core::CachedPageBacking for FramePageBacking {
     }
 }
 
+struct TrackedPage {
+    frame: Weak<FrameTracker>,
+    writable_mapping: bool,
+    unsynced: Option<Arc<FrameTracker>>,
+}
+
 /// Unified [`hx_vfs_core::PageCacheView`] implementation backed by the global `lru`/`adaptive`/`none`
 /// physical frame page cache (`docs/ARCHITECTURE.md` §3.5).
 pub struct InodePageCache {
     fs_id: usize,
     inode_id: u32,
-    loader: alloc::boxed::Box<dyn Fn(u64, &mut [u8]) + Send + Sync>,
-    flusher: Option<alloc::boxed::Box<dyn Fn(u64, &[u8]) -> hx_abi::SysResult<()> + Send + Sync>>,
-    dirty_pages: hx_sync::IrqSpinLock<alloc::collections::BTreeSet<u64>>,
+    loader: Box<dyn Fn(u64, &mut [u8]) + Send + Sync>,
+    flusher: Option<Box<dyn Fn(u64, &[u8]) -> SysResult<()> + Send + Sync>>,
+    dirty_pages: IrqSpinLock<BTreeSet<u64>>,
+    tracked: IrqSpinLock<BTreeMap<u64, TrackedPage>>,
 }
 
 impl InodePageCache {
@@ -425,100 +394,162 @@ impl InodePageCache {
         Self {
             fs_id,
             inode_id,
-            loader: alloc::boxed::Box::new(loader),
+            loader: Box::new(loader),
             flusher: None,
-            dirty_pages: hx_sync::IrqSpinLock::new(alloc::collections::BTreeSet::new()),
+            dirty_pages: IrqSpinLock::new(BTreeSet::new()),
+            tracked: IrqSpinLock::new(BTreeMap::new()),
         }
     }
 
-    #[allow(dead_code)]
     pub fn with_flusher(
         mut self,
-        flusher: impl Fn(u64, &[u8]) -> hx_abi::SysResult<()> + Send + Sync + 'static,
+        flusher: impl Fn(u64, &[u8]) -> SysResult<()> + Send + Sync + 'static,
     ) -> Self {
-        self.flusher = Some(alloc::boxed::Box::new(flusher));
+        self.flusher = Some(Box::new(flusher));
         self
     }
-}
 
-impl hx_vfs_core::PageCacheView for InodePageCache {
-    fn get_or_load_page(
-        &self,
-        page_idx: u64,
-        access: hx_vfs_core::CacheAccess,
-    ) -> hx_abi::SysResult<Arc<hx_vfs_core::CachedPage>> {
-        let key = FilePageKey {
+    fn key(&self, page_idx: u64) -> FilePageKey {
+        FilePageKey {
             fs: self.fs_id,
             inode: self.inode_id,
             index: page_idx,
+        }
+    }
+
+    pub(super) fn resident_frame(&self, page_idx: u64) -> Option<Arc<FrameTracker>> {
+        self.tracked
+            .lock()
+            .get(&page_idx)
+            .and_then(|entry| entry.frame.upgrade())
+            .or_else(|| existing(self.key(page_idx)))
+    }
+
+    pub(super) fn get_or_load_frame(
+        &self,
+        page_idx: u64,
+        access: CacheAccess,
+    ) -> SysResult<Option<Arc<FrameTracker>>> {
+        let writable = matches!(access, CacheAccess::Write);
+        {
+            let mut tracked = self.tracked.lock();
+            if let Some(entry) = tracked.get_mut(&page_idx) {
+                if let Some(frame) = entry.frame.upgrade() {
+                    if writable {
+                        entry.writable_mapping = true;
+                        entry.unsynced = Some(frame.clone());
+                    }
+                    return Ok(Some(frame));
+                }
+            }
+        }
+        let Some(frame) =
+            get_or_load(self.key(page_idx), access, |buf| (self.loader)(page_idx, buf))?
+        else {
+            return Ok(None);
         };
-        let mapped_access = match access {
-            hx_vfs_core::CacheAccess::Fault | hx_vfs_core::CacheAccess::Write => Access::Fault,
-            hx_vfs_core::CacheAccess::Read {
-                sequential,
-                continuing_page,
-            } => Access::Read {
-                sequential,
-                continuing_page,
-            },
+        if matches!(access, CacheAccess::Fault | CacheAccess::Write) {
+            let mut tracked = self.tracked.lock();
+            let entry = tracked.entry(page_idx).or_insert_with(|| TrackedPage {
+                frame: Arc::downgrade(&frame),
+                writable_mapping: false,
+                unsynced: None,
+            });
+            if entry.frame.strong_count() == 0 {
+                entry.frame = Arc::downgrade(&frame);
+                entry.writable_mapping = false;
+            }
+            if writable {
+                entry.writable_mapping = true;
+                entry.unsynced = Some(frame.clone());
+            }
+        }
+        Ok(Some(frame))
+    }
+
+    pub(super) fn finish_flush(&self, start_page: u64, end_page: u64) {
+        let mut tracked = self.tracked.lock();
+        for (&page_idx, entry) in tracked.range_mut(start_page..end_page) {
+            let cached = usize::from(contains(self.key(page_idx)));
+            if entry.frame.strong_count() <= cached + usize::from(entry.unsynced.is_some()) {
+                entry.unsynced = None;
+                entry.writable_mapping = false;
+            }
+        }
+        tracked.retain(|_, entry| entry.frame.strong_count() != 0);
+    }
+}
+
+impl PageCacheView for InodePageCache {
+    fn get_or_load_page(
+        &self,
+        page_idx: u64,
+        access: CacheAccess,
+    ) -> SysResult<Option<Arc<CachedPage>>> {
+        let Some(frame) = self.get_or_load_frame(page_idx, access)? else {
+            return Ok(None);
         };
-        let frame = get_or_load(key, mapped_access, |buf| (self.loader)(page_idx, buf))
-            .ok_or(hx_abi::Errno::ENOMEM)?;
-        let page = hx_vfs_core::CachedPage::from_backing(
-            page_idx,
-            Arc::new(FramePageBacking::new(frame)),
-        );
+        let page = CachedPage::from_backing(page_idx, Arc::new(FramePageBacking::new(frame)));
         if self.dirty_pages.lock().contains(&page_idx) {
             page.mark_dirty();
         }
-        Ok(Arc::new(page))
+        Ok(Some(Arc::new(page)))
     }
 
     fn mark_dirty(&self, page_idx: u64) {
         self.dirty_pages.lock().insert(page_idx);
     }
 
-    fn flush_range(&self, start_page: u64, end_page: u64) -> hx_abi::SysResult<()> {
-        let to_flush: alloc::vec::Vec<u64> = self
+    fn flush_range(&self, start_page: u64, end_page: u64) -> SysResult<()> {
+        let mut pages: BTreeMap<u64, Arc<FrameTracker>> = BTreeMap::new();
+        {
+            let tracked = self.tracked.lock();
+            for (&page_idx, entry) in tracked.range(start_page..end_page) {
+                if entry.writable_mapping {
+                    if let Some(frame) = entry.frame.upgrade() {
+                        pages.insert(page_idx, frame);
+                    }
+                }
+            }
+        }
+        let dirty: Vec<u64> = self
             .dirty_pages
             .lock()
             .range(start_page..end_page)
             .copied()
             .collect();
-        for page_idx in to_flush {
-            let key = FilePageKey {
-                fs: self.fs_id,
-                inode: self.inode_id,
-                index: page_idx,
-            };
-            if let Some(frame) = existing(key) {
-                if let Some(flusher) = &self.flusher {
-                    flusher(page_idx, frame.ppn.get_bytes_array())?;
+        for page_idx in dirty {
+            if !pages.contains_key(&page_idx) {
+                if let Some(frame) = self.resident_frame(page_idx) {
+                    pages.insert(page_idx, frame);
                 }
             }
-            self.dirty_pages.lock().remove(&page_idx);
+        }
+        if let Some(flusher) = &self.flusher {
+            let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+            for (page_idx, frame) in pages {
+                unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), PAGE_SIZE) };
+                flusher(page_idx, &scratch)?;
+                self.dirty_pages.lock().remove(&page_idx);
+            }
+        } else {
+            self.dirty_pages
+                .lock()
+                .retain(|&page_idx| page_idx < start_page || page_idx >= end_page);
         }
         Ok(())
     }
 
     fn truncate_from(&self, first_drop_page: u64) {
+        let retired = self.tracked.lock().split_off(&first_drop_page);
         self.dirty_pages
             .lock()
             .retain(|&page_idx| page_idx < first_drop_page);
         discard_inode_pages(self.fs_id, self.inode_id, first_drop_page);
+        drop(retired);
     }
 
-    fn stats(&self) -> Option<hx_vfs_core::PageCacheStats> {
-        let s = statistics();
-        Some(hx_vfs_core::PageCacheStats {
-            hits: s.hits,
-            misses: s.misses,
-            evictions: s.evictions,
-            bypasses: s.bypasses,
-            refaults: s.refaults,
-            resident_pages: s.resident_pages,
-            pinned_pages: s.pinned_pages,
-            history_entries: s.history_entries,
-        })
+    fn stats(&self) -> Option<PageCacheStats> {
+        Some(statistics())
     }
 }

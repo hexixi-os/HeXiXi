@@ -3,7 +3,7 @@ use hx_abi::SysResult;
 use super::elf::ElfImage;
 use super::resident::{alloc_page, ResidentPage};
 use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
-use crate::{config::PAGE_SIZE, fs::File, sync::IrqSpinLock};
+use crate::{config::PAGE_SIZE, fs::{self, OpenFile}, sync::IrqSpinLock};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::Range;
 
@@ -24,7 +24,7 @@ pub enum VmaBacking {
         offset: usize,
     },
     File {
-        file: Arc<dyn File + Send + Sync>,
+        file: Arc<dyn OpenFile>,
         offset: usize,
         shared: bool,
     },
@@ -46,7 +46,7 @@ impl VmaBacking {
         }
     }
 
-    pub fn file(file: Arc<dyn File + Send + Sync>, offset: usize, shared: bool) -> Self {
+    pub fn file(file: Arc<dyn OpenFile>, offset: usize, shared: bool) -> Self {
         Self::File {
             file,
             offset,
@@ -75,7 +75,7 @@ impl VmaBacking {
         } = self
         {
             return !permissions.contains(MapPermission::W)
-                || (file.writable() && file.supports_mapped_writes());
+                || (file.writable() && fs::supports_mapped_writes(file.as_ref()));
         }
         true
     }
@@ -102,10 +102,10 @@ impl VmaBacking {
                 ..
             } => {
                 let offset = offset + bytes;
-                if offset >= file.mapping_size().ok_or(PageFault::Invalid)? {
+                if offset >= fs::mapping_size(file.as_ref()).ok_or(PageFault::Invalid)? {
                     return Err(PageFault::FileUnavailable);
                 }
-                let page = file.mapping_page(offset, *shared).ok_or(PageFault::FileUnavailable)?;
+                let page = fs::mapping_page(file.as_ref(), offset, *shared).ok_or(PageFault::FileUnavailable)?;
                 (page, !shared)
             }
             Self::Executable { image, address } => return load_elf_page(image, address + bytes),
@@ -211,7 +211,7 @@ impl VmaSpace {
     pub(super) fn has_device_mapping(&self, dev: u64) -> bool {
         self.areas.values().any(|area| match &area.backing {
             VmaBacking::File { file, .. } => {
-                file.stat_identity().map_or(false, |(file_dev, _)| file_dev == dev)
+                fs::file_identity(file.as_ref()).map_or(false, |(file_dev, _)| file_dev == dev)
             }
             VmaBacking::Executable { image, .. } => image.source().device_id() == Some(dev),
             _ => false,
@@ -221,7 +221,7 @@ impl VmaSpace {
     pub(super) fn mapped_file_ranges(
         &self,
         range: &Range<VirtPageNum>,
-    ) -> Vec<(Arc<dyn File + Send + Sync>, usize, usize)> {
+    ) -> Vec<(Arc<dyn OpenFile>, usize, usize)> {
         self.areas.range(..range.end).filter_map(|(&start, area)| {
             if area.end <= range.start {
                 return None;
@@ -302,7 +302,7 @@ impl VmaSpace {
         let mut vpns = Vec::new();
         for (&start, area) in &self.areas {
             if let VmaBacking::File { file, offset, .. } = &area.backing {
-                if file.stat_identity() == Some(identity) {
+                if fs::file_identity(file.as_ref()) == Some(identity) {
                     let skip = first_invalid.saturating_sub(*offset) / PAGE_SIZE;
                     let first = VirtPageNum(start.0 + skip);
                     if first < area.end {
@@ -517,7 +517,7 @@ impl VmaSpace {
                 VmaBacking::Anonymous => 0,
             };
             let (dev, ino) = match &area.backing {
-                VmaBacking::File { file, .. } => file.stat_identity().unwrap_or((0, 0)),
+                VmaBacking::File { file, .. } => fs::file_identity(file.as_ref()).unwrap_or((0, 0)),
                 _ => (0, 0),
             };
             let _ = writeln!(
@@ -566,7 +566,7 @@ impl VmaSpace {
                 &area.backing,
                 VmaBacking::File { file, shared: true, .. }
                     if (area.permissions.contains(MapPermission::W) || file.writable())
-                        && file.stat_identity() == Some(identity)
+                        && fs::file_identity(file.as_ref()) == Some(identity)
             )
         })
     }

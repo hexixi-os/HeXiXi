@@ -12,6 +12,8 @@ pub const NAME_MAX: usize = 255;
 /// Maximum resolved path length in bytes.
 pub const PATH_MAX: usize = 4096;
 
+pub const RENAME_NOREPLACE: u32 = 1;
+
 bitflags::bitflags! {
     /// Linux `mount(2)` flags (`docs/ARCHITECTURE.md` §3.5).
     #[derive(Default)]
@@ -43,6 +45,22 @@ pub enum FileType {
     BlockDevice,
     Fifo,
     Socket,
+}
+
+/// Type, permissions, ownership and device numbers for a new inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateSpec {
+    pub kind: FileType,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: (u32, u32),
+}
+
+impl CreateSpec {
+    pub const fn new(kind: FileType, mode: u16) -> Self {
+        Self { kind, mode, uid: 0, gid: 0, rdev: (0, 0) }
+    }
 }
 
 impl FileType {

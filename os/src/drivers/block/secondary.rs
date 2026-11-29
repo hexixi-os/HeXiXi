@@ -60,25 +60,6 @@ impl SecondaryDisk {
         }
     }
 
-    /// Capacity measured in 512-byte sectors.
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
-    pub fn readonly(&self) -> bool {
-        self.readonly
-    }
-
-    pub fn flush_disk(&self) -> SysResult<()> {
-        <Self as BlockDevice>::flush(self)
-    }
-
-    pub fn read_sector(&self, sector: usize, buf: &mut [u8]) -> SysResult<()> {
-        if buf.len() != SECTOR_SIZE {
-            return Err(Errno::EINVAL);
-        }
-        self.read_blocks(sector as u64, buf)
-    }
 }
 
 impl BlockDevice for SecondaryDisk {

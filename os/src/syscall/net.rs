@@ -1,7 +1,7 @@
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::fs::{file_by_fd, with_io_file};
-use crate::fs::File;
+use crate::fs::OpenFile;
 use crate::mm::{
     prepare_user_write, translated_byte_buffer, try_read_user, try_write_user, MapPermission,
     UserBuffer,
@@ -149,7 +149,7 @@ fn on_any_socket<T>(
 }
 
 pub(super) fn install(
-    file: Arc<dyn File + Send + Sync>,
+    file: Arc<dyn OpenFile>,
     close_on_exec: bool,
 ) -> SysResult<usize> {
     let process = current_process();

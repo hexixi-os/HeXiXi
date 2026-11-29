@@ -5,10 +5,11 @@
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
-use hx_abi::{Errno, ITimerSpec, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_REALTIME_ALARM};
+use hx_abi::{Errno, ITimerSpec, OpenFlags, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_REALTIME_ALARM};
+use hx_vfs_core::IoBuffering;
 use super::net::install;
-use crate::fs::{overlay, File};
-use crate::mm::{translated_path, try_read_user, try_write_user, UserBuffer};
+use crate::fs::{overlay, OpenFile};
+use crate::mm::{translated_path, try_read_user, try_write_user};
 use crate::sync::IrqSpinLock;
 use crate::task::{current_process, current_task, current_user_token};
 use alloc::collections::BTreeMap;
@@ -75,37 +76,26 @@ impl hx_sync::Pollable for EventFdFile {
     }
 }
 
-impl File for EventFdFile {
+impl OpenFile for EventFdFile {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn readable(&self) -> bool {
-        true
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::RDWR | OpenFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
     }
-    fn writable(&self) -> bool {
-        true
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.flags.store(flags.bits() & EFD_NONBLOCK, Ordering::Relaxed);
+        Ok(())
     }
-    fn status_flags(&self) -> u32 {
-        2 | self.flags.load(Ordering::Relaxed)
+    fn io_buffering(&self) -> IoBuffering {
+        IoBuffering::Buffered
     }
-    fn set_status_flags(&self, flags: u32) {
-        self.flags.store(flags & EFD_NONBLOCK, Ordering::Relaxed);
-    }
-    fn poll_readable(&self) -> bool {
-        self.inner.lock().counter > 0
-    }
-    fn poll_writable(&self) -> bool {
-        self.inner.lock().counter < u64::MAX - 1
-    }
-    fn read(&self, buf: UserBuffer) -> usize {
-        self.read_result(buf).max(0) as usize
-    }
-    fn read_result(&self, buf: UserBuffer) -> isize {
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
         if buf.len() < 8 {
-            return Errno::EINVAL.as_neg_isize(); // EINVAL
+            return Err(Errno::EINVAL);
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
@@ -122,32 +112,26 @@ impl File for EventFdFile {
                 inner.write_gen = inner.write_gen.wrapping_add(1);
                 let writers = inner.writers.clone();
                 drop(inner);
-                buf.copy_from(&val.to_ne_bytes());
+                buf[..8].copy_from_slice(&val.to_ne_bytes());
                 writers.wake_all(PollEvents::all());
                 crate::task::wake_poll_waiters();
-                return 8;
+                return Ok(8);
             }
             if nonblock {
-                return Errno::EAGAIN.as_neg_isize(); // EAGAIN
+                return Err(Errno::EAGAIN);
             }
             let queue = inner.readers.clone();
             drop(inner);
-            if let Err(error) = wait_for_event(queue, None) {
-                return error.as_neg_isize();
-            }
+            wait_for_event(queue, None)?;
         }
     }
-    fn write(&self, buf: UserBuffer) -> isize {
+    fn write(&self, buf: &[u8]) -> SysResult<usize> {
         if buf.len() < 8 {
-            return Errno::EINVAL.as_neg_isize();
+            return Err(Errno::EINVAL);
         }
-        let mut raw = [0u8; 8];
-        for (d, s) in raw.iter_mut().zip(buf.into_iter()) {
-            *d = s.read();
-        }
-        let add = u64::from_ne_bytes(raw);
+        let add = u64::from_ne_bytes(buf[..8].try_into().unwrap());
         if add == u64::MAX {
-            return Errno::EINVAL.as_neg_isize();
+            return Err(Errno::EINVAL);
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & EFD_NONBLOCK != 0;
         loop {
@@ -163,16 +147,14 @@ impl File for EventFdFile {
                     readers.wake_all(PollEvents::all());
                     crate::task::wake_poll_waiters();
                 }
-                return 8;
+                return Ok(8);
             }
             if nonblock {
-                return Errno::EAGAIN.as_neg_isize();
+                return Err(Errno::EAGAIN);
             }
             let queue = inner.writers.clone();
             drop(inner);
-            if let Err(error) = wait_for_event(queue, None) {
-                return error.as_neg_isize();
-            }
+            wait_for_event(queue, None)?;
         }
     }
 }
@@ -215,7 +197,7 @@ pub struct TimerFdFile {
 }
 
 lazy_static! {
-    static ref ARMED_TIMERFDS: IrqSpinLock<BTreeMap<usize, Weak<dyn File + Send + Sync>>> =
+    static ref ARMED_TIMERFDS: IrqSpinLock<BTreeMap<usize, Weak<dyn OpenFile>>> =
         IrqSpinLock::new(BTreeMap::new());
 }
 
@@ -344,60 +326,49 @@ impl hx_sync::Pollable for TimerFdFile {
     }
 }
 
-impl File for TimerFdFile {
+impl OpenFile for TimerFdFile {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn readable(&self) -> bool {
-        true
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
     }
-    fn writable(&self) -> bool {
-        false
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.flags.store(flags.bits() & TFD_NONBLOCK, Ordering::Relaxed);
+        Ok(())
     }
-    fn status_flags(&self) -> u32 {
-        self.flags.load(Ordering::Relaxed)
+    fn io_buffering(&self) -> IoBuffering {
+        IoBuffering::Buffered
     }
-    fn set_status_flags(&self, flags: u32) {
-        self.flags.store(flags & TFD_NONBLOCK, Ordering::Relaxed);
-    }
-    fn poll_readable(&self) -> bool {
-        self.expirations_peek() > 0
-    }
-    fn poll_writable(&self) -> bool {
-        false
-    }
-    fn read(&self, buf: UserBuffer) -> usize {
-        self.read_result(buf).max(0) as usize
-    }
-    fn read_result(&self, buf: UserBuffer) -> isize {
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
         if buf.len() < 8 {
-            return Errno::EINVAL.as_neg_isize();
+            return Err(Errno::EINVAL);
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & TFD_NONBLOCK != 0;
         loop {
             let (count, next_mono) = self.consume_expirations();
             if count > 0 {
-                buf.copy_from(&count.to_ne_bytes());
-                return 8;
+                buf[..8].copy_from_slice(&count.to_ne_bytes());
+                return Ok(8);
             }
             if nonblock {
-                return Errno::EAGAIN.as_neg_isize();
+                return Err(Errno::EAGAIN);
             }
             match wait_for_event(self.waiters.clone(), next_mono.map(|ns| ns as usize)) {
                 Ok(()) | Err(Errno::ETIMEDOUT) => {}
-                Err(error) => return error.as_neg_isize(),
+                Err(error) => return Err(error),
             }
         }
     }
-    fn write(&self, _: UserBuffer) -> isize {
-        Errno::EINVAL.as_neg_isize()
+    fn write(&self, _: &[u8]) -> SysResult<usize> {
+        Err(Errno::EINVAL)
     }
 }
 
-fn downcast_timerfd(file: &Arc<dyn File + Send + Sync>) -> Option<&TimerFdFile> {
+fn downcast_timerfd(file: &Arc<dyn OpenFile>) -> Option<&TimerFdFile> {
     file.as_any().downcast_ref::<TimerFdFile>()
 }
 
@@ -581,69 +552,56 @@ impl hx_sync::Pollable for SignalFdFile {
     }
 }
 
-impl File for SignalFdFile {
+impl OpenFile for SignalFdFile {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn readable(&self) -> bool {
-        true
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
     }
-    fn writable(&self) -> bool {
-        false
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.flags.store(flags.bits() & SFD_NONBLOCK, Ordering::Relaxed);
+        Ok(())
     }
-    fn status_flags(&self) -> u32 {
-        self.flags.load(Ordering::Relaxed)
+    fn io_buffering(&self) -> IoBuffering {
+        IoBuffering::Buffered
     }
-    fn set_status_flags(&self, flags: u32) {
-        self.flags.store(flags & SFD_NONBLOCK, Ordering::Relaxed);
-    }
-    fn poll_readable(&self) -> bool {
-        self.has_pending()
-    }
-    fn poll_writable(&self) -> bool {
-        false
-    }
-    fn read(&self, buf: UserBuffer) -> usize {
-        self.read_result(buf).max(0) as usize
-    }
-    fn read_result(&self, buf: UserBuffer) -> isize {
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
         if buf.len() < 128 {
-            return Errno::EINVAL.as_neg_isize();
+            return Err(Errno::EINVAL);
         }
         let nonblock = self.flags.load(Ordering::Relaxed) & SFD_NONBLOCK != 0;
         let max_items = buf.len() / 128;
-        let mut out = alloc::vec::Vec::new();
+        let mut written = 0usize;
         loop {
             let mask = *self.mask.lock();
-            while out.len() / 128 < max_items {
+            while written / 128 < max_items {
                 let Some(info) = super::signal::take_pending_info(mask) else {
                     break;
                 };
-                let mut siginfo = [0u8; 128];
-                siginfo[0..4].copy_from_slice(&(info.signo as u32).to_ne_bytes());
-                siginfo[8..12].copy_from_slice(&info.code().to_ne_bytes());
-                siginfo[12..16].copy_from_slice(&info.sender_pid().to_ne_bytes());
-                siginfo[16..20].copy_from_slice(&info.sender_uid().to_ne_bytes());
-                siginfo[40..44].copy_from_slice(&info.child_status().to_ne_bytes());
-                out.extend_from_slice(&siginfo);
+                let slot = &mut buf[written..written + 128];
+                slot.fill(0);
+                slot[0..4].copy_from_slice(&(info.signo as u32).to_ne_bytes());
+                slot[8..12].copy_from_slice(&info.code().to_ne_bytes());
+                slot[12..16].copy_from_slice(&info.sender_pid().to_ne_bytes());
+                slot[16..20].copy_from_slice(&info.sender_uid().to_ne_bytes());
+                slot[40..44].copy_from_slice(&info.child_status().to_ne_bytes());
+                written += 128;
             }
-            if !out.is_empty() {
-                buf.copy_from(&out);
-                return out.len() as isize;
+            if written != 0 {
+                return Ok(written);
             }
             if nonblock {
-                return Errno::EAGAIN.as_neg_isize();
+                return Err(Errno::EAGAIN);
             }
-            if let Err(error) = wait_for_event(self.waiters.clone(), None) {
-                return error.as_neg_isize();
-            }
+            wait_for_event(self.waiters.clone(), None)?;
         }
     }
-    fn write(&self, _: UserBuffer) -> isize {
-        Errno::EINVAL.as_neg_isize()
+    fn write(&self, _: &[u8]) -> SysResult<usize> {
+        Err(Errno::EINVAL)
     }
 }
 

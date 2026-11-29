@@ -1,11 +1,10 @@
-use hx_abi::Errno;
-use hx_abi::SysResult;
 use super::{Network, ANY, CLOSE_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, NETWORK};
-use crate::fs::File;
 use crate::mm::UserBuffer;
 use crate::sync::IrqSpinLock;
 use crate::{task, timer};
 use alloc::{sync::Arc, vec::Vec};
+use hx_abi::{Errno, OpenFlags, SysResult};
+use hx_vfs_core::{FileType, InodeMeta, IoBuffering, OpenFile};
 use smoltcp::{
     iface::SocketHandle,
     socket::{TcpSocket, TcpState},
@@ -60,18 +59,74 @@ pub struct SocketFile {
     state: IrqSpinLock<State>,
 }
 
-fn copy_in(user: &UserBuffer, target: &mut [u8]) {
-    let mut offset = 0;
-    let mut scratch = Vec::new();
-    for part in &user.buffers {
-        if offset == target.len() {
-            break;
+pub(super) enum SocketInput<'a> {
+    User(&'a UserBuffer),
+    Kernel(&'a [u8]),
+}
+
+impl SocketInput<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::User(buffer) => buffer.len(),
+            Self::Kernel(buffer) => buffer.len(),
         }
-        part.read_with(&mut scratch, |bytes| {
-            let count = bytes.len().min(target.len() - offset);
-            target[offset..offset + count].copy_from_slice(&bytes[..count]);
-            offset += count;
+    }
+
+    pub(super) fn for_each_prefix(&self, mut count: usize, mut consume: impl FnMut(&[u8])) {
+        match self {
+            Self::User(buffer) => {
+                let mut scratch = Vec::new();
+                for part in &buffer.buffers {
+                    if count == 0 {
+                        break;
+                    }
+                    part.read_with(&mut scratch, |bytes| {
+                        let take = count.min(bytes.len());
+                        consume(&bytes[..take]);
+                        count -= take;
+                    });
+                }
+            }
+            Self::Kernel(buffer) => consume(&buffer[..count]),
+        }
+    }
+
+    pub(super) fn copy_to(&self, target: &mut [u8]) {
+        let mut offset = 0;
+        self.for_each_prefix(target.len(), |bytes| {
+            let end = offset + bytes.len();
+            target[offset..end].copy_from_slice(bytes);
+            offset = end;
         });
+    }
+}
+
+pub(super) enum SocketOutput<'a> {
+    User(&'a UserBuffer),
+    Kernel(&'a mut [u8]),
+}
+
+impl SocketOutput<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::User(buffer) => buffer.len(),
+            Self::Kernel(buffer) => buffer.len(),
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, data: &[u8]) {
+        self.copy_from_two(data, &[]);
+    }
+
+    pub(super) fn copy_from_two(&mut self, first: &[u8], second: &[u8]) {
+        match self {
+            Self::User(buffer) => buffer.copy_from_two(first, second),
+            Self::Kernel(buffer) => {
+                let (head, tail) = buffer[..first.len() + second.len()].split_at_mut(first.len());
+                head.copy_from_slice(first);
+                tail.copy_from_slice(second);
+            }
+        }
     }
 }
 
@@ -442,6 +497,15 @@ impl SocketFile {
         flags: usize,
         peer: Option<IpEndpoint>,
     ) -> SysResult<usize> {
+        self.send_from(SocketInput::User(buffer), flags, peer)
+    }
+
+    fn send_from(
+        &self,
+        buffer: SocketInput<'_>,
+        flags: usize,
+        peer: Option<IpEndpoint>,
+    ) -> SysResult<usize> {
         let size = buffer.len();
         self.wait(flags, false, |net, state| {
             if state.write_shutdown {
@@ -472,7 +536,7 @@ impl SocketFile {
                     socket
                         .send(|space| {
                             let count = size.min(space.len()).min(free);
-                            copy_in(buffer, &mut space[..count]);
+                            buffer.copy_to(&mut space[..count]);
                             (count, count)
                         })
                         .map_err(|_| Errno::EPIPE)?
@@ -499,7 +563,7 @@ impl SocketFile {
                         peer,
                         size,
                         state.send_limit,
-                        |data| copy_in(buffer, data),
+                        |data| buffer.copy_to(data),
                     )?;
                     size
                 }
@@ -512,6 +576,14 @@ impl SocketFile {
     pub(crate) fn receive(
         &self,
         buffer: &UserBuffer,
+        flags: usize,
+    ) -> SysResult<(usize, Option<IpEndpoint>)> {
+        self.receive_into(SocketOutput::User(buffer), flags)
+    }
+
+    fn receive_into(
+        &self,
+        mut buffer: SocketOutput<'_>,
         flags: usize,
     ) -> SysResult<(usize, Option<IpEndpoint>)> {
         let size = buffer.len();
@@ -808,62 +880,48 @@ impl hx_sync::Pollable for SocketFile {
     }
 }
 
-impl File for SocketFile {
+impl OpenFile for SocketFile {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn readable(&self) -> bool {
-        true
-    }
-    fn writable(&self) -> bool {
-        true
+    fn read(&self, buffer: &mut [u8]) -> SysResult<usize> {
+        self.receive_into(SocketOutput::Kernel(buffer), 0)
+            .map(|(count, _)| count)
     }
 
-    fn read(&self, buffer: UserBuffer) -> usize {
-        self.read_result(buffer).max(0) as usize
+    fn write(&self, buffer: &[u8]) -> SysResult<usize> {
+        let result = self.send_from(SocketInput::Kernel(buffer), 0, None);
+        if result == Err(Errno::EPIPE) {
+            crate::syscall::signal::queue_current(13);
+        }
+        result
     }
 
-    fn read_result(&self, buffer: UserBuffer) -> isize {
-        self.receive(&buffer, 0)
-            .map_or_else(Errno::as_neg_isize, |(count, _)| count as isize)
+    fn metadata(&self) -> SysResult<InodeMeta> {
+        Ok(InodeMeta::new(0, 0, FileType::Socket, 0o777))
     }
 
-    fn write(&self, buffer: UserBuffer) -> isize {
-        self.send(&buffer, 0, None).map_or_else(
-            |error| {
-                if error == Errno::EPIPE {
-                    crate::syscall::signal::queue_current(13);
-                }
-                error.as_neg_isize()
-            },
-            |count| count as isize,
-        )
-    }
-
-    fn mode(&self) -> u16 {
-        0o140777
-    }
-
-    fn status_flags(&self) -> u32 {
-        2 | if self.state.lock().nonblock {
-            0x800
-        } else {
-            0
+    fn io_buffering(&self) -> IoBuffering {
+        match self.kind {
+            Kind::Tcp => IoBuffering::Buffered,
+            Kind::Udp => IoBuffering::Packet,
         }
     }
 
-    fn set_status_flags(&self, flags: u32) {
-        self.state.lock().nonblock = flags & 0x800 != 0;
+    fn flags(&self) -> OpenFlags {
+        if self.state.lock().nonblock {
+            OpenFlags::RDWR | OpenFlags::NONBLOCK
+        } else {
+            OpenFlags::RDWR
+        }
     }
 
-    fn poll_readable(&self) -> bool {
-        self.poll_events_raw() & 1 != 0
-    }
-    fn poll_writable(&self) -> bool {
-        self.poll_events_raw() & 4 != 0
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.state.lock().nonblock = flags.contains(OpenFlags::NONBLOCK);
+        Ok(())
     }
 }
 

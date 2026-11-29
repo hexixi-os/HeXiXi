@@ -161,8 +161,13 @@ impl CachedPage {
 /// observability while enabling dirty-page writeback (`fsync`/`fdatasync`/eviction)
 /// and shared `mmap` pages for writable EXT4 in PR-30.
 pub trait PageCacheView: Send + Sync {
-    /// Returns the resident page for `page_idx`, loading it from backing storage on miss.
-    fn get_or_load_page(&self, page_idx: u64, access: CacheAccess) -> SysResult<Arc<CachedPage>>;
+    /// Loads a cached page on miss. `Ok(None)` tells a buffered read to read directly
+    /// from backing storage. Faults and writes require a page or return an error.
+    fn get_or_load_page(
+        &self,
+        page_idx: u64,
+        access: CacheAccess,
+    ) -> SysResult<Option<Arc<CachedPage>>>;
 
     /// Marks `page_idx` dirty so subsequent `flush_range` or eviction writes it back.
     fn mark_dirty(&self, page_idx: u64);

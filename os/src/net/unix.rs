@@ -1,7 +1,5 @@
+use super::socket::{SocketInput, SocketOutput};
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
-use hx_abi::Errno;
-use hx_abi::SysResult;
-use crate::fs::{File, OpenFlags};
 use crate::mm::UserBuffer;
 use crate::sync::IrqSpinLock;
 use crate::task::{current_process, wake_poll_waiters};
@@ -11,6 +9,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use hx_abi::{Errno, OpenFlags, SysResult};
+use hx_vfs_core::{FileType, InodeMeta, IoBuffering, OpenFile};
 use lazy_static::lazy_static;
 
 use super::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
@@ -87,27 +87,6 @@ fn current_cred() -> UnixCred {
         uid,
         gid,
     }
-}
-
-fn copy_in(buffer: &UserBuffer, dest: &mut [u8]) {
-    let mut offset = 0;
-    let mut scratch = Vec::new();
-    for part in &buffer.buffers {
-        if offset == dest.len() {
-            break;
-        }
-        part.read_with(&mut scratch, |bytes| {
-            let count = bytes.len().min(dest.len() - offset);
-            dest[offset..offset + count].copy_from_slice(&bytes[..count]);
-            offset += count;
-        });
-    }
-}
-
-fn copy_in_vec(buffer: &UserBuffer) -> Vec<u8> {
-    let mut out = alloc::vec![0u8; buffer.len()];
-    copy_in(buffer, &mut out);
-    out
 }
 
 fn wait_on(queue: HxWaitQueue, deadline_ns: Option<usize>) -> SysResult<()> {
@@ -191,6 +170,15 @@ impl DgramQueue {
     fn is_full(&self, next_len: usize) -> bool {
         self.packets.len() >= MAX_DGRAM_PACKETS
             || (self.bytes > 0 && self.bytes.saturating_add(next_len) > self.max_bytes)
+    }
+
+    fn push_packet(&mut self, buffer: &SocketInput<'_>, address: UnixAddress) {
+        let mut payload = alloc::vec![0; buffer.len()];
+        buffer.copy_to(&mut payload);
+        self.bytes += payload.len();
+        self.packets.push_back((payload, address));
+        self.in_gen = self.in_gen.wrapping_add(1);
+        self.readers.wake_all(PollEvents::all());
     }
 
     fn close_write(&mut self) {
@@ -737,6 +725,15 @@ impl UnixSocket {
         flags: usize,
         dest: Option<UnixAddress>,
     ) -> SysResult<usize> {
+        self.send_from(SocketInput::User(buffer), flags, dest)
+    }
+
+    fn send_from(
+        &self,
+        buffer: SocketInput<'_>,
+        flags: usize,
+        dest: Option<UnixAddress>,
+    ) -> SysResult<usize> {
         let size = buffer.len();
         let (nonblock, timeout, local_addr) = {
             let state = self.state.lock();
@@ -775,22 +772,11 @@ impl UnixSocket {
                         let free = q.cap.saturating_sub(q.buf.len());
                         if free > 0 {
                             let count = size.min(free);
-                            let mut copied = 0usize;
-                            let mut scratch = Vec::new();
-                            for part in &buffer.buffers {
-                                if copied == count {
-                                    break;
-                                }
-                                part.read_with(&mut scratch, |bytes| {
-                                    let take = bytes.len().min(count - copied);
-                                    q.buf.extend(&bytes[..take]);
-                                    copied += take;
-                                });
-                            }
+                            buffer.for_each_prefix(count, |bytes| q.buf.extend(bytes));
                             q.in_gen = q.in_gen.wrapping_add(1);
                             q.readers.wake_all(PollEvents::all());
                             wake_poll_waiters();
-                            return Ok(copied);
+                            return Ok(count);
                         }
                         q.writers.clone()
                     };
@@ -814,7 +800,6 @@ impl UnixSocket {
                         _ => return Err(Errno::EPIPE),
                     }
                 };
-                let payload = copy_in_vec(buffer);
                 loop {
                     let writers = {
                         let mut q = tx.lock();
@@ -822,10 +807,7 @@ impl UnixSocket {
                             return Err(Errno::EPIPE);
                         }
                         if !q.is_full(size) {
-                            q.bytes += payload.len();
-                            q.packets.push_back((payload, local_addr));
-                            q.in_gen = q.in_gen.wrapping_add(1);
-                            q.readers.wake_all(PollEvents::all());
+                            q.push_packet(&buffer, local_addr);
                             wake_poll_waiters();
                             return Ok(size);
                         }
@@ -853,7 +835,6 @@ impl UnixSocket {
                         _ => return Err(Errno::ENOTCONN), // ENOTCONN
                     }
                 };
-                let payload = copy_in_vec(buffer);
                 loop {
                     let writers = {
                         let mut q = target_rx.lock();
@@ -861,10 +842,7 @@ impl UnixSocket {
                             return Err(Errno::ECONNREFUSED); // ECONNREFUSED
                         }
                         if !q.is_full(size) {
-                            q.bytes += payload.len();
-                            q.packets.push_back((payload, local_addr));
-                            q.in_gen = q.in_gen.wrapping_add(1);
-                            q.readers.wake_all(PollEvents::all());
+                            q.push_packet(&buffer, local_addr);
                             wake_poll_waiters();
                             return Ok(size);
                         }
@@ -882,6 +860,14 @@ impl UnixSocket {
     pub(crate) fn receive(
         &self,
         buffer: &UserBuffer,
+        flags: usize,
+    ) -> SysResult<(usize, Option<UnixAddress>)> {
+        self.receive_into(SocketOutput::User(buffer), flags)
+    }
+
+    fn receive_into(
+        &self,
+        mut buffer: SocketOutput<'_>,
         flags: usize,
     ) -> SysResult<(usize, Option<UnixAddress>)> {
         let size = buffer.len();
@@ -1155,55 +1141,43 @@ impl hx_sync::Pollable for UnixSocket {
     }
 }
 
-impl File for UnixSocket {
+impl OpenFile for UnixSocket {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn readable(&self) -> bool {
-        true
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
+        self.receive_into(SocketOutput::Kernel(buf), 0)
+            .map(|(count, _)| count)
     }
-    fn writable(&self) -> bool {
-        true
+    fn write(&self, buf: &[u8]) -> SysResult<usize> {
+        let result = self.send_from(SocketInput::Kernel(buf), 0, None);
+        if result == Err(Errno::EPIPE) {
+            crate::syscall::signal::queue_current(13);
+        }
+        result
     }
-    fn read(&self, buf: UserBuffer) -> usize {
-        self.read_result(buf).max(0) as usize
+    fn metadata(&self) -> SysResult<InodeMeta> {
+        Ok(InodeMeta::new(0, 0, FileType::Socket, 0o777))
     }
-    fn read_result(&self, buf: UserBuffer) -> isize {
-        self.receive(&buf, 0)
-            .map_or_else(Errno::as_neg_isize, |(count, _)| count as isize)
-    }
-    fn write(&self, buf: UserBuffer) -> isize {
-        self.send(&buf, 0, None).map_or_else(
-            |error| {
-                if error == Errno::EPIPE {
-                    crate::syscall::signal::queue_current(13);
-                }
-                error.as_neg_isize()
-            },
-            |count| count as isize,
-        )
-    }
-    fn mode(&self) -> u16 {
-        0o140777
-    }
-    fn status_flags(&self) -> u32 {
-        2 | if self.state.lock().nonblock {
-            0x800
-        } else {
-            0
+    fn io_buffering(&self) -> IoBuffering {
+        match self.kind {
+            UnixKind::Stream => IoBuffering::Buffered,
+            UnixKind::Dgram | UnixKind::SeqPacket => IoBuffering::Packet,
         }
     }
-    fn set_status_flags(&self, flags: u32) {
-        self.state.lock().nonblock = flags & 0x800 != 0;
+    fn flags(&self) -> OpenFlags {
+        if self.state.lock().nonblock {
+            OpenFlags::RDWR | OpenFlags::NONBLOCK
+        } else {
+            OpenFlags::RDWR
+        }
     }
-    fn poll_readable(&self) -> bool {
-        self.poll_events_raw() & 1 != 0
-    }
-    fn poll_writable(&self) -> bool {
-        self.poll_events_raw() & 4 != 0
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.state.lock().nonblock = flags.contains(OpenFlags::NONBLOCK);
+        Ok(())
     }
 }
 

@@ -1,10 +1,10 @@
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
-use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::mm::{MapPermission, VirtPageNum, VmaBacking, USER_END};
 use core::ops::Range;
-use crate::fs::{open_executable, Executable};
+use crate::fs::{open_dentry_executable, Executable};
 use crate::mm::{
     read_user, translated_byte_buffer, translated_c_bytes, translated_path, try_read_user,
     try_write_user, write_user, UserBuffer,
@@ -39,8 +39,10 @@ pub(super) fn fork_with_child_tid(
 }
 
 fn open_executable_path(path: &str) -> SysResult<(Executable, alloc::string::String)> {
-    let path = crate::fs::resolve_path(path)?;
-    open_executable(&path).map(|source| (source, path))
+    let dentry = crate::fs::resolve_path(path)?;
+    open_dentry_executable(&dentry).map(|source| {
+        (source, alloc::string::String::from(dentry.full_path().trim_start_matches('/')))
+    })
 }
 
 fn open_busybox() -> SysResult<(Executable, alloc::string::String)> {
@@ -178,41 +180,15 @@ pub fn sys_execveat(
         Err(e) => return Err(e),
     };
     let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
-    let resolved = if raw_path.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
+    if raw_path.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
         return Err(Errno::EACCES);
-    } else if raw_path.starts_with('/') || dirfd == AT_FDCWD {
-        match crate::fs::resolve_path_with(&raw_path, follow) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-        }
-    } else {
-        let proc = current_process();
-        let inner = proc.inner_exclusive_access();
-        let root = inner.root.clone();
-        let Some(file) = inner.fd_table.get(dirfd as usize).and_then(Option::as_ref).cloned() else {
-            return Err(Errno::EBADF);
-        };
-        drop(inner);
-        let Some(dir) = file.directory() else {
-            return Err(Errno::ENOTDIR);
-        };
-        if !crate::fs::directory_is_live(dir.location()) {
-            return Err(Errno::ENOENT);
-        }
-        match crate::fs::resolve_from_in_root(&raw_path, &dir.location().path(), &root, follow) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-        }
-    };
-    if !follow {
-        if let Ok(Some(_)) = crate::fs::find_symlink(&resolved) {
-            return Err(Errno::ELOOP); // ELOOP when AT_SYMLINK_NOFOLLOW targets a symlink
-        }
     }
-    let source = match open_executable(&resolved) {
-        Ok(s) => s,
-        Err(e) => return Err(e),
-    };
+    let dentry = super::fs::resolve_at_with(dirfd, &raw_path, follow)?;
+    if !follow && crate::fs::metadata(&dentry)?.kind == hx_vfs_core::FileType::Symlink {
+        return Err(Errno::ELOOP);
+    }
+    let resolved = alloc::string::String::from(dentry.full_path().trim_start_matches('/'));
+    let source = open_dentry_executable(&dentry)?;
     let mut prefix = [0; 256];
     let prefix_len = source.read_at(0, &mut prefix);
     let prefix = &prefix[..prefix_len];
@@ -810,10 +786,10 @@ pub fn sys_mmap(
         if !file.readable() {
             return Err(Errno::EACCES);
         }
-        if file.is_zero_device() {
+        if crate::fs::is_zero_device(file.as_ref()) {
             VmaBacking::anonymous(shared)
         } else {
-            if file.mapping_size().is_none() {
+            if crate::fs::mapping_size(file.as_ref()).is_none() {
                 return Err(Errno::ENODEV);
             }
             VmaBacking::file(file, offset, shared)
@@ -992,7 +968,9 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
         }
     };
     for (file, offset, len) in files {
-        file.sync_range(offset, len)?;
+        if let Some(inode) = file.inode() {
+            inode.sync_range(offset, len)?;
+        }
     }
     Ok(0)
 }
@@ -1190,7 +1168,7 @@ pub fn sys_sched_getaffinity(tid: i32, size: usize, mask: *mut u8) -> SysResult 
 
 /// pselect6(72)：按真实 fd 就绪状态轮询。
 /// - nfds == 0（或三组 fd 集全为 NULL）：按 timeout 睡眠（lmbench 用它做精确延时）；
-/// - 有 fd 集：用 File::poll_readable/poll_writable 探测，超时前每 10ms 重扫一次。
+/// - 有 fd 集：用 OpenFile::poll_readable/poll_writable 探测，超时前每 10ms 重扫一次。
 ///   lmbench 的 benchmp 用 select(0) 轮询管道做父子同步，必须反映真实就绪状态，
 ///   否则子进程会在 read(尚未写入的 start_signal) 上永久阻塞，父子互等死锁。
 fn read_fdset(token: usize, ptr: *mut u8, bytes: usize) -> alloc::vec::Vec<u8> {
@@ -1276,7 +1254,7 @@ pub fn sys_pselect6(
             final_r.fill(0);
             final_w.fill(0);
             final_e.fill(0);
-            let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::File + Send + Sync>>> = {
+            let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::OpenFile>>> = {
                 let process = current_process();
                 let inner = process.inner_exclusive_access();
                 (0..nfds)
@@ -1306,11 +1284,11 @@ pub fn sys_pselect6(
                 let requested = u16::from(want_r) | (u16::from(want_w) << 2)
                     | (u16::from(want_e) << 1);
                 let events = super::fs::poll_file(file.as_ref(), requested, Some(registrations));
-                if want_r && (events & (1 | 8 | 16) != 0 || file.poll_readable()) {
+                if want_r && (events & (1 | 8 | 16) != 0) {
                     final_r[fd / 8] |= 1 << (fd % 8);
                     nready += 1;
                 }
-                if want_w && (events & (4 | 8 | 16) != 0 || file.poll_writable()) {
+                if want_w && (events & (4 | 8 | 16) != 0) {
                     final_w[fd / 8] |= 1 << (fd % 8);
                     nready += 1;
                 }

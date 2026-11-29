@@ -5,7 +5,8 @@ use super::id::{try_kstack_alloc, RecycleAllocator};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
-use crate::fs::{DirectoryLocation, Executable, File, Stdin, Stdout};
+use crate::fs::{Executable, OpenFile, Stdin, Stdout};
+use hx_vfs_core::Dentry;
 use crate::mm::{write_user, MemorySet, VirtPageNum, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use crate::syscall::sync::{Condvar, Mutex, Semaphore};
@@ -62,7 +63,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) sgid: u32,
     pub(crate) fsgid: u32,
     pub(crate) groups: Vec<u32>,
-    pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
+    pub fd_table: Vec<Option<Arc<dyn OpenFile>>>,
     pub close_on_exec: BTreeSet<usize>,
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
@@ -71,9 +72,9 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
     /// 当前工作目录
-    pub cwd: DirectoryLocation,
+    pub cwd: Arc<Dentry>,
     /// chroot 根目录前缀（空串代表真实根 "/"）
-    pub root: String,
+    pub root: Arc<Dentry>,
     pub executable: Option<String>,
     pub cmdline: Option<Arc<[u8]>>,
     pub(crate) nice: i8,
@@ -300,8 +301,8 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    cwd: DirectoryLocation::root(),
-                    root: String::new(),
+                    cwd: crate::fs::root_dentry(),
+                    root: crate::fs::root_dentry(),
                     executable: executable.map(String::from),
                     cmdline: None,
                     nice: 0,

@@ -1,6 +1,5 @@
 use super::id::{try_kstack_alloc, TaskUserRes};
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
-use crate::fs::SuspendedPipeIo;
 use crate::trap::TrapContext;
 use crate::{
     mm::{FrameTracker, PhysPageNum, PhysPageNumExt},
@@ -9,6 +8,14 @@ use crate::{
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use hx_sync::IrqSpinGuard;
+
+pub(crate) struct BufferedIo {
+    pub user: crate::mm::UserBuffer,
+    pub bytes: Vec<u8>,
+}
+
+// The task owns the translated layout and pins its frames until the syscall ends.
+unsafe impl Send for BufferedIo {}
 
 pub struct TaskControlBlock {
     // immutable
@@ -59,8 +66,8 @@ pub struct TaskControlBlockInner {
     pub(crate) alt_stack: crate::syscall::signal::AltStack,
     pub(crate) job_parked: bool,
     pub(crate) user_io_frames: Vec<Arc<FrameTracker>>,
-    pub(crate) user_io_file: Option<Arc<dyn crate::fs::File>>,
-    pub(crate) suspended_pipe_io: Option<SuspendedPipeIo>,
+    pub(crate) user_io_file: Option<Arc<dyn crate::fs::OpenFile>>,
+    pub(crate) buffered_io: Option<alloc::boxed::Box<BufferedIo>>,
     pub(crate) comm: [u8; 16],
 }
 
@@ -143,7 +150,7 @@ impl TaskControlBlock {
                     job_parked: false,
                     user_io_frames: Vec::new(),
                     user_io_file: None,
-                    suspended_pipe_io: None,
+                    buffered_io: None,
                     comm: [0; 16],
                 }),
         }

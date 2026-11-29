@@ -2,21 +2,25 @@
 //!
 //! 目前支持：超级块、连续布局的块组描述符、inode、extent 树和目录项遍历。
 
-use hx_sync::SleepMutex;
-use hx_abi::Errno;
-use hx_abi::SysResult;
-use super::page_cache::{self, Access, FilePageKey, ReadStream};
+use hx_abi::{Errno, StatFs, SysResult};
+use super::page_cache::{self, FilePageKey};
+use hx_vfs_core::CacheAccess;
 use crate::config::PAGE_SIZE;
 use crate::drivers::block::BLOCK_DEVICE;
-use crate::fs::File;
-use crate::mm::{FrameTracker, PhysPageNumExt, UserBuffer};
+use crate::mm::{FrameTracker, PhysPageNumExt};
 use crate::sync::IrqSpinLock;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_driver_core::BlockDevice;
+use hx_vfs_core::{Dentry, DirEntry, FileSystem, FileType};
+
+#[path = "ext4/native.rs"]
+mod native;
+pub(super) use native::Ext4Inode;
 
 pub const EXT4_MAGIC: u16 = 0xEF53;
 const EXTENT_MAGIC: u16 = 0xF30A;
@@ -28,6 +32,36 @@ const DIRECTORY_CACHE_MAX_BYTES: u64 = 512 * 1024;
 static SECTORS_READ: AtomicUsize = AtomicUsize::new(0);
 
 type DirectoryEntry = (String, u32, u8);
+
+pub(super) fn directory_entry((name, ino, kind): (String, u32, u8)) -> DirEntry {
+    DirEntry {
+        name,
+        ino: u64::from(ino),
+        kind: match kind {
+            2 => FileType::Directory,
+            3 => FileType::CharDevice,
+            4 => FileType::BlockDevice,
+            5 => FileType::Fifo,
+            6 => FileType::Socket,
+            7 => FileType::Symlink,
+            _ => FileType::Regular,
+        },
+    }
+}
+
+pub(super) fn read_only_xattr(
+    name: &str,
+    set_val: Option<(&[u8], usize)>,
+    remove: bool,
+) -> SysResult<Vec<u8>> {
+    if set_val.is_some() || remove {
+        Err(Errno::EOPNOTSUPP)
+    } else if name.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(Errno::ENODATA)
+    }
+}
 
 pub(crate) fn sectors_read() -> usize {
     SECTORS_READ.load(Ordering::Relaxed)
@@ -45,7 +79,7 @@ fn le32(b: &[u8], o: usize) -> u32 {
 }
 
 /// 从磁盘字节偏移读入缓冲区，优先使用多扇区批量读（最大 4 KiB），只访问覆盖请求范围的扇区。
-fn read_at(mut offset: u64, mut buf: &mut [u8]) {
+fn read_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &mut [u8]) -> SysResult<()> {
     let mut sector = SectorBuffer([0; SECTOR_SIZE]);
     while !buf.is_empty() {
         let start = (offset % SECTOR_SIZE as u64) as usize;
@@ -53,23 +87,20 @@ fn read_at(mut offset: u64, mut buf: &mut [u8]) {
             let max_bytes = buf.len().min(PAGE_SIZE);
             let sectors = max_bytes / SECTOR_SIZE;
             let aligned_len = sectors * SECTOR_SIZE;
-            BLOCK_DEVICE
-                .read_blocks(offset / SECTOR_SIZE as u64, &mut buf[..aligned_len])
-                .expect("EXT4 block device read failed");
+            dev.read_blocks(offset / SECTOR_SIZE as u64, &mut buf[..aligned_len])?;
             SECTORS_READ.fetch_add(sectors, Ordering::Relaxed);
             buf = &mut buf[aligned_len..];
             offset += aligned_len as u64;
             continue;
         }
         let len = buf.len().min(SECTOR_SIZE - start);
-        BLOCK_DEVICE
-            .read_blocks(offset / SECTOR_SIZE as u64, &mut sector.0)
-            .expect("EXT4 block device read failed");
+        dev.read_blocks(offset / SECTOR_SIZE as u64, &mut sector.0)?;
         SECTORS_READ.fetch_add(1, Ordering::Relaxed);
         buf[..len].copy_from_slice(&sector.0[start..start + len]);
         buf = &mut buf[len..];
         offset += len as u64;
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -98,10 +129,41 @@ impl Inode {
 }
 
 pub struct Ext4Fs {
+    storage: Arc<Ext4Storage>,
+    root: Arc<Dentry>,
+}
+
+impl Ext4Fs {
+    pub fn new() -> Option<Arc<Self>> {
+        Self::mount_device(Arc::clone(&BLOCK_DEVICE)).ok()
+    }
+
+    pub(super) fn mount_device(dev: Arc<dyn BlockDevice>) -> SysResult<Arc<Self>> {
+        let storage = Arc::new(Ext4Storage::read_superblock(dev)?);
+        let root = storage.inode(2).filter(Inode::is_dir).ok_or(Errno::EINVAL)?;
+        let inode = Ext4Inode::new(Arc::clone(&storage), root);
+        Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
+            let fs: Weak<dyn FileSystem> = weak.clone();
+            Self { storage, root: Dentry::new_root(fs, inode) }
+        }))
+    }
+}
+
+impl core::ops::Deref for Ext4Fs {
+    type Target = Ext4Storage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.storage
+    }
+}
+
+pub struct Ext4Storage {
+    device: Arc<dyn BlockDevice>,
     id: usize,
     pub block_size: usize,
     pub inode_size: usize,
     inode_count: u32,
+    stat: StatFs,
     /// 每个块组的 inode 数：官方盘 4GB 有 32 个块组，inode 可能落在任意块组
     inodes_per_group: u32,
     /// 块组描述符表的起始字节偏移与单个描述符大小
@@ -117,19 +179,26 @@ enum BlockMapping {
     Physical(u64),
 }
 
-impl Ext4Fs {
-    pub fn new() -> Option<Self> {
-        let mut sb = [0u8; 512];
-        read_at(1024, &mut sb);
-        if le16(&sb, 56) != EXT4_MAGIC {
-            return None;
+impl Ext4Storage {
+    fn read_superblock(device: Arc<dyn BlockDevice>) -> SysResult<Self> {
+        if device.block_size() != SECTOR_SIZE {
+            return Err(Errno::EINVAL);
         }
-        let block_size = 1024usize << le32(&sb, 24);
+        let mut sb = [0u8; 512];
+        read_at(device.as_ref(), 1024, &mut sb)?;
+        if le16(&sb, 56) != EXT4_MAGIC {
+            return Err(Errno::EINVAL);
+        }
+        let block_log = le32(&sb, 24);
+        if block_log > 6 {
+            return Err(Errno::EINVAL);
+        }
+        let block_size = 1024usize << block_log;
         let inode_size = if le16(&sb, 88) == 0 { 128 } else { le16(&sb, 88) as usize };
         let inode_count = le32(&sb, 0);
         let inodes_per_group = le32(&sb, 40);
-        if inodes_per_group == 0 {
-            return None;
+        if inodes_per_group == 0 || inode_size < 128 || inode_size > block_size {
+            return Err(Errno::EINVAL);
         }
         let first_data_block = le32(&sb, 20) as u64;
         let incompat = le32(&sb, 96);
@@ -139,11 +208,33 @@ impl Ext4Fs {
         } else {
             32
         };
-        Some(Self {
+        let block_count = |low, high| {
+            let upper = if incompat & 0x80 != 0 { le32(&sb, high) } else { 0 };
+            u64::from(le32(&sb, low)) | (u64::from(upper) << 32)
+        };
+        let blocks = block_count(4, 336);
+        let reserved = block_count(8, 340);
+        let free = block_count(12, 344);
+        let stat = StatFs {
+            f_type: i64::from(EXT4_MAGIC),
+            f_bsize: block_size as i64,
+            f_blocks: blocks,
+            f_bfree: free,
+            f_bavail: free.saturating_sub(reserved),
+            f_files: u64::from(inode_count),
+            f_ffree: u64::from(le32(&sb, 16)),
+            f_namelen: 255,
+            f_frsize: block_size as i64,
+            f_flags: 1,
+            ..StatFs::default()
+        };
+        Ok(Self {
+            device,
             id: super::page_cache::new_fs_id(),
             block_size,
             inode_size,
             inode_count,
+            stat,
             inodes_per_group,
             // 块组描述符表紧跟在超级块所在块之后：(first_data_block + 1) 号块
             group_desc_offset: (first_data_block + 1) * block_size as u64,
@@ -155,7 +246,7 @@ impl Ext4Fs {
 
     fn read_block(&self, block: u64) -> Vec<u8> {
         let mut b = vec![0u8; self.block_size];
-        read_at(block * self.block_size as u64, &mut b);
+        let _ = read_at(self.device.as_ref(), block * self.block_size as u64, &mut b);
         b
     }
 
@@ -170,9 +261,10 @@ impl Ext4Fs {
         let mut desc = [0u8; 64];
         let desc_len = self.group_desc_size.min(desc.len());
         read_at(
+            self.device.as_ref(),
             self.group_desc_offset + group as u64 * self.group_desc_size as u64,
             &mut desc[..desc_len],
-        );
+        ).ok()?;
         // bg_inode_table_lo(偏移 8) + bg_inode_table_hi(偏移 40，仅 64 字节描述符有)
         let mut inode_table_block = le32(&desc, 8) as u64;
         if self.group_desc_size >= 64 {
@@ -181,10 +273,10 @@ impl Ext4Fs {
         if inode_table_block == 0 {
             return None;
         }
-        let off = inode_table_block * self.block_size as u64
-            + idx as u64 * self.inode_size as u64;
+        let off = inode_table_block.checked_mul(self.block_size as u64)?
+            .checked_add(idx as u64 * self.inode_size as u64)?;
         let mut b = vec![0u8; self.inode_size.max(128)];
-        read_at(off, &mut b);
+        read_at(self.device.as_ref(), off, &mut b).ok()?;
         let mut blocks = [0u8; 60];
         blocks.copy_from_slice(&b[40..100]);
         let size = le32(&b, 4) as u64 | ((le32(&b, 108) as u64) << 32);
@@ -206,13 +298,17 @@ impl Ext4Fs {
         })
     }
 
-    fn map_extent(&self, node: &[u8], logical: u32) -> BlockMapping {
+    fn map_extent(&self, node: &[u8], logical: u32, max_depth: u16) -> BlockMapping {
         if node.len() < 12 || le16(node, 0) != EXTENT_MAGIC {
             return BlockMapping::Hole;
         }
         let entries = le16(node, 2) as usize;
         let entries = node[12..].chunks_exact(12).take(entries);
-        if le16(node, 6) == 0 {
+        let depth = le16(node, 6);
+        if depth > max_depth {
+            return BlockMapping::Hole;
+        }
+        if depth == 0 {
             for e in entries {
                 let ee_block = le32(e, 0);
                 let raw_len = le16(e, 4);
@@ -233,7 +329,7 @@ impl Ext4Fs {
             match entries.take_while(|e| le32(e, 0) <= logical).last() {
                 Some(entry) => {
                     let block = ((le16(entry, 8) as u64) << 32) | le32(entry, 4) as u64;
-                    self.map_extent(&self.read_block(block), logical)
+                    self.map_extent(&self.read_block(block), logical, depth - 1)
                 }
                 None => BlockMapping::Hole,
             }
@@ -246,7 +342,7 @@ impl Ext4Fs {
             Err(_) => return BlockMapping::Hole,
         };
         if inode.flags & EXT4_EXTENTS_FL != 0 {
-            self.map_extent(&inode.blocks, logical)
+            self.map_extent(&inode.blocks, logical, 5)
         } else {
             // 直接块指针表（小文件）
             if logical < 12 {
@@ -270,7 +366,9 @@ impl Ext4Fs {
             let (chunk, rest) = remaining.split_at_mut(count);
             match self.map_block(inode, offset / block_size) {
                 BlockMapping::Physical(block) => {
-                    read_at(block * block_size + in_block as u64, chunk);
+                    if read_at(self.device.as_ref(), block * block_size + in_block as u64, chunk).is_err() {
+                        return len - count - rest.len();
+                    }
                 }
                 // 稀疏文件的“洞”（extent 没覆盖的逻辑块）按 POSIX 语义读作全零；
                 // 未写入（fallocate 预分配）的 extent 同样读作零。
@@ -307,7 +405,7 @@ impl Ext4Fs {
         (self.id as u64, u64::from(inode.ino))
     }
 
-    fn file_page(&self, inode: &Inode, index: u64, access: Access) -> Option<Arc<FrameTracker>> {
+    fn file_page(&self, inode: &Inode, index: u64, access: CacheAccess) -> Option<Arc<FrameTracker>> {
         let key = FilePageKey {
             fs: self.id,
             inode: inode.ino,
@@ -315,7 +413,7 @@ impl Ext4Fs {
         };
         page_cache::get_or_load(key, access, |bytes| {
             self.read_file_at(inode, index * PAGE_SIZE as u64, bytes);
-        })
+        }).ok().flatten()
     }
 
     pub(super) fn read_cached_at(
@@ -323,7 +421,7 @@ impl Ext4Fs {
         inode: &Inode,
         mut offset: u64,
         buf: &mut [u8],
-        mut stream: Option<&mut ReadStream>,
+        access: CacheAccess,
     ) -> usize {
         if !inode.is_file() {
             return self.read_file_at(inode, offset, buf);
@@ -334,9 +432,6 @@ impl Ext4Fs {
             let in_page = (offset % PAGE_SIZE as u64) as usize;
             let count = remaining.len().min(PAGE_SIZE - in_page);
             let (chunk, rest) = remaining.split_at_mut(count);
-            let access = stream
-                .as_deref_mut()
-                .map_or_else(Access::read, |stream| stream.access(offset, count));
             if let Some(frame) = self.file_page(inode, offset / PAGE_SIZE as u64, access) {
                 // Cache frames stay immutable; writable private mappings copy them first.
                 let bytes =
@@ -349,10 +444,6 @@ impl Ext4Fs {
             remaining = rest;
         }
         len
-    }
-
-    pub(super) fn fs_id(&self) -> usize {
-        self.id
     }
 
     pub(super) fn load_raw_page(&self, inode: &Inode, page_idx: u64, buf: &mut [u8]) {
@@ -416,20 +507,12 @@ impl Ext4Fs {
         out
     }
 
-    /// 按路径查找（仅支持绝对路径，逐级目录）
-    pub fn lookup(&self, path: &str) -> Option<Inode> {
-        let mut cur = self.lookup_cached(0, "", || self.inode(2))?;
-        for part in path.split('/').filter(|s| !s.is_empty()) {
-            if !cur.is_dir() {
-                return None;
-            }
-            cur = self.lookup_cached(cur.ino, part, || {
-                let entries = self.directory_entries(&cur);
-                let (_, ino, _) = entries.iter().find(|(name, _, _)| name == part)?;
-                self.inode(*ino)
-            })?;
-        }
-        Some(cur)
+    pub(super) fn lookup_child(&self, dir: &Inode, name: &str) -> Option<Inode> {
+        self.lookup_cached(dir.ino, name, || {
+            let entries = self.directory_entries(dir);
+            let (_, ino, _) = entries.iter().find(|(child, _, _)| child == name)?;
+            self.inode(*ino)
+        })
     }
 
     fn lookup_cached(&self, parent: u32, name: &str, load: impl FnOnce() -> Option<Inode>) -> Option<Inode> {
@@ -454,7 +537,7 @@ impl Ext4Fs {
     }
 }
 
-impl Drop for Ext4Fs {
+impl Drop for Ext4Storage {
     fn drop(&mut self) {
         page_cache::discard_fs(self.id);
     }
@@ -481,29 +564,23 @@ pub fn probe() -> bool {
     true
 }
 
-/// 把 EXT4 的只读 inode 包装成内核的 File
-pub struct Ext4File {
-    fs: Arc<Ext4Fs>,
+/// Content pinned to a disk inode for executable loading and OverlayFS copy-up.
+pub struct Ext4Source {
+    storage: Arc<Ext4Storage>,
     inode: Inode,
-    offset: SleepMutex<usize>,
-    stream: SleepMutex<ReadStream>,
-    extra_flags: AtomicU32,
 }
 
-impl Ext4File {
-    pub fn new(fs: Arc<Ext4Fs>, inode: Inode) -> Self {
-        Self::new_with_status(fs, inode, 0)
+impl Ext4Source {
+    pub(super) fn new(fs: &Ext4Fs, inode: Inode) -> Self {
+        Self::from_storage(Arc::clone(&fs.storage), inode)
     }
 
-    pub fn new_with_status(fs: Arc<Ext4Fs>, inode: Inode, status: u32) -> Self {
-        const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o40000 | 0o1000000;
-        Self {
-            fs,
-            inode,
-            offset: SleepMutex::new(0),
-            stream: SleepMutex::new(ReadStream::default()),
-            extra_flags: AtomicU32::new(status & MUTABLE),
-        }
+    fn from_storage(storage: Arc<Ext4Storage>, inode: Inode) -> Self {
+        Self { storage, inode }
+    }
+
+    pub(super) fn owner(&self) -> (u32, u32) {
+        (self.inode.uid, self.inode.gid)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -511,118 +588,7 @@ impl Ext4File {
     }
 
     pub(super) fn read_at(&self, offset: usize, buffer: &mut [u8]) -> usize {
-        self.fs
-            .read_cached_at(&self.inode, offset as u64, buffer, None)
-    }
-
-    pub(super) fn cached_page(&self, offset: usize) -> Option<Arc<FrameTracker>> {
-        if !self.inode.is_file() || offset >= self.len() || offset % PAGE_SIZE != 0 {
-            return None;
-        }
-        self.fs
-            .file_page(&self.inode, (offset / PAGE_SIZE) as u64, Access::Fault)
-    }
-}
-
-impl File for Ext4File {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn mode(&self) -> u16 {
-        self.inode.mode
-    }
-
-    fn owner(&self) -> (u32, u32) {
-        (self.inode.uid, self.inode.gid)
-    }
-
-    fn link_count(&self) -> u32 {
-        u32::from(self.inode.link_count).max(1)
-    }
-
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some(self.fs.inode_identity(&self.inode))
-    }
-
-    fn readable(&self) -> bool {
-        true
-    }
-    fn writable(&self) -> bool {
-        false
-    }
-    fn status_flags(&self) -> u32 {
-        self.extra_flags.load(Ordering::Relaxed)
-    }
-    fn set_status_flags(&self, flags: u32) {
-        const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o40000 | 0o1000000;
-        self.extra_flags.store(flags & MUTABLE, Ordering::Relaxed);
-    }
-    fn xattr_op(
-        &self,
-        name: &str,
-        set_val: Option<(&[u8], usize)>,
-        remove: bool,
-    ) -> SysResult<Vec<u8>> {
-        if set_val.is_some() || remove {
-            Err(Errno::EOPNOTSUPP)
-        } else if name.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(Errno::ENODATA)
-        }
-    }
-    fn read(&self, buf: UserBuffer) -> usize {
-        let mut off = self.offset.lock();
-        let mut stream = self.stream.lock();
-        let count = self.read_buffer(*off, buf, Some(&mut stream));
-        *off += count;
-        count
-    }
-    fn supports_positioned_io(&self) -> bool {
-        self.inode.is_file()
-    }
-    fn read_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
-        self.read_buffer(offset, buf, None) as isize
-    }
-    fn size(&self) -> usize {
-        self.len()
-    }
-    fn mapping_size(&self) -> Option<usize> {
-        self.inode.is_file().then(|| self.size())
-    }
-    fn mapping_page(&self, offset: usize, _shared: bool) -> Option<Arc<FrameTracker>> {
-        self.cached_page(offset)
-    }
-    fn seek_to(&self, pos: isize) -> isize {
-        if pos < 0 {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        *self.offset.lock() = pos as usize;
-        pos
-    }
-    fn seek(&self, offset: isize) -> isize {
-        let cur = *self.offset.lock() as isize;
-        cur.checked_add(offset).map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
-    }
-    fn write(&self, _buf: UserBuffer) -> isize {
-        panic!("EXT4 root is read-only");
-    }
-}
-
-impl Ext4File {
-    fn read_buffer(&self, offset: usize, buf: UserBuffer, mut stream: Option<&mut ReadStream>) -> usize {
-        let mut total = 0;
-        let mut scratch = Vec::new();
-        for buffer in buf.buffers {
-            let read = buffer.write_with(&mut scratch, |chunk| {
-                self.fs.read_cached_at(&self.inode, (offset + total) as u64, chunk, stream.as_deref_mut())
-            });
-            total += read;
-            if read < buffer.len() {
-                break;
-            }
-        }
-        total
+        self.storage
+            .read_cached_at(&self.inode, offset as u64, buffer, CacheAccess::read())
     }
 }

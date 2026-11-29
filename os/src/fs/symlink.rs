@@ -1,18 +1,17 @@
-use hx_abi::Errno;
 use hx_abi::SysResult;
-use super::{overlay::SymlinkCharge, File};
-use crate::mm::UserBuffer;
+use super::overlay::SymlinkCharge;
 use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hx_vfs_core::{FileType, InodeMeta};
 use lazy_static::lazy_static;
 
 pub(super) struct Symlink {
     target: Vec<u8>,
-    identity: Option<(u64, u64)>,
+    identity: (u64, u64),
     links: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
@@ -28,7 +27,7 @@ lazy_static! {
 impl Symlink {
     pub fn new(
         target: Vec<u8>,
-        identity: Option<(u64, u64)>,
+        identity: (u64, u64),
         charge: Option<SymlinkCharge>,
     ) -> Self {
         let (fsuid, fsgid) = crate::task::current_task()
@@ -62,7 +61,8 @@ impl Symlink {
         if let Some(link) = LOWER_LINKS.lock().get(&identity).and_then(Weak::upgrade) {
             return Ok(link);
         }
-        let link = Arc::new(Self::new(fs.read_symlink(inode)?, Some(identity), None));
+        let link = Arc::new(Self::new(fs.read_symlink(inode)?, identity, None));
+        link.set_owner_ids(Some(inode.uid), Some(inode.gid));
         link.links
             .store(u32::from(inode.link_count), Ordering::Relaxed);
         let mut links = LOWER_LINKS.lock();
@@ -97,43 +97,23 @@ impl Symlink {
                 count.checked_sub(1)
             });
     }
-}
 
-impl File for Symlink {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+    pub fn target(&self) -> &[u8] {
+        &self.target
     }
-    fn readable(&self) -> bool {
-        false
+
+    pub fn metadata(&self) -> InodeMeta {
+        let (dev, ino) = self.identity;
+        let mut meta = InodeMeta::new(ino, dev, FileType::Symlink, 0o777);
+        meta.uid = self.uid.load(Ordering::Relaxed);
+        meta.gid = self.gid.load(Ordering::Relaxed);
+        meta.nlink = self.links.load(Ordering::Relaxed);
+        meta.size = self.target.len() as u64;
+        meta.blocks = meta.size / 512 + u64::from(meta.size % 512 != 0);
+        meta
     }
-    fn writable(&self) -> bool {
-        false
-    }
-    fn read(&self, _: UserBuffer) -> usize {
-        0
-    }
-    fn write(&self, _: UserBuffer) -> isize {
-        Errno::EBADF.as_neg_isize()
-    }
-    fn link_target(&self) -> Option<&[u8]> {
-        Some(&self.target)
-    }
-    fn mode(&self) -> u16 {
-        0o120777
-    }
-    fn owner(&self) -> (u32, u32) {
-        (self.uid.load(Ordering::Relaxed), self.gid.load(Ordering::Relaxed))
-    }
-    fn size(&self) -> usize {
-        self.target.len()
-    }
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        self.identity
-    }
-    fn link_count(&self) -> u32 {
-        self.links.load(Ordering::Relaxed)
-    }
-    fn xattr_op(
+
+    pub fn xattr_op(
         &self,
         name: &str,
         set_val: Option<(&[u8], usize)>,

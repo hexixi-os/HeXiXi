@@ -1,4 +1,5 @@
 use hx_sync::{PollEvents, WaitToken, WakeCallback};
+use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, MetaPatch, PathLookup, RENAME_NOREPLACE};
 use hx_abi::SysResult;
 use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
@@ -6,13 +7,13 @@ use crate::mm::{
 };
 use crate::task::{current_process, current_user_token};
 use alloc::{string::String, sync::Arc, vec::Vec};
-use hx_abi::{AtFlags, Errno, IoVec, PollFd, Stat, StatFs, Statx, StatxTimestamp, Timespec, AT_FDCWD, UTIME_NOW, UTIME_OMIT};
+use hx_abi::{AtFlags, Errno, IoVec, PollFd, SeekFrom, Stat, Statx, StatxTimestamp, Timespec, AT_FDCWD, UTIME_NOW, UTIME_OMIT};
 use super::user_abi::{read_abi, read_timeout_ns, write_abi, write_user_bytes};
 use core::mem::size_of;
 
 const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(crate::config::PAGE_SIZE - 1);
 
-pub(super) fn with_io_file<T>(file: Arc<dyn fs::File>, operation: impl FnOnce(&dyn fs::File) -> T) -> T {
+pub(super) fn with_io_file<T>(file: Arc<dyn fs::OpenFile>, operation: impl FnOnce(&dyn fs::OpenFile) -> T) -> T {
     let pointer = Arc::as_ptr(&file);
     let previous = crate::task::current_task().unwrap().inner_exclusive_access()
         .user_io_file.replace(file);
@@ -22,60 +23,123 @@ pub(super) fn with_io_file<T>(file: Arc<dyn fs::File>, operation: impl FnOnce(&d
     operation(unsafe { &*pointer })
 }
 
+const BUFFERED_IO_LIMIT: usize = 64 * 1024;
+
+fn with_buffered_transfer<T>(
+    user: UserBuffer,
+    len: usize,
+    perform: impl FnOnce(&mut crate::task::BufferedIo) -> T,
+) -> T {
+    let mut transfer = alloc::boxed::Box::new(crate::task::BufferedIo {
+        user,
+        bytes: alloc::vec![0; len],
+    });
+    let ptr = transfer.as_mut() as *mut crate::task::BufferedIo;
+    crate::task::current_task().unwrap().inner_exclusive_access().buffered_io = Some(transfer);
+    // An abandoned syscall never resumes. Exit cleanup owns the buffer and its frame pins.
+    let result = perform(unsafe { &mut *ptr });
+    let transfer = crate::task::current_task().unwrap().inner_exclusive_access().buffered_io.take();
+    drop(transfer);
+    result
+}
+
+fn read_user_buffer(file: &dyn fs::OpenFile, user: UserBuffer, offset: Option<usize>) -> SysResult {
+    if offset.is_none() && file.io_buffering() != IoBuffering::Streaming {
+        let len = user.len().min(BUFFERED_IO_LIMIT);
+        return with_buffered_transfer(user, len, |transfer| {
+            let n = file.read(&mut transfer.bytes)?;
+            transfer.user.copy_from(&transfer.bytes[..n]);
+            Ok(n)
+        });
+    }
+    let mut done = 0;
+    let mut scratch = Vec::new();
+    for slice in user.buffers {
+        let mut error = None;
+        let count = slice.write_with(&mut scratch, |chunk| {
+            let result = match offset {
+                Some(offset) => file.read_at(offset + done, chunk),
+                None => file.read(chunk),
+            };
+            result.unwrap_or_else(|err| {
+                error = Some(err);
+                0
+            })
+        });
+        if let Some(err) = error {
+            return if done == 0 { Err(err) } else { Ok(done) };
+        }
+        done += count;
+        if count < slice.len() {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+fn write_user_buffer(file: &dyn fs::OpenFile, user: UserBuffer, offset: Option<usize>) -> SysResult {
+    let mode = file.io_buffering();
+    if offset.is_none() && mode != IoBuffering::Streaming {
+        let len = user.len();
+        if mode == IoBuffering::Packet && len > BUFFERED_IO_LIMIT {
+            return Err(Errno::EMSGSIZE);
+        }
+        return with_buffered_transfer(user, len.min(BUFFERED_IO_LIMIT), |transfer| {
+            let mut start = 0;
+            for slice in &transfer.user.buffers {
+                let count = slice.len().min(transfer.bytes.len() - start);
+                if count == 0 {
+                    break;
+                }
+                unsafe {
+                    crate::mm::copy_live_bytes(slice.as_ptr(), transfer.bytes.as_mut_ptr().add(start), count);
+                }
+                start += count;
+            }
+            file.write(&transfer.bytes)
+        });
+    }
+    let mut done = 0;
+    let mut scratch = Vec::new();
+    for slice in user.buffers {
+        let result = slice.read_with(&mut scratch, |chunk| match offset {
+            Some(offset) => file.write_at(offset + done, chunk),
+            None => file.write(chunk),
+        });
+        match result {
+            Ok(count) => {
+                done += count;
+                if count < slice.len() {
+                    break;
+                }
+            }
+            Err(err) => return if done == 0 { Err(err) } else { Ok(done) },
+        }
+    }
+    Ok(done)
+}
+
 pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> SysResult {
-    let token = current_user_token();
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    if fd >= inner.fd_table.len() {
+    let file = file_by_fd(fd)?;
+    if !file.writable() {
         return Err(Errno::EBADF);
     }
-    if let Some(file) = &inner.fd_table[fd] {
-        if !file.writable() || file.path_only() {
-            return Err(Errno::EBADF);
-        }
-        let file = file.clone();
-        // release current task TCB manually to avoid multi-borrow
-        drop(inner);
-        drop(process);
-        let len = len.min(MAX_RW_COUNT);
-        match translated_byte_buffer(token, buf, len, MapPermission::R) {
-            Some(buffers) => Errno::from_ret(with_io_file(file, |file| file.write(UserBuffer::new(buffers)))),
-            None => Err(Errno::EFAULT),
-        }
-    } else {
-        Err(Errno::EBADF)
-    }
+    let user = translated_byte_buffer(current_user_token(), buf, len.min(MAX_RW_COUNT), MapPermission::R)
+        .map(UserBuffer::new).ok_or(Errno::EFAULT)?;
+    with_io_file(file, |file| write_user_buffer(file, user, None))
 }
 
 pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> SysResult {
-    let token = current_user_token();
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    if fd >= inner.fd_table.len() {
+    let file = file_by_fd(fd)?;
+    if !file.readable() {
         return Err(Errno::EBADF);
     }
-    if let Some(file) = &inner.fd_table[fd] {
-        let file = file.clone();
-        if file.path_only() {
-            return Err(Errno::EBADF);
-        }
-        if file.directory().is_some() {
-            return Err(Errno::EISDIR); // EISDIR
-        }
-        if !file.readable() {
-            return Err(Errno::EBADF);
-        }
-        // release current task TCB manually to avoid multi-borrow
-        drop(inner);
-        drop(process);
-        let len = len.min(MAX_RW_COUNT);
-        match translated_byte_buffer(token, buf, len, MapPermission::W) {
-            Some(buffers) => Errno::from_ret(with_io_file(file, |file| file.read_result(UserBuffer::new(buffers)))),
-            None => Err(Errno::EFAULT),
-        }
-    } else {
-        Err(Errno::EBADF)
+    if file.as_any().is::<fs::DirectoryOpenFile>() {
+        return Err(Errno::EISDIR);
     }
+    let user = translated_byte_buffer(current_user_token(), buf, len.min(MAX_RW_COUNT), MapPermission::W)
+        .map(UserBuffer::new).ok_or(Errno::EFAULT)?;
+    with_io_file(file, |file| read_user_buffer(file, user, None))
 }
 
 pub fn sys_close(fd: usize) -> SysResult {
@@ -88,7 +152,7 @@ pub fn sys_close(fd: usize) -> SysResult {
     let closed = inner.fd_table[fd].take().unwrap();
     inner.set_close_on_exec(fd, false);
     drop(inner);
-    if closed.is_tty() {
+    if fs::is_terminal(closed.as_ref()) {
         process.flush_tty();
     }
     super::lock::on_file_closed(pid, &closed);
@@ -183,9 +247,9 @@ pub fn sys_writev(fd: usize, iov: *const u8, iovcnt: usize) -> SysResult {
         if buffers.is_empty() {
             return Ok(0);
         }
-        Ok(with_io_file(file, |file| file.write(UserBuffer::new(buffers))))
+        with_io_file(file, |file| write_user_buffer(file, UserBuffer::new(buffers), None))
     })();
-    result.map(|value| value as usize)
+    result
 }
 
 // Both guest architectures use the asm-generic kernel termios layout:
@@ -268,68 +332,72 @@ fn rtc_time_from_unix(mut secs: u64) -> [u8; 36] {
 }
 
 pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
-    // musl's ioctl(int fd, int req, ...) sign-extends 32-bit _IOR/_IOWR codes on LP64.
+    // musl sign-extends 32-bit ioctl request codes on LP64.
     let request = (request as u32) as usize;
     const FIONREAD: usize = 0x541b;
     const FIONBIO: usize = 0x5421;
     const FIONCLEX: usize = 0x5450;
     const FIOCLEX: usize = 0x5451;
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    match request {
+        FIOCLEX | FIONCLEX => {
+            current_process().inner_exclusive_access().set_close_on_exec(fd, request == FIOCLEX);
+            Ok(0)
+        }
+        FIONBIO => {
+            let value = i32::from_ne_bytes(ioctl_input::<4>(arg)?);
+            let mut flags = file.flags();
+            if value != 0 {
+                flags |= OpenFlags::NONBLOCK;
+            } else {
+                flags &= !OpenFlags::NONBLOCK;
+            }
+            file.set_flags(flags)?;
+            Ok(0)
+        }
+        FIONREAD => {
+            let avail = if let Some(pipe) = fs::as_pipe(file.as_ref()) {
+                pipe.available_read_bytes()
+            } else if supports_positioned_io(file.as_ref()) {
+                let pos = file.seek(SeekFrom::Current(0)).unwrap_or(0);
+                (file.metadata()?.size as usize).saturating_sub(pos)
+            } else {
+                return file.ioctl(request, arg);
+            };
+            let value = avail.min(i32::MAX as usize) as i32;
+            write_user_bytes(current_user_token(), arg as *mut u8, &value.to_ne_bytes())?;
+            Ok(0)
+        }
+        _ => file.ioctl(request, arg),
+    }
+}
+
+pub(crate) fn rtc_ioctl(request: usize, arg: usize) -> SysResult {
     const RTC_UIE_ON: usize = 0x7003;
     const RTC_UIE_OFF: usize = 0x7004;
     const RTC_RD_TIME: usize = 0x8024_7009;
     const RTC_SET_TIME: usize = 0x4024_700a;
-
-    let result = (|| {
-        let file = file_by_fd(fd)?;
-        if file.path_only() { return Err(Errno::EBADF); }
-
-        let output = |bytes: &[u8]| {
-            write_user_bytes(current_user_token(), arg as *mut u8, bytes)
-        };
-        match request {
-            FIOCLEX | FIONCLEX => {
-                let proc = current_process();
-                proc.inner_exclusive_access().set_close_on_exec(fd, request == FIOCLEX);
-                return Ok(());
-            }
-            FIONBIO => {
-                let val = i32::from_ne_bytes(ioctl_input::<4>(arg)?);
-                let cur = file.status_flags();
-                let next = if val != 0 { cur | 0o4000 } else { cur & !0o4000 };
-                file.set_status_flags(next);
-                return Ok(());
-            }
-            FIONREAD => {
-                let avail = if let Some(p) = fs::as_pipe(file.as_ref()) {
-                    p.available_read_bytes() as i32
-                } else if file.supports_positioned_io() {
-                    let pos = file.seek(0).max(0) as usize;
-                    file.size().saturating_sub(pos).min(i32::MAX as usize) as i32
-                } else if file.is_tty() {
-                    0
-                } else {
-                    return Err(Errno::ENOTTY);
-                };
-                return output(&avail.to_ne_bytes());
-            }
-            _ if file.is_rtc() => {
-                return match request {
-                    RTC_RD_TIME => {
-                        let tm = rtc_time_from_unix(crate::timer::get_realtime_ns() / 1_000_000_000);
-                        output(&tm)
-                    }
-                    RTC_SET_TIME => {
-                        let _ = ioctl_input::<36>(arg)?;
-                        Ok(())
-                    }
-                    RTC_UIE_ON | RTC_UIE_OFF => Ok(()),
-                    _ => Err(Errno::ENOTTY),
-                };
-            }
-            _ => {}
+    match request {
+        RTC_RD_TIME => {
+            let tm = rtc_time_from_unix(crate::timer::get_realtime_ns() / 1_000_000_000);
+            write_user_bytes(current_user_token(), arg as *mut u8, &tm)?;
         }
-        if !file.is_tty() { return Err(Errno::ENOTTY); }
+        RTC_SET_TIME => { let _ = ioctl_input::<36>(arg)?; }
+        RTC_UIE_ON | RTC_UIE_OFF => {}
+        _ => return Err(Errno::ENOTTY),
+    }
+    Ok(0)
+}
 
+pub(crate) fn tty_ioctl(request: usize, arg: usize) -> SysResult {
+    let output = |bytes: &[u8]| write_user_bytes(current_user_token(), arg as *mut u8, bytes);
+    (|| {
+        if request == 0x541b {
+            return output(&0i32.to_ne_bytes());
+        }
         match request {
             TCGETS => {
                 let value = CONSOLE_SETTINGS.lock().termios;
@@ -371,37 +439,42 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
             }
             _ => Err(Errno::ENOTTY),
         }
-    })();
-    result.map(|_| 0)
+    })().map(|()| 0)
 }
 
-fn resolve_at(dirfd: isize, path: &str) -> SysResult<String> {
+fn resolve_at(dirfd: isize, path: &str) -> SysResult<Arc<Dentry>> {
     resolve_at_with(dirfd, path, true)
 }
 
-fn resolve_at_with(dirfd: isize, path: &str, follow_final: bool) -> SysResult<String> {
-    if path.is_empty() {
-        return Err(Errno::ENOENT); // ENOENT
-    }
-    if path.starts_with('/') || dirfd == AT_FDCWD {
-        return fs::resolve_path_with(path, follow_final);
-    }
+pub(super) fn resolve_at_with(dirfd: isize, path: &str, follow_final: bool) -> SysResult<Arc<Dentry>> {
+    let (cwd, root) = path_base(dirfd, path)?;
+    hx_vfs_core::resolve_path(&root, &cwd, path, follow_final)
+}
 
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    let root = inner.root.clone();
-    let file = inner
-        .fd_table
-        .get(dirfd as usize)
-        .and_then(Option::as_ref)
-        .cloned()
-        .ok_or(Errno::EBADF)?;
-    drop(inner);
-    let directory = file.directory().ok_or(Errno::ENOTDIR)?.location();
-    if !fs::directory_is_live(directory) {
+fn resolve_parent_at(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, String)> {
+    let (cwd, root) = path_base(dirfd, path)?;
+    hx_vfs_core::resolve_parent(&root, &cwd, path)
+}
+
+fn path_base(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, Arc<Dentry>)> {
+    if path.is_empty() {
         return Err(Errno::ENOENT);
     }
-    fs::resolve_from_in_root(path, &directory.path(), &root, follow_final)
+    let (cwd, root) = fs::process_directory();
+    if path.starts_with('/') {
+        return Ok((root.clone(), root));
+    }
+    let cwd = if dirfd == AT_FDCWD {
+        cwd
+    } else {
+        let directory = file_by_fd(dirfd as usize)?.dentry().ok_or(Errno::ENOTDIR)?;
+        fs::require_directory(&directory)?;
+        directory
+    };
+    if !fs::directory_is_live(&cwd) {
+        return Err(Errno::ENOENT);
+    }
+    Ok((cwd, root))
 }
 
 fn check_mode_bits(
@@ -443,51 +516,50 @@ fn current_fs_cred() -> (u32, u32, Vec<u32>) {
     }
 }
 
-fn check_path_search(path: &str) -> SysResult<()> {
-    let (fsuid, fsgid, groups) = current_fs_cred();
-    if fsuid == 0 {
+fn check_search_from(start: Option<Arc<Dentry>>, uid: u32, gid: u32, groups: &[u32]) -> SysResult<()> {
+    if uid == 0 {
         return Ok(());
     }
-    let (rmode, ruid, rgid) = fs::path_mode_owner("")?;
-    check_mode_bits(fsuid, fsgid, &groups, rmode, ruid, rgid, 1)?;
-    for (sep, _) in path.match_indices('/') {
-        let prefix = &path[..sep];
-        if !prefix.is_empty() {
-            let (dmode, duid, dgid) = fs::path_mode_owner(prefix)?;
-            if dmode & 0o170000 == 0o040000 {
-                check_mode_bits(fsuid, fsgid, &groups, dmode, duid, dgid, 1)?;
-            }
+    let root = current_process().inner_exclusive_access().root.clone();
+    let mut ancestor = start;
+    while let Some(directory) = ancestor {
+        let InodeMeta { mode, uid: owner, gid: group, .. } = fs::metadata(&directory)?;
+        check_mode_bits(uid, gid, groups, mode, owner, group, 1)?;
+        if Arc::ptr_eq(&directory, &root) {
+            break;
         }
+        ancestor = directory.logical_parent();
     }
     Ok(())
 }
 
-fn check_parent_write(path: &str) -> SysResult<(u16, u32)> {
-    let (fsuid, fsgid, groups) = current_fs_cred();
-    if fsuid == 0 {
-        return Ok((0o40755, 0));
-    }
-    check_path_search(path)?;
-    let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-    let (pmode, puid, pgid) = fs::path_mode_owner(parent)?;
-    if pmode & 0o170000 != 0o040000 {
+fn check_path_search(path: &Arc<Dentry>) -> SysResult<()> {
+    let (uid, gid, groups) = current_fs_cred();
+    check_search_from(path.logical_parent(), uid, gid, &groups)
+}
+
+fn check_parent_write(parent: &Arc<Dentry>) -> SysResult<InodeMeta> {
+    let (uid, gid, groups) = current_fs_cred();
+    check_search_from(parent.logical_parent(), uid, gid, &groups)?;
+    let meta = fs::metadata(parent)?;
+    if meta.kind != FileType::Directory {
         return Err(Errno::ENOTDIR);
     }
-    check_mode_bits(fsuid, fsgid, &groups, pmode, puid, pgid, 3)?;
-    Ok((pmode, puid))
+    check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, 3)?;
+    Ok(meta)
 }
 
-fn check_sticky_delete(pmode: u16, puid: u32, target: &str) -> SysResult<()> {
-    let (fsuid, _, _) = current_fs_cred();
-    if fsuid == 0 || pmode & 0o1000 == 0 {
-        return Ok(());
-    }
-    if let Ok((_, tuid, _)) = fs::path_mode_owner(target) {
-        if fsuid != puid && fsuid != tuid {
-            return Err(Errno::EPERM);
-        }
+fn check_sticky_delete(parent: &InodeMeta, target: &Dentry) -> SysResult<()> {
+    let (uid, _, _) = current_fs_cred();
+    if uid != 0 && parent.mode & 0o1000 != 0 && uid != parent.uid && uid != fs::metadata(target)?.uid {
+        return Err(Errno::EPERM);
     }
     Ok(())
+}
+
+fn check_dentry_access(meta: InodeMeta, want: u16) -> SysResult<()> {
+    let (uid, gid, groups) = current_fs_cred();
+    check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)
 }
 
 /// Resolve the path relative to cwd or a directory fd and install the opened file.
@@ -497,130 +569,90 @@ pub fn sys_openat(dirfd: isize, path: *const u8, flags: u32, mode: u32) -> SysRe
     if path_only {
         flags &= OpenFlags::CLOEXEC | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW | OpenFlags::PATH;
     }
-    let (readable, writable) = match flags.read_write() {
-        Ok(mode) => mode,
-        Err(err) => return Err(err),
-    };
+    let (readable, writable) = flags.read_write()?;
     if flags.contains(OpenFlags::TMPFILE_BIT) && !flags.contains(OpenFlags::TMPFILE) {
-        return Err(hx_abi::Errno::EINVAL);
+        return Err(Errno::EINVAL);
     }
     let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
-    let raw = match translated_path(current_user_token(), path) {
-        Ok(path) => path,
-        Err(errno) => return Err(errno),
-    };
+    let raw = translated_path(current_user_token(), path)?;
     let follow_final = raw.ends_with('/') || (!flags.contains(OpenFlags::NOFOLLOW) && !exclusive);
     if raw.ends_with('/') {
         flags |= OpenFlags::DIRECTORY;
     }
-    let path = match resolve_at_with(dirfd, &raw, follow_final) {
-        Ok(path) => path,
-        Err(errno) => return Err(errno),
-    };
+    let (cwd, root) = path_base(dirfd, &raw)?;
+    let lookup = hx_vfs_core::resolve_lookup(&root, &cwd, &raw, follow_final)?;
     let process = current_process();
-    let fd = match process.inner_exclusive_access().alloc_fd() {
-        Some(fd) => fd,
-        None => return Err(Errno::EMFILE),
-    };
-    let result = (|| -> SysResult<Arc<dyn fs::File + Send + Sync>> {
-        check_path_search(&path)?;
-        if !follow_final {
-            if let Some(link) = fs::find_symlink(&path)? {
-                return if exclusive { Err(Errno::EEXIST) }
-                else if !path_only { Err(Errno::ELOOP) }
-                else if flags.contains(OpenFlags::DIRECTORY) { Err(Errno::ENOTDIR) }
-                else { Ok(Arc::new(fs::PathFile(link, (flags & !OpenFlags::CLOEXEC).bits()))) };
+    let fd = process.inner_exclusive_access().alloc_fd().ok_or(Errno::EMFILE)?;
+    let permissions = creation_permissions(mode);
+    let dentry = match lookup {
+        PathLookup::Existing(dentry) => {
+            check_path_search(&dentry)?;
+            if exclusive {
+                return Err(Errno::EEXIST);
             }
-        }
-        let (fsuid, fsgid, groups) = current_fs_cred();
-        if fsuid != 0 {
+            let meta = fs::metadata(&dentry)?;
             if flags.contains(OpenFlags::TMPFILE) {
-                let (dmode, duid, dgid) = fs::path_mode_owner(&path)?;
-                if dmode & 0o170000 != 0o040000 {
-                    return Err(Errno::ENOTDIR);
+                fs::require_directory(&dentry)?;
+                check_dentry_access(meta, 3)?;
+            } else if !path_only {
+                let (uid, gid, groups) = current_fs_cred();
+                if flags.contains(OpenFlags::NOATIME) && uid != 0 && uid != meta.uid {
+                    return Err(Errno::EPERM);
                 }
-                check_mode_bits(fsuid, fsgid, &groups, dmode, duid, dgid, 3)?;
-            } else {
-                match fs::path_mode_owner(&path) {
-                    Ok((fmode, fuid, fgid)) => {
-                        if !exclusive && !path_only {
-                            if flags.contains(OpenFlags::NOATIME) && fsuid != fuid {
-                                return Err(Errno::EPERM); // O_NOATIME requires owner or root
-                            }
-                            let is_dir = fmode & 0o170000 == 0o040000;
-                            let mut want = u16::from(readable) * 4 | u16::from(writable) * 2;
-                            if flags.contains(OpenFlags::TRUNC) {
-                                want |= 2;
-                            }
-                            if !(is_dir && want & 2 != 0) {
-                                check_mode_bits(fsuid, fsgid, &groups, fmode, fuid, fgid, want)?;
-                            }
-                        }
-                    }
-                    Err(Errno::ENOENT) if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
-                        check_parent_write(&path)?;
-                    }
-                    Err(_) => {}
+                let want = u16::from(readable) * 4
+                    | u16::from(writable || flags.contains(OpenFlags::TRUNC)) * 2;
+                if meta.kind != FileType::Directory || want & 2 == 0 {
+                    check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)?;
                 }
             }
+            dentry
         }
-        let permissions = creation_permissions(mode);
-        let init_status = flags & (OpenFlags::APPEND | OpenFlags::NONBLOCK | OpenFlags::ASYNC
-            | OpenFlags::DIRECT | OpenFlags::NOATIME);
-        let file = fs::open_dyn_with_status(&path, flags, permissions, init_status.bits())?;
-        if path_only { Ok(Arc::new(fs::PathFile(file, (flags & !OpenFlags::CLOEXEC).bits()))) } else { Ok(file) }
-    })();
-    let file = match result {
-        Ok(file) => file,
-        Err(errno) => return Err(errno),
+        PathLookup::Missing { parent, name }
+            if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
+            check_parent_write(&parent)?;
+            let spec = fs::create_spec(&parent, FileType::Regular, permissions, (0, 0))?;
+            parent.create_child(&name, spec)?
+        }
+        PathLookup::Missing { .. } => return Err(Errno::ENOENT),
     };
+    let file = fs::open_dentry(dentry, flags, permissions)?;
     let mut inner = process.inner_exclusive_access();
     inner.fd_table[fd] = Some(file);
     inner.set_close_on_exec(fd, flags.contains(OpenFlags::CLOEXEC));
-    Ok(fd as usize)
+    Ok(fd)
 }
 
 pub fn sys_readlinkat(dirfd: isize, path: *const u8, buffer: *mut u8, len: usize) -> SysResult {
-    if len == 0 { return Err(Errno::EINVAL); }
-    let result = (|| {
-        let token = current_user_token();
-        let raw = translated_path(token, path)?;
-        let file = if raw.is_empty() {
-            file_by_fd(dirfd as usize)?
-        } else {
-            let trailing_slash = raw.ends_with('/');
-            let path = resolve_at_with(dirfd, &raw, trailing_slash)?;
-            if trailing_slash { fs::require_directory(&path)?; }
-            match fs::find_symlink(&path)? {
-                Some(link) => link,
-                None => {
-                    fs::path_is_directory(&path)?;
-                    return Err(Errno::EINVAL);
-                }
-            }
-        };
-        let target = file.link_target().ok_or(Errno::EINVAL)?;
-        let count = len.min(target.len());
-        let output = translated_byte_buffer(token, buffer, count, MapPermission::W).ok_or(Errno::EFAULT)?;
-        UserBuffer::new(output).copy_from(&target[..count]);
-        Ok(count as isize)
-    })();
-    result.map(|value| value as usize)
+    if len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let token = current_user_token();
+    let raw = translated_path(token, path)?;
+    let inode = if raw.is_empty() {
+        file_by_fd(dirfd as usize)?.inode().ok_or(Errno::EINVAL)?
+    } else {
+        let path = resolve_at_with(dirfd, &raw, false)?;
+        check_path_search(&path)?;
+        fs::inode_at(&path)?
+    };
+    let target = inode.readlink_bytes()?;
+    let count = len.min(target.len());
+    let output = translated_byte_buffer(token, buffer, count, MapPermission::W).ok_or(Errno::EFAULT)?;
+    UserBuffer::new(output).copy_from(&target[..count]);
+    Ok(count)
 }
 
 pub fn sys_symlinkat(target: *const u8, dirfd: isize, link: *const u8) -> SysResult {
-    let result = (|| {
-        let token = current_user_token();
-        let target = crate::mm::translated_c_bytes(token, target)?;
-        let raw = translated_path(token, link)?;
-        let path = resolve_at_with(dirfd, &raw, false)?;
-        check_parent_write(&path)?;
-        if raw.ends_with('/') {
-            return Err(if fs::exists(&path) { Errno::EEXIST } else { Errno::ENOENT });
-        }
-        fs::symlink(&path, target)
-    })();
-    result.map(|_| 0)
+    let token = current_user_token();
+    let target = crate::mm::translated_c_bytes(token, target)?;
+    let raw = translated_path(token, link)?;
+    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    check_parent_write(&parent)?;
+    if raw.ends_with('/') {
+        parent.lookup_child(&name)?;
+        return Err(Errno::EEXIST);
+    }
+    parent.symlink_child_bytes(&name, &target).map(|_| 0)
 }
 
 /// dup3(24)：把 oldfd 复制到指定的 newfd
@@ -650,113 +682,57 @@ pub fn sys_dup3(oldfd: usize, newfd: usize, flags: u32) -> SysResult {
     Ok(newfd as usize)
 }
 
-/// chdir(49)：切换到解析后的目录。
+/// chdir(49) changes the process's working directory.
 pub fn sys_chdir(path: *const u8) -> SysResult {
-    let directory = match translated_path(current_user_token(), path)
-        .and_then(|raw| resolve_at(AT_FDCWD, &raw))
-        .and_then(|path| {
-            check_path_search(&path)?;
-            let dir = fs::working_directory(&path)?;
-            let (fsuid, fsgid, groups) = current_fs_cred();
-            if fsuid != 0 {
-                let (dmode, duid, dgid) = fs::path_mode_owner(&path)?;
-                check_mode_bits(fsuid, fsgid, &groups, dmode, duid, dgid, 1)?;
-            }
-            Ok(dir)
-        })
-    {
-        Ok(directory) => directory,
-        Err(errno) => return Err(errno),
-    };
+    let raw = translated_path(current_user_token(), path)?;
+    let directory = resolve_at(AT_FDCWD, &raw)?;
+    check_path_search(&directory)?;
+    fs::require_directory(&directory)?;
+    check_dentry_access(fs::metadata(&directory)?, 1)?;
     current_process().inner_exclusive_access().cwd = directory;
     Ok(0)
 }
 
-/// fchdir(50)：切换到目录 fd 指向的目录。
 pub fn sys_fchdir(fd: usize) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
-    };
-    let Some(dir) = file.directory() else {
-        return Err(Errno::ENOTDIR); // ENOTDIR
-    };
-    let loc = dir.location().clone();
-    if !fs::directory_is_live(&loc) {
+    let directory = file_by_fd(fd)?.dentry().ok_or(Errno::ENOTDIR)?;
+    fs::require_directory(&directory)?;
+    if !fs::directory_is_live(&directory) {
         return Err(Errno::ENOENT);
     }
-    let (fsuid, fsgid, groups) = current_fs_cred();
-    if fsuid != 0 {
-        let (fuid, fgid) = file.owner();
-        if let Err(e) = check_mode_bits(fsuid, fsgid, &groups, file.mode(), fuid, fgid, 1) {
-            return Err(e);
-        }
-    }
-    current_process().inner_exclusive_access().cwd = loc;
+    check_dentry_access(fs::metadata(&directory)?, 1)?;
+    current_process().inner_exclusive_access().cwd = directory;
     Ok(0)
 }
 
-/// chroot(51)：设置当前进程的根目录。
 pub fn sys_chroot(path: *const u8) -> SysResult {
-    let resolved = match translated_path(current_user_token(), path)
-        .and_then(|raw| resolve_at(AT_FDCWD, &raw))
-        .and_then(|path| {
-            check_path_search(&path)?;
-            fs::require_directory(&path)?;
-            let (fsuid, fsgid, groups) = current_fs_cred();
-            if fsuid != 0 {
-                let (dmode, duid, dgid) = fs::path_mode_owner(&path)?;
-                check_mode_bits(fsuid, fsgid, &groups, dmode, duid, dgid, 1)?;
-            }
-            Ok(path)
-        })
-    {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let proc = current_process();
-    let mut inner = proc.inner_exclusive_access();
-    // Require root or CAP_SYS_CHROOT (bit 18 in word 0)
+    let raw = translated_path(current_user_token(), path)?;
+    let directory = resolve_at(AT_FDCWD, &raw)?;
+    check_path_search(&directory)?;
+    fs::require_directory(&directory)?;
+    check_dentry_access(fs::metadata(&directory)?, 1)?;
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
     if inner.euid != 0 && (inner.caps[0][0] & (1 << 18)) == 0 {
-        return Err(Errno::EPERM); // EPERM
+        return Err(Errno::EPERM);
     }
-    inner.root = resolved;
+    inner.root = directory;
     Ok(0)
 }
 
 /// getcwd(17) returns the path length including the trailing NUL.
 pub fn sys_getcwd(buf: *mut u8, size: usize) -> SysResult {
-    let (cwd, root) = {
-        let proc = current_process();
-        let inner = proc.inner_exclusive_access();
-        (inner.cwd.clone(), inner.root.clone())
-    };
+    let (cwd, root) = fs::process_directory();
     if !fs::directory_is_live(&cwd) {
         return Err(Errno::ENOENT);
     }
-    let full = cwd.path();
-    let rel: &str = if root.is_empty() {
-        &full
-    } else if full.as_ref() == root.as_str() {
-        ""
-    } else if let Some(rest) = full.strip_prefix(root.as_str()).and_then(|s| s.strip_prefix('/')) {
-        rest
-    } else {
-        return Err(Errno::ENOENT); // ENOENT when cwd is unreachable from chroot
-    };
-    let count = if rel.is_empty() { 2 } else { 1 + rel.len() + 1 };
-    if size < count {
+    let path = cwd.path_from(&root).ok_or(Errno::ENOENT)?;
+    let mut bytes = path.into_bytes();
+    bytes.push(0);
+    if size < bytes.len() {
         return Err(Errno::ERANGE);
     }
-    let target = match translated_byte_buffer(current_user_token(), buf, count, MapPermission::W) {
-        Some(buffers) => UserBuffer::new(buffers),
-        None => return Err(Errno::EFAULT),
-    };
-    let bytes = core::iter::once(b'/').chain(rel.bytes()).chain(core::iter::once(0));
-    for (dst, byte) in target.into_iter().zip(bytes) {
-        dst.write(byte);
-    }
-    Ok(count as usize)
+    write_user_bytes(current_user_token(), buf, &bytes)?;
+    Ok(bytes.len())
 }
 
 fn creation_permissions(mode: u32) -> u16 {
@@ -764,45 +740,42 @@ fn creation_permissions(mode: u32) -> u16 {
 }
 
 pub fn sys_mkdirat(dirfd: isize, path: *const u8, mode: u32) -> SysResult {
-    translated_path(current_user_token(), path)
-        .and_then(|raw| resolve_at_with(dirfd, &raw, false))
-        .and_then(|path| {
-            check_parent_write(&path)?;
-            fs::mkdir(&path, creation_permissions(mode))
-        })
-        .map(|_| 0)
+    let raw = translated_path(current_user_token(), path)?;
+    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    check_parent_write(&parent)?;
+    let spec = fs::create_spec(&parent, FileType::Directory, creation_permissions(mode), (0, 0))?;
+    parent.create_child(&name, spec).map(|_| 0)
 }
 
 pub fn sys_unlinkat(dirfd: isize, path: *const u8, flags: usize) -> SysResult {
-    let Some(flags) = AtFlags::from_user_bits(flags, AtFlags::REMOVEDIR) else {
-        return Err(Errno::EINVAL); // EINVAL
-    };
+    let flags = AtFlags::from_user_bits(flags, AtFlags::REMOVEDIR).ok_or(Errno::EINVAL)?;
     let remove_directory = flags.contains(AtFlags::REMOVEDIR);
-    translated_path(current_user_token(), path)
-        .and_then(|raw| {
-            let path = resolve_at_with(dirfd, &raw, false)?;
-            if remove_directory {
-                match raw.trim_end_matches('/').rsplit('/').next() {
-                    Some(".") => return Err(Errno::EINVAL),
-                    Some("..") => return Err(Errno::ENOTEMPTY),
-                    _ => {}
-                }
-            }
-            if raw.ends_with('/') {
-                fs::require_directory(&path)?;
-            }
-            let (pmode, puid) = check_parent_write(&path)?;
-            check_sticky_delete(pmode, puid, &path)?;
-            fs::unlink(&path, remove_directory)?;
-            if !remove_directory {
-                crate::net::unix_unlink(&path);
-            }
-            Ok(())
-        })
-        .map(|_| 0)
+    let raw = translated_path(current_user_token(), path)?;
+    if remove_directory {
+        match raw.trim_end_matches('/').rsplit('/').next() {
+            Some(".") => return Err(Errno::EINVAL),
+            Some("..") => return Err(Errno::ENOTEMPTY),
+            _ => {}
+        }
+    }
+    let (parent, name) = resolve_parent_at(dirfd, &raw).map_err(|err| {
+        if err == Errno::EBUSY && !remove_directory { Errno::EISDIR } else { err }
+    })?;
+    let target = parent.lookup_child(&name)?;
+    if raw.ends_with('/') {
+        fs::require_directory(&target)?;
+    }
+    let meta = check_parent_write(&parent)?;
+    check_sticky_delete(&meta, &target)?;
+    let socket_path = (!remove_directory).then(|| target.full_path());
+    parent.unlink_child(&name, remove_directory)?;
+    if let Some(path) = socket_path {
+        crate::net::unix_unlink(path.trim_start_matches('/'));
+    }
+    Ok(0)
 }
 
-pub(super) fn file_by_fd(fd: usize) -> SysResult<Arc<dyn fs::File + Send + Sync>> {
+pub(super) fn file_by_fd(fd: usize) -> SysResult<Arc<dyn fs::OpenFile>> {
     current_process().inner_exclusive_access().fd_table.get(fd)
         .and_then(Option::as_ref).cloned().ok_or(Errno::EBADF)
 }
@@ -810,18 +783,20 @@ pub(super) fn file_by_fd(fd: usize) -> SysResult<Arc<dyn fs::File + Send + Sync>
 pub fn sys_fsync(fd: usize, filesystem: bool) -> SysResult {
     file_by_fd(fd).and_then(|file| {
         if file.path_only() { return Err(Errno::EBADF); }
-        if !filesystem && !file.supports_positioned_io() && file.directory().is_none() {
+        if !filesystem && !supports_positioned_io(file.as_ref()) && !file.as_any().is::<fs::DirectoryOpenFile>() {
             return Err(Errno::EINVAL);
         }
-        if filesystem { file.sync_fs() } else { file.sync_range(0, usize::MAX) }
+        if filesystem {
+            file.filesystem().map_or(Ok(()), |fs| fs.sync())
+        } else {
+            file.inode().ok_or(Errno::EINVAL)?.sync_range(0, usize::MAX)
+        }
     }).map(|_| 0)
 }
 
 pub fn sys_fstat(fd: usize, st: *mut u8) -> SysResult {
-    match file_by_fd(fd) {
-        Ok(file) => write_stat(st, file.as_ref(), fd as u64),
-        Err(errno) => Err(errno),
-    }
+    let file = file_by_fd(fd)?;
+    write_stat(st, descriptor_metadata(file.as_ref(), fd as u64)?.0)
 }
 
 pub fn sys_mount(
@@ -872,21 +847,23 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> SysResult {
         }
     };
     if file.path_only() { return Err(Errno::EBADF); }
-    let directory = match file.directory() {
+    let directory = match file.as_any().downcast_ref::<fs::DirectoryOpenFile>() {
         Some(directory) => directory,
         None => return Err(Errno::ENOTDIR),
     };
-    if !fs::directory_is_live(directory.location()) {
+    let dentry = file.dentry().ok_or(Errno::ENOTDIR)?;
+    if !fs::directory_is_live(&dentry) {
         return Err(Errno::ENOENT);
     }
-    let entries = fs::list_dir_path(&directory.location().path());
+    let entries = fs::readdir(&dentry)?;
     let mut position = directory.position();
     if position >= entries.len() {
         return Ok(0);
     }
 
     let mut out = alloc::vec::Vec::new();
-    for (name, ino, file_type) in entries.iter().skip(position) {
+    for entry in entries.iter().skip(position) {
+        let name = &entry.name;
         // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
         let reclen = (19 + name.len() + 1 + 7) & !7usize;
         if out.len() + reclen > len {
@@ -898,19 +875,10 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> SysResult {
         let start = out.len();
         out.resize(start + reclen, 0);
         position += 1;
-        out[start..start + 8].copy_from_slice(&u64::from(*ino).to_le_bytes());
+        out[start..start + 8].copy_from_slice(&entry.ino.to_le_bytes());
         out[start + 8..start + 16].copy_from_slice(&(position as i64).to_le_bytes());
         out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[start + 18] = match file_type {
-            1 => 8,  // DT_REG
-            2 => 4,  // DT_DIR
-            3 => 3,  // DT_CHR
-            4 => 6,  // DT_BLK
-            5 => 1,  // DT_FIFO
-            6 => 12, // DT_SOCK
-            7 => 10, // DT_LNK
-            _ => 0,  // DT_UNKNOWN
-        };
+        out[start + 18] = entry.kind.d_type();
         out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
     }
     let n = out.len();
@@ -923,142 +891,97 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> SysResult {
     Ok(n as usize)
 }
 
-fn write_stat(st: *mut u8, file: &dyn fs::File, fallback_inode: u64) -> SysResult {
-    let (device, inode) = file.stat_identity().unwrap_or((0, fallback_inode));
-    let (uid, gid) = file.owner();
-    let size = file.size() as u64;
-    let rdev = file.device_numbers().map_or(0, |(major, minor)| {
-        (u64::from(major & 0xfff) << 8) | u64::from(minor & 0xff)
-            | (u64::from(major & !0xfff) << 32) | (u64::from(minor & !0xff) << 12)
-    });
-    let ((asec, ansec), (msec, mnsec), (csec, cnsec)) = file.timestamps();
+fn descriptor_metadata(file: &dyn fs::OpenFile, fallback_ino: u64) -> SysResult<(InodeMeta, bool)> {
+    let mut meta = file.metadata()?;
+    let trusted_ino = meta.ino != 0;
+    if !trusted_ino {
+        meta.ino = fallback_ino;
+    }
+    Ok((meta, trusted_ino))
+}
+
+fn descriptor_inode(file: &dyn fs::OpenFile) -> SysResult<Arc<dyn Inode>> {
+    file.inode().ok_or(Errno::EINVAL)
+}
+
+fn supports_positioned_io(file: &dyn fs::OpenFile) -> bool {
+    file.inode().map_or(false, |inode| inode.metadata().map_or(false, |meta| meta.kind == FileType::Regular))
+}
+
+fn dev_t((major, minor): (u32, u32)) -> u64 {
+    (u64::from(major & 0xfff) << 8) | u64::from(minor & 0xff)
+        | (u64::from(major & !0xfff) << 32) | (u64::from(minor & !0xff) << 12)
+}
+
+fn write_stat(st: *mut u8, meta: InodeMeta) -> SysResult {
     let stat = Stat {
-        st_dev: device,
-        st_ino: inode,
-        st_mode: u32::from(file.mode()),
-        st_nlink: file.link_count(),
-        st_uid: uid,
-        st_gid: gid,
-        st_rdev: rdev,
-        st_size: size as i64,
-        st_blksize: 4096,
-        st_blocks: ((size + 511) / 512) as i64,
-        st_atime: Timespec::new(asec, ansec),
-        st_mtime: Timespec::new(msec, mnsec),
-        st_ctime: Timespec::new(csec, cnsec),
+        st_dev: meta.dev,
+        st_ino: meta.ino,
+        st_mode: u32::from(meta.mode),
+        st_nlink: meta.nlink,
+        st_uid: meta.uid,
+        st_gid: meta.gid,
+        st_rdev: dev_t(meta.rdev),
+        st_size: meta.size as i64,
+        st_blksize: meta.blksize as i32,
+        st_blocks: meta.blocks as i64,
+        st_atime: meta.atime,
+        st_mtime: meta.mtime,
+        st_ctime: meta.ctime,
         ..Stat::default()
     };
     write_abi(current_user_token(), st, &stat).map(|()| 0)
 }
 
-fn stat_file_at(
+fn stat_at(
     dirfd: isize,
     raw: &str,
     flags: AtFlags,
-) -> SysResult<(Arc<dyn fs::File + Send + Sync>, u64)> {
-    let path = if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
-        if dirfd != AT_FDCWD {
-            return file_by_fd(dirfd as usize).map(|file| (file, dirfd as u64));
-        }
-        fs::resolve_path(".")?
-    } else {
-        let follow_final = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
-        let path = resolve_at_with(dirfd, raw, follow_final)?;
-        if !follow_final {
-            if let Some(link) = fs::find_symlink(&path)? {
-                return Ok((link, 0));
-            }
-        }
-        path
-    };
-    if raw.ends_with('/') {
-        fs::require_directory(&path)?;
+    (uid, gid, groups): &(u32, u32, Vec<u32>),
+) -> SysResult<(InodeMeta, bool, bool)> {
+    if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) && dirfd != AT_FDCWD {
+        let file = file_by_fd(dirfd as usize)?;
+        let (meta, trusted_ino) = descriptor_metadata(file.as_ref(), dirfd as u64)?;
+        return Ok((meta, trusted_ino, file.filesystem().map_or(false, |fs| fs.is_read_only())));
     }
-    fs::open_for_stat(&path).map(|file| (file, 0))
+    let raw = if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) { "." } else { raw };
+    let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
+    let entry = resolve_at_with(dirfd, raw, follow)?;
+    check_search_from(entry.logical_parent(), *uid, *gid, groups)?;
+    Ok((fs::metadata(&entry)?, true, entry.fs().map_or(false, |fs| fs.is_read_only())))
 }
 
 pub fn sys_faccessat(dirfd: isize, path: *const u8, mode: usize, flags: usize) -> SysResult {
     let allowed = AtFlags::SYMLINK_NOFOLLOW | AtFlags::EACCESS | AtFlags::EMPTY_PATH;
-    let Some(flags) = AtFlags::from_user_bits(flags, allowed) else {
-        return Err(Errno::EINVAL);
-    };
+    let flags = AtFlags::from_user_bits(flags, allowed).ok_or(Errno::EINVAL)?;
     if mode & !7 != 0 {
         return Err(Errno::EINVAL);
     }
-    translated_path(current_user_token(), path)
-        .and_then(|raw| {
-            if !(raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH)) {
-                let resolved = resolve_at_with(
-                    dirfd,
-                    &raw,
-                    !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/'),
-                )?;
-                let (check_uid, check_gid, groups) = {
-                    let process = current_process();
-                    let inner = process.inner_exclusive_access();
-                    if flags.contains(AtFlags::EACCESS) {
-                        (inner.euid, inner.egid, inner.groups.clone())
-                    } else {
-                        (inner.uid, inner.gid, inner.groups.clone())
-                    }
-                };
-                if check_uid != 0 {
-                    let (rmode, ruid, rgid) = fs::path_mode_owner("")?;
-                    check_mode_bits(check_uid, check_gid, &groups, rmode, ruid, rgid, 1)?;
-                    for (sep, _) in resolved.match_indices('/') {
-                        let prefix = &resolved[..sep];
-                        if !prefix.is_empty() {
-                            let (dmode, duid, dgid) = fs::path_mode_owner(prefix)?;
-                            if dmode & 0o170000 == 0o040000 {
-                                check_mode_bits(check_uid, check_gid, &groups, dmode, duid, dgid, 1)?;
-                            }
-                        }
-                    }
-                }
-            }
-            stat_file_at(dirfd, &raw, flags)
-        })
-        .and_then(|(file, _)| {
-            let permissions = file.mode();
-            let (fuid, fgid) = file.owner();
-            let (check_uid, check_gid, groups) = {
-                let process = current_process();
-                let inner = process.inner_exclusive_access();
-                if flags.contains(AtFlags::EACCESS) {
-                    (inner.euid, inner.egid, inner.groups.clone())
-                } else {
-                    (inner.uid, inner.gid, inner.groups.clone())
-                }
-            };
-            if mode & 2 != 0 && file.space_usage().map_or(false, |(_, readonly)| readonly) {
-                return Err(Errno::EROFS);
-            }
-            if mode != 0 {
-                check_mode_bits(check_uid, check_gid, &groups, permissions, fuid, fgid, mode as u16)?;
-            }
-            Ok(())
-        })
-        .map(|_| 0)
+    let credentials = {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        if flags.contains(AtFlags::EACCESS) {
+            (inner.euid, inner.egid, inner.groups.clone())
+        } else {
+            (inner.uid, inner.gid, inner.groups.clone())
+        }
+    };
+    let raw = translated_path(current_user_token(), path)?;
+    let (meta, _, readonly) = stat_at(dirfd, &raw, flags, &credentials)?;
+    if mode & 2 != 0 && readonly {
+        return Err(Errno::EROFS);
+    }
+    let (uid, gid, groups) = credentials;
+    check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, mode as u16)?;
+    Ok(0)
 }
 
 pub fn sys_newfstatat(dirfd: isize, path: *const u8, st: *mut u8, flags: usize) -> SysResult {
     let flags = AtFlags::from_bits_retain(flags as u32);
-    match translated_path(current_user_token(), path).and_then(|raw| {
-        if !(raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH)) {
-            let resolved = resolve_at_with(
-                dirfd,
-                &raw,
-                !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/'),
-            )?;
-            check_path_search(&resolved)?;
-        }
-        stat_file_at(dirfd, &raw, flags)
-    }) {
-        Ok((file, fallback_inode)) => write_stat(st, file.as_ref(), fallback_inode),
-        Err(errno) => Err(errno),
-    }
+    let raw = translated_path(current_user_token(), path)?;
+    let (meta, _, _) = stat_at(dirfd, &raw, flags, &current_fs_cred())?;
+    write_stat(st, meta)
 }
-
 pub fn sys_statx(dirfd: isize, path: *const u8, flags: usize, mask: u32, st: *mut u8) -> SysResult {
     const STATX_RESERVED: u32 = 0x8000_0000;
     const STATX_AVAILABLE: u32 = 0x6ff; // type, mode, nlink, uid, gid, atime, mtime, ctime, size, blocks
@@ -1076,35 +999,27 @@ pub fn sys_statx(dirfd: isize, path: *const u8, flags: usize, mask: u32, st: *mu
     } else {
         translated_path(current_user_token(), path)
     };
-    let (file, _) = match raw.and_then(|raw| stat_file_at(dirfd, &raw, flags)) {
-        Ok(info) => info,
-        Err(errno) => return Err(errno),
-    };
-    let identity = file.stat_identity();
-    let (device, inode) = identity.unwrap_or_default();
-    let (uid, gid) = file.owner();
-    let size = file.size() as u64;
-    let blocks = (size + 511) / 512;
-    let available = STATX_AVAILABLE | if identity.is_some() { STATX_INO } else { 0 };
+    let (meta, trusted_ino, _) = stat_at(dirfd, &raw?, flags, &current_fs_cred())?;
+    let available = STATX_AVAILABLE | if trusted_ino { STATX_INO } else { 0 };
+    let device = meta.dev;
     let major = ((device >> 8) as u32 & 0xfff) | ((device >> 32) as u32 & !0xfff);
     let minor = (device as u32 & 0xff) | ((device >> 12) as u32 & !0xff);
-    let ((asec, ansec), (msec, mnsec), (csec, cnsec)) = file.timestamps();
-    let (rdev_major, rdev_minor) = file.device_numbers().unwrap_or_default();
+    let timestamp = |ts: Timespec| StatxTimestamp::new(ts.tv_sec, ts.tv_nsec as u32);
     let stat = Statx {
         stx_mask: available,
-        stx_blksize: 4096,
-        stx_nlink: file.link_count(),
-        stx_uid: uid,
-        stx_gid: gid,
-        stx_mode: file.mode(),
-        stx_ino: inode,
-        stx_size: size,
-        stx_blocks: blocks,
-        stx_atime: StatxTimestamp::new(asec, ansec as u32),
-        stx_ctime: StatxTimestamp::new(csec, cnsec as u32),
-        stx_mtime: StatxTimestamp::new(msec, mnsec as u32),
-        stx_rdev_major: rdev_major,
-        stx_rdev_minor: rdev_minor,
+        stx_blksize: meta.blksize,
+        stx_nlink: meta.nlink,
+        stx_uid: meta.uid,
+        stx_gid: meta.gid,
+        stx_mode: meta.mode,
+        stx_ino: if trusted_ino { meta.ino } else { 0 },
+        stx_size: meta.size,
+        stx_blocks: meta.blocks,
+        stx_atime: timestamp(meta.atime),
+        stx_ctime: timestamp(meta.ctime),
+        stx_mtime: timestamp(meta.mtime),
+        stx_rdev_major: meta.rdev.0,
+        stx_rdev_minor: meta.rdev.1,
         stx_dev_major: major,
         stx_dev_minor: minor,
         ..Statx::default()
@@ -1113,36 +1028,34 @@ pub fn sys_statx(dirfd: isize, path: *const u8, flags: usize, mask: u32, st: *mu
 }
 
 pub fn sys_renameat(oldfd: isize, oldpath: *const u8, newfd: isize, newpath: *const u8, flags: usize) -> SysResult {
-    const RENAME_NOREPLACE: usize = 1;
-    if flags & !RENAME_NOREPLACE != 0 {
+    if flags & !(RENAME_NOREPLACE as usize) != 0 {
         return Err(Errno::EINVAL);
     }
     let token = current_user_token();
-    let result = (|| {
-        let old = translated_path(token, oldpath)?;
-        let new = translated_path(token, newpath)?;
-        for path in [&old, &new] {
-            if matches!(path.trim_end_matches('/').rsplit('/').next(), Some("." | "..")) {
-                return Err(Errno::EINVAL);
-            }
+    let old = translated_path(token, oldpath)?;
+    let new = translated_path(token, newpath)?;
+    let (old_parent, old_name) = resolve_parent_at(oldfd, &old)?;
+    let (new_parent, new_name) = resolve_parent_at(newfd, &new)?;
+    if fs::mount::is_virtual(&old_parent) || fs::mount::is_virtual(&new_parent) {
+        return Err(Errno::EROFS);
+    }
+    let source = old_parent.lookup_child(&old_name)?;
+    if old.ends_with('/') || new.ends_with('/') {
+        fs::require_directory(&source)?;
+    }
+    check_sticky_delete(&check_parent_write(&old_parent)?, &source)?;
+    let parent_meta = check_parent_write(&new_parent)?;
+    if let Ok(target) = new_parent.lookup_child(&new_name) {
+        check_sticky_delete(&parent_meta, &target)?;
+        if fs::mount::has_descendant_mount(&target) {
+            return Err(Errno::EBUSY);
         }
-        let old_name = resolve_at_with(oldfd, &old, false)?;
-        let new_name = resolve_at_with(newfd, &new, false)?;
-        if old.ends_with('/') {
-            fs::require_directory(&old_name)?;
-        }
-        if new.ends_with('/') {
-            fs::require_directory(&old_name)?;
-        }
-        let (opmode, opuid) = check_parent_write(&old_name)?;
-        check_sticky_delete(opmode, opuid, &old_name)?;
-        let (npmode, npuid) = check_parent_write(&new_name)?;
-        if fs::exists(&new_name) {
-            check_sticky_delete(npmode, npuid, &new_name)?;
-        }
-        fs::rename_overlay(&old_name, &new_name, flags == RENAME_NOREPLACE)
-    })();
-    result.map(|_| 0)
+    }
+    if fs::mount::has_descendant_mount(&source) {
+        return Err(Errno::EBUSY);
+    }
+    old_parent.rename_child(&old_name, &new_parent, &new_name, flags as u32)?;
+    Ok(0)
 }
 
 pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
@@ -1193,21 +1106,21 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
             }
         }
         F_GETFL => match file_by_fd(fd) {
-            Ok(file) => Ok(file.status_flags() as usize),
+            Ok(file) => Ok(file.flags().bits() as usize),
             Err(e) => Err(e),
         },
         F_SETFL => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
             Ok(file) => {
                 // O_NOATIME(0o1000000) change requires owner or root
-                if (arg as u32 ^ file.status_flags()) & 0o1000000 != 0 && (arg as u32 & 0o1000000) != 0 {
+                if (arg as u32 ^ file.flags().bits()) & 0o1000000 != 0 && (arg as u32 & 0o1000000) != 0 {
                     let euid = current_process().inner_exclusive_access().euid;
-                    let (fuid, _) = file.owner();
+                    let fuid = file.metadata()?.uid;
                     if euid != 0 && euid != fuid {
                         return Err(Errno::EPERM);
                     }
                 }
-                file.set_status_flags(arg as u32);
+                file.set_flags(OpenFlags::from_bits_retain(arg as u32))?;
                 Ok(0)
             }
             Err(e) => Err(e),
@@ -1246,12 +1159,12 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
         },
         F_ADD_SEALS => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
-            Ok(file) => Errno::from_ret(file.add_seals(arg as u32)),
+            Ok(file) => fs::overlay::add_seals(descriptor_inode(file.as_ref())?.as_ref(), arg as u32).map(|()| 0),
             Err(e) => Err(e),
         },
         F_GET_SEALS => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
-            Ok(file) => file.seals().map(|s| s as usize).ok_or(Errno::EINVAL),
+            Ok(file) => fs::overlay::seals(descriptor_inode(file.as_ref())?.as_ref()).map(|s| s as usize).ok_or(Errno::EINVAL),
             Err(e) => Err(e),
         },
         _ => match file_by_fd(fd) {
@@ -1300,7 +1213,7 @@ pub(super) fn poll_wait(
 }
 
 pub(super) fn poll_file(
-    file: &dyn fs::File,
+    file: &dyn fs::OpenFile,
     requested: u16,
     registrations: Option<&mut PollRegistrations>,
 ) -> u16 {
@@ -1313,7 +1226,10 @@ pub(super) fn poll_file(
                 Some((&registrations.callback, &mut registrations.tokens)),
             )
             .bits() as u16,
-        _ => file.poll_events(),
+        (Some(pollable), None) => pollable
+            .poll(PollEvents::from_bits_truncate(u32::from(interested)), None)
+            .bits() as u16,
+        (None, _) => (u16::from(file.readable()) | (u16::from(file.writable()) << 2)) & interested,
     };
     // POLLRDNORM and POLLWRNORM are aliases for normal read/write readiness.
     ready | ((ready & NORMAL) << 6)
@@ -1363,7 +1279,7 @@ pub fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: *mut i64, count: us
         if in_file.path_only() || !in_file.readable() {
             return Err(Errno::EBADF);
         }
-        if in_file.directory().is_some() || !in_file.supports_positioned_io() {
+        if in_file.as_any().is::<fs::DirectoryOpenFile>() || !supports_positioned_io(in_file.as_ref()) {
             return Err(Errno::EINVAL);
         }
         let token = current_user_token();
@@ -1396,42 +1312,40 @@ pub fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: *mut i64, count: us
             .inner_exclusive_access()
             .user_io_frames
             .push(Arc::clone(&frame));
-        let ptr = frame.ppn.bytes_ptr();
+        let page = frame.ppn.get_bytes_array();
+        let in_size = in_file.metadata().map_or(0, |meta| meta.size);
         let mut transferred = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(crate::config::PAGE_SIZE);
             let n_read = if let Some(off) = explicit_off {
-                if (off as u64) >= in_file.size() as u64 {
-                    0
+                if (off as u64) >= in_size {
+                    Ok(0)
                 } else {
-                    let rbuf = unsafe { UserBuffer::from_kernel_slice(ptr, chunk) };
-                    in_file.read_positioned(off as usize, rbuf)
+                    in_file.read_at(off as usize, &mut page[..chunk])
                 }
             } else {
-                let rbuf = unsafe { UserBuffer::from_kernel_slice(ptr, chunk) };
-                in_file.read_result(rbuf)
+                in_file.read(&mut page[..chunk])
             };
-            if n_read < 0 {
-                return if transferred > 0 { Ok(transferred as isize) } else { Errno::from_ret(n_read).map(|n| n as isize) };
-            }
-            if n_read == 0 {
-                break;
-            }
-            let n_read = n_read as usize;
-            let wbuf = unsafe { UserBuffer::from_kernel_slice(ptr, n_read) };
-            let out_arc: Arc<dyn fs::File> = out_file.clone();
-            let n_written = with_io_file(out_arc, |f| f.write(wbuf));
-            if n_written < 0 {
-                if explicit_off.is_none() {
-                    let _ = in_file.seek(-(n_read as isize));
+            let n_read = match n_read {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) if transferred > 0 => break,
+                Err(err) => return Err(err),
+            };
+            let out_arc: Arc<dyn fs::OpenFile> = out_file.clone();
+            let n_written = match with_io_file(out_arc, |f| f.write(&page[..n_read])) {
+                Ok(n) => n,
+                Err(err) => {
+                    if explicit_off.is_none() {
+                        let _ = in_file.seek(SeekFrom::Current(-(n_read as i64)));
+                    }
+                    return if transferred > 0 { Ok(transferred as isize) } else { Err(err) };
                 }
-                return if transferred > 0 { Ok(transferred as isize) } else { Errno::from_ret(n_written).map(|n| n as isize) };
-            }
-            let n_written = n_written as usize;
+            };
             if let Some(ref mut off) = explicit_off {
                 *off = off.saturating_add(n_written as i64);
             } else if n_written < n_read {
-                let _ = in_file.seek(-((n_read - n_written) as isize));
+                let _ = in_file.seek(SeekFrom::Current(-((n_read - n_written) as i64)));
             }
             transferred += n_written;
             remaining -= n_written;
@@ -1503,113 +1417,72 @@ pub fn sys_utimensat(dirfd: isize, path: *const u8, times: *const u8, flags: usi
         }
         return match file_by_fd(dirfd as usize) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
-            Ok(file) if file.space_usage().map_or(false, |(_, ro)| ro) => Err(Errno::EROFS),
+            Ok(file) if file.filesystem().map_or(false, |fs| fs.is_read_only()) => Err(Errno::EROFS),
             Ok(file) => {
-                let (fuid, fgid) = file.owner();
-                check_perm(file.mode(), fuid, fgid)?;
-                if both_omit { Ok(0) } else { Errno::from_ret(file.set_timestamps(parsed[0], parsed[1])) }
+                let meta = file.metadata()?;
+                check_perm(meta.mode, meta.uid, meta.gid)?;
+                if !both_omit {
+                    if let Some(inode) = file.inode() {
+                        inode.set_metadata(MetaPatch {
+                            atime: parsed[0].map(|(s, ns)| Timespec::new(s, ns)),
+                            mtime: parsed[1].map(|(s, ns)| Timespec::new(s, ns)),
+                            ..MetaPatch::default()
+                        })?;
+                    }
+                }
+                Ok(0)
             }
             Err(e) => Err(e),
         };
     }
     let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
-    translated_path(token, path)
-        .and_then(|raw| {
-            let resolved = resolve_at_with(dirfd, &raw, follow || raw.ends_with('/'))?;
-            check_path_search(&resolved)?;
-            if raw.ends_with('/') {
-                fs::require_directory(&resolved)?;
-            } else if !follow && fs::find_symlink(&resolved)?.is_some() {
-                if fs::space_usage(&resolved).map_or(false, |(_, ro)| ro) {
-                    return Err(Errno::EROFS);
-                }
-                let (fmode, fuid, fgid) = fs::path_mode_owner(&resolved)?;
-                check_perm(fmode, fuid, fgid)?;
-                return Ok(());
-            } else if !fs::exists(&resolved) {
-                return Err(Errno::ENOENT);
-            }
-            if fs::space_usage(&resolved).map_or(false, |(_, ro)| ro) {
-                return Err(Errno::EROFS);
-            }
-            let (fmode, fuid, fgid) = fs::path_mode_owner(&resolved)?;
-            check_perm(fmode, fuid, fgid)?;
-            if !both_omit {
-                fs::set_path_timestamps(&resolved, follow, parsed[0], parsed[1])?;
-            }
-            Ok(())
-        })
-        .map(|_| 0)
-}
-
-fn statfs(magic: u64, usage: Option<(easy_fs::SpaceUsage, bool)>) -> StatFs {
-    let (block_size, used, name_max, readonly) = match usage {
-        Some((usage, readonly)) => (easy_fs::BLOCK_SZ as i64, usage, easy_fs::NAME_LENGTH_LIMIT as i64, readonly),
-        None => (4096, easy_fs::SpaceUsage { blocks: 16384, free_blocks: 12000, inodes: 4096, free_inodes: 3000 }, 255, false),
-    };
-    StatFs {
-        f_type: magic as i64,
-        f_bsize: block_size,
-        f_blocks: used.blocks,
-        f_bfree: used.free_blocks,
-        f_bavail: used.free_blocks,
-        f_files: used.inodes,
-        f_ffree: used.free_inodes,
-        f_namelen: name_max,
-        f_frsize: block_size,
-        f_flags: i64::from(readonly),
-        ..StatFs::default()
+    let raw = translated_path(token, path)?;
+    let dentry = resolve_at_with(dirfd, &raw, follow)?;
+    check_path_search(&dentry)?;
+    if dentry.fs().map_or(false, |fs| fs.is_read_only()) {
+        return Err(Errno::EROFS);
     }
+    let inode = fs::inode_at(&dentry)?;
+    let meta = inode.metadata()?;
+    check_perm(meta.mode, meta.uid, meta.gid)?;
+    if !both_omit {
+        inode.set_metadata(MetaPatch {
+            atime: parsed[0].map(|(s, ns)| Timespec::new(s, ns)),
+            mtime: parsed[1].map(|(s, ns)| Timespec::new(s, ns)),
+            ..MetaPatch::default()
+        })?;
+    }
+    Ok(0)
 }
 
 pub fn sys_statfs(path: *const u8, buf: *mut u8) -> SysResult {
-    let result = (|| {
-        let raw = translated_path(current_user_token(), path)?;
-        let resolved = resolve_at(AT_FDCWD, &raw)?;
-        if raw.ends_with('/') {
-            fs::require_directory(&resolved)?;
-        } else if !fs::exists(&resolved) {
-            return Err(Errno::ENOENT);
-        }
-        Ok((fs::statfs_magic(&resolved), fs::space_usage(&resolved)))
-    })();
-    match result {
-        Ok((magic, usage)) => write_abi(current_user_token(), buf, &statfs(magic, usage)).map(|()| 0),
-        Err(errno) => Err(errno),
-    }
+    let token = current_user_token();
+    let raw = translated_path(token, path)?;
+    let dentry = resolve_at(AT_FDCWD, &raw)?;
+    let filesystem = dentry.fs().ok_or(Errno::ENOENT)?;
+    write_abi(token, buf, &fs::filesystem_stats(filesystem.as_ref())?).map(|()| 0)
 }
 
 pub fn sys_fstatfs(fd: usize, buf: *mut u8) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(file) => file,
-        Err(errno) => return Err(errno),
+    let file = file_by_fd(fd)?;
+    let stat = match file.filesystem() {
+        Some(filesystem) => fs::filesystem_stats(filesystem.as_ref())?,
+        None => fs::statfs_by_dev(fs::file_identity(file.as_ref()).map_or(0, |(device, _)| device))?,
     };
-    let magic = if let Some(directory) = file.directory() {
-        fs::statfs_magic(&directory.location().path())
-    } else if let Some((dev, _)) = file.stat_identity() {
-        fs::statfs_magic_for_dev(dev)
-    } else {
-        fs::mount::EXT4_MAGIC
-    };
-    write_abi(current_user_token(), buf, &statfs(magic, file.space_usage())).map(|()| 0)
+    write_abi(current_user_token(), buf, &stat).map(|()| 0)
 }
 
 /// lseek(62)：支持 SEEK_SET(0) / SEEK_CUR(1) / SEEK_END(2)
 pub fn sys_lseek(fd: usize, offset: isize, whence: usize) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(file) => file,
-        Err(errno) => return Err(errno),
-    };
+    let file = file_by_fd(fd)?;
     if file.path_only() { return Err(Errno::EBADF); }
-    match whence {
-        0 => Errno::from_ret(file.seek_to(offset)),
-        1 => Errno::from_ret(file.seek(offset)),
-        2 => {
-            let position = (file.size() as isize).checked_add(offset).ok_or(Errno::EOVERFLOW)?;
-            Errno::from_ret(file.seek_to(position))
-        }
-        _ => Err(Errno::EINVAL),
-    }
+    let pos = match whence {
+        0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| Errno::EINVAL)?),
+        1 => SeekFrom::Current(offset as i64),
+        2 => SeekFrom::End(offset as i64),
+        _ => return Err(Errno::EINVAL),
+    };
+    file.seek(pos)
 }
 
 fn read_iovecs(token: usize, iov: usize, count: usize) -> SysResult<alloc::vec::Vec<(usize, usize)>> {
@@ -1646,10 +1519,10 @@ pub(super) fn sys_positioned_io(args: [usize; 6], write: bool, vectored: bool, v
         if file.path_only() {
             return Err(Errno::EBADF);
         }
-        if file.directory().is_some() {
+        if file.as_any().is::<fs::DirectoryOpenFile>() {
             return Err(if write { Errno::EBADF } else { Errno::EISDIR });
         }
-        if !use_cursor && !file.supports_positioned_io() {
+        if !use_cursor && !supports_positioned_io(file.as_ref()) {
             return Err(Errno::ESPIPE);
         }
         if (write && !file.writable()) || (!write && !file.readable()) {
@@ -1680,7 +1553,7 @@ pub(super) fn sys_positioned_io(args: [usize; 6], write: bool, vectored: bool, v
         let mut remaining = if write || use_cursor {
             MAX_RW_COUNT
         } else {
-            file.size().saturating_sub(position as usize)
+            file.metadata().map_or(0, |meta| meta.size as usize).saturating_sub(position as usize)
         };
         let mut buffers = alloc::vec::Vec::new();
         for &(base, len) in segments {
@@ -1699,14 +1572,16 @@ pub(super) fn sys_positioned_io(args: [usize; 6], write: bool, vectored: bool, v
             return Ok(0);
         }
         let buffer = UserBuffer::new(buffers);
-        Ok(with_io_file(file, |file| match (write, use_cursor) {
-            (true, true) => file.write(buffer),
-            (false, true) => file.read_result(buffer),
-            (true, false) => file.write_positioned(position as usize, buffer),
-            (false, false) => file.read_positioned(position as usize, buffer),
-        }))
+        let target_offset = (!use_cursor).then_some(position as usize);
+        with_io_file(file, |file| {
+            if write {
+                write_user_buffer(file, buffer, target_offset)
+            } else {
+                read_user_buffer(file, buffer, target_offset)
+            }
+        })
     })();
-    result.map(|value| value as usize)
+    result
 }
 
 /// readv(65)：把多个 iovec 拼成一个 UserBuffer 后读出
@@ -1716,7 +1591,7 @@ pub fn sys_readv(fd: usize, iov: *const u8, iovcnt: usize) -> SysResult {
         if file.path_only() {
             return Err(Errno::EBADF);
         }
-        if file.directory().is_some() {
+        if file.as_any().is::<fs::DirectoryOpenFile>() {
             return Err(Errno::EISDIR); // EISDIR
         }
         if !file.readable() {
@@ -1744,48 +1619,45 @@ pub fn sys_readv(fd: usize, iov: *const u8, iovcnt: usize) -> SysResult {
         if buffers.is_empty() {
             return Ok(0);
         }
-        Ok(with_io_file(file, |file| {
-            file.read_result(UserBuffer::new(buffers))
-        }))
+        with_io_file(file, |file| {
+            read_user_buffer(file, UserBuffer::new(buffers), None)
+        })
     })();
-    result.map(|value| value as usize)
+    result
 }
 
 pub fn sys_ftruncate(fd: usize, len: isize) -> SysResult {
     if len < 0 {
         return Err(Errno::EINVAL);
     }
-    match file_by_fd(fd) {
-        Ok(file) if file.path_only() => Err(Errno::EBADF),
-        Ok(file) => Errno::from_ret(file.set_len(len as usize)),
-        Err(errno) => Err(errno),
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
     }
+    if file.filesystem().map_or(false, |fs| fs.is_read_only() || fs.fs_type() == "proc") {
+        return Err(Errno::EROFS);
+    }
+    if !file.writable() {
+        return Err(Errno::EINVAL);
+    }
+    file.inode().ok_or(Errno::EINVAL)?.truncate(len as usize).map(|()| 0)
 }
 
 pub fn sys_truncate(path: *const u8, len: isize) -> SysResult {
     if len < 0 {
         return Err(Errno::EINVAL);
     }
-    let result = (|| {
-        let raw = translated_path(current_user_token(), path)?;
-        let path = resolve_at(AT_FDCWD, &raw)?;
-        check_path_search(&path)?;
-        if raw.ends_with('/') {
-            fs::require_directory(&path)?;
-        }
-        let (fsuid, fsgid, groups) = current_fs_cred();
-        if fsuid != 0 {
-            let (fmode, fuid, fgid) = fs::path_mode_owner(&path)?;
-            if fmode & 0o170000 != 0o040000 {
-                check_mode_bits(fsuid, fsgid, &groups, fmode, fuid, fgid, 2)?;
-            }
-        }
-        fs::open_dyn(&path, OpenFlags::WRONLY)
-    })();
-    match result {
-        Ok(file) => Errno::from_ret(file.set_len(len as usize)),
-        Err(errno) => Err(errno),
+    let raw = translated_path(current_user_token(), path)?;
+    let dentry = resolve_at(AT_FDCWD, &raw)?;
+    check_path_search(&dentry)?;
+    let inode = fs::inode_at(&dentry)?;
+    let meta = inode.metadata()?;
+    if meta.kind == FileType::Directory {
+        return Err(Errno::EISDIR);
     }
+    check_dentry_access(meta, 2)?;
+    inode.truncate(len as usize)?;
+    Ok(0)
 }
 
 pub fn sys_fallocate(fd: usize, mode: u32, offset: isize, len: isize) -> SysResult {
@@ -1798,8 +1670,11 @@ pub fn sys_fallocate(fd: usize, mode: u32, offset: isize, len: isize) -> SysResu
     if file.path_only() || !file.writable() {
         return Err(Errno::EBADF); // EBADF
     }
-    if !file.supports_positioned_io() {
-        return if file.device_numbers().is_some() { Err(Errno::ENODEV) } else { Err(Errno::ESPIPE) };
+    if !supports_positioned_io(file.as_ref()) {
+        let is_dev = file
+            .metadata()
+            .map_or(false, |meta| matches!(meta.kind, FileType::CharDevice | FileType::BlockDevice));
+        return if is_dev { Err(Errno::ENODEV) } else { Err(Errno::ESPIPE) };
     }
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL); // EINVAL
@@ -1813,17 +1688,16 @@ pub fn sys_fallocate(fd: usize, mode: u32, offset: isize, len: isize) -> SysResu
     let Some(end) = offset.checked_add(len) else {
         return Err(Errno::EFBIG); // EFBIG
     };
-    if file.space_usage().map_or(false, |(_, readonly)| readonly) {
+    if file.filesystem().map_or(false, |fs| fs.is_read_only()) {
         return Err(Errno::EROFS); // EROFS
     }
+    let inode = file.inode().ok_or(Errno::EOPNOTSUPP)?;
     if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        return Errno::from_ret(file.punch_hole(offset as usize, len as usize));
+        inode.fallocate(mode, offset as usize, len as usize)?;
+        return Ok(0);
     }
-    if mode & FALLOC_FL_KEEP_SIZE == 0 && (end as usize) > file.size() {
-        let rc = file.set_len(end as usize);
-        if rc < 0 {
-            return Errno::from_ret(rc);
-        }
+    if mode & FALLOC_FL_KEEP_SIZE == 0 && (end as u64) > inode.metadata()?.size {
+        inode.truncate(end as usize)?;
     }
     Ok(0)
 }
@@ -1878,12 +1752,12 @@ pub fn sys_fchmod(fd: usize, mode: u32) -> SysResult {
         let inner = p.inner_exclusive_access();
         (inner.euid, inner.egid, inner.groups.clone())
     };
-    let (fuid, fgid) = file.owner();
-    let perm = match sanitize_chmod(euid, egid, &groups, fuid, fgid, mode) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    Errno::from_ret(file.set_mode(perm))
+    let meta = file.metadata()?;
+    let perm = sanitize_chmod(euid, egid, &groups, meta.uid, meta.gid, mode)?;
+    file.inode()
+        .ok_or(Errno::EROFS)?
+        .set_metadata(MetaPatch { mode: Some(perm), ..MetaPatch::default() })
+        .map(|()| 0)
 }
 
 pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> SysResult {
@@ -1905,10 +1779,10 @@ pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> S
             let inner = p.inner_exclusive_access();
             (inner.euid, inner.egid, inner.groups.clone())
         };
-        fs::mutate_path_meta(&resolved, |_fmode, fuid, fgid| {
-            let perm = sanitize_chmod(euid, egid, &groups, fuid, fgid, mode)?;
-            Ok((Some(perm), None, None))
-        })
+        let inode = fs::inode_at(&resolved)?;
+        let meta = inode.metadata()?;
+        let perm = sanitize_chmod(euid, egid, &groups, meta.uid, meta.gid, mode)?;
+        inode.set_metadata(MetaPatch { mode: Some(perm), ..MetaPatch::default() })
     })();
     result.map(|_| 0)
 }
@@ -1926,12 +1800,12 @@ pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> SysResult {
         let inner = p.inner_exclusive_access();
         (inner.euid, inner.egid, inner.groups.clone())
     };
-    let (fuid, fgid) = file.owner();
-    let (nu, ng) = match validate_chown(euid, egid, &groups, fuid, fgid, uid, gid) {
-        Ok(pair) => pair,
-        Err(e) => return Err(e),
-    };
-    Errno::from_ret(file.set_owner(nu, ng))
+    let meta = file.metadata()?;
+    let (nu, ng) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
+    file.inode()
+        .ok_or(Errno::EROFS)?
+        .set_metadata(MetaPatch { uid: nu, gid: ng, ..MetaPatch::default() })
+        .map(|()| 0)
 }
 
 pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: usize) -> SysResult {
@@ -1955,10 +1829,10 @@ pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: us
             let inner = p.inner_exclusive_access();
             (inner.euid, inner.egid, inner.groups.clone())
         };
-        fs::mutate_path_meta(&resolved, |_fmode, fuid, fgid| {
-            let (nu, ng) = validate_chown(euid, egid, &groups, fuid, fgid, uid, gid)?;
-            Ok((None, nu, ng))
-        })
+        let inode = fs::inode_at(&resolved)?;
+        let meta = inode.metadata()?;
+        let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
+        inode.set_metadata(MetaPatch { uid, gid, ..MetaPatch::default() })
     })();
     result.map(|_| 0)
 }
@@ -1993,12 +1867,13 @@ pub fn sys_linkat(
             }
             p
         };
-        let new_resolved = resolve_at_with(newdirfd, &new_raw, false)?;
-        check_parent_write(&new_resolved)?;
+        let (parent, name) = resolve_parent_at(newdirfd, &new_raw)?;
+        check_parent_write(&parent)?;
         if new_raw.ends_with('/') {
-            return Err(if fs::exists(&new_resolved) { Errno::EEXIST } else { Errno::ENOENT });
+            parent.lookup_child(&name)?;
+            return Err(Errno::EEXIST);
         }
-        fs::link_path(&old_resolved, &new_resolved)
+        parent.link_child(&name, &old_resolved).map(|_| ())
     })();
     result.map(|_| 0)
 }
@@ -2019,16 +1894,18 @@ pub fn sys_mknodat(dirfd: isize, path: *const u8, mode: u32, dev: usize) -> SysR
     }
     let result = (|| {
         let raw = translated_path(current_user_token(), path)?;
-        let resolved = resolve_at_with(dirfd, &raw, false)?;
-        check_parent_write(&resolved)?;
+        let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+        check_parent_write(&parent)?;
         if raw.ends_with('/') {
-            return Err(if fs::exists(&resolved) { Errno::EEXIST } else { Errno::ENOENT });
+            parent.lookup_child(&name)?;
+            return Err(Errno::EEXIST);
         }
         let d = dev as u64;
         let major = (((d >> 8) & 0xfff) | ((d >> 32) & !0xfff)) as u32;
         let minor = ((d & 0xff) | ((d >> 12) & !0xff)) as u32;
-        let perms = creation_permissions(mode);
-        fs::mknod_path(&resolved, ftype | perms, (major, minor))
+        let kind = FileType::from_mode(ftype).ok_or(Errno::EINVAL)?;
+        let spec = fs::create_spec(&parent, kind, creation_permissions(mode), (major, minor))?;
+        parent.create_child(&name, spec).map(|_| ())
     })();
     result.map(|_| 0)
 }
@@ -2065,7 +1942,10 @@ pub fn sys_sync_file_range(fd: usize, offset: i64, nbytes: i64, flags: u32) -> S
         return Err(Errno::EINVAL);
     }
     let len = if nbytes == 0 { usize::MAX } else { nbytes as usize };
-    file.sync_range(offset as usize, len).map(|_| 0)
+    if let Some(inode) = file.inode() {
+        inode.sync_range(offset as usize, len)?;
+    }
+    Ok(0)
 }
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> SysResult {
@@ -2096,7 +1976,7 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> SysResult {
         }
     }
     drop(inner);
-    if closed.iter().any(|f| f.is_tty()) {
+    if closed.iter().any(|file| fs::is_terminal(file.as_ref())) {
         proc.flush_tty();
     }
     for file in closed {
@@ -2122,7 +2002,7 @@ pub fn sys_splice(
         if in_file.path_only() || !in_file.readable() || out_file.path_only() || !out_file.writable() {
             return Err(Errno::EBADF);
         }
-        if out_file.status_flags() & 0o2000 != 0 {
+        if out_file.flags().bits() & 0o2000 != 0 {
             return Err(Errno::EINVAL); // O_APPEND on out_fd -> EINVAL in splice
         }
         let in_pipe = fs::as_pipe(in_file.as_ref());
@@ -2138,10 +2018,10 @@ pub fn sys_splice(
                 return Err(Errno::EINVAL);
             }
         }
-        if in_pipe.is_none() && (!in_file.supports_positioned_io() || in_file.directory().is_some()) {
+        if in_pipe.is_none() && (!supports_positioned_io(in_file.as_ref()) || in_file.as_any().is::<fs::DirectoryOpenFile>()) {
             return Err(Errno::EINVAL);
         }
-        if out_pipe.is_none() && (!out_file.supports_positioned_io() || out_file.directory().is_some()) {
+        if out_pipe.is_none() && (!supports_positioned_io(out_file.as_ref()) || out_file.as_any().is::<fs::DirectoryOpenFile>()) {
             return Err(Errno::EINVAL);
         }
         let token = current_user_token();
@@ -2186,26 +2066,32 @@ pub fn sys_splice(
                 if copied <= 0 {
                     copied
                 } else {
-                    let data = unsafe {
-                        UserBuffer::from_kernel_slice(buf.as_mut_ptr(), copied as usize)
-                    };
+                    let data = &buf[..copied as usize];
                     let written = if let Some(off) = out_off {
-                        out_file.write_positioned(off as usize, data)
+                        out_file.write_at(off as usize, data)
                     } else {
                         out_file.write(data)
                     };
-                    if written > 0 {
-                        input.consume_kernel(written as usize);
+                    match written {
+                        Ok(n) => {
+                            if n > 0 {
+                                input.consume_kernel(n);
+                            }
+                            n as isize
+                        }
+                        Err(err) => err.as_neg_isize(),
                     }
-                    written
                 }
             } else {
                 out_pipe.unwrap().splice_from_file(&mut buf[..chunk], nonblock || total > 0, |dst| {
-                    let data = unsafe { UserBuffer::from_kernel_slice(dst.as_mut_ptr(), dst.len()) };
-                    if let Some(off) = in_off {
-                        in_file.read_positioned(off as usize, data)
+                    let read = if let Some(off) = in_off {
+                        in_file.read_at(off as usize, dst)
                     } else {
-                        in_file.read_result(data)
+                        in_file.read(dst)
+                    };
+                    match read {
+                        Ok(n) => n as isize,
+                        Err(err) => err.as_neg_isize(),
                     }
                 })
             };
@@ -2270,7 +2156,8 @@ pub fn sys_vmsplice(fd: usize, iov: *const u8, nr_segs: usize, flags: u32) -> Sy
         if buffers.is_empty() {
             return Ok(0);
         }
-        Ok(with_io_file(file, |f| f.write(UserBuffer::new(buffers))))
+        with_io_file(file, |f| write_user_buffer(f, UserBuffer::new(buffers), None))
+            .map(|n| n as isize)
     })();
     result.map(|value| value as usize)
 }
@@ -2323,14 +2210,14 @@ pub fn sys_copy_file_range(
             || !in_file.readable()
             || out_file.path_only()
             || !out_file.writable()
-            || (out_file.status_flags() & 0o2000 != 0)
+            || (out_file.flags().bits() & 0o2000 != 0)
         {
             return Err(Errno::EBADF); // EBADF (including O_APPEND on out_fd)
         }
-        if in_file.directory().is_some() || out_file.directory().is_some() {
+        if in_file.as_any().is::<fs::DirectoryOpenFile>() || out_file.as_any().is::<fs::DirectoryOpenFile>() {
             return Err(Errno::EISDIR); // EISDIR
         }
-        if !in_file.supports_positioned_io() || !out_file.supports_positioned_io() {
+        if !supports_positioned_io(in_file.as_ref()) || !supports_positioned_io(out_file.as_ref()) {
             return Err(Errno::EINVAL); // EINVAL on pipes/devices/sockets
         }
         let token = current_user_token();
@@ -2359,15 +2246,15 @@ pub fn sys_copy_file_range(
             None
         };
         let mut remaining = len.min(MAX_RW_COUNT);
-        let cur_in = explicit_in.unwrap_or_else(|| in_file.seek(0).max(0) as i64);
-        let cur_out = explicit_out.unwrap_or_else(|| out_file.seek(0).max(0) as i64);
+        let cur_in = explicit_in.unwrap_or_else(|| in_file.seek(SeekFrom::Current(0)).unwrap_or(0) as i64);
+        let cur_out = explicit_out.unwrap_or_else(|| out_file.seek(SeekFrom::Current(0)).unwrap_or(0) as i64);
         if cur_in.checked_add(remaining as i64).is_none() || cur_out.checked_add(remaining as i64).is_none() {
             return Err(Errno::EOVERFLOW); // EOVERFLOW
         }
         if remaining == 0 {
             return Ok(0);
         }
-        if let (Some(id_a), Some(id_b)) = (in_file.stat_identity(), out_file.stat_identity()) {
+        if let (Some(id_a), Some(id_b)) = (fs::file_identity(in_file.as_ref()), fs::file_identity(out_file.as_ref())) {
             if id_a == id_b {
                 let a_end = cur_in + remaining as i64;
                 let b_end = cur_out + remaining as i64;
@@ -2376,43 +2263,40 @@ pub fn sys_copy_file_range(
                 }
             }
         }
+        let in_size = in_file.metadata().map_or(0, |meta| meta.size as usize);
         let mut buf = alloc::vec![0u8; remaining.min(4096)];
         let mut total = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(buf.len());
             let nr = if let Some(off) = explicit_in {
-                if (off as usize) >= in_file.size() {
-                    0
+                if (off as usize) >= in_size {
+                    Ok(0)
                 } else {
-                    let kb = unsafe { UserBuffer::from_kernel_slice(buf.as_mut_ptr(), chunk) };
-                    in_file.read_positioned(off as usize, kb)
+                    in_file.read_at(off as usize, &mut buf[..chunk])
                 }
             } else {
-                let kb = unsafe { UserBuffer::from_kernel_slice(buf.as_mut_ptr(), chunk) };
-                in_file.read_result(kb)
+                in_file.read(&mut buf[..chunk])
             };
-            if nr < 0 {
-                return if total > 0 { Ok(total as isize) } else { Errno::from_ret(nr).map(|n| n as isize) };
-            }
-            if nr == 0 {
-                break;
-            }
-            let nr = nr as usize;
+            let nr = match nr {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
             let nw = if let Some(off) = explicit_out {
-                let kb = unsafe { UserBuffer::from_kernel_slice(buf.as_mut_ptr(), nr) };
-                out_file.write_positioned(off as usize, kb)
+                out_file.write_at(off as usize, &buf[..nr])
             } else {
-                let kb = unsafe { UserBuffer::from_kernel_slice(buf.as_mut_ptr(), nr) };
-                out_file.write(kb)
+                out_file.write(&buf[..nr])
             };
-            if nw < 0 {
-                return if total > 0 { Ok(total as isize) } else { Errno::from_ret(nw).map(|n| n as isize) };
-            }
-            let nw = nw as usize;
+            let nw = match nw {
+                Ok(n) => n,
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
             if let Some(ref mut off) = explicit_in {
                 *off += nw as i64;
             } else if nw < nr {
-                let _ = in_file.seek(-((nr - nw) as isize));
+                let _ = in_file.seek(SeekFrom::Current(-((nr - nw) as i64)));
             }
             if let Some(ref mut off) = explicit_out {
                 *off += nw as i64;
@@ -2507,18 +2391,20 @@ pub fn sys_xattr(syscall_id: usize, args: [usize; 6]) -> SysResult {
                 return Err(Errno::EBADF);
             }
             // user.* xattrs are not permitted on symlinks or device/FIFO special files in Linux
-            let ftype = file.mode() & 0o170000;
+            let meta = file.metadata()?;
+            let ftype = meta.mode & 0o170000;
             if attr_name.starts_with("user.") && !matches!(ftype, 0o100000 | 0o040000) {
                 return if is_set || is_remove { Err(Errno::EPERM) } else { Err(Errno::ENODATA) };
             }
             let (fsuid, fsgid, groups) = current_fs_cred();
             if fsuid != 0 && !is_list {
-                let (fuid, fgid) = file.owner();
                 let want = if is_set || is_remove { 2 } else { 4 };
-                check_mode_bits(fsuid, fsgid, &groups, file.mode(), fuid, fgid, want)?;
+                check_mode_bits(fsuid, fsgid, &groups, meta.mode, meta.uid, meta.gid, want)?;
             }
             let set_ref = payload.as_ref().map(|(v, fl)| (v.as_slice(), *fl));
-            file.xattr_op(&attr_name, set_ref, is_remove)?
+            file.inode()
+                .ok_or(Errno::EOPNOTSUPP)?
+                .xattr_op(&attr_name, set_ref, is_remove)?
         } else {
             let raw_path = translated_path(token, args[0] as *const u8)?;
             let resolved = resolve_at_with(AT_FDCWD, &raw_path, follow || raw_path.ends_with('/'))?;
@@ -2526,7 +2412,8 @@ pub fn sys_xattr(syscall_id: usize, args: [usize; 6]) -> SysResult {
             if raw_path.ends_with('/') {
                 fs::require_directory(&resolved)?;
             }
-            let (fmode, fuid, fgid) = fs::path_mode_owner(&resolved)?;
+            let inode = fs::inode_at(&resolved)?;
+            let InodeMeta { mode: fmode, uid: fuid, gid: fgid, .. } = inode.metadata()?;
             let ftype = fmode & 0o170000;
             if attr_name.starts_with("user.") && !matches!(ftype, 0o100000 | 0o040000) {
                 return if is_set || is_remove { Err(Errno::EPERM) } else { Err(Errno::ENODATA) };
@@ -2537,7 +2424,7 @@ pub fn sys_xattr(syscall_id: usize, args: [usize; 6]) -> SysResult {
                 check_mode_bits(fsuid, fsgid, &groups, fmode, fuid, fgid, want)?;
             }
             let set_ref = payload.as_ref().map(|(v, fl)| (v.as_slice(), *fl));
-            fs::xattr_path_op(&resolved, follow, &attr_name, set_ref, is_remove)?
+            inode.xattr_op(&attr_name, set_ref, is_remove)?
         };
 
         if is_get || is_list {

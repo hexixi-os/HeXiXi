@@ -10,9 +10,9 @@ use hx_mm_types::PAGE_SIZE;
 use hx_sync::{IrqSpinLock, PollEvents, Pollable, RwSpinLock, WaitQueue, WaitToken, WakeCallback};
 
 use crate::{
-    resolve_parent, resolve_path, CacheAccess, CachedPage, Dentry, DirEntry, FileSystem,
+    resolve_parent, resolve_path, CacheAccess, CachedPage, CreateSpec, Dentry, DirEntry, FileSystem,
     FileSystemRegistry, FileSystemType, FileType, Inode, InodeMeta, MetaPatch, MountFlags,
-    OpenFile, PageCacheStats, PageCacheView,
+    OpenFile, PageCacheStats, PageCacheView, RENAME_NOREPLACE,
 };
 
 const MEMFS_MAGIC: u64 = 0x0102_1994;
@@ -37,16 +37,16 @@ impl MemPageCache {
 }
 
 impl PageCacheView for MemPageCache {
-    fn get_or_load_page(&self, page_idx: u64, _access: CacheAccess) -> SysResult<Arc<CachedPage>> {
+    fn get_or_load_page(&self, page_idx: u64, _access: CacheAccess) -> SysResult<Option<Arc<CachedPage>>> {
         let mut map = self.pages.lock();
         if let Some(page) = map.get(&page_idx) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(page));
+            return Ok(Some(Arc::clone(page)));
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         let page = Arc::new(CachedPage::new_heap(page_idx));
         map.insert(page_idx, Arc::clone(&page));
-        Ok(page)
+        Ok(Some(page))
     }
 
     fn mark_dirty(&self, page_idx: u64) {
@@ -195,7 +195,7 @@ impl Inode for MemInode {
         }
     }
 
-    fn create(&self, name: &str, kind: FileType, mode: u16) -> SysResult<Arc<dyn Inode>> {
+    fn create(&self, name: &str, spec: CreateSpec) -> SysResult<Arc<dyn Inode>> {
         if self.read_only {
             return Err(Errno::EROFS);
         }
@@ -208,15 +208,21 @@ impl Inode for MemInode {
             return Err(Errno::EEXIST);
         }
         let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
-        let child = match kind {
+        let child = match spec.kind {
             FileType::Directory => {
-                MemInode::new_dir(ino, self.fs_id, Arc::clone(&self.next_ino), mode, false)
+                MemInode::new_dir(ino, self.fs_id, Arc::clone(&self.next_ino), spec.mode, false)
             }
             FileType::Regular => {
-                MemInode::new_file(ino, self.fs_id, Arc::clone(&self.next_ino), mode, false)
+                MemInode::new_file(ino, self.fs_id, Arc::clone(&self.next_ino), spec.mode, false)
             }
             _ => return Err(Errno::EOPNOTSUPP),
         };
+        {
+            let mut meta = child.meta.lock();
+            meta.uid = spec.uid;
+            meta.gid = spec.gid;
+            meta.rdev = spec.rdev;
+        }
         entries.insert(String::from(name), Arc::clone(&child) as Arc<dyn Inode>);
         Ok(child)
     }
@@ -308,6 +314,7 @@ impl Inode for MemInode {
         old_name: &str,
         new_dir: &Arc<dyn Inode>,
         new_name: &str,
+        flags: u32,
     ) -> SysResult<()> {
         if self.read_only {
             return Err(Errno::EROFS);
@@ -329,6 +336,9 @@ impl Inode for MemInode {
             let src_node = entries.get(old_name).cloned().ok_or(Errno::ENOENT)?;
             let src_is_dir = src_node.metadata()?.kind == FileType::Directory;
             if let Some(existing) = entries.get(new_name) {
+                if flags & RENAME_NOREPLACE != 0 {
+                    return Err(Errno::EEXIST);
+                }
                 let dst_is_dir = existing.metadata()?.kind == FileType::Directory;
                 if src_is_dir && !dst_is_dir {
                     return Err(Errno::ENOTDIR);
@@ -372,6 +382,9 @@ impl Inode for MemInode {
         let src_node = src_entries.get(old_name).cloned().ok_or(Errno::ENOENT)?;
         let src_is_dir = src_node.metadata()?.kind == FileType::Directory;
         if let Some(existing) = dst_entries.get(new_name) {
+            if flags & RENAME_NOREPLACE != 0 {
+                return Err(Errno::EEXIST);
+            }
             let dst_is_dir = existing.metadata()?.kind == FileType::Directory;
             if src_is_dir && !dst_is_dir {
                 return Err(Errno::ENOTDIR);
@@ -439,7 +452,7 @@ impl Inode for MemInode {
             let pos = offset + done;
             let page_idx = (pos / PAGE_SIZE) as u64;
             let page_off = pos % PAGE_SIZE;
-            let page = cache.get_or_load_page(page_idx, CacheAccess::read())?;
+            let page = cache.get_or_load_page(page_idx, CacheAccess::read())?.expect("all memory-backed pages are cacheable");
             let n = page.read_bytes(page_off, &mut buf[done..to_read]);
             done += n;
         }
@@ -460,7 +473,7 @@ impl Inode for MemInode {
             let pos = offset + done;
             let page_idx = (pos / PAGE_SIZE) as u64;
             let page_off = pos % PAGE_SIZE;
-            let page = cache.get_or_load_page(page_idx, CacheAccess::Write)?;
+            let page = cache.get_or_load_page(page_idx, CacheAccess::Write)?.expect("all memory-backed pages are cacheable");
             let n = page.write_bytes(page_off, &buf[done..]);
             cache.mark_dirty(page_idx);
             done += n;
@@ -488,7 +501,7 @@ impl Inode for MemInode {
                     let tail = new_size % PAGE_SIZE;
                     if tail != 0 {
                         let page = cache
-                            .get_or_load_page((new_size / PAGE_SIZE) as u64, CacheAccess::Write)?;
+                            .get_or_load_page((new_size / PAGE_SIZE) as u64, CacheAccess::Write)?.expect("all memory-backed pages are cacheable");
                         page.zero_range(tail, PAGE_SIZE - tail);
                     }
                 }
@@ -768,8 +781,8 @@ fn registry_dynamic_mount_and_nested_mount_traversal() {
 
     let root_fs = reg.mount("tmpfs", "root", None, MountFlags::empty()).unwrap();
     let root = root_fs.root_dentry();
-    let mnt = root.create_child("mnt", FileType::Directory, 0o755).unwrap();
-    let _hidden = mnt.create_child("under_mount", FileType::Regular, 0o644).unwrap();
+    let mnt = root.create_child("mnt", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let _hidden = mnt.create_child("under_mount", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
 
     // Mount a second filesystem at /mnt via alias "ramfs"
     let sub_fs = reg.mount("ramfs", "sub", None, MountFlags::empty()).unwrap();
@@ -783,7 +796,7 @@ fn registry_dynamic_mount_and_nested_mount_traversal() {
 
     // Create file inside /mnt and verify `..` crosses cleanly back to root
     let sub_dir = resolved_mnt
-        .create_child("sub", FileType::Directory, 0o755)
+        .create_child("sub", CreateSpec::new(FileType::Directory, 0o755))
         .unwrap();
     assert_eq!(sub_dir.full_path(), "/mnt/sub");
     let back_to_root = resolve_path(&root, &sub_dir, "../..", true).unwrap();
@@ -791,7 +804,7 @@ fn registry_dynamic_mount_and_nested_mount_traversal() {
 
     // Cannot unlink or rename an active mountpoint
     assert_eq!(root.unlink_child("mnt", true), Err(Errno::EBUSY));
-    assert_eq!(root.rename_child("mnt", &root, "mnt2"), Err(Errno::EBUSY));
+    assert_eq!(root.rename_child("mnt", &root, "mnt2", 0), Err(Errno::EBUSY));
 
     // Unmount restores visibility of underlying directory
     mnt.unmount().unwrap();
@@ -802,8 +815,8 @@ fn registry_dynamic_mount_and_nested_mount_traversal() {
 fn path_resolution_symlinks_and_eloop_detection() {
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
-    let etc = root.create_child("etc", FileType::Directory, 0o755).unwrap();
-    let cfg = etc.create_child("app.conf", FileType::Regular, 0o644).unwrap();
+    let etc = root.create_child("etc", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let cfg = etc.create_child("app.conf", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
     let file = cfg
         .inode()
         .unwrap()
@@ -852,13 +865,13 @@ fn path_resolution_symlinks_and_eloop_detection() {
 fn rename_semantics_cross_dir_errors_and_exdev() {
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
-    let a = root.create_child("a", FileType::Directory, 0o755).unwrap();
-    let b = root.create_child("b", FileType::Directory, 0o755).unwrap();
-    let f = a.create_child("file.txt", FileType::Regular, 0o644).unwrap();
+    let a = root.create_child("a", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let b = root.create_child("b", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let f = a.create_child("file.txt", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
     f.inode().unwrap().write_at(0, b"payload").unwrap();
 
     // Cross-directory rename preserves inode and data
-    a.rename_child("file.txt", &b, "moved.txt").unwrap();
+    a.rename_child("file.txt", &b, "moved.txt", 0).unwrap();
     assert_eq!(resolve_path(&root, &root, "/a/file.txt", true).err(), Some(Errno::ENOENT));
     let moved = resolve_path(&root, &root, "/b/moved.txt", true).unwrap();
     let mut buf = [0u8; 16];
@@ -866,25 +879,68 @@ fn rename_semantics_cross_dir_errors_and_exdev() {
     assert_eq!(&buf[..n], b"payload");
 
     // Non-empty directory cannot be overwritten; file cannot overwrite dir; dir cannot move into self
-    let sub = b.create_child("sub", FileType::Directory, 0o755).unwrap();
-    sub.create_child("keep", FileType::Regular, 0o644).unwrap();
-    assert_eq!(root.rename_child("a", &b, "sub"), Err(Errno::ENOTEMPTY));
-    assert_eq!(b.rename_child("moved.txt", &b, "sub"), Err(Errno::EISDIR));
-    assert_eq!(root.rename_child("b", &sub, "cycle"), Err(Errno::EINVAL));
+    let sub = b.create_child("sub", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    sub.create_child("keep", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
+    assert_eq!(root.rename_child("a", &b, "sub", 0), Err(Errno::ENOTEMPTY));
+    assert_eq!(b.rename_child("moved.txt", &b, "sub", 0), Err(Errno::EISDIR));
+    assert_eq!(root.rename_child("b", &sub, "cycle", 0), Err(Errno::EINVAL));
 
     // Cross-mount rename fails with EXDEV
-    let mnt = root.create_child("mnt", FileType::Directory, 0o755).unwrap();
+    let mnt = root.create_child("mnt", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
     let sub_fs = TestMemFs::new(false);
     mnt.mount(sub_fs).unwrap();
     let mnt_eff = resolve_path(&root, &root, "/mnt", true).unwrap();
-    assert_eq!(b.rename_child("moved.txt", &mnt_eff, "x"), Err(Errno::EXDEV));
+    assert_eq!(b.rename_child("moved.txt", &mnt_eff, "x", 0), Err(Errno::EXDEV));
+}
+
+#[test]
+fn renamed_directory_keeps_open_dentry_and_cached_descendants() {
+    let fs = TestMemFs::new(false);
+    let root = fs.root_dentry();
+    let source = root.create_child("old", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let child = source.create_child("child", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    let destination = root.create_child("dest", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
+    assert_eq!(destination.lookup_child("new").err(), Some(Errno::ENOENT));
+
+    root.rename_child("old", &destination, "new", 0).unwrap();
+
+    assert_eq!(root.lookup_child("old").err(), Some(Errno::ENOENT));
+    assert!(Arc::ptr_eq(&destination.lookup_child("new").unwrap(), &source));
+    assert!(Arc::ptr_eq(&source.lookup_child("..").unwrap(), &destination));
+    assert!(Arc::ptr_eq(&source.lookup_child("child").unwrap(), &child));
+    assert_eq!(source.full_path(), "/dest/new");
+    assert_eq!(child.full_path(), "/dest/new/child");
+}
+
+#[test]
+fn rename_respects_noreplace_and_preserves_hard_links() {
+    let fs = TestMemFs::new(false);
+    let root = fs.root_dentry();
+    let spec = CreateSpec { uid: 42, gid: 17, ..CreateSpec::new(FileType::Regular, 0o640) };
+    let source = root.create_child("source", spec).unwrap();
+    let meta = source.inode().unwrap().metadata().unwrap();
+    assert_eq!((meta.uid, meta.gid, meta.mode & 0o777), (42, 17, 0o640));
+    let alias = root.link_child("alias", &source).unwrap();
+    assert_eq!(
+        root.rename_child("source", &root, "alias", RENAME_NOREPLACE),
+        Err(Errno::EEXIST)
+    );
+    root.rename_child("source", &root, "alias", 0).unwrap();
+    assert!(Arc::ptr_eq(&root.lookup_child("source").unwrap(), &source));
+    assert!(Arc::ptr_eq(&root.lookup_child("alias").unwrap(), &alias));
+
+    let target = root.create_child("target", spec).unwrap();
+    root.rename_child("source", &root, "target", 0).unwrap();
+    assert!(Arc::ptr_eq(&root.lookup_child("target").unwrap(), &source));
+    assert!(!target.is_connected());
+    assert!(target.inode().is_some());
 }
 
 #[test]
 fn page_cache_dirty_flush_truncate_and_open_file_decoupling() {
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
-    let d = root.create_child("data.bin", FileType::Regular, 0o644).unwrap();
+    let d = root.create_child("data.bin", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
     let inode = d.inode().unwrap();
     let file = inode
         .clone()
@@ -901,8 +957,8 @@ fn page_cache_dirty_flush_truncate_and_open_file_decoupling() {
 
     // Verify PageCacheView dirty tracking, flush_range, and truncate_from
     let cache = inode.page_cache().unwrap();
-    let p0 = cache.get_or_load_page(0, CacheAccess::read()).unwrap();
-    let p1 = cache.get_or_load_page(1, CacheAccess::read()).unwrap();
+    let p0 = cache.get_or_load_page(0, CacheAccess::read()).unwrap().unwrap();
+    let p1 = cache.get_or_load_page(1, CacheAccess::read()).unwrap().unwrap();
     assert!(p0.is_dirty() && p1.is_dirty());
     cache.flush_range(0, 2).unwrap();
     assert!(!p0.is_dirty() && !p1.is_dirty());
@@ -932,7 +988,7 @@ fn hard_link_nlink_and_negative_dcache_refresh() {
 
     // Populate a negative dcache entry, then create the file and verify positive lookup succeeds
     assert_eq!(root.lookup_child("ghost").err(), Some(Errno::ENOENT));
-    let orig = root.create_child("ghost", FileType::Regular, 0o644).unwrap();
+    let orig = root.create_child("ghost", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
     orig.inode().unwrap().write_at(0, b"shared").unwrap();
 
     // Hard link shares the same inode and increments nlink

@@ -1,24 +1,30 @@
 use hx_abi::Errno;
-use hx_abi::SysResult;
-use super::{ext4::Ext4File, pipe::PipeRingBuffer, symlink::Symlink, File, OpenFlags};
+use hx_abi::{OpenFlags, SysResult};
+use super::{ext4::Ext4Source, open_regular, pipe::PipeRingBuffer, symlink::Symlink};
 use crate::config::PAGE_SIZE;
 use crate::mm::{
     copy_live_bytes, frame_alloc_charged, ram_end, zero_live_bytes, FrameTracker, PhysPageNumExt,
-    UserBuffer,
 };
 use crate::sync::{IrqSpinLock, SleepMutex};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
+use hx_vfs_core::{CreateSpec, Dentry, FileSystem, FileType, Inode, MountFlags, OpenFile};
+
+use super::ext4;
+use super::mount::{EXT4_MAGIC, MSDOS_MAGIC, TMPFS_MAGIC};
+
+mod native;
+pub(super) use native::{MemFsType, OverlayFsType, OverlayInode};
+pub(crate) use native::{add_seals, mapping_page, seals, supports_mapped_writes};
 
 pub(super) type OverlayData = Arc<IrqSpinLock<OverlayContents>>;
 const MAX_DATA_PAGES: usize = 128 * 1024 * 1024 / PAGE_SIZE;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_PATH_BYTES: usize = 2 * 1024 * 1024;
-const MUTABLE_STATUS_FLAGS: u32 = 0o2000 | 0o4000 | 0o20000 | 0o40000 | 0o1000000;
 
 const F_SEAL_SEAL: u32 = 0x0001;
 const F_SEAL_SHRINK: u32 = 0x0002;
@@ -100,7 +106,6 @@ pub(super) struct OverlayDirectory {
     uid: AtomicU32,
     gid: AtomicU32,
     dev: u64,
-    mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
     mounted: Arc<AtomicBool>,
     detached: AtomicBool,
     pub(super) path: IrqSpinLock<String>,
@@ -119,46 +124,8 @@ impl OverlayDirectory {
         (self.uid.load(Ordering::Relaxed), self.gid.load(Ordering::Relaxed))
     }
 
-    pub(super) fn set_mode(&self, perm: u16) {
-        self.mode.store(0o40000 | (perm & 0o7777), Ordering::Relaxed);
-        self.times.lock().2 = now_ts();
-    }
-
-    pub(super) fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) {
-        if let Some(u) = uid {
-            self.uid.store(u, Ordering::Relaxed);
-        }
-        if let Some(g) = gid {
-            self.gid.store(g, Ordering::Relaxed);
-        }
-        self.times.lock().2 = now_ts();
-    }
-
     pub(super) fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
         *self.times.lock()
-    }
-
-    pub(super) fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) {
-        let mut t = self.times.lock();
-        if let Some(a) = atime {
-            t.0 = a;
-        }
-        if let Some(m) = mtime {
-            t.1 = m;
-        }
-        t.2 = now_ts();
-    }
-
-    pub(super) fn full_path(&self) -> String {
-        let rel = self.path.lock();
-        let prefix = self.mount_prefix.lock();
-        if prefix.is_empty() {
-            rel.clone()
-        } else if rel.is_empty() {
-            prefix.clone()
-        } else {
-            alloc::format!("{}/{}", prefix.as_str(), rel.as_str())
-        }
     }
 
     pub(super) fn is_live(&self) -> bool {
@@ -192,169 +159,6 @@ pub(super) struct SpecialNode {
     _charge: InodeCharge,
 }
 
-pub(super) struct SpecialFile {
-    node: Arc<SpecialNode>,
-    readable: bool,
-    writable: bool,
-    extra_flags: AtomicU32,
-}
-
-impl SpecialFile {
-    pub(super) fn new(node: Arc<SpecialNode>, readable: bool, writable: bool, flags: u32) -> Self {
-        Self {
-            node,
-            readable,
-            writable,
-            extra_flags: AtomicU32::new(flags & MUTABLE_STATUS_FLAGS),
-        }
-    }
-}
-
-impl File for SpecialFile {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-    fn readable(&self) -> bool {
-        self.readable
-    }
-    fn writable(&self) -> bool {
-        self.writable
-    }
-    fn status_flags(&self) -> u32 {
-        let acc = match (self.readable, self.writable) {
-            (true, true) => 2,
-            (false, true) => 1,
-            _ => 0,
-        };
-        acc | self.extra_flags.load(Ordering::Relaxed)
-    }
-    fn set_status_flags(&self, flags: u32) {
-        self.extra_flags
-            .store(flags & MUTABLE_STATUS_FLAGS, Ordering::Relaxed);
-    }
-    fn read(&self, _: UserBuffer) -> usize {
-        0
-    }
-    fn write(&self, buf: UserBuffer) -> isize {
-        buf.len() as isize
-    }
-    fn mode(&self) -> u16 {
-        self.node.mode.load(Ordering::Relaxed)
-    }
-    fn owner(&self) -> (u32, u32) {
-        (
-            self.node.uid.load(Ordering::Relaxed),
-            self.node.gid.load(Ordering::Relaxed),
-        )
-    }
-    fn set_mode(&self, perm: u16) -> isize {
-        let cur = self.node.mode.load(Ordering::Relaxed);
-        self.node
-            .mode
-            .store((cur & !0o7777) | (perm & 0o7777), Ordering::Relaxed);
-        self.node.times.lock().2 = now_ts();
-        0
-    }
-    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> isize {
-        if let Some(u) = uid {
-            self.node.uid.store(u, Ordering::Relaxed);
-        }
-        if let Some(g) = gid {
-            self.node.gid.store(g, Ordering::Relaxed);
-        }
-        self.node.times.lock().2 = now_ts();
-        0
-    }
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some((self.node.dev, u64::from(self.node.ino)))
-    }
-    fn device_numbers(&self) -> Option<(u32, u32)> {
-        Some(self.node.rdev)
-    }
-    fn link_count(&self) -> u32 {
-        self.node.nlink.load(Ordering::Relaxed)
-    }
-    fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.node.times.lock()
-    }
-    fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut t = self.node.times.lock();
-        if let Some(a) = atime {
-            t.0 = a;
-        }
-        if let Some(m) = mtime {
-            t.1 = m;
-        }
-        t.2 = now_ts();
-        0
-    }
-    fn xattr_op(
-        &self,
-        name: &str,
-        set_val: Option<(&[u8], usize)>,
-        remove: bool,
-    ) -> SysResult<Vec<u8>> {
-        apply_xattr_map(&mut self.node.xattrs.lock(), name, set_val, remove)
-    }
-}
-
-pub(super) struct FifoStatFile(pub(super) Arc<FifoNode>);
-
-impl File for FifoStatFile {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-    fn readable(&self) -> bool {
-        false
-    }
-    fn writable(&self) -> bool {
-        false
-    }
-    fn read(&self, _: UserBuffer) -> usize {
-        0
-    }
-    fn write(&self, _: UserBuffer) -> isize {
-        Errno::EBADF.as_neg_isize()
-    }
-    fn mode(&self) -> u16 {
-        self.0.mode.load(Ordering::Relaxed)
-    }
-    fn owner(&self) -> (u32, u32) {
-        (
-            self.0.uid.load(Ordering::Relaxed),
-            self.0.gid.load(Ordering::Relaxed),
-        )
-    }
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some((self.0.dev, u64::from(self.0.ino)))
-    }
-    fn link_count(&self) -> u32 {
-        self.0.nlink.load(Ordering::Relaxed)
-    }
-    fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        *self.0.times.lock()
-    }
-    fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut t = self.0.times.lock();
-        if let Some(a) = atime {
-            t.0 = a;
-        }
-        if let Some(m) = mtime {
-            t.1 = m;
-        }
-        t.2 = now_ts();
-        0
-    }
-    fn xattr_op(
-        &self,
-        name: &str,
-        set_val: Option<(&[u8], usize)>,
-        remove: bool,
-    ) -> SysResult<Vec<u8>> {
-        apply_xattr_map(&mut self.0.xattrs.lock(), name, set_val, remove)
-    }
-}
-
 #[derive(Clone)]
 pub(super) enum OverlayEntry {
     File(OverlayData),
@@ -363,31 +167,6 @@ pub(super) enum OverlayEntry {
     Fifo(Arc<FifoNode>),
     Special(Arc<SpecialNode>),
     Whiteout,
-}
-
-impl OverlayEntry {
-    pub(super) fn dirent(&self) -> Option<(u32, u8)> {
-        match self {
-            Self::File(data) => Some((data.lock().ino, 1)),
-            Self::Directory(dir) => Some((dir.ino, 2)),
-            Self::Symlink(link) => link.stat_identity().map(|(_, ino)| (ino as u32, 7)),
-            Self::Fifo(fifo) => Some((fifo.ino, 5)),
-            Self::Special(spec) => {
-                let ftype = match spec.mode.load(Ordering::Relaxed) & 0o170000 {
-                    0o020000 => 3, // CHR
-                    0o060000 => 4, // BLK
-                    0o140000 => 6, // SOCK
-                    _ => 0,
-                };
-                Some((spec.ino, ftype))
-            }
-            Self::Whiteout => None,
-        }
-    }
-}
-
-pub(super) fn directory_identity(dir: &OverlayDirectory) -> (u64, u64) {
-    (dir.dev, u64::from(dir.ino))
 }
 
 fn next_inode() -> u32 {
@@ -506,96 +285,83 @@ impl Drop for Namespace {
 pub(crate) struct MemFs {
     dev: u64,
     magic: u64,
-    mount_prefix: Arc<hx_sync::IrqSpinLock<String>>,
+    fs_id: usize,
+    fs_type: &'static str,
+    flags: MountFlags,
     mounted: Arc<AtomicBool>,
-    root: Arc<OverlayDirectory>,
+    root_dentry: Arc<Dentry>,
     entries: SleepMutex<Namespace>,
+    lower: Option<native::LowerRoot>,
+    transactions: SleepMutex<()>,
 }
 
 impl MemFs {
-    fn new_root_overlay() -> Self {
-        let mounted = Arc::new(AtomicBool::new(true));
-        let mount_prefix = Arc::new(hx_sync::IrqSpinLock::new(String::new()));
-        let ts = now_ts();
-        let root = Arc::new(OverlayDirectory {
-            mode: AtomicU16::new(0o40755),
-            uid: AtomicU32::new(0),
-            gid: AtomicU32::new(0),
-            dev: OVERLAY_DEVICE,
-            mount_prefix: Arc::clone(&mount_prefix),
-            mounted: Arc::clone(&mounted),
-            detached: AtomicBool::new(false),
-            path: IrqSpinLock::new(String::new()),
-            ino: 1,
-            times: IrqSpinLock::new((ts, ts, ts)),
-            xattrs: IrqSpinLock::new(BTreeMap::new()),
-            _charge: None,
-        });
-        Self {
-            dev: OVERLAY_DEVICE,
-            magic: 0xef53,
-            mount_prefix,
-            mounted,
-            root,
-            entries: SleepMutex::new(Namespace::default()),
-        }
+    pub(super) fn overlay_root() -> Arc<Self> {
+        Arc::clone(&OVERLAY)
     }
 
-    pub(super) fn new_mountable(mount_prefix: &str, magic: u64) -> SysResult<Arc<Self>> {
-        let charge = InodeCharge::new()?;
-        let dev = next_device();
+    fn new_root_overlay(dev: u64, flags: MountFlags) -> Arc<Self> {
+        let lower = super::EXT4.as_ref().and_then(native::LowerRoot::new);
+        Self::new_instance(dev, "ext4", EXT4_MAGIC, flags, lower, None)
+    }
+
+    fn new_memory(magic: u64, flags: MountFlags) -> SysResult<Arc<Self>> {
+        let name = match magic {
+            TMPFS_MAGIC => "tmpfs",
+            MSDOS_MAGIC => "vfat",
+            _ => "ext4",
+        };
+        Ok(Self::new_instance(next_device(), name, magic, flags, None, Some(InodeCharge::new()?)))
+    }
+
+    fn new_instance(
+        dev: u64,
+        fs_type: &'static str,
+        magic: u64,
+        flags: MountFlags,
+        lower: Option<native::LowerRoot>,
+        charge: Option<InodeCharge>,
+    ) -> Arc<Self> {
+        let is_root_overlay = charge.is_none();
         let mounted = Arc::new(AtomicBool::new(true));
-        let prefix = Arc::new(hx_sync::IrqSpinLock::new(String::from(mount_prefix)));
-        let root_mode = if magic == 0x0102_1994 { 0o41777 } else { 0o40755 };
-        let (fsuid, fsgid) = current_fsuid_fsgid();
+        let root_mode = if magic == TMPFS_MAGIC { 0o41777 } else { 0o40755 };
+        let (mode, uid, gid) = lower.as_ref().map_or_else(|| {
+            let (uid, gid) = if is_root_overlay { (0, 0) } else { current_fsuid_fsgid() };
+            (root_mode, uid, gid)
+        }, |lower| (lower.root.mode, lower.root.uid, lower.root.gid));
         let ts = now_ts();
         let root = Arc::new(OverlayDirectory {
-            mode: AtomicU16::new(root_mode),
-            uid: AtomicU32::new(fsuid),
-            gid: AtomicU32::new(fsgid),
+            mode: AtomicU16::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
             dev,
-            mount_prefix: Arc::clone(&prefix),
             mounted: Arc::clone(&mounted),
             detached: AtomicBool::new(false),
             path: IrqSpinLock::new(String::new()),
-            ino: next_inode(),
+            ino: if is_root_overlay { 2 } else { next_inode() },
             times: IrqSpinLock::new((ts, ts, ts)),
             xattrs: IrqSpinLock::new(BTreeMap::new()),
-            _charge: Some(charge),
+            _charge: charge,
         });
-        Ok(Arc::new(Self {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let fs_weak: Weak<dyn FileSystem> = weak.clone();
+            let root_dentry = Dentry::new_root(fs_weak, OverlayInode::root(weak.clone(), Arc::clone(&root)));
+            Self {
             dev,
             magic,
-            mount_prefix: prefix,
+            fs_id: super::page_cache::new_fs_id(),
+            fs_type,
+            flags,
             mounted,
-            root,
+            root_dentry,
             entries: SleepMutex::new(Namespace::default()),
-        }))
+            lower,
+            transactions: SleepMutex::new(()),
+        }})
     }
 
-    pub(super) fn set_mount_prefix(&self, mount_prefix: &str) {
-        let mut p = self.mount_prefix.lock();
-        p.clear();
-        p.push_str(mount_prefix);
-    }
-
-    pub(super) fn dev(&self) -> u64 {
-        self.dev
-    }
-
-    pub(super) fn magic(&self) -> u64 {
-        self.magic
-    }
-
-    pub(super) fn root_ino(&self) -> u32 {
-        self.root.ino
-    }
-
-    pub(super) fn root_dir(&self) -> Arc<OverlayDirectory> {
-        Arc::clone(&self.root)
-    }
-
-    pub(super) fn unmount(&self) {
+    fn unmount(&self) {
+        let _guard = self.transactions.lock();
         self.mounted.store(false, Ordering::Relaxed);
         let removed = self.entries.lock().clear();
         for entry in removed {
@@ -607,104 +373,56 @@ impl MemFs {
         self.entries.lock().entries.get(name).cloned()
     }
 
-    pub(super) fn new_file(&self, lower: Option<Ext4File>, linked: bool, permissions: u16) -> SysResult<OverlayData> {
-        new_file_with_dev(self.dev, lower, linked, permissions, None, None)
-    }
-
-    pub(super) fn create_with_gid(
-        &self,
-        name: &str,
-        lower: Option<Ext4File>,
-        permissions: u16,
-        gid_override: Option<u32>,
-    ) -> SysResult<OverlayData> {
+    fn create_entry(&self, name: &str, spec: CreateSpec) -> SysResult<OverlayEntry> {
         let mut entries = self.entries.lock();
-        if let Some(OverlayEntry::File(data)) = entries.entries.get(name) {
-            return Ok(data.clone());
-        }
         entries.check_insert(name)?;
-        let data = new_file_with_dev(self.dev, lower, true, permissions, gid_override, None)?;
-        entries.insert(String::from(name), OverlayEntry::File(data.clone()));
-        Ok(data)
-    }
-
-    pub(super) fn mkdir_with_gid(
-        &self,
-        name: &str,
-        permissions: u16,
-        gid_override: Option<u32>,
-    ) -> SysResult<()> {
-        let (fsuid, fsgid) = current_fsuid_fsgid();
-        let gid = gid_override.unwrap_or(fsgid);
+        let mode = spec.kind.mode_bits() | (spec.mode & 0o7777);
         let ts = now_ts();
-        let mut entries = self.entries.lock();
-        entries.check_insert(name)?;
-        let directory = Arc::new(OverlayDirectory {
-            mode: AtomicU16::new(0o40000 | permissions),
-            uid: AtomicU32::new(fsuid),
-            gid: AtomicU32::new(gid),
-            dev: self.dev,
-            mount_prefix: Arc::clone(&self.mount_prefix),
-            mounted: Arc::clone(&self.mounted),
-            detached: AtomicBool::new(false),
-            path: IrqSpinLock::new(String::from(name)),
-            ino: next_inode(),
-            times: IrqSpinLock::new((ts, ts, ts)),
-            xattrs: IrqSpinLock::new(BTreeMap::new()),
-            _charge: Some(InodeCharge::new()?),
-        });
-        entries.insert(String::from(name), OverlayEntry::Directory(directory));
-        Ok(())
-    }
-
-    pub(super) fn mknod(
-        &self,
-        name: &str,
-        mode: u16,
-        rdev: (u32, u32),
-        gid_override: Option<u32>,
-    ) -> SysResult<()> {
-        let ftype = mode & 0o170000;
-        let perms = mode & 0o7777;
-        if ftype == 0 || ftype == 0o100000 {
-            let _ = self.create_with_gid(name, None, perms, gid_override)?;
-            return Ok(());
-        }
-        let (fsuid, fsgid) = current_fsuid_fsgid();
-        let gid = gid_override.unwrap_or(fsgid);
-        let ts = now_ts();
-        let charge = InodeCharge::new()?;
-        let mut entries = self.entries.lock();
-        entries.check_insert(name)?;
-        let entry = if ftype == 0o010000 {
-            OverlayEntry::Fifo(Arc::new(FifoNode {
-                mode: AtomicU16::new(0o010000 | perms),
-                uid: AtomicU32::new(fsuid),
-                gid: AtomicU32::new(gid),
+        let entry = match spec.kind {
+            FileType::Regular => OverlayEntry::File(new_file_with_dev(
+                self.dev, None, true, spec.mode & 0o7777, Some((spec.uid, spec.gid)), None,
+            )?),
+            FileType::Directory => OverlayEntry::Directory(Arc::new(OverlayDirectory {
+                mode: AtomicU16::new(mode),
+                uid: AtomicU32::new(spec.uid),
+                gid: AtomicU32::new(spec.gid),
+                dev: self.dev,
+                mounted: Arc::clone(&self.mounted),
+                detached: AtomicBool::new(false),
+                path: IrqSpinLock::new(String::from(name)),
+                ino: next_inode(),
+                times: IrqSpinLock::new((ts, ts, ts)),
+                xattrs: IrqSpinLock::new(BTreeMap::new()),
+                _charge: Some(InodeCharge::new()?),
+            })),
+            FileType::Fifo => OverlayEntry::Fifo(Arc::new(FifoNode {
+                mode: AtomicU16::new(mode),
+                uid: AtomicU32::new(spec.uid),
+                gid: AtomicU32::new(spec.gid),
                 dev: self.dev,
                 ino: next_inode(),
                 nlink: AtomicU32::new(1),
                 times: IrqSpinLock::new((ts, ts, ts)),
                 xattrs: IrqSpinLock::new(BTreeMap::new()),
                 buffer: Arc::new(IrqSpinLock::new(PipeRingBuffer::new_fifo())),
-                _charge: charge,
-            }))
-        } else {
-            OverlayEntry::Special(Arc::new(SpecialNode {
-                mode: AtomicU16::new(ftype | perms),
-                uid: AtomicU32::new(fsuid),
-                gid: AtomicU32::new(gid),
+                _charge: InodeCharge::new()?,
+            })),
+            FileType::Symlink => return Err(Errno::EINVAL),
+            _ => OverlayEntry::Special(Arc::new(SpecialNode {
+                mode: AtomicU16::new(mode),
+                uid: AtomicU32::new(spec.uid),
+                gid: AtomicU32::new(spec.gid),
                 dev: self.dev,
                 ino: next_inode(),
-                rdev,
+                rdev: spec.rdev,
                 nlink: AtomicU32::new(1),
                 times: IrqSpinLock::new((ts, ts, ts)),
                 xattrs: IrqSpinLock::new(BTreeMap::new()),
-                _charge: charge,
-            }))
+                _charge: InodeCharge::new()?,
+            })),
         };
-        entries.insert(String::from(name), entry);
-        Ok(())
+        entries.insert(String::from(name), entry.clone());
+        Ok(entry)
     }
 
     pub(super) fn link_entry(&self, new_name: &str, entry: OverlayEntry) -> SysResult<()> {
@@ -734,17 +452,19 @@ impl MemFs {
         Ok(())
     }
 
-    pub(super) fn symlink(&self, name: &str, target: Vec<u8>) -> SysResult<()> {
+    fn symlink(&self, name: &str, target: Vec<u8>, gid: Option<u32>) -> SysResult<OverlayEntry> {
         let mut entries = self.entries.lock();
         entries.check_insert(name)?;
         let charge = SymlinkCharge::new(target.len())?;
         let link = Arc::new(Symlink::new(
             target,
-            Some((self.dev, u64::from(next_inode()))),
+            (self.dev, u64::from(next_inode())),
             Some(charge),
         ));
-        entries.insert(String::from(name), OverlayEntry::Symlink(link));
-        Ok(())
+        link.set_owner_ids(None, gid);
+        let entry = OverlayEntry::Symlink(link);
+        entries.insert(String::from(name), entry.clone());
+        Ok(entry)
     }
 
     pub(super) fn unlink(&self, name: &str, hide_lower: bool, directory: bool) -> SysResult<()> {
@@ -789,12 +509,9 @@ impl MemFs {
         if let OverlayEntry::Directory(dir) = &source {
             let destination_children = child_paths(&entries.entries, new);
             let paths = child_paths(&entries.entries, old);
-            let prefix_len = self.mount_prefix.lock().len();
-            let prefix_extra = if prefix_len == 0 {
-                0
-            } else {
-                prefix_len + 1
-            };
+            let prefix_extra = self.root_dentry.mountpoint_dentry().map_or(0, |mountpoint| {
+                mountpoint.full_path().len()
+            });
             if paths
                 .iter()
                 .any(|path| prefix_extra + new.len() + path.len() - old.len() >= 4096)
@@ -848,61 +565,36 @@ impl MemFs {
 }
 
 lazy_static! {
-    static ref OVERLAY: MemFs = MemFs::new_root_overlay();
+    static ref OVERLAY: Arc<MemFs> = MemFs::new_root_overlay(OVERLAY_DEVICE, MountFlags::empty());
 }
 
-pub(super) fn overlay_get(name: &str) -> Option<OverlayEntry> {
-    OVERLAY.get(name)
-}
-
-pub(super) fn overlay_create(name: &str, lower: Option<Ext4File>, permissions: u16) -> SysResult<OverlayData> {
-    OVERLAY.create_with_gid(name, lower, permissions, None)
-}
-
-pub(super) fn overlay_create_with_gid(
-    name: &str,
-    lower: Option<Ext4File>,
-    permissions: u16,
-    gid_override: Option<u32>,
-) -> SysResult<OverlayData> {
-    OVERLAY.create_with_gid(name, lower, permissions, gid_override)
-}
-
-pub(super) fn new_file(lower: Option<Ext4File>, linked: bool, permissions: u16) -> SysResult<OverlayData> {
-    new_file_with_dev(OVERLAY_DEVICE, lower, linked, permissions, None, None)
-}
-
-pub(crate) fn new_memfd_file(allow_sealing: bool) -> SysResult<Arc<dyn File + Send + Sync>> {
+pub(crate) fn new_memfd_file(allow_sealing: bool) -> SysResult<Arc<dyn OpenFile>> {
     let initial_seals = Some(if allow_sealing { 0 } else { F_SEAL_SEAL });
     let data = new_file_with_dev(OVERLAY_DEVICE, None, false, 0o777, None, initial_seals)?;
-    Ok(Arc::new(OverlayFile::new(data, OpenFlags::RDWR)))
+    open_regular(OverlayInode::anonymous(data), None, OpenFlags::RDWR)
 }
 
-pub(crate) fn new_shm_backing(size: usize) -> SysResult<Arc<dyn File + Send + Sync>> {
+pub(crate) fn new_shm_backing(size: usize) -> SysResult<Arc<dyn OpenFile>> {
     let data = new_file_with_dev(OVERLAY_DEVICE, None, false, 0o666, None, None)?;
-    resize(&data, size);
-    Ok(Arc::new(OverlayFile::new(data, OpenFlags::RDWR)))
+    let inode = OverlayInode::anonymous(data);
+    inode.truncate(size)?;
+    open_regular(inode, None, OpenFlags::RDWR)
 }
 
 fn new_file_with_dev(
     dev: u64,
-    lower: Option<Ext4File>,
+    lower: Option<Ext4Source>,
     linked: bool,
     permissions: u16,
-    gid_override: Option<u32>,
+    owner: Option<(u32, u32)>,
     seals: Option<u32>,
 ) -> SysResult<OverlayData> {
     let charge = InodeCharge::new()?;
-    let len = lower.as_ref().map_or(0, Ext4File::len);
-    let (uid, mut gid) = match lower.as_ref() {
+    let len = lower.as_ref().map_or(0, Ext4Source::len);
+    let (uid, gid) = match lower.as_ref() {
         Some(f) => f.owner(),
-        None => current_fsuid_fsgid(),
+        None => owner.unwrap_or_else(current_fsuid_fsgid),
     };
-    if lower.is_none() {
-        if let Some(g) = gid_override {
-            gid = g;
-        }
-    }
     let ts = now_ts();
     Ok(Arc::new(IrqSpinLock::new(OverlayContents {
             mode: 0o100000 | permissions,
@@ -924,22 +616,6 @@ fn new_file_with_dev(
                 pages: BTreeMap::new(),
             },
         })))
-}
-
-pub(super) fn overlay_mkdir_with_gid(name: &str, permissions: u16, gid_override: Option<u32>) -> SysResult<()> {
-    OVERLAY.mkdir_with_gid(name, permissions, gid_override)
-}
-
-pub(super) fn overlay_mknod(name: &str, mode: u16, rdev: (u32, u32), gid_override: Option<u32>) -> SysResult<()> {
-    OVERLAY.mknod(name, mode, rdev, gid_override)
-}
-
-pub(super) fn overlay_link(new_name: &str, entry: OverlayEntry) -> SysResult<()> {
-    OVERLAY.link_entry(new_name, entry)
-}
-
-pub(super) fn overlay_symlink(name: &str, target: Vec<u8>) -> SysResult<()> {
-    OVERLAY.symlink(name, target)
 }
 
 fn detach(entry: Option<OverlayEntry>) {
@@ -977,23 +653,6 @@ fn child_paths(entries: &BTreeMap<String, OverlayEntry>, name: &str) -> Vec<Stri
         .collect()
 }
 
-pub(super) fn overlay_unlink(name: &str, hide_lower: bool, directory: bool) -> SysResult<()> {
-    OVERLAY.unlink(name, hide_lower, directory)
-}
-
-pub(super) fn overlay_rename(
-    old: &str,
-    new: &str,
-    source: OverlayEntry,
-    hide_lower: bool,
-) -> SysResult<()> {
-    OVERLAY.rename(old, new, source, hide_lower)
-}
-
-pub(super) fn overlay_children(directory: &str) -> BTreeMap<String, OverlayEntry> {
-    OVERLAY.children(directory)
-}
-
 /// The in-memory file owns its pages. MAP_SHARED takes another reference to the same frames.
 pub(super) struct OverlayContents {
     pub(super) mode: u16,
@@ -1013,15 +672,14 @@ pub(super) struct OverlayContents {
 
 pub struct FileData {
     pub(super) len: usize,
-    lower: Option<Arc<Ext4File>>,
+    lower: Option<Arc<Ext4Source>>,
     lower_len: usize,
     pages: BTreeMap<usize, Arc<FrameTracker>>,
 }
 
-pub(super) fn resize(data: &OverlayData, len: usize) {
-    let (identity, retired) = {
+fn resize(data: &OverlayData, len: usize, identity: (u64, u64)) {
+    let retired = {
         let mut data = data.lock();
-        let identity = data.identity();
         let ts = now_ts();
         data.mtime = ts;
         data.ctime = ts;
@@ -1041,7 +699,7 @@ pub(super) fn resize(data: &OverlayData, len: usize) {
             None
         };
         contents.len = len;
-        (identity, retired)
+        retired
     };
     if let Some(retired) = retired {
         let first_invalid = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -1051,10 +709,6 @@ pub(super) fn resize(data: &OverlayData, len: usize) {
 }
 
 impl OverlayContents {
-    fn identity(&self) -> (u64, u64) {
-        (self.dev, u64::from(self.ino))
-    }
-
     pub(super) fn len(&self) -> usize {
         self.contents.len
     }
@@ -1069,7 +723,7 @@ fn alloc_overlay_page() -> Option<Arc<FrameTracker>> {
 }
 
 impl FileData {
-    fn lower_span(&self, offset: usize) -> Option<(Arc<Ext4File>, usize)> {
+    fn lower_span(&self, offset: usize) -> Option<(Arc<Ext4Source>, usize)> {
         let count = self.lower_len.saturating_sub(offset);
         if count == 0 {
             return None;
@@ -1124,7 +778,7 @@ fn read_chunk(
     offset: usize,
     bytes: &mut [u8],
     page: Option<&Arc<FrameTracker>>,
-    lower: Option<(Arc<Ext4File>, usize)>,
+    lower: Option<(Arc<Ext4Source>, usize)>,
 ) {
     if let Some(page) = page {
         unsafe {
@@ -1144,426 +798,169 @@ fn read_chunk(
     }
 }
 
-pub(super) struct OverlayFile {
-    data: OverlayData,
-    offset: SleepMutex<usize>,
-    flags: OpenFlags,
-    status: AtomicU32,
-}
-
-impl OverlayFile {
-    pub(super) fn new(data: OverlayData, flags: OpenFlags) -> Self {
-        Self::new_with_status(data, flags, 0)
-    }
-
-    pub(super) fn new_with_status(data: OverlayData, flags: OpenFlags, extra: u32) -> Self {
-        let mut st = extra & MUTABLE_STATUS_FLAGS;
-        if flags.contains(OpenFlags::APPEND) {
-            st |= 0o2000;
-        }
-        Self {
-            data,
-            offset: SleepMutex::new(0),
-            flags,
-            status: AtomicU32::new(st),
-        }
-    }
-
-    fn read_buffer(&self, start: usize, buf: UserBuffer) -> usize {
-        if self.status.load(Ordering::Relaxed) & 0o1000000 == 0 {
-            self.data.lock().atime = now_ts();
-        }
-        let mut offset = start;
-        let mut scratch = Vec::new();
-        for chunk in buf.buffers {
-            let n = chunk.write_with(&mut scratch, |bytes| {
-                let mut copied = 0;
-                while copied < bytes.len() {
-                    let pos = offset + copied;
-                    let (count, page, lower) = {
-                        let inode = self.data.lock();
-                        let data = &inode.contents;
-                        let count = data.len.saturating_sub(pos)
-                            .min(bytes.len() - copied)
-                            .min(PAGE_SIZE - pos % PAGE_SIZE);
-                        if count == 0 {
-                            break;
-                        }
-                        let page = data.pages.get(&(pos / PAGE_SIZE)).cloned();
-                        let lower = if page.is_none() { data.lower_span(pos) } else { None };
-                        (count, page, lower)
-                    };
-                    read_chunk(pos, &mut bytes[copied..copied + count], page.as_ref(), lower);
-                    copied += count;
-                }
-                copied
-            });
-            offset += n;
-            if n < chunk.len() {
-                break;
-            }
-        }
-        offset - start
-    }
-
-    fn load_page(&self, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
-        let index = offset / PAGE_SIZE;
-        let lower = {
-            let inode = self.data.lock();
-            let data = &inode.contents;
-            if let Some(page) = data.pages.get(&index) {
-                return Some(page.clone());
-            }
-            data.lower_span(offset)
-        };
-        let page = if shared {
-            alloc_overlay_page()?
-        } else {
-            Arc::new(crate::mm::frame_alloc()?)
-        };
-        if lower.is_some() {
-            read_chunk(offset, page.ppn.get_bytes_array(), None, lower);
-        }
-        if shared {
-            let mut inode = self.data.lock();
-            Some(inode.contents.pages.entry(index).or_insert(page).clone())
-        } else {
-            Some(page)
-        }
-    }
-
-    unsafe fn copy_in(&self, offset: usize, src: *const u8, len: usize) -> usize {
-        let mut written = 0;
-        while written < len {
-            let pos = offset + written;
-            let start = pos % PAGE_SIZE;
-            let count = (len - written).min(PAGE_SIZE - start);
-            let Some(page) = self.load_page(pos - start, true) else {
-                break;
-            };
-            copy_live_bytes(src.add(written), page.ppn.bytes_ptr().add(start), count);
-            let mut inode = self.data.lock();
-            let data = &mut inode.contents;
-            if data.len < pos {
-                data.zero_tail(data.len, (data.len % PAGE_SIZE + pos - data.len).min(PAGE_SIZE));
-            }
-            data.len = data.len.max(pos + count);
-            written += count;
-        }
-        written
-    }
-
-    fn write_buffer(&self, start: usize, buf: UserBuffer, positioned: bool) -> SysResult<(usize, usize)> {
-
-        let d = self.data.lock();
-        if let Some(seals) = d.seals {
-            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                return Err(Errno::EPERM);
-            }
-        }
-        let append = !positioned && (self.status.load(Ordering::Relaxed) & 0o2000 != 0);
-        let mut position = if append { d.contents.len } else { start };
-        let total_req: usize = buf.buffers.iter().map(|c| c.len()).sum();
-        if let Some(seals) = d.seals {
-            if seals & F_SEAL_GROW != 0 && position.saturating_add(total_req) > d.contents.len {
-                return Err(Errno::EPERM);
-            }
-        }
-        drop(d);
-        let first = position;
-        for chunk in buf.buffers {
-            let len = chunk.len();
-            if len == 0 {
-                continue;
-            }
-            let count = len.min((isize::MAX as usize).saturating_sub(position));
+fn read_data(data: &OverlayData, offset: usize, buf: &mut [u8]) -> usize {
+    let mut copied = 0;
+    while copied < buf.len() {
+        let pos = offset + copied;
+        let (count, page, lower) = {
+            let inode = data.lock();
+            let contents = &inode.contents;
+            let count = (buf.len() - copied)
+                .min(contents.len.saturating_sub(pos))
+                .min(PAGE_SIZE - pos % PAGE_SIZE);
             if count == 0 {
-                if position == first {
-                    return Err(Errno::EFBIG);
-                }
                 break;
             }
-            let n = unsafe { self.copy_in(position, chunk.as_ptr(), count) };
-            if n == 0 && position == first {
-                return Err(Errno::ENOSPC);
-            }
-            position += n;
-            if n < len {
-                break;
-            }
+            let page = contents.pages.get(&(pos / PAGE_SIZE)).cloned();
+            let lower = if page.is_none() { contents.lower_span(pos) } else { None };
+            (count, page, lower)
+        };
+        read_chunk(pos, &mut buf[copied..copied + count], page.as_ref(), lower);
+        copied += count;
+    }
+    copied
+}
+
+fn load_page(data: &OverlayData, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
+    let index = offset / PAGE_SIZE;
+    let lower = {
+        let inode = data.lock();
+        let contents = &inode.contents;
+        if let Some(page) = contents.pages.get(&index) {
+            return Some(page.clone());
         }
-        if position > first {
-            let ts = now_ts();
-            let (euid, _) = current_fsuid_fsgid();
-            let mut d = self.data.lock();
-            d.mtime = ts;
-            d.ctime = ts;
-            // Clear SUID/SGID on write by non-root (or POSIX write semantics)
-            if euid != 0 {
-                d.mode &= !0o6000;
-            }
-        }
-        Ok((position, position - first))
+        contents.lower_span(offset)
+    };
+    let page = if shared {
+        alloc_overlay_page()?
+    } else {
+        Arc::new(crate::mm::frame_alloc()?)
+    };
+    if lower.is_some() {
+        read_chunk(offset, page.ppn.get_bytes_array(), None, lower);
+    }
+    if shared {
+        let mut inode = data.lock();
+        Some(inode.contents.pages.entry(index).or_insert(page).clone())
+    } else {
+        Some(page)
     }
 }
 
-impl File for OverlayFile {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn mode(&self) -> u16 {
-        self.data.lock().mode
-    }
-
-    fn owner(&self) -> (u32, u32) {
-        let d = self.data.lock();
-        (d.uid, d.gid)
-    }
-
-    fn status_flags(&self) -> u32 {
-        let acc = match (self.readable(), self.writable()) {
-            (true, true) => 2,
-            (false, true) => 1,
-            _ => 0,
+fn copy_in(data: &OverlayData, offset: usize, buf: &[u8]) -> usize {
+    let mut written = 0;
+    while written < buf.len() {
+        let pos = offset + written;
+        let start = pos % PAGE_SIZE;
+        let count = (buf.len() - written).min(PAGE_SIZE - start);
+        let Some(page) = load_page(data, pos - start, true) else {
+            break;
         };
-        acc | self.status.load(Ordering::Relaxed)
-    }
-
-    fn set_status_flags(&self, flags: u32) {
-        self.status
-            .store(flags & MUTABLE_STATUS_FLAGS, Ordering::Relaxed);
-    }
-
-    fn timestamps(&self) -> ((i64, i64), (i64, i64), (i64, i64)) {
-        let d = self.data.lock();
-        (d.atime, d.mtime, d.ctime)
-    }
-
-    fn set_timestamps(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> isize {
-        let mut d = self.data.lock();
-        if let Some(a) = atime {
-            d.atime = a;
+        unsafe {
+            copy_live_bytes(buf.as_ptr().add(written), page.ppn.bytes_ptr().add(start), count);
         }
-        if let Some(m) = mtime {
-            d.mtime = m;
+        let mut inode = data.lock();
+        let contents = &mut inode.contents;
+        if contents.len < pos {
+            contents.zero_tail(contents.len, (contents.len % PAGE_SIZE + pos - contents.len).min(PAGE_SIZE));
         }
-        d.ctime = now_ts();
-        0
+        contents.len = contents.len.max(pos + count);
+        written += count;
     }
+    written
+}
 
-    fn seals(&self) -> Option<u32> {
-        self.data.lock().seals
-    }
-
-    fn add_seals(&self, add: u32) -> isize {
-        if add & !F_SEAL_ALL != 0 {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        if !self.writable() {
-            return Errno::EPERM.as_neg_isize(); // EPERM
-        }
-        let (cur, id) = {
-            let d = self.data.lock();
-            let Some(cur) = d.seals else {
-                return Errno::EINVAL.as_neg_isize();
-            };
-            if cur & F_SEAL_SEAL != 0 {
-                return Errno::EPERM.as_neg_isize(); // EPERM
-            }
-            (cur, d.identity())
-        };
-        // Drop data borrow before scanning VMAs (which calls stat_identity on mapped files).
-        if add & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 {
-            if crate::task::has_shared_writable_mapping(id) {
-                return Errno::EBUSY.as_neg_isize(); // EBUSY
+fn write_data(data: &OverlayData, offset: usize, buf: &[u8]) -> SysResult<usize> {
+    {
+        let inode = data.lock();
+        if let Some(seals) = inode.seals {
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+                || (seals & F_SEAL_GROW != 0 && offset.saturating_add(buf.len()) > inode.len())
+            {
+                return Err(Errno::EPERM);
             }
         }
-        let mut d = self.data.lock();
-        let Some(cur) = d.seals else {
-            return Errno::EINVAL.as_neg_isize();
-        };
-        if cur & F_SEAL_SEAL != 0 {
-            return Errno::EPERM.as_neg_isize();
-        }
-        d.seals = Some(cur | add);
-        0
     }
-
-    fn xattr_op(
-        &self,
-        name: &str,
-        set_val: Option<(&[u8], usize)>,
-        remove: bool,
-    ) -> SysResult<Vec<u8>> {
-        let mut d = self.data.lock();
-        let res = apply_xattr_map(&mut d.xattrs, name, set_val, remove);
-        if (set_val.is_some() || remove) && res.is_ok() {
-            d.ctime = now_ts();
-        }
-        res
+    if buf.is_empty() {
+        return Ok(0);
     }
-
-    fn set_mode(&self, perm: u16) -> isize {
-        let mut d = self.data.lock();
-        d.mode = (d.mode & !0o7777) | (perm & 0o7777);
-        d.ctime = now_ts();
-        0
+    let count = buf.len().min((isize::MAX as usize).saturating_sub(offset));
+    if count == 0 {
+        return Err(Errno::EFBIG);
     }
-
-    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> isize {
-        let mut d = self.data.lock();
-        if let Some(u) = uid {
-            d.uid = u;
-        }
-        if let Some(g) = gid {
-            d.gid = g;
-        }
-        if uid.is_some() || gid.is_some() {
-            d.mode &= !0o6000;
-        }
-        d.ctime = now_ts();
-        0
+    let written = copy_in(data, offset, &buf[..count]);
+    if written == 0 {
+        return Err(Errno::ENOSPC);
     }
+    let ts = now_ts();
+    let (fsuid, _) = current_fsuid_fsgid();
+    let mut inode = data.lock();
+    inode.mtime = ts;
+    inode.ctime = ts;
+    if fsuid != 0 {
+        inode.mode &= !0o6000;
+    }
+    Ok(written)
+}
 
-    fn punch_hole(&self, offset: usize, len: usize) -> isize {
-        if !self.writable() {
-            return Errno::EBADF.as_neg_isize();
+fn punch_hole(data: &OverlayData, offset: usize, len: usize) -> SysResult<()> {
+    let file_len = {
+        let inode = data.lock();
+        if inode.seals.map_or(false, |s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0) {
+            return Err(Errno::EPERM);
         }
-        let d = self.data.lock();
-        if let Some(seals) = d.seals {
-            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                return Errno::EPERM.as_neg_isize();
+        inode.len()
+    };
+    if offset >= file_len || len == 0 {
+        return Ok(());
+    }
+    let end = offset.saturating_add(len).min(file_len);
+    let zeros = [0u8; 256];
+    let mut pos = offset;
+    while pos < end {
+        let chunk = (end - pos).min(zeros.len());
+        let n = copy_in(data, pos, &zeros[..chunk]);
+        if n == 0 {
+            return Err(Errno::ENOSPC);
+        }
+        pos += n;
+    }
+    let ts = now_ts();
+    let mut inode = data.lock();
+    inode.mtime = ts;
+    inode.ctime = ts;
+    Ok(())
+}
+
+fn truncate_data(data: &OverlayData, len: usize, identity: (u64, u64)) -> SysResult<()> {
+    if len > isize::MAX as usize {
+        return Err(Errno::EFBIG);
+    }
+    {
+        let inode = data.lock();
+        if let Some(seals) = inode.seals {
+            if seals & F_SEAL_WRITE != 0
+                || (seals & F_SEAL_SHRINK != 0 && len < inode.len())
+                || (seals & F_SEAL_GROW != 0 && len > inode.len())
+            {
+                return Err(Errno::EPERM);
             }
         }
-        let file_len = d.contents.len;
-        if offset >= file_len || len == 0 {
-            return 0;
-        }
-        let end = offset.saturating_add(len).min(file_len);
-        drop(d);
-        let zeros = [0u8; 256];
-        let mut pos = offset;
-        while pos < end {
-            let chunk = (end - pos).min(zeros.len());
-            let n = unsafe { self.copy_in(pos, zeros.as_ptr(), chunk) };
-            if n == 0 {
-                return Errno::ENOSPC.as_neg_isize();
-            }
-            pos += n;
-        }
-        let ts = now_ts();
-        let mut d = self.data.lock();
-        d.mtime = ts;
-        d.ctime = ts;
-        0
     }
+    resize(data, len, identity);
+    Ok(())
+}
 
-    fn readable(&self) -> bool {
-        !self.flags.contains(OpenFlags::WRONLY)
+fn data_xattr(
+    data: &OverlayData,
+    name: &str,
+    set_val: Option<(&[u8], usize)>,
+    remove: bool,
+) -> SysResult<Vec<u8>> {
+    let mut inode = data.lock();
+    let result = apply_xattr_map(&mut inode.xattrs, name, set_val, remove);
+    if (set_val.is_some() || remove) && result.is_ok() {
+        inode.ctime = now_ts();
     }
-
-    fn writable(&self) -> bool {
-        self.flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
-    }
-
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some(self.data.lock().identity())
-    }
-
-    fn link_count(&self) -> u32 {
-        self.data.lock().nlink
-    }
-
-    fn read(&self, buf: UserBuffer) -> usize {
-        let mut offset = self.offset.lock();
-        let count = self.read_buffer(*offset, buf);
-        *offset += count;
-        count
-    }
-
-    fn write(&self, buf: UserBuffer) -> isize {
-        let mut offset = self.offset.lock();
-        match self.write_buffer(*offset, buf, false) {
-            Ok((end, count)) => {
-                if count != 0 {
-                    *offset = end;
-                }
-                count as isize
-            }
-            Err(error) => error.as_neg_isize(),
-        }
-    }
-
-    fn supports_positioned_io(&self) -> bool {
-        true
-    }
-
-    fn read_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
-        self.read_buffer(offset, buf) as isize
-    }
-
-    fn write_positioned(&self, offset: usize, buf: UserBuffer) -> isize {
-        self.write_buffer(offset, buf, true)
-            .map_or_else(Errno::as_neg_isize, |(_, count)| count as isize)
-    }
-
-    fn size(&self) -> usize {
-        self.data.lock().contents.len
-    }
-
-    fn set_len(&self, len: usize) -> isize {
-        if !self.writable() {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        {
-            let d = self.data.lock();
-            if let Some(seals) = d.seals {
-                if seals & F_SEAL_WRITE != 0 {
-                    return Errno::EPERM.as_neg_isize();
-                }
-                if seals & F_SEAL_SHRINK != 0 && len < d.contents.len {
-                    return Errno::EPERM.as_neg_isize();
-                }
-                if seals & F_SEAL_GROW != 0 && len > d.contents.len {
-                    return Errno::EPERM.as_neg_isize();
-                }
-            }
-        }
-        resize(&self.data, len);
-        0
-    }
-
-    fn seek_to(&self, pos: isize) -> isize {
-        if pos < 0 {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        *self.offset.lock() = pos as usize;
-        pos
-    }
-
-    fn seek(&self, delta: isize) -> isize {
-        let position = *self.offset.lock() as isize;
-        position
-            .checked_add(delta)
-            .map_or(Errno::EOVERFLOW.as_neg_isize(), |pos| self.seek_to(pos))
-    }
-
-    fn mapping_size(&self) -> Option<usize> {
-        Some(self.size())
-    }
-
-    fn supports_mapped_writes(&self) -> bool {
-        self.data
-            .lock()
-            .seals
-            .map_or(true, |s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0)
-    }
-
-    fn mapping_page(&self, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
-        if offset % PAGE_SIZE != 0 || offset >= self.data.lock().contents.len {
-            return None;
-        }
-        self.load_page(offset, shared)
-    }
+    result
 }

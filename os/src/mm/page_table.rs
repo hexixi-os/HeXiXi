@@ -416,11 +416,6 @@ impl UserBuffer {
     pub fn new(buffers: Vec<UserSlice>) -> Self {
         Self { buffers }
     }
-    pub(crate) unsafe fn from_kernel_slice(ptr: *mut u8, len: usize) -> Self {
-        Self {
-            buffers: alloc::vec![UserSlice { ptr, len }],
-        }
-    }
     pub fn len(&self) -> usize {
         self.buffers.iter().map(UserSlice::len).sum()
     }
@@ -488,27 +483,6 @@ impl UserByte {
 }
 
 impl UserBufferIterator {
-    pub(crate) fn copy_from_slice(&mut self, mut src: &[u8]) -> usize {
-        let total = src.len();
-        while !src.is_empty() {
-            let Some(buffer) = self.buffers.get(self.current_buffer) else {
-                break;
-            };
-            let avail = buffer.len - self.current_idx;
-            let n = src.len().min(avail);
-            unsafe {
-                copy_live_bytes(src.as_ptr(), buffer.ptr.add(self.current_idx), n);
-            }
-            src = &src[n..];
-            self.current_idx += n;
-            if self.current_idx == buffer.len {
-                self.current_buffer += 1;
-                self.current_idx = 0;
-            }
-        }
-        total - src.len()
-    }
-
     pub(crate) fn copy_to_slice(&mut self, mut dst: &mut [u8]) -> usize {
         let total = dst.len();
         while !dst.is_empty() {

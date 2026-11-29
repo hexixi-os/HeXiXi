@@ -7,6 +7,7 @@ mod signal;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
+pub(crate) use task::BufferedIo;
 
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};
@@ -132,6 +133,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     if let Some(res) = task_inner.res.as_mut() {
         res.release_mappings();
     }
+    task_inner.buffered_io = None;
     task_inner.user_io_frames.clear();
     let file = task_inner.user_io_file.take();
     drop(task_inner);
@@ -213,7 +215,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             // Unlink waits before dropping an in-flight file, which can wake its peer.
             remove_inactive_task(Arc::clone(&task));
             let mut task_inner = task.inner_exclusive_access();
-            task_inner.suspended_pipe_io = None;
+            task_inner.buffered_io = None;
             task_inner.user_io_frames.clear();
             pinned_files.extend(task_inner.user_io_file.take());
             if let Some(res) = task_inner.res.take() {

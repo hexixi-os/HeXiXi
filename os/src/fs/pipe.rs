@@ -1,12 +1,10 @@
+use super::overlay::{self, FifoNode};
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
-use hx_abi::Errno;
-use hx_abi::SysResult;
-use super::File;
-use crate::mm::{UserBuffer, UserBufferIterator};
 use crate::sync::IrqSpinLock;
-use crate::task::current_task;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hx_abi::{Errno, OpenFlags, SysResult};
+use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, OpenFile};
 
 const O_NONBLOCK: u32 = 0o4000;
 const O_DIRECT: u32 = 0o40000;
@@ -22,21 +20,18 @@ pub struct Pipe {
 }
 
 impl Pipe {
-    pub fn open_fifo(
+    fn open_fifo(
         buffer: Arc<IrqSpinLock<PipeRingBuffer>>,
         readable: bool,
         writable: bool,
         status_flags: u32,
     ) -> SysResult<Arc<Self>> {
         let nonblock = status_flags & O_NONBLOCK != 0;
-        if writable && !readable && nonblock {
-            let ring = buffer.lock();
-            if ring.readers_open == 0 {
-                return Err(Errno::ENXIO); // ENXIO: O_WRONLY | O_NONBLOCK with no reader
-            }
-        }
         {
             let mut ring = buffer.lock();
+            if writable && !readable && nonblock && ring.readers_open == 0 {
+                return Err(Errno::ENXIO);
+            }
             if readable {
                 ring.readers_open += 1;
                 ring.write_gen = ring.write_gen.wrapping_add(1);
@@ -79,7 +74,7 @@ impl Pipe {
                 }
             }
         }
-        let mask = if writable { O_NONBLOCK | O_DIRECT } else { O_NONBLOCK };
+        let mask = pipe_status_mask(writable) | OpenFlags::NOATIME.bits();
         Ok(Arc::new(Self {
             readable,
             writable,
@@ -263,37 +258,43 @@ impl Pipe {
     }
 
     pub fn write_kernel(&self, src: &[u8], force_nonblock: bool) -> isize {
+        self.write_bytes(src, force_nonblock)
+            .map_or_else(Errno::as_neg_isize, |count| count as isize)
+    }
+
+    fn write_bytes(&self, src: &[u8], force_nonblock: bool) -> SysResult<usize> {
         if !self.writable {
-            return Errno::EBADF.as_neg_isize();
+            return Err(Errno::EBADF);
         }
         if src.is_empty() {
             let ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return Errno::EPIPE.as_neg_isize();
+                return Err(Errno::EPIPE);
             }
-            return 0;
+            return Ok(0);
         }
         let nonblock = force_nonblock || self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
+        let atomic = src.len() <= PIPE_BUF;
         let mut written = 0usize;
         while written < src.len() {
             let mut ring = self.buffer.lock();
             if ring.all_read_ends_closed() {
                 drop(ring);
                 crate::syscall::signal::queue_current(13);
-                return if written == 0 { Errno::EPIPE.as_neg_isize() } else { written as isize };
+                return if written == 0 { Err(Errno::EPIPE) } else { Ok(written) };
             }
             let avail = ring.available_write();
             let rem = src.len() - written;
-            if avail == 0 || (nonblock && rem <= PIPE_BUF && avail < rem) {
+            if avail == 0 || (atomic && avail < rem) {
                 if nonblock {
-                    return if written == 0 { Errno::EAGAIN.as_neg_isize() } else { written as isize };
+                    return if written == 0 { Err(Errno::EAGAIN) } else { Ok(written) };
                 }
                 let queue = ring.writers.clone();
                 drop(ring);
                 if let Err(error) = wait_for_event(queue, None) {
-                    return if written == 0 { error.as_neg_isize() } else { written as isize };
+                    return if written == 0 { Err(error) } else { Ok(written) };
                 }
                 continue;
             }
@@ -303,12 +304,16 @@ impl Pipe {
             drop(ring);
             crate::task::wake_poll_waiters();
         }
-        written as isize
+        Ok(written)
     }
 
     pub fn same_buffer(&self, other: &Pipe) -> bool {
         Arc::ptr_eq(&self.buffer, &other.buffer)
     }
+}
+
+fn pipe_status_mask(writable: bool) -> u32 {
+    O_NONBLOCK | if writable { O_DIRECT } else { 0 }
 }
 
 /// 默认环形缓冲大小 16KB（>= PIPE_BUF 4KB，且在 pipe06 打开 512 对管道时仅占 8MB 内核堆）。
@@ -360,46 +365,6 @@ impl PipeRingBuffer {
         }
     }
 
-    pub fn write_from(&mut self, src: &mut UserBufferIterator, count: usize) -> usize {
-        let to_write = count.min(self.available_write());
-        if to_write == 0 {
-            return 0;
-        }
-        let cap = self.arr.len();
-        let first = to_write.min(cap - self.tail);
-        let copied_first = src.copy_to_slice(&mut self.arr[self.tail..self.tail + first]);
-        let mut total = copied_first;
-        if copied_first == first && to_write > first {
-            total += src.copy_to_slice(&mut self.arr[..to_write - first]);
-        }
-        self.tail = (self.tail + total) % cap;
-        if self.tail == self.head {
-            self.status = RingBufferStatus::Full;
-        } else {
-            self.status = RingBufferStatus::Normal;
-        }
-        total
-    }
-    pub fn read_into(&mut self, dst: &mut UserBufferIterator, count: usize) -> usize {
-        let to_read = count.min(self.available_read());
-        if to_read == 0 {
-            return 0;
-        }
-        let cap = self.arr.len();
-        let first = to_read.min(cap - self.head);
-        let copied_first = dst.copy_from_slice(&self.arr[self.head..self.head + first]);
-        let mut total = copied_first;
-        if copied_first == first && to_read > first {
-            total += dst.copy_from_slice(&self.arr[..to_read - first]);
-        }
-        self.head = (self.head + total) % cap;
-        if self.head == self.tail {
-            self.status = RingBufferStatus::Empty;
-        } else {
-            self.status = RingBufferStatus::Normal;
-        }
-        total
-    }
     fn copy_head(&self, dst: &mut [u8]) {
         let first = dst.len().min(self.arr.len() - self.head);
         let (head, rest) = dst.split_at_mut(first);
@@ -494,26 +459,6 @@ impl Drop for Pipe {
     }
 }
 
-pub(crate) struct SuspendedPipeIo(UserBufferIterator);
-
-unsafe impl Send for SuspendedPipeIo {}
-
-fn block_pipe_io(buffer: UserBufferIterator, queue: HxWaitQueue) -> SysResult<UserBufferIterator> {
-    current_task()
-        .unwrap()
-        .inner_exclusive_access()
-        .suspended_pipe_io = Some(SuspendedPipeIo(buffer));
-    let wait = wait_for_event(queue, None);
-    let buffer = current_task()
-        .unwrap()
-        .inner_exclusive_access()
-        .suspended_pipe_io
-        .take()
-        .unwrap()
-        .0;
-    wait.map(|()| buffer)
-}
-
 impl hx_sync::Pollable for Pipe {
     fn poll(
         &self,
@@ -562,134 +507,144 @@ impl hx_sync::Pollable for Pipe {
     }
 }
 
-impl File for Pipe {
+impl OpenFile for Pipe {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
+
     fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
         Some(self)
     }
-    fn mode(&self) -> u16 {
-        0o010600 // S_IFIFO | 0600
+
+    fn metadata(&self) -> SysResult<InodeMeta> {
+        Ok(InodeMeta::new(0, 0, FileType::Fifo, 0o600))
     }
-    fn readable(&self) -> bool {
-        self.readable
+
+    fn io_buffering(&self) -> IoBuffering {
+        IoBuffering::Buffered
     }
-    fn writable(&self) -> bool {
-        self.writable
-    }
-    fn status_flags(&self) -> u32 {
-        let acc = match (self.readable, self.writable) {
-            (true, true) => 2,
-            (false, true) => 1,
-            _ => 0,
+
+    fn flags(&self) -> OpenFlags {
+        let access = match (self.readable, self.writable) {
+            (true, true) => OpenFlags::RDWR,
+            (false, true) => OpenFlags::WRONLY,
+            _ => OpenFlags::RDONLY,
         };
-        acc | self.flags.load(Ordering::Relaxed)
-    }
-    fn set_status_flags(&self, flags: u32) {
-        let mask = if self.writable { O_NONBLOCK | O_DIRECT } else { O_NONBLOCK };
-        self.flags.store(flags & mask, Ordering::Relaxed);
-    }
-    fn poll_readable(&self) -> bool {
-        let b = self.buffer.lock();
-        b.available_read() > 0 || b.all_write_ends_closed()
-    }
-    fn poll_writable(&self) -> bool {
-        self.buffer.lock().available_write() > 0
+        access | OpenFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
     }
 
-    fn read(&self, buf: UserBuffer) -> usize {
-        self.read_result(buf).max(0) as usize
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        let mutable = pipe_status_mask(self.writable);
+        let _ = self.flags.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some((old & !mutable) | (flags.bits() & mutable))
+        });
+        Ok(())
     }
 
-    fn read_result(&self, buf: UserBuffer) -> isize {
-        assert!(self.readable());
-        let len = buf.len();
-        if len == 0 {
-            return 0;
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
+        if !self.readable {
+            return Err(Errno::EBADF);
         }
-        let nonblock = self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
-        let mut buf_iter = buf.into_iter();
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let nonblock = self.flags().contains(OpenFlags::NONBLOCK);
         loop {
             let mut ring = self.buffer.lock();
-            let available = ring.available_read();
-            let count = available.min(len);
-            if count != 0 {
-                let read_count = ring.read_into(&mut buf_iter, count);
-                ring.write_gen = ring.write_gen.wrapping_add(1);
-                ring.writers.wake_all(PollEvents::all());
+            let count = ring.available_read().min(buf.len());
+            if count > 0 {
+                ring.copy_head(&mut buf[..count]);
+                ring.consume_head(count);
                 drop(ring);
                 crate::task::wake_poll_waiters();
-                return read_count as isize;
+                return Ok(count);
             }
             if ring.all_write_ends_closed() {
-                return 0;
+                return Ok(0);
             }
             if nonblock {
-                return Errno::EAGAIN.as_neg_isize(); // EAGAIN
+                return Err(Errno::EAGAIN);
             }
             let queue = ring.readers.clone();
             drop(ring);
-            buf_iter = match block_pipe_io(buf_iter, queue) {
-                Ok(buffer) => buffer,
-                Err(error) => return error.as_neg_isize(),
-            };
+            wait_for_event(queue, None)?;
         }
     }
 
-    fn write(&self, buf: UserBuffer) -> isize {
-        assert!(self.writable());
-        let len = buf.len();
-        if len == 0 {
-            let ring = self.buffer.lock();
-            if ring.all_read_ends_closed() {
-                drop(ring);
-                crate::syscall::signal::queue_current(13);
-                return Errno::EPIPE.as_neg_isize();
-            }
-            return 0;
-        }
-        let nonblock = self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0;
-        let mut buf_iter = buf.into_iter();
-        let mut write_size = 0usize;
-        while write_size < len {
-            let mut ring = self.buffer.lock();
-            if ring.all_read_ends_closed() {
-                drop(ring);
-                crate::syscall::signal::queue_current(13); // SIGPIPE
-                return if write_size == 0 {
-                    Errno::EPIPE.as_neg_isize()
-                } else {
-                    write_size as isize
-                };
-            }
-            let available = ring.available_write();
-            let rem = len - write_size;
-            if available == 0 || (nonblock && rem <= PIPE_BUF && available < rem) {
-                if nonblock {
-                    return if write_size == 0 {
-                        Errno::EAGAIN.as_neg_isize() // EAGAIN
-                    } else {
-                        write_size as isize
-                    };
-                }
-                let queue = ring.writers.clone();
-                drop(ring);
-                buf_iter = match block_pipe_io(buf_iter, queue) {
-                    Ok(buffer) => buffer,
-                    Err(error) if write_size == 0 => return error.as_neg_isize(),
-                    Err(_) => return write_size as isize,
-                };
-                continue;
-            }
-            let count = available.min(rem);
-            let written = ring.write_from(&mut buf_iter, count);
-            write_size += written;
-            ring.read_gen = ring.read_gen.wrapping_add(1);
-            ring.readers.wake_all(PollEvents::all());
-            drop(ring);
-            crate::task::wake_poll_waiters();
-        }
-        write_size as isize
+    fn write(&self, buf: &[u8]) -> SysResult<usize> {
+        self.write_bytes(buf, false)
     }
+}
+
+struct NamedFifoFile {
+    pipe: Arc<Pipe>,
+    node: Arc<FifoNode>,
+    inode: Arc<dyn Inode>,
+    dentry: Option<Arc<Dentry>>,
+}
+
+pub(super) fn open_named_fifo(
+    fifo: Arc<FifoNode>,
+    inode: Arc<dyn Inode>,
+    dentry: Option<Arc<Dentry>>,
+    flags: OpenFlags,
+) -> SysResult<Arc<dyn OpenFile>> {
+    let (readable, writable) = flags.read_write()?;
+    let pipe = Pipe::open_fifo(fifo.buffer.clone(), readable, writable, flags.bits())?;
+    Ok(Arc::new(NamedFifoFile { pipe, node: fifo, inode, dentry }))
+}
+
+impl OpenFile for NamedFifoFile {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn dentry(&self) -> Option<Arc<Dentry>> {
+        self.dentry.clone()
+    }
+
+    fn inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(self.inode.clone())
+    }
+
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        self.pipe.pollable()
+    }
+
+    fn io_buffering(&self) -> IoBuffering {
+        self.pipe.io_buffering()
+    }
+
+    fn flags(&self) -> OpenFlags {
+        self.pipe.flags()
+    }
+
+    fn set_flags(&self, flags: OpenFlags) -> SysResult<()> {
+        self.pipe.set_flags(flags)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
+        if !self.flags().contains(OpenFlags::NOATIME) {
+            self.node.times.lock().0 = overlay::now_ts();
+        }
+        self.pipe.read(buf)
+    }
+
+    fn write(&self, buf: &[u8]) -> SysResult<usize> {
+        let count = self.pipe.write(buf)?;
+        if count > 0 {
+            let timestamp = overlay::now_ts();
+            let mut times = self.node.times.lock();
+            times.1 = timestamp;
+            times.2 = timestamp;
+        }
+        Ok(count)
+    }
+}
+
+/// Returns the underlying pipe for anonymous pipes and named FIFO descriptors.
+pub fn as_pipe(file: &dyn OpenFile) -> Option<&Pipe> {
+    file.as_any().downcast_ref::<Pipe>().or_else(|| {
+        file.as_any().downcast_ref::<NamedFifoFile>().map(|fifo| fifo.pipe.as_ref())
+    })
 }

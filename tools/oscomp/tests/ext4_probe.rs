@@ -4,18 +4,23 @@
 
 extern crate alloc;
 
-use std::fs::File;
+use std::fs::File as HostFile;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::fs::File as KernelFile;
-use hx_abi::{Errno, SysResult};
+use crate::fs::File;
+use hx_abi::{Errno, OpenFlags, SysResult};
+use hx_vfs_core::{CacheAccess, FileSystem, FileType, PageCacheView};
 use mm::PhysPageNumExt;
 
 mod drivers {
     pub mod block {
-        pub static BLOCK_DEVICE: &dyn hx_driver_core::BlockDevice = &crate::ImageDevice;
+        use hx_driver_core::BlockDevice;
+        use std::sync::{Arc, LazyLock};
+
+        pub static BLOCK_DEVICE: LazyLock<Arc<dyn BlockDevice>> =
+            LazyLock::new(|| Arc::new(crate::ImageDevice));
     }
 }
 
@@ -94,6 +99,10 @@ mod mm {
     }
 
     impl UserBuffer {
+        pub(crate) unsafe fn from_kernel_slice(ptr: *mut u8, len: usize) -> Self {
+            Self { buffers: vec![UserSlice { ptr, len }] }
+        }
+
         pub fn from_slices(slices: Vec<&mut [u8]>) -> Self {
             Self {
                 buffers: slices
@@ -122,7 +131,7 @@ mod mm {
 }
 
 mod fs {
-    pub trait File {
+    pub trait File: Send + Sync + core::any::Any {
         fn as_any(&self) -> &dyn core::any::Any;
         fn mode(&self) -> u16;
         fn owner(&self) -> (u32, u32) {
@@ -145,9 +154,18 @@ mod fs {
             remove: bool,
         ) -> hx_abi::SysResult<Vec<u8>>;
         fn read(&self, buf: crate::mm::UserBuffer) -> usize;
+        fn read_result(&self, buf: crate::mm::UserBuffer) -> isize {
+            self.read(buf) as isize
+        }
         fn write(&self, buf: crate::mm::UserBuffer) -> isize;
+        fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+            None
+        }
         fn supports_positioned_io(&self) -> bool;
         fn read_positioned(&self, offset: usize, buf: crate::mm::UserBuffer) -> isize;
+        fn write_positioned(&self, _: usize, _: crate::mm::UserBuffer) -> isize {
+            hx_abi::Errno::EROFS.as_neg_isize()
+        }
         fn size(&self) -> usize;
         fn mapping_size(&self) -> Option<usize>;
         fn mapping_page(
@@ -162,13 +180,23 @@ mod fs {
 
 #[path = "../../../os/src/fs/ext4.rs"]
 mod ext4;
+// The kernel uses the older atomic API supported by its pinned compiler.
+#[allow(deprecated)]
+#[path = "../../../os/src/fs/opened.rs"]
+mod opened;
+use opened::{open_directory_dentry, open_legacy};
+mod executable {
+    pub enum Executable {
+        Disk(crate::ext4::Ext4File),
+    }
+}
 #[path = "../../../os/src/fs/page_cache.rs"]
 mod page_cache;
 mod sync {
     pub use hx_sync::IrqSpinLock;
 }
 
-static DISK: OnceLock<File> = OnceLock::new();
+static DISK: OnceLock<HostFile> = OnceLock::new();
 static SECTORS_READ: AtomicUsize = AtomicUsize::new(0);
 
 struct ImageDevice;
@@ -193,6 +221,13 @@ impl hx_driver_core::BlockDevice for ImageDevice {
     fn write_blocks(&self, _block: u64, _buf: &[u8]) -> SysResult<()> {
         Err(Errno::EROFS)
     }
+}
+
+fn disk_inode(fs: &ext4::Ext4Fs, path: &str) -> ext4::Inode {
+    let root = fs.root_dentry();
+    let dentry = hx_vfs_core::resolve_path(&root, &root, path, true).expect("path not found in image");
+    let ino = u32::try_from(dentry.inode().unwrap().ino()).unwrap();
+    fs.inode(ino).expect("inode not found in image")
 }
 
 fn check_sequential_reads(file: &ext4::Ext4File, expected: &[u8]) {
@@ -278,7 +313,7 @@ fn check_read_ranges(file: &ext4::Ext4File, block_size: usize, expected: &[u8]) 
 
 fn check_cache_sharing(fs: &Arc<ext4::Ext4Fs>, file: &ext4::Ext4File, expected: &[u8]) {
     const PAGE: usize = config::PAGE_SIZE;
-    let other = ext4::Ext4File::new(fs.clone(), fs.lookup("/dense").unwrap());
+    let other = ext4::Ext4File::new(fs.clone(), disk_inode(fs, "/dense"));
     let before = SECTORS_READ.load(Ordering::Relaxed);
     let warmed_by_read = file.mapping_page(0, false).unwrap();
     assert!(Arc::ptr_eq(
@@ -310,8 +345,8 @@ fn check_cache_sharing(fs: &Arc<ext4::Ext4Fs>, file: &ext4::Ext4File, expected: 
         "mmap -> read"
     );
 
-    let other_fs = Arc::new(ext4::Ext4Fs::new().unwrap());
-    let same_inode = other_fs.lookup("/dense").unwrap();
+    let other_fs = ext4::Ext4Fs::new().unwrap();
+    let same_inode = disk_inode(&other_fs, "/dense");
     let separate = ext4::Ext4File::new(other_fs, same_inode)
         .mapping_page(0, false)
         .unwrap();
@@ -375,7 +410,7 @@ fn check_fragmented_scan(fs: &Arc<ext4::Ext4Fs>, expected: &[u8]) {
     const PAGE: usize = config::PAGE_SIZE;
     const FIRST: usize = 512;
     const COUNT: usize = 16;
-    let file = ext4::Ext4File::new(fs.clone(), fs.lookup("/dense").unwrap());
+    let file = ext4::Ext4File::new(fs.clone(), disk_inode(fs, "/dense"));
     for index in 0..page_cache::CAPACITY {
         assert!(file.mapping_page(index * PAGE, false).is_some());
     }
@@ -394,7 +429,7 @@ fn check_fragmented_scan(fs: &Arc<ext4::Ext4Fs>, expected: &[u8]) {
     assert_eq!(after.bypasses - before.bypasses, 2 * (COUNT - 7));
     assert_eq!(after.resident_pages, page_cache::CAPACITY);
 
-    let revisit = ext4::Ext4File::new(fs.clone(), fs.lookup("/dense").unwrap());
+    let revisit = ext4::Ext4File::new(fs.clone(), disk_inode(fs, "/dense"));
     let offset = (FIRST + COUNT - 1) * PAGE;
     revisit.seek_to(offset as isize);
     assert_eq!(
@@ -411,8 +446,8 @@ fn check_fragmented_scan(fs: &Arc<ext4::Ext4Fs>, expected: &[u8]) {
     println!("/dense: fragmented scan bypasses and a new handle readmits a reused page");
 
     const SPLIT: usize = 900;
-    let a = ext4::Ext4File::new(fs.clone(), fs.lookup("/dense").unwrap());
-    let b = ext4::Ext4File::new(fs.clone(), fs.lookup("/dense").unwrap());
+    let a = ext4::Ext4File::new(fs.clone(), disk_inode(fs, "/dense"));
+    let b = ext4::Ext4File::new(fs.clone(), disk_inode(fs, "/dense"));
     a.seek_to((SPLIT * PAGE) as isize);
     for _ in 0..7 {
         assert_eq!(
@@ -444,15 +479,55 @@ fn check_fragmented_scan(fs: &Arc<ext4::Ext4Fs>, expected: &[u8]) {
     println!("/dense: interleaved file handles keep independent scan positions");
 }
 
+fn check_native(fs: &ext4::Ext4Fs, expected: &[u8]) {
+    assert!(fs.is_read_only());
+    let stat = fs.statfs().unwrap();
+    assert_eq!(stat.f_type, 0xef53);
+    assert_eq!(stat.f_bsize, fs.block_size as i64);
+    assert_eq!(stat.f_blocks * fs.block_size as u64, 32 * 1024 * 1024);
+
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    assert_eq!(root_inode.metadata().unwrap().kind, FileType::Directory);
+    let directory = root_inode.clone().open(Some(root.clone()), OpenFlags::DIRECTORY).unwrap();
+    assert_eq!(directory.read(&mut [0]), Err(Errno::EISDIR));
+    assert!(root_inode.readdir(0).unwrap().iter().any(|entry| entry.name == "dense"));
+
+    let link = root.lookup_child("dense_link").unwrap();
+    assert_eq!(link.inode().unwrap().readlink_bytes().unwrap(), b"dense");
+    let dentry = hx_vfs_core::resolve_path(&root, &root, "/dense_link", true).unwrap();
+    let inode = dentry.inode().unwrap();
+    assert_eq!(inode.metadata().unwrap().size, expected.len() as u64);
+    assert_eq!(inode.clone().open(Some(dentry.clone()), OpenFlags::RDWR).err(), Some(Errno::EROFS));
+    let file = inode.open(Some(dentry.clone()), OpenFlags::RDONLY).unwrap();
+    assert!(Arc::ptr_eq(&dentry, &file.dentry().unwrap()));
+    let mut contents = [0; 16];
+    assert_eq!(file.read(&mut contents).unwrap(), contents.len());
+    assert_eq!(&contents, &expected[..contents.len()]);
+    assert_eq!(file.write(b"read-only"), Err(Errno::EROFS));
+    println!("Native Ext4 directory, symlink, and read-only file open passed");
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if page_cache::policy_name() == "none" {
+        let cache = page_cache::InodePageCache::new(1, 1, |_, bytes| bytes.fill(42));
+        assert!(cache.get_or_load_page(0, CacheAccess::read()).unwrap().is_none());
+        assert_eq!(mm::live_frames(), 0);
+        let page = cache.get_or_load_page(0, CacheAccess::Fault).unwrap().unwrap();
+        let mut byte = [0];
+        assert_eq!(page.read_bytes(0, &mut byte), 1);
+        assert_eq!(byte, [42]);
+        println!("Page-cache none policy bypasses buffered reads and loads fault pages");
+        return;
+    }
     let [image, path, reference] = args.as_slice() else {
         panic!("usage: ext4_probe IMAGE PATH EXPECTED_FILE");
     };
-    DISK.set(File::open(image).unwrap()).unwrap();
-    let ext4 = Arc::new(ext4::Ext4Fs::new().expect("missing EXT4 superblock"));
+    DISK.set(HostFile::open(image).unwrap()).unwrap();
+    let ext4 = ext4::Ext4Fs::new().expect("missing EXT4 superblock");
     let path = path.to_str().unwrap();
-    let inode = ext4.lookup(path).expect("path not found in image");
+    let inode = disk_inode(&ext4, path);
     let actual = ext4.read_file(&inode);
     let expected = std::fs::read(reference).unwrap();
 
@@ -472,6 +547,9 @@ fn main() {
     }
     if expected.len() >= ext4.block_size + 100 {
         check_read_ranges(&file, ext4.block_size, &expected);
+    }
+    if path == "/dense" {
+        check_native(&ext4, &expected);
     }
     drop(file);
     drop(ext4);

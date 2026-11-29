@@ -1,85 +1,37 @@
-use hx_sync::SleepMutex;
-use hx_abi::Errno;
-use hx_abi::SysResult;
-use super::{errno, page_cache, File, OpenFlags, PersistentFs, PersistentNode};
+use super::{errno, page_cache, PersistentNode};
 use crate::config::PAGE_SIZE;
-use crate::mm::{copy_live_bytes, zero_live_bytes, FrameTracker, PhysPageNumExt, UserBuffer};
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use crate::mm::{copy_live_bytes, zero_live_bytes, PhysPageNumExt};
 use core::ops::Range;
-use page_cache::{Access, FilePageKey};
+use hx_abi::SysResult;
+use hx_vfs_core::{CacheAccess, PageCacheView};
 
-pub(super) struct TrackedPage {
-    frame: Weak<FrameTracker>,
-    writeable_mapping: bool,
-    unsynced: Option<Arc<FrameTracker>>,
-}
-
-fn page_indices(offset: usize, length: usize) -> Range<usize> {
+fn page_range(offset: usize, length: usize) -> Range<u64> {
     let end = offset.saturating_add(length);
-    offset / PAGE_SIZE..end / PAGE_SIZE + usize::from(end % PAGE_SIZE != 0)
+    let start = (offset / PAGE_SIZE) as u64;
+    let end_page = (end / PAGE_SIZE + usize::from(end % PAGE_SIZE != 0)) as u64;
+    start..end_page
 }
 
 impl PersistentNode {
-    fn page_key(&self, index: usize) -> FilePageKey {
-        FilePageKey {
-            fs: self.fs_id,
-            inode: self.inode.id(),
-            index: index as u64,
-        }
-    }
-
-    fn mapped_frame(&self, index: usize) -> Option<Arc<FrameTracker>> {
-        self.mappings
-            .lock()
-            .get(&index)
-            .and_then(|entry| entry.frame.upgrade())
-    }
-
-    fn resident_frame(&self, index: usize) -> Option<Arc<FrameTracker>> {
-        self.mapped_frame(index)
-            .or_else(|| page_cache::existing(self.page_key(index)))
-    }
-
-    fn load(&self, index: usize, access: Access) -> Option<Arc<FrameTracker>> {
-        self.mapped_frame(index).or_else(|| {
-            page_cache::get_or_load(self.page_key(index), access, |bytes| {
-                self.inode.read_at(index * PAGE_SIZE, bytes);
-            })
-        })
-    }
-
-    fn map(&self, offset: usize, writable: bool) -> Option<Arc<FrameTracker>> {
-        let index = offset / PAGE_SIZE;
-        let frame = self.load(index, Access::Fault)?;
-        let mut mappings = self.mappings.lock();
-        let entry = mappings.entry(index).or_insert_with(|| TrackedPage {
-            frame: Arc::downgrade(&frame),
-            writeable_mapping: false,
-            unsynced: None,
-        });
-        if entry.frame.strong_count() == 0 {
-            entry.frame = Arc::downgrade(&frame);
-            entry.writeable_mapping = false;
-        }
-        // A shared writable mapping may store without another kernel trap.
-        if writable {
-            entry.writeable_mapping = true;
-            entry.unsynced = Some(frame.clone());
-        }
-        Some(frame)
-    }
-
-    fn read_at(&self, mut offset: usize, mut out: &mut [u8]) -> usize {
+    pub(super) fn read_cached_at(
+        &self,
+        mut offset: usize,
+        mut out: &mut [u8],
+        mut access: CacheAccess,
+    ) -> usize {
         let size = self.inode.size();
         let count = size.saturating_sub(offset).min(out.len());
         out = &mut out[..count];
+        let cache = self.cache.as_ref();
         while !out.is_empty() {
             let page_offset = offset % PAGE_SIZE;
             let n = out.len().min(PAGE_SIZE - page_offset);
-            if let Some(page) = self.load(offset / PAGE_SIZE, Access::read()) {
+            let page = cache.and_then(|c| {
+                c.get_or_load_frame((offset / PAGE_SIZE) as u64, access)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(page) = page {
                 unsafe {
                     copy_live_bytes(page.ppn.bytes_ptr().add(page_offset), out.as_mut_ptr(), n)
                 };
@@ -88,6 +40,12 @@ impl PersistentNode {
             }
             out = &mut out[n..];
             offset += n;
+            if let CacheAccess::Read {
+                continuing_page, ..
+            } = &mut access
+            {
+                *continuing_page = false;
+            }
         }
         count
     }
@@ -95,7 +53,11 @@ impl PersistentNode {
     fn zero_tail(&self, offset: usize) {
         let page_offset = offset % PAGE_SIZE;
         if page_offset != 0 {
-            if let Some(page) = self.resident_frame(offset / PAGE_SIZE) {
+            if let Some(page) = self
+                .cache
+                .as_ref()
+                .and_then(|c| c.resident_frame((offset / PAGE_SIZE) as u64))
+            {
                 unsafe {
                     zero_live_bytes(
                         page.ppn.bytes_ptr().add(page_offset),
@@ -106,7 +68,7 @@ impl PersistentNode {
         }
     }
 
-    fn write_at(&self, offset: usize, input: &[u8]) -> SysResult<usize> {
+    pub(super) fn write_cached_at(&self, offset: usize, input: &[u8]) -> SysResult<usize> {
         let old_size = self.inode.size();
         let written = self.inode.try_write_at(offset, input).map_err(errno)?;
         if written == 0 {
@@ -117,10 +79,11 @@ impl PersistentNode {
         }
         let mut remaining = &input[..written];
         let mut offset = offset;
+        let cache = self.cache.as_ref();
         while !remaining.is_empty() {
             let page_offset = offset % PAGE_SIZE;
             let count = remaining.len().min(PAGE_SIZE - page_offset);
-            if let Some(page) = self.resident_frame(offset / PAGE_SIZE) {
+            if let Some(page) = cache.and_then(|c| c.resident_frame((offset / PAGE_SIZE) as u64)) {
                 unsafe {
                     copy_live_bytes(
                         remaining.as_ptr(),
@@ -135,7 +98,7 @@ impl PersistentNode {
         Ok(written)
     }
 
-    fn resize(&self, size: usize) -> SysResult<()> {
+    pub(super) fn resize(&self, size: usize) -> SysResult<()> {
         let old_size = self.inode.size();
         if size == old_size {
             return Ok(());
@@ -144,271 +107,28 @@ impl PersistentNode {
         self.zero_tail(size.min(old_size));
         if size < old_size {
             let first = size / PAGE_SIZE + usize::from(size % PAGE_SIZE != 0);
-            let retired = self.mappings.lock().split_off(&first);
-            page_cache::discard_inode_pages(self.fs_id, self.inode.id(), first as u64);
+            if let Some(cache) = &self.cache {
+                cache.truncate_from(first as u64);
+            } else {
+                page_cache::discard_inode_pages(self.fs_id, self.inode.id(), first as u64);
+            }
             crate::task::invalidate_file_pages(self.identity(), first * PAGE_SIZE);
-            drop(retired);
         }
         Ok(())
     }
 
     pub(super) fn writeback(&self, offset: usize, length: usize) -> SysResult<()> {
-        let len = self.inode.size();
-        let mut scratch = Vec::new();
-        let pages: Vec<_> = self.mappings.lock().range(page_indices(offset, length))
-            .filter_map(|(&index, entry)| {
-                if entry.writeable_mapping {
-                    entry.frame.upgrade().map(|frame| (index, frame))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (index, frame) in pages {
-            let start = index * PAGE_SIZE;
-            let count = len.saturating_sub(start).min(PAGE_SIZE);
-            if count != 0 {
-                scratch.resize(count, 0);
-                unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), count) };
-                self.inode.try_write_at(start, &scratch).map_err(errno)?;
-            }
-        }
-        Ok(())
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let pages = page_range(offset, length);
+        cache.flush_range(pages.start, pages.end)
     }
 
     pub(super) fn finish_writeback(&self, offset: usize, length: usize) {
-        let mut mappings = self.mappings.lock();
-        for (&index, entry) in mappings.range_mut(page_indices(offset, length)) {
-            let cached = usize::from(page_cache::contains(self.page_key(index)));
-            if entry.frame.strong_count() <= cached + usize::from(entry.unsynced.is_some()) {
-                entry.unsynced = None;
-                entry.writeable_mapping = false;
-            }
+        if let Some(cache) = &self.cache {
+            let pages = page_range(offset, length);
+            cache.finish_flush(pages.start, pages.end);
         }
-        mappings.retain(|_, entry| entry.frame.strong_count() != 0);
-    }
-}
-
-pub(super) struct PersistentFile {
-    fs: Arc<PersistentFs>,
-    node: Arc<PersistentNode>,
-    offset: SleepMutex<usize>,
-    flags: OpenFlags,
-}
-
-impl PersistentFile {
-    pub(super) fn open(
-        fs: Arc<PersistentFs>,
-        node: Arc<PersistentNode>,
-        flags: OpenFlags,
-    ) -> SysResult<Self> {
-        let writer = flags.read_write()?.1;
-        if writer || flags.contains(OpenFlags::TRUNC) {
-            fs.check_writable()?;
-            if node.life.lock().executables != 0 {
-                return Err(Errno::ETXTBSY);
-            }
-            if flags.contains(OpenFlags::TRUNC) {
-                node.resize(0)?;
-            }
-        }
-        if writer {
-            node.life.lock().writers += 1;
-        }
-        Ok(Self {
-            fs,
-            node,
-            offset: SleepMutex::new(0),
-            flags,
-        })
-    }
-
-    fn read_buffer(&self, start: usize, buffer: UserBuffer) -> usize {
-        let mut offset = start;
-        let mut scratch = Vec::new();
-        for part in &buffer.buffers {
-            let count = part.write_with(&mut scratch, |bytes| self.node.read_at(offset, bytes));
-            offset += count;
-            if count != part.len() {
-                break;
-            }
-        }
-        offset - start
-    }
-
-    fn write_buffer(&self, offset: usize, buffer: UserBuffer) -> SysResult<(usize, usize)> {
-        let start = if self.flags.contains(OpenFlags::APPEND) {
-            self.size()
-        } else {
-            offset
-        };
-        let mut cursor = start;
-        let mut scratch = Vec::new();
-        for part in &buffer.buffers {
-            match part.read_with(&mut scratch, |bytes| self.node.write_at(cursor, bytes)) {
-                Ok(count) => {
-                    cursor += count;
-                    if count < part.len() {
-                        break;
-                    }
-                }
-                Err(error) if cursor == start => return Err(error),
-                Err(_) => break,
-            }
-        }
-        Ok((cursor, cursor - start))
-    }
-}
-
-impl Drop for PersistentFile {
-    fn drop(&mut self) {
-        if self.writable() {
-            self.node.life.lock().writers -= 1;
-        }
-    }
-}
-
-impl File for PersistentFile {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-    fn readable(&self) -> bool {
-        self.flags.read_write().map_or(false, |(readable, _)| readable)
-    }
-    fn writable(&self) -> bool {
-        self.flags.read_write().map_or(false, |(_, writable)| writable)
-    }
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some(self.node.identity())
-    }
-    fn link_count(&self) -> u32 {
-        u32::from(self.node.linked())
-    }
-    fn size(&self) -> usize {
-        self.node.inode.size()
-    }
-    fn mapping_size(&self) -> Option<usize> {
-        Some(self.size())
-    }
-    fn supports_mapped_writes(&self) -> bool {
-        !self.fs.readonly
-    }
-    fn mapping_page(&self, offset: usize, shared: bool) -> Option<Arc<FrameTracker>> {
-        self.node.map(offset, shared && self.writable())
-    }
-
-    fn read(&self, buffer: UserBuffer) -> usize {
-        let mut offset = self.offset.lock();
-        let count = self.read_buffer(*offset, buffer);
-        *offset += count;
-        count
-    }
-
-    fn write(&self, buffer: UserBuffer) -> isize {
-        let mut offset = self.offset.lock();
-        match self.write_buffer(*offset, buffer) {
-            Ok((end, count)) => {
-                if count != 0 {
-                    *offset = end;
-                }
-                count as isize
-            }
-            Err(error) => error.as_neg_isize(),
-        }
-    }
-
-    fn supports_positioned_io(&self) -> bool {
-        true
-    }
-
-    fn read_positioned(&self, offset: usize, buffer: UserBuffer) -> isize {
-        self.read_buffer(offset, buffer) as isize
-    }
-
-    fn write_positioned(&self, offset: usize, buffer: UserBuffer) -> isize {
-        self.write_buffer(offset, buffer).map_or_else(Errno::as_neg_isize, |(_, count)| count as isize)
-    }
-
-    fn set_len(&self, len: usize) -> isize {
-        if self.fs.readonly {
-            return Errno::EROFS.as_neg_isize();
-        }
-        if !self.writable() {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        self.node.resize(len).map_or_else(Errno::as_neg_isize, |_| 0)
-    }
-
-    fn seek(&self, offset: isize) -> isize {
-        let start = *self.offset.lock() as isize;
-        start
-            .checked_add(offset)
-            .map_or(Errno::EOVERFLOW.as_neg_isize(), |position| self.seek_to(position))
-    }
-
-    fn seek_to(&self, position: isize) -> isize {
-        if position < 0 {
-            return Errno::EINVAL.as_neg_isize();
-        }
-        *self.offset.lock() = position as usize;
-        position
-    }
-
-    fn space_usage(&self) -> Option<(easy_fs::SpaceUsage, bool)> {
-        Some((self.fs.space_usage(), self.fs.readonly()))
-    }
-
-    fn sync_range(&self, offset: usize, length: usize) -> SysResult<()> {
-        if self.fs.readonly {
-            return Ok(());
-        }
-        if length != 0 {
-            self.node.writeback(offset, length)?;
-        }
-        self.fs.barrier()?;
-        if length != 0 {
-            self.node.finish_writeback(offset, length);
-        }
-        Ok(())
-    }
-
-    fn sync_fs(&self) -> SysResult<()> {
-        self.fs.sync()
-    }
-}
-
-pub struct PersistentExecutable {
-    fs: Arc<PersistentFs>,
-    node: Arc<PersistentNode>,
-}
-
-impl PersistentExecutable {
-    pub(super) fn open(fs: Arc<PersistentFs>, node: Arc<PersistentNode>) -> SysResult<Self> {
-        let mut life = node.life.lock();
-        if life.writers != 0 {
-            return Err(Errno::ETXTBSY);
-        } // ETXTBSY
-        life.executables += 1;
-        drop(life);
-        Ok(Self { fs, node })
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.node.inode.size()
-    }
-    pub(crate) fn dev(&self) -> u64 {
-        self.fs.dev()
-    }
-    pub(crate) fn read_at(&self, offset: usize, bytes: &mut [u8]) -> usize {
-        self.node.read_at(offset, bytes)
-    }
-    pub(crate) fn cached_page(&self, offset: usize) -> Option<Arc<FrameTracker>> {
-        self.node.load(offset / PAGE_SIZE, Access::Fault)
-    }
-}
-
-impl Drop for PersistentExecutable {
-    fn drop(&mut self) {
-        self.node.life.lock().executables -= 1;
     }
 }

@@ -55,6 +55,7 @@ pub fn trap_handler() -> ! {
             let (cx, pinned_file) = {
                 let task = crate::task::current_task().unwrap();
                 let mut inner = task.inner_exclusive_access();
+                inner.buffered_io = None;
                 if !inner.user_io_frames.is_empty() {
                     inner.user_io_frames.clear();
                 }

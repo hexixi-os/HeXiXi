@@ -3,7 +3,17 @@ use core::any::Any;
 use hx_abi::{Errno, OpenFlags, SeekFrom, SysResult};
 use hx_sync::Pollable;
 
-use crate::{Dentry, Inode};
+use crate::{Dentry, FileSystem, FileType, Inode, InodeMeta};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoBuffering {
+    /// Regular buffered byte streams may be transferred page by page.
+    Streaming,
+    /// Pass a contiguous read or write request to the descriptor.
+    Buffered,
+    /// Pass a whole outgoing packet or report that it exceeds the transfer limit.
+    Packet,
+}
 
 /// Layer 5 of the five-layer VFS: open file description stored in a process's `FdTable`
 /// (`docs/ARCHITECTURE.md` §3.5).
@@ -22,12 +32,39 @@ pub trait OpenFile: Send + Sync + Any {
         None
     }
 
+    fn filesystem(&self) -> Option<Arc<dyn FileSystem>> {
+        self.dentry().and_then(|dentry| dentry.fs())
+    }
+
+    fn metadata(&self) -> SysResult<InodeMeta> {
+        self.inode().map_or_else(
+            || Ok(InodeMeta::new(0, 0, FileType::Regular, 0o644)),
+            |inode| inode.metadata(),
+        )
+    }
+
     /// Current file status flags (`O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_NONBLOCK`/`O_APPEND`...).
     fn flags(&self) -> OpenFlags;
+
+    fn path_only(&self) -> bool {
+        self.flags().contains(OpenFlags::PATH)
+    }
+
+    fn readable(&self) -> bool {
+        !self.path_only() && self.flags().read_write().map_or(false, |(read, _)| read)
+    }
+
+    fn writable(&self) -> bool {
+        !self.path_only() && self.flags().read_write().map_or(false, |(_, write)| write)
+    }
 
     /// Updates mutable file status flags (`fcntl(F_SETFL)`).
     fn set_flags(&self, _flags: OpenFlags) -> SysResult<()> {
         Ok(())
+    }
+
+    fn io_buffering(&self) -> IoBuffering {
+        IoBuffering::Streaming
     }
 
     /// Sequential read into a kernel buffer.

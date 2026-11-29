@@ -1,9 +1,387 @@
-use super::DirectoryIdentity;
-use crate::task::TaskStatus;
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use super::mount::PROC_MAGIC;
+use super::{default_statfs, open_directory_dentry, open_regular, page_cache};
+use crate::task::{pid2process, ProcessControlBlock, TaskControlBlock, TaskStatus};
+use alloc::{
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::any::Any;
+use hx_abi::{Errno, OpenFlags, StatFs, SysResult};
+use hx_driver_core::BlockDevice;
+use hx_vfs_core::{
+    Dentry, DirEntry, FileSystem, FileSystemType, FileType, Inode, InodeMeta, MountFlags, OpenFile,
+};
 
 const PROCESS_FILES: &[&str] = &["stat", "status", "cmdline", "mounts", "maps", "cwd", "exe"];
 const PROCESS_DIRS: &[&str] = &["fd", "task"];
+
+pub(super) struct ProcFs {
+    fs_id: usize,
+    root: Arc<Dentry>,
+}
+
+impl ProcFs {
+    pub(super) fn new() -> Arc<Self> {
+        let fs_id = page_cache::new_fs_id();
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let fs: Weak<dyn FileSystem> = weak.clone();
+            let inode = ProcInode {
+                path: String::from("proc"),
+                ino: 99,
+                dev: fs_id as u64,
+                kind: FileType::Directory,
+                scope: None,
+                snapshot: None,
+            };
+            Self {
+                fs_id,
+                root: Dentry::new_root(fs, Arc::new(inode)),
+            }
+        })
+    }
+}
+
+impl FileSystem for ProcFs {
+    fn fs_id(&self) -> usize {
+        self.fs_id
+    }
+
+    fn fs_type(&self) -> &'static str {
+        "proc"
+    }
+
+    fn magic(&self) -> u64 {
+        PROC_MAGIC
+    }
+
+    fn root_dentry(&self) -> Arc<Dentry> {
+        self.root.clone()
+    }
+
+    fn statfs(&self) -> SysResult<StatFs> {
+        Ok(default_statfs(self.magic()))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub(super) struct ProcFsType;
+
+impl FileSystemType for ProcFsType {
+    fn name(&self) -> &'static str {
+        "proc"
+    }
+
+    fn mount(
+        &self,
+        _source: &str,
+        _dev: Option<Arc<dyn BlockDevice>>,
+        _flags: MountFlags,
+    ) -> SysResult<Arc<dyn FileSystem>> {
+        Ok(ProcFs::new())
+    }
+}
+
+#[derive(Clone)]
+struct ProcScope {
+    pid: usize,
+    process: Weak<ProcessControlBlock>,
+    thread: Option<(usize, Weak<TaskControlBlock>)>,
+}
+
+impl ProcScope {
+    fn live_process(&self) -> Option<Arc<ProcessControlBlock>> {
+        let process = self.process.upgrade()?;
+        pid2process(self.pid).filter(|current| Arc::ptr_eq(current, &process))?;
+        if let Some((_, thread)) = &self.thread {
+            if thread
+                .upgrade()?
+                .inner_exclusive_access()
+                .exit_code
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(process)
+    }
+}
+
+struct ProcInode {
+    path: String,
+    ino: u64,
+    dev: u64,
+    kind: FileType,
+    scope: Option<ProcScope>,
+    snapshot: Option<Vec<u8>>,
+}
+
+/// Use per-PID and per-TID inode ranges, with space for all fd numbers in each range.
+fn scoped_ino(id: usize, thread: bool, local: u32) -> u64 {
+    const LOCAL_BITS: u32 = 21;
+    (((id as u64 + 1) * 2 + u64::from(thread)) << LOCAL_BITS) | u64::from(local)
+}
+
+impl ProcInode {
+    fn child_ino(&self, name: &str, local: u32) -> u64 {
+        if self.path == "proc" {
+            return parse_decimal(name).map_or(u64::from(local), |pid| scoped_ino(pid, false, 0));
+        }
+        let Some(scope) = &self.scope else {
+            return u64::from(local);
+        };
+        if let Some((tid, _)) = &scope.thread {
+            return scoped_ino(*tid, true, local);
+        }
+        if self.path.ends_with("/task") {
+            if let Some(tid) = parse_decimal(name) {
+                return scoped_ino(tid, true, 0);
+            }
+        }
+        scoped_ino(scope.pid, false, local)
+    }
+
+    fn child(&self, name: &str, local: u32, kind: FileType, scope: Option<ProcScope>) -> Self {
+        Self {
+            path: format!("{}/{}", self.path, name),
+            ino: self.child_ino(name, local),
+            dev: self.dev,
+            kind,
+            scope,
+            snapshot: None,
+        }
+    }
+
+    fn list(&self) -> SysResult<Vec<(String, u32, u8)>> {
+        if self.kind != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let _process = self.live_process()?;
+        entries(&self.path).ok_or(Errno::ENOENT)
+    }
+
+    fn live_process(&self) -> SysResult<Option<Arc<ProcessControlBlock>>> {
+        self.scope
+            .as_ref()
+            .map(|scope| scope.live_process().ok_or(Errno::ENOENT))
+            .transpose()
+    }
+
+    fn snapshot_bytes(&self) -> SysResult<Vec<u8>> {
+        let _process = self.live_process()?;
+        super::virtual_file_for_proc_path(&self.path).ok_or(Errno::ENOENT)
+    }
+}
+
+fn proc_entry_kind(kind: u8) -> FileType {
+    match kind {
+        2 => FileType::Directory,
+        7 => FileType::Symlink,
+        _ => FileType::Regular,
+    }
+}
+
+impl Inode for ProcInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn metadata(&self) -> SysResult<InodeMeta> {
+        let perm = match self.kind {
+            FileType::Directory => 0o555,
+            FileType::Symlink => 0o777,
+            _ => 0o444,
+        };
+        let mut meta = InodeMeta::new(self.ino, self.dev, self.kind, perm);
+        if let Some(bytes) = &self.snapshot {
+            meta.size = bytes.len() as u64;
+        } else if self.kind == FileType::Symlink {
+            meta.size = self.readlink_bytes()?.len() as u64;
+        } else if self.kind == FileType::Directory && !self.is_live() {
+            meta.nlink = 0;
+        }
+        Ok(meta)
+    }
+
+    fn is_volatile(&self) -> bool {
+        self.path == "proc" || self.scope.is_some()
+    }
+
+    fn is_live(&self) -> bool {
+        self.live_process().is_ok()
+    }
+
+    fn lookup(&self, name: &str) -> SysResult<Arc<dyn Inode>> {
+        if self.kind != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if matches!(name, "." | "..") {
+            return Err(Errno::ENOENT);
+        }
+        if self.path == "proc" {
+            if let Some(pid) = parse_decimal(name) {
+                let process = pid2process(pid).ok_or(Errno::ENOENT)?;
+                let scope = ProcScope {
+                    pid,
+                    process: Arc::downgrade(&process),
+                    thread: None,
+                };
+                return Ok(Arc::new(self.child(
+                    name,
+                    0,
+                    FileType::Directory,
+                    Some(scope),
+                )));
+            }
+            let (_, local, kind) = root_entries()
+                .find(|(child, _, _)| *child == name)
+                .ok_or(Errno::ENOENT)?;
+            return Ok(Arc::new(self.child(
+                name,
+                local,
+                proc_entry_kind(kind),
+                None,
+            )));
+        }
+        if let (Some(scope), Some(process)) = (&self.scope, self.live_process()?) {
+            if self.path.ends_with("/task") {
+                let tid = parse_decimal(name).ok_or(Errno::ENOENT)?;
+                let inner = process.inner_exclusive_access();
+                let thread = inner
+                    .tasks
+                    .iter()
+                    .flatten()
+                    .find(|thread| {
+                        thread.linux_tid() == tid
+                            && thread.inner_exclusive_access().exit_code.is_none()
+                    })
+                    .map(Arc::downgrade)
+                    .ok_or(Errno::ENOENT)?;
+                drop(inner);
+                let scope = ProcScope {
+                    thread: Some((tid, thread)),
+                    ..scope.clone()
+                };
+                return Ok(Arc::new(self.child(
+                    name,
+                    0,
+                    FileType::Directory,
+                    Some(scope),
+                )));
+            }
+            if self.path.ends_with("/fd") {
+                let fd = parse_decimal(name).ok_or(Errno::ENOENT)?;
+                let inner = process.inner_exclusive_access();
+                if inner.fd_table.get(fd).and_then(Option::as_ref).is_none() {
+                    return Err(Errno::ENOENT);
+                }
+                drop(inner);
+                return Ok(Arc::new(self.child(
+                    name,
+                    2000 + fd as u32,
+                    FileType::Symlink,
+                    Some(scope.clone()),
+                )));
+            }
+        }
+        let (_, local, kind) = self
+            .list()?
+            .into_iter()
+            .find(|(child, _, _)| child == name)
+            .ok_or(Errno::ENOENT)?;
+        Ok(Arc::new(self.child(
+            name,
+            local,
+            proc_entry_kind(kind),
+            self.scope.clone(),
+        )))
+    }
+
+    fn readdir(&self, offset: usize) -> SysResult<Vec<DirEntry>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|(name, _, _)| name != "." && name != "..")
+            .skip(offset)
+            .map(|(name, local, kind)| DirEntry {
+                ino: self.child_ino(&name, local),
+                kind: proc_entry_kind(kind),
+                name,
+            })
+            .collect())
+    }
+
+    fn readlink(&self) -> SysResult<String> {
+        String::from_utf8(self.readlink_bytes()?).map_err(|_| Errno::EINVAL)
+    }
+
+    fn readlink_bytes(&self) -> SysResult<Vec<u8>> {
+        if self.kind != FileType::Symlink {
+            return Err(Errno::EINVAL);
+        }
+        let _process = self.live_process()?;
+        symlink_target(&self.path).ok_or(Errno::ENOENT)
+    }
+
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> SysResult<usize> {
+        if self.kind != FileType::Regular {
+            return Err(Errno::EINVAL);
+        }
+        let contents;
+        let bytes = match &self.snapshot {
+            Some(bytes) => bytes,
+            None => {
+                contents = self.snapshot_bytes()?;
+                &contents
+            }
+        };
+        let remaining = bytes.get(offset..).unwrap_or_default();
+        let count = remaining.len().min(buf.len());
+        buf[..count].copy_from_slice(&remaining[..count]);
+        Ok(count)
+    }
+
+    fn open(
+        self: Arc<Self>,
+        dentry: Option<Arc<Dentry>>,
+        flags: OpenFlags,
+    ) -> SysResult<Arc<dyn OpenFile>> {
+        if flags.contains(OpenFlags::CREAT | OpenFlags::EXCL) {
+            return Err(Errno::EEXIST);
+        }
+        if self.kind == FileType::Directory {
+            let _process = self.live_process()?;
+            return open_directory_dentry(self, dentry, flags);
+        }
+        if flags.contains(OpenFlags::DIRECTORY) {
+            return Err(Errno::ENOTDIR);
+        }
+        if self.kind == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
+            return Err(Errno::EROFS);
+        }
+        let bytes = self.snapshot_bytes()?;
+        let snapshot = Arc::new(Self {
+            path: self.path.clone(),
+            ino: self.ino,
+            dev: self.dev,
+            kind: self.kind,
+            scope: None,
+            snapshot: Some(bytes),
+        });
+        open_regular(snapshot, dentry, flags)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 pub(super) fn memory_info() -> Vec<u8> {
     let total = crate::mm::ram_end().saturating_sub(crate::arch::RAM_BASE) / 1024;
@@ -55,9 +433,11 @@ fn resolve_task_entry(pid: usize, entry: &str) -> Option<(usize, &str)> {
         let tid = parse_decimal(tid_str)?;
         let process = crate::task::pid2process(pid)?;
         let inner = process.inner_exclusive_access();
-        let has_tid = inner.tasks.iter().flatten().any(|t| {
-            t.linux_tid() == tid && t.inner_exclusive_access().exit_code.is_none()
-        });
+        let has_tid = inner
+            .tasks
+            .iter()
+            .flatten()
+            .any(|t| t.linux_tid() == tid && t.inner_exclusive_access().exit_code.is_none());
         has_tid.then_some((tid, sub))
     } else {
         Some((pid, entry))
@@ -82,29 +462,6 @@ fn sysctl_value(path: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn is_directory(path: &str) -> bool {
-    directory_identity(path).is_some()
-}
-
-pub(super) fn directory_identity(path: &str) -> Option<DirectoryIdentity> {
-    if matches!(
-        path,
-        "proc" | "proc/sys" | "proc/sys/kernel" | "proc/sys/fs" | "proc/sys/vm" | "proc/sysvipc"
-    ) {
-        return Some(DirectoryIdentity::Permanent);
-    }
-    let (pid, entry) = pid_path(path)?;
-    let process = crate::task::pid2process(pid)?;
-    if entry.is_empty() || entry == "fd" || entry == "task" {
-        return Some(DirectoryIdentity::Proc(Arc::downgrade(&process)));
-    }
-    let (_, sub) = resolve_task_entry(pid, entry)?;
-    if sub.is_empty() || sub == "fd" {
-        return Some(DirectoryIdentity::Proc(Arc::downgrade(&process)));
-    }
-    None
-}
-
 pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
     if path == "proc/self" {
         let task = crate::task::current_task()?;
@@ -123,14 +480,17 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
         let fd = parse_decimal(fd_str)?;
         let file = inner.fd_table.get(fd)?.as_ref()?.clone();
         drop(inner);
-        if let Some(dir) = file.directory() {
-            let p = dir.location().path();
-            return Some(format!("/{}", p.trim_start_matches('/')).into_bytes());
+        if let Some(dentry) = file.dentry() {
+            let mut path = dentry.full_path();
+            if !dentry.is_connected() {
+                path.push_str(" (deleted)");
+            }
+            return Some(path.into_bytes());
         }
-        if file.is_tty() {
+        if super::is_terminal(file.as_ref()) {
             return Some(Vec::from(&b"/dev/console"[..]));
         }
-        if let Some((dev, ino)) = file.stat_identity() {
+        if let Some((dev, ino)) = super::file_identity(file.as_ref()) {
             if dev == super::DEV_DEVICE {
                 let dev_name = match ino {
                     301 => Some("/dev/null"),
@@ -146,7 +506,7 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
                 }
             }
         }
-        if file.mode() & 0o170000 == 0o140000 {
+        if file.metadata().map_or(false, |meta| meta.kind == FileType::Socket) {
             return Some(format!("socket:[{}]", fd).into_bytes());
         }
         return Some(format!("anon_inode:[fd-{}]", fd).into_bytes());
@@ -155,25 +515,11 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
         "cwd" => {
             let cwd = inner.cwd.clone();
             drop(inner);
-            super::directory_is_live(&cwd).then(|| format!("/{}", cwd.path()).into_bytes())
+            super::directory_is_live(&cwd).then(|| cwd.full_path().into_bytes())
         }
-        "exe" => Some(format!("/{}", inner.executable.as_deref()?).into_bytes()),
+        "exe" => Some(format!("/{}", inner.executable.as_deref()?.trim_start_matches('/')).into_bytes()),
         _ => None,
     }
-}
-
-pub(super) fn process_file_exists(path: &str) -> bool {
-    if sysctl_value(path).is_some()
-        || matches!(path, "proc/sysvipc/shm" | "proc/sysvipc/sem" | "proc/sysvipc/msg")
-    {
-        return true;
-    }
-    pid_path(path).map_or(false, |(pid, raw_entry)| {
-        resolve_task_entry(pid, raw_entry).map_or(false, |(_, entry)| {
-            matches!(entry, "stat" | "status" | "cmdline" | "mounts" | "maps")
-                && crate::task::pid2process(pid).is_some()
-        })
-    })
 }
 
 pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
@@ -263,18 +609,25 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
+fn root_entries() -> impl Iterator<Item = (&'static str, u32, u8)> {
+    super::PROC_FILES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (*name, 100 + i as u32, 1))
+        .chain([
+            ("sys", 118, 2),
+            ("sysvipc", 119, 2),
+            ("self", 120, 7),
+            ("thread-self", 121, 7),
+        ])
+}
+
 pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
     match path {
         "proc" => {
-            let mut entries: Vec<_> = super::PROC_FILES
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (String::from(*name), 100 + i as u32, 1))
+            let mut entries: Vec<_> = root_entries()
+                .map(|(name, ino, kind)| (String::from(name), ino, kind))
                 .collect();
-            entries.push((String::from("sys"), 118, 2));
-            entries.push((String::from("sysvipc"), 119, 2));
-            entries.push((String::from("self"), 120, 7));
-            entries.push((String::from("thread-self"), 121, 7));
             entries.extend(
                 crate::task::process_ids()
                     .into_iter()
@@ -333,6 +686,7 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
         _ => {}
     }
     let (pid, raw_entry) = pid_path(path)?;
+    let (_, entry) = resolve_task_entry(pid, raw_entry)?;
     let process = crate::task::pid2process(pid)?;
     let inner = process.inner_exclusive_access();
     if raw_entry == "task" {
@@ -348,7 +702,6 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
         }
         return Some(list);
     }
-    let (_, entry) = resolve_task_entry(pid, raw_entry)?;
     if entry == "fd" {
         let mut list = alloc::vec![
             (String::from("."), 1400, 2),
@@ -367,6 +720,7 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
     let mut out: Vec<(String, u32, u8)> = PROCESS_DIRS
         .iter()
         .enumerate()
+        .filter(|(_, name)| raw_entry.is_empty() || **name != "task")
         .map(|(i, name)| (String::from(*name), 1190 + i as u32, 2))
         .collect();
     out.extend(

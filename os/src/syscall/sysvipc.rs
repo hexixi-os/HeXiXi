@@ -4,7 +4,7 @@ use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use crate::config::PAGE_SIZE;
-use crate::fs::{overlay, File};
+use crate::fs::{overlay, OpenFile};
 use crate::mm::{
     translated_byte_buffer, try_read_user, MapPermission, UserBuffer, VirtPageNum, VmaBacking,
     USER_END,
@@ -159,7 +159,7 @@ struct ShmSegment {
     nattch: usize,
     marked_rmid: bool,
     locked: bool,
-    backing: Arc<dyn File + Send + Sync>,
+    backing: Arc<dyn OpenFile>,
 }
 
 #[derive(Clone)]

@@ -1,4 +1,3 @@
-use super::{File, DEV_DEVICE};
 use crate::mm::{copy_live_bytes, UserBuffer};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,10 +23,7 @@ pub fn fill_random(buf: &UserBuffer) -> usize {
         let mut offset = 0;
         while offset < len {
             let count = (len - offset).min(block.len());
-            for chunk in block[..count].chunks_mut(8) {
-                let bytes = next_u64().to_le_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
+            fill_random_bytes(&mut block[..count]);
             unsafe {
                 copy_live_bytes(block.as_ptr(), slice.as_mut_ptr().add(offset), count);
             }
@@ -38,47 +34,15 @@ pub fn fill_random(buf: &UserBuffer) -> usize {
     total
 }
 
-pub struct RandomFile(pub u64);
-
-impl File for RandomFile {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+pub(super) fn fill_random_bytes(buf: &mut [u8]) -> usize {
+    for chunk in buf.chunks_mut(8) {
+        let bytes = next_u64().to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
+    buf.len()
+}
 
-    fn mode(&self) -> u16 {
-        0o20666
-    }
-
-    fn device_numbers(&self) -> Option<(u32, u32)> {
-        Some((1, (self.0 - 298) as u32))
-    }
-
-    fn stat_identity(&self) -> Option<(u64, u64)> {
-        Some((DEV_DEVICE, self.0))
-    }
-
-    fn readable(&self) -> bool {
-        true
-    }
-
-    fn writable(&self) -> bool {
-        true
-    }
-
-    fn read(&self, buf: UserBuffer) -> usize {
-        fill_random(&buf)
-    }
-
-    fn write(&self, buf: UserBuffer) -> isize {
-        let _ = COUNTER.fetch_add((buf.len() as u64) | 1, Ordering::Relaxed);
-        buf.len() as isize
-    }
-
-    fn seek(&self, _offset: isize) -> isize {
-        0
-    }
-
-    fn seek_to(&self, _pos: isize) -> isize {
-        0
-    }
+pub(super) fn write_random_bytes(buf: &[u8]) -> usize {
+    COUNTER.fetch_add((buf.len() as u64) | 1, Ordering::Relaxed);
+    buf.len()
 }

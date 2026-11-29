@@ -3,8 +3,8 @@
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
-use hx_abi::{Errno, Flock};
-use crate::fs::File;
+use hx_abi::{Errno, Flock, SeekFrom};
+use crate::fs::OpenFile;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::IrqSpinLock;
 use crate::task::{current_process, current_user_token};
@@ -94,12 +94,12 @@ lazy_static! {
         IrqSpinLock::new(BTreeMap::new());
 }
 
-fn ofd_key(file: &Arc<dyn File + Send + Sync>) -> usize {
+fn ofd_key(file: &Arc<dyn OpenFile>) -> usize {
     Arc::as_ptr(file) as *const () as usize
 }
 
-fn file_identity(file: &Arc<dyn File + Send + Sync>) -> (u64, u64) {
-    file.stat_identity().unwrap_or((u64::MAX, ofd_key(file) as u64))
+fn file_identity(file: &Arc<dyn OpenFile>) -> (u64, u64) {
+    crate::fs::file_identity(file.as_ref()).unwrap_or((u64::MAX, ofd_key(file) as u64))
 }
 
 pub fn sys_flock(fd: usize, op: usize) -> SysResult {
@@ -168,14 +168,11 @@ fn write_flock_struct(arg: usize, l_type: i16, l_whence: i16, l_start: i64, l_le
     write_abi(current_user_token(), arg as *mut u8, &flock)
 }
 
-fn compute_range(file: &Arc<dyn File + Send + Sync>, whence: i16, start: i64, len: i64) -> SysResult<(i64, i64)> {
+fn compute_range(file: &Arc<dyn OpenFile>, whence: i16, start: i64, len: i64) -> SysResult<(i64, i64)> {
     let base: i64 = match whence {
         0 => 0,
-        1 => {
-            let cur = file.seek(0);
-            if cur < 0 { 0 } else { cur as i64 }
-        }
-        2 => file.size() as i64,
+        1 => file.seek(SeekFrom::Current(0)).unwrap_or(0) as i64,
+        2 => file.metadata().map_or(0, |meta| meta.size as i64),
         _ => return Err(Errno::EINVAL),
     };
     let s = base.checked_add(start).ok_or(Errno::EOVERFLOW)?; // EOVERFLOW
@@ -211,7 +208,7 @@ fn conflicts(existing: &RecordLock, owner: OwnerKey, start: i64, end: i64, kind:
     existing.kind == F_WRLCK || kind == F_WRLCK
 }
 
-pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, ofd: bool) -> SysResult {
+pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, ofd: bool) -> SysResult {
     if file.path_only() {
         return Err(Errno::EBADF);
     }
@@ -323,7 +320,7 @@ fn apply_record_change(records: &mut Vec<RecordLock>, owner: OwnerKey, pid: i32,
     *records = merged;
 }
 
-pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, wait: bool, ofd: bool) -> SysResult {
+pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, ofd: bool) -> SysResult {
     if file.path_only() {
         return Err(Errno::EBADF);
     }
@@ -410,7 +407,7 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn File + Send + Sync>, arg: usize, w
     }
 }
 
-pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usize) -> SysResult {
+pub fn fcntl_owner_sig(file: &Arc<dyn OpenFile>, cmd: usize, arg: usize) -> SysResult {
     if file.path_only() {
         return Err(Errno::EBADF);
     }
@@ -516,7 +513,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
                 return Err(Errno::EINVAL);
             }
             let euid = current_process().inner_exclusive_access().euid;
-            let (fuid, _) = file.owner();
+            let fuid = file.metadata().map_or(0, |meta| meta.uid);
             if euid != 0 && euid != fuid {
                 return Err(Errno::EPERM); // EPERM
             }
@@ -531,7 +528,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn File + Send + Sync>, cmd: usize, arg: usiz
     }
 }
 
-pub fn on_file_closed(pid: usize, file: &Arc<dyn File + Send + Sync>) {
+pub fn on_file_closed(pid: usize, file: &Arc<dyn OpenFile>) {
     let key = file_identity(file);
     let ofd = ofd_key(file);
     // POSIX rule: closing ANY descriptor for an inode drops all POSIX record locks held by this pid on it.

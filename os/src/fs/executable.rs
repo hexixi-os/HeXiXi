@@ -1,15 +1,12 @@
-use hx_abi::Errno;
-use hx_abi::SysResult;
 use super::{
-    ext4::Ext4File,
-    mount::resolve_mount,
-    open_file,
-    overlay::FileData,
-    persistent::PersistentExecutable,
-    OpenFlags,
+    overlay::{FileData, OverlayInode},
+    page_cache::FramePageBacking,
 };
+use crate::config::PAGE_SIZE;
 use crate::mm::FrameTracker;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use hx_abi::{Errno, SysResult};
+use hx_vfs_core::{CacheAccess, Dentry, FileType, Inode};
 
 /// File contents pinned to the object opened by exec, independent of its directory entry.
 pub enum Executable {
@@ -17,18 +14,32 @@ pub enum Executable {
     Embedded(&'static [u8]),
     Snapshot(Vec<u8>),
     Overlay(FileData),
-    Disk(Ext4File),
-    Persistent(PersistentExecutable),
+    Inode {
+        inode: Arc<dyn Inode>,
+        dev: Option<u64>,
+        _lease: Option<Box<dyn Send + Sync>>,
+    },
 }
 
 impl Executable {
+    pub(super) fn from_inode(
+        inode: Arc<dyn Inode>,
+        dev: Option<u64>,
+        lease: Option<Box<dyn Send + Sync>>,
+    ) -> Self {
+        Self::Inode {
+            inode,
+            dev,
+            _lease: lease,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Embedded(data) => data.len(),
             Self::Snapshot(data) => data.len(),
             Self::Overlay(data) => data.len,
-            Self::Disk(file) => file.len(),
-            Self::Persistent(file) => file.len(),
+            Self::Inode { inode, .. } => inode.metadata().map_or(0, |meta| meta.size as usize),
         }
     }
 
@@ -37,8 +48,7 @@ impl Executable {
             Self::Embedded(data) => *data,
             Self::Snapshot(data) => data.as_slice(),
             Self::Overlay(data) => return data.read_at(offset, buffer),
-            Self::Disk(file) => return file.read_at(offset, buffer),
-            Self::Persistent(file) => return file.read_at(offset, buffer),
+            Self::Inode { inode, .. } => return inode.read_at(offset, buffer).unwrap_or(0),
         };
         let count = data.len().saturating_sub(offset).min(buffer.len());
         if count != 0 {
@@ -49,25 +59,64 @@ impl Executable {
 
     pub(crate) fn device_id(&self) -> Option<u64> {
         match self {
-            Self::Persistent(file) => Some(file.dev()),
+            Self::Inode { dev, .. } => *dev,
             _ => None,
         }
     }
 
     pub(crate) fn cached_page(&self, offset: usize) -> Option<Arc<FrameTracker>> {
-        match self {
-            Self::Disk(file) => file.cached_page(offset),
-            Self::Persistent(file) => file.cached_page(offset),
-            _ => None,
+        let Self::Inode { inode, .. } = self else {
+            return None;
+        };
+        if offset >= self.len() || offset % PAGE_SIZE != 0 {
+            return None;
         }
+        let page = inode
+            .page_cache()?
+            .get_or_load_page((offset / PAGE_SIZE) as u64, CacheAccess::Fault)
+            .ok()
+            .flatten()?;
+        Some(
+            page.backing()
+                .as_any()
+                .downcast_ref::<FramePageBacking>()?
+                .frame()
+                .clone(),
+        )
     }
 }
 
 pub fn open_executable(name: &str) -> SysResult<Executable> {
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.open_executable(name, rel);
+    let root = super::root_dentry();
+    let dentry = hx_vfs_core::resolve_path(&root, &root, name, true)?;
+    open_dentry_executable(&dentry)
+}
+
+pub fn open_dentry_executable(dentry: &Dentry) -> SysResult<Executable> {
+    let inode = super::inode_at(dentry)?;
+    let meta = inode.metadata()?;
+    if meta.kind != FileType::Regular {
+        return Err(Errno::EACCES);
     }
-    open_file(name, OpenFlags::RDONLY)
-        .map(|file| Executable::Snapshot(file.read_all()))
-        .ok_or(Errno::ENOENT)
+    if let Some(overlay) = inode.as_any().downcast_ref::<OverlayInode>() {
+        return overlay.open_executable();
+    }
+    if let Some(result) = super::persistent::open_executable(&inode) {
+        let (dev, lease) = result?;
+        return Ok(Executable::from_inode(inode, Some(dev), Some(lease)));
+    }
+    if inode.page_cache().is_some() {
+        return Ok(Executable::from_inode(inode, None, None));
+    }
+    let mut bytes = alloc::vec![0; usize::try_from(meta.size).map_err(|_| Errno::EFBIG)?];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let count = inode.read_at(offset, &mut bytes[offset..])?;
+        if count == 0 {
+            break;
+        }
+        offset += count;
+    }
+    bytes.truncate(offset);
+    Ok(Executable::Snapshot(bytes))
 }

@@ -1,9 +1,9 @@
 use hx_abi::SysResult;
 use super::user_abi::{abi_bytes, read_abi};
-use hx_abi::{EpollEvent, Errno};
+use hx_abi::{EpollEvent, Errno, OpenFlags};
 use super::fs::{file_by_fd, poll_deadline, poll_file, poll_wait, with_io_file, PollRegistrations};
 use super::net::install;
-use crate::fs::File;
+use crate::fs::OpenFile;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::IrqSpinLock;
 use crate::task::current_user_token;
@@ -28,7 +28,7 @@ const MAX_WATCHES: usize = 1024;
 #[derive(Clone)]
 struct Watch {
     fd: usize,
-    file: Weak<dyn File + Send + Sync>,
+    file: Weak<dyn OpenFile>,
     events: u32,
     data: u64,
     enabled: bool,
@@ -49,7 +49,7 @@ impl Watch {
         }
         self.file.upgrade().map_or((0, 0, 0), |file| {
             let active = u32::from(poll_file(file.as_ref(), self.events as u16, registrations)) & (self.events | EPOLLERR_HUP);
-            let (in_gen, out_gen) = file.poll_generations();
+            let (in_gen, out_gen) = file.pollable().map_or((0, 0), |p| p.poll_generations());
             (active, in_gen, out_gen)
         })
     }
@@ -82,7 +82,7 @@ impl Epoll {
         &self,
         op: usize,
         fd: usize,
-        target: Arc<dyn File + Send + Sync>,
+        target: Arc<dyn OpenFile>,
         pointer: usize,
     ) -> SysResult<()> {
         if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD)
@@ -190,9 +190,27 @@ impl Epoll {
     }
 }
 
-impl File for Epoll {
+impl hx_sync::Pollable for Epoll {
+    fn poll(
+        &self,
+        _events: hx_sync::PollEvents,
+        _waiter: Option<(&Arc<dyn hx_sync::WakeCallback>, &mut alloc::vec::Vec<hx_sync::WaitToken>)>,
+    ) -> hx_sync::PollEvents {
+        let watches = self.watches.lock().clone();
+        if watches.iter().any(|watch| watch.ready() != 0) {
+            hx_sync::PollEvents::IN
+        } else {
+            hx_sync::PollEvents::empty()
+        }
+    }
+}
+
+impl OpenFile for Epoll {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::empty()
     }
     fn readable(&self) -> bool {
         false
@@ -200,21 +218,14 @@ impl File for Epoll {
     fn writable(&self) -> bool {
         false
     }
-    fn read(&self, _: UserBuffer) -> usize {
-        0
+    fn pollable(&self) -> Option<&dyn hx_sync::Pollable> {
+        Some(self)
     }
-    fn write(&self, _: UserBuffer) -> isize {
-        Errno::EINVAL.as_neg_isize()
+    fn read(&self, _: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::EINVAL)
     }
-    fn poll_readable(&self) -> bool {
-        let watches = self.watches.lock().clone();
-        watches.iter().any(|watch| watch.ready() != 0)
-    }
-    fn poll_writable(&self) -> bool {
-        false
-    }
-    fn poll_events(&self) -> u16 {
-        self.poll_readable() as u16
+    fn write(&self, _: &[u8]) -> SysResult<usize> {
+        Err(Errno::EINVAL)
     }
 }
 

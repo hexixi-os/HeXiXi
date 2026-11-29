@@ -29,13 +29,13 @@ mod types;
 mod tests_memfs;
 
 pub use dentry::Dentry;
-pub use file::OpenFile;
+pub use file::{IoBuffering, OpenFile};
 pub use fs::{FileSystem, FileSystemType};
 pub use inode::Inode;
 pub use page_cache::{CachedPage, CachedPageBacking, HeapPageBacking, PageCacheView};
-pub use path::{resolve_parent, resolve_path};
+pub use path::{resolve_lookup, resolve_parent, resolve_path, PathLookup};
 pub use registry::FileSystemRegistry;
 pub use types::{
-    CacheAccess, DirEntry, FileType, InodeMeta, MetaPatch, MountFlags, PageCacheStats,
-    MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX,
+    CacheAccess, CreateSpec, DirEntry, FileType, InodeMeta, MetaPatch, MountFlags, PageCacheStats,
+    MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX, RENAME_NOREPLACE,
 };

@@ -156,37 +156,25 @@ pub(crate) fn has_shared_writable_mapping(identity: (u64, u64)) -> bool {
     false
 }
 
-fn path_within_mount(path: &str, target: &str) -> bool {
-    path == target
-        || path
-            .strip_prefix(target)
-            .map_or(false, |rest| rest.starts_with('/'))
-}
-
-pub(crate) fn mount_is_busy(target: &str, dev: Option<u64>) -> bool {
+pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -> bool {
     for process in PID2PCB.read().values() {
         let inner = process.inner_exclusive_access();
         if inner.is_zombie {
             continue;
         }
-        if path_within_mount(&inner.cwd.path(), target) {
+        if inner.cwd.path_from(root).is_some() || inner.root.path_from(root).is_some() {
             return true;
         }
-        if let Some(dev) = dev {
-            if inner.memory_set.has_device_mapping(dev) {
-                return true;
-            }
+        if dev.map_or(false, |device| inner.memory_set.has_device_mapping(device)) {
+            return true;
         }
         for file in inner.fd_table.iter().flatten() {
-            if let Some(dev) = dev {
-                if file.stat_identity().map_or(false, |(file_dev, _)| file_dev == dev) {
-                    return true;
-                }
+            if file.dentry().map_or(false, |dentry| dentry.path_from(root).is_some()) {
+                return true;
             }
-            if let Some(directory) = file.directory() {
-                if path_within_mount(&directory.location().path(), target) {
-                    return true;
-                }
+            if dev.map_or(false, |dev| file.filesystem().is_none()
+                && crate::fs::file_identity(file.as_ref()).map_or(false, |(file_dev, _)| file_dev == dev)) {
+                return true;
             }
         }
     }

@@ -1,372 +1,307 @@
-//! VFS facade module delegating namespace operations through the dynamic
-//! [`hx_vfs_core::FileSystemRegistry`] and [`vfs::KernelFs`] dispatch layer.
+//! VFS namespace operations shared by system calls and boot.
 
 mod devfs;
-mod directory;
 mod executable;
 pub mod ext4;
-mod file;
 mod inode;
 pub mod mount;
+mod opened;
 pub(crate) mod overlay;
 pub(crate) mod page_cache;
-mod path;
 mod persistent;
 mod pipe;
 mod procfs;
 pub mod random;
 mod stdio;
 mod symlink;
-mod vfs;
 
-use hx_abi::Errno;
-use hx_abi::SysResult;
-pub(crate) use devfs::DEV_DEVICE;
-use directory::DirectoryIdentity;
-pub use directory::{DirectoryFile, DirectoryLocation};
-pub use executable::{open_executable, Executable};
-pub use file::{as_pipe, File, PathFile};
-pub use inode::{list_apps, mark_unlinked, open_file, root_names};
+pub(crate) use devfs::{is_zero_device, DEV_DEVICE};
+pub(crate) use opened::DirectoryOpenFile;
+pub(crate) use stdio::is_terminal;
+pub use executable::{open_executable, open_dentry_executable, Executable};
+pub use inode::list_apps;
 pub use hx_abi::OpenFlags;
-use mount::{
-    child_mounts, filesystems_snapshot, is_mount_point, magic_for_dev, mount_tmpfs_at_boot,
-    mounts_snapshot, resolve_mount, sync_all_mounts, EXT4_MAGIC,
-};
-use overlay::{overlay_symlink, OVERLAY_DEVICE};
-use path::{is_legacy_basic_mnt, lower_dir_has_entries, require_parent_directories};
-pub use path::{
-    directory_is_live, is_root_path, require_directory, resolve_from, resolve_path,
-    resolve_path_with,
-};
-pub(crate) use path::resolve_from_in_root;
-pub(crate) use pipe::SuspendedPipeIo;
-pub use pipe::{make_pipe_with_flags, Pipe};
+pub use hx_vfs_core::OpenFile;
+use opened::PathOpenFile;
+use opened::open_directory_dentry;
+use opened::open_regular;
+pub use pipe::{as_pipe, make_pipe_with_flags};
 pub use stdio::{Stdin, Stdout};
-use vfs::open_directory;
 
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use lazy_static::*;
+use alloc::{string::String, sync::Arc, vec::Vec};
+use hx_abi::{Errno, StatFs, SysResult};
+use hx_vfs_core::{CreateSpec, Dentry, DirEntry, FileSystem, FileType, Inode, InodeMeta, PathLookup};
+use lazy_static::lazy_static;
+use mount::{filesystems_snapshot, mounts_snapshot};
 
 const PAGE_CACHE_PATH: &str = "proc/page_cache";
 
 lazy_static! {
-    /// 启动探测到的 EXT4 根文件系统（只读）
-    pub static ref EXT4: Option<Arc<ext4::Ext4Fs>> = ext4::Ext4Fs::new().map(Arc::new);
+    pub static ref EXT4: Option<Arc<ext4::Ext4Fs>> = ext4::Ext4Fs::new();
 }
 
 pub fn has_ext4() -> bool {
     EXT4.is_some()
 }
 
-pub fn path_is_directory(name: &str) -> SysResult<bool> {
-    if is_root_path(name) {
-        return Ok(true);
-    }
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.path_is_directory(rel);
-    }
-    open_file(name, OpenFlags::RDONLY).map(|_| false).ok_or(Errno::ENOENT)
+pub(crate) fn root_dentry() -> Arc<Dentry> {
+    mount::root_dentry().effective_dentry()
 }
 
-pub fn working_directory(name: &str) -> SysResult<DirectoryLocation> {
-    let identity = if let Some((mount, rel)) = resolve_mount(name) {
-        mount.fs.working_directory(name, rel)?
-    } else {
-        // easy-fs only remembers a cwd string in its flat namespace.
-        DirectoryIdentity::Permanent
-    };
-    Ok(DirectoryLocation::new(name, identity))
-}
-
-/// 打开文件供 stat/faccessat/xattr 元数据查询使用（对 FIFO / S_IFSOCK 不阻塞且不返回 ENXIO）
-pub fn open_for_stat(name: &str) -> SysResult<Arc<dyn File + Send + Sync>> {
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.open_for_stat(name, rel);
-    }
-    open_dyn_with_status(name, OpenFlags::RDONLY, 0o644, 0)
-}
-
-/// 打开文件并返回统一的 File 对象（供系统调用使用）
-pub fn open_dyn(name: &str, flags: OpenFlags) -> SysResult<Arc<dyn File + Send + Sync>> {
-    open_dyn_with_mode(name, flags, 0o644)
-}
-
-pub fn open_dyn_with_mode(
-    name: &str,
-    flags: OpenFlags,
-    permissions: u16,
-) -> SysResult<Arc<dyn File + Send + Sync>> {
-    open_dyn_with_status(name, flags, permissions, 0)
-}
-
-pub fn open_dyn_with_status(
-    name: &str,
-    flags: OpenFlags,
-    permissions: u16,
-    status: u32,
-) -> SysResult<Arc<dyn File + Send + Sync>> {
-    let create = flags.contains(OpenFlags::CREAT);
-    let exclusive = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
-    let directory = flags.contains(OpenFlags::DIRECTORY);
-
-    if flags.contains(OpenFlags::TMPFILE) {
-        if !flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR) || create {
-            return Err(Errno::EINVAL);
+pub(crate) fn process_directory() -> (Arc<Dentry>, Arc<Dentry>) {
+    match crate::task::current_task().and_then(|task| task.process.upgrade()) {
+        Some(process) => {
+            let inner = process.inner_exclusive_access();
+            (inner.cwd.clone(), inner.root.clone())
         }
-        require_directory(name)?;
-        if !has_ext4() {
-            return Err(Errno::EOPNOTSUPP);
+        None => {
+            let root = root_dentry();
+            (root.clone(), root)
         }
-        let (mount, _) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
-        return mount.fs.open_tmpfile(permissions, flags, status);
     }
+}
 
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.open_file(name, rel, flags, permissions, status);
+pub(crate) fn resolve_path(path: &str) -> SysResult<Arc<Dentry>> {
+    let (cwd, root) = process_directory();
+    if !path.starts_with('/') && !directory_is_live(&cwd) {
+        return Err(Errno::ENOENT);
     }
+    hx_vfs_core::resolve_path(&root, &cwd, path, true)
+}
 
-    if is_root_path(name) {
-        return open_directory(name, flags, DirectoryIdentity::Permanent, status);
-    }
-
-    let file_exists = || open_file(name, OpenFlags::RDONLY).is_some();
-    if directory {
-        return Err(if file_exists() { Errno::ENOTDIR } else { Errno::ENOENT });
-    }
-    if exclusive && file_exists() {
-        return Err(Errno::EEXIST);
-    }
-    open_file(name, flags)
-        .map(|i| i as Arc<dyn File + Send + Sync>)
-        .ok_or(Errno::ENOENT)
+fn lookup_global(path: &str, follow_final: bool) -> SysResult<PathLookup> {
+    let root = root_dentry();
+    hx_vfs_core::resolve_lookup(&root, &root, if path.is_empty() { "/" } else { path }, follow_final)
 }
 
 pub fn exists(name: &str) -> bool {
-    path_is_directory(name).is_ok() || virtual_file(name).is_some()
+    matches!(lookup_global(name, false), Ok(PathLookup::Existing(_)))
 }
 
-pub fn find_symlink(name: &str) -> SysResult<Option<Arc<dyn File + Send + Sync>>> {
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.find_symlink(rel);
-    }
-    Ok(None)
-}
-
-pub fn symlink(name: &str, target: Vec<u8>) -> SysResult<()> {
-    if target.is_empty() {
+/// UNIX socket addresses use a global name, including a prospective basename for bind.
+pub(crate) fn resolve_path_with(path: &str, follow_final: bool) -> SysResult<String> {
+    let (cwd, root) = process_directory();
+    if !path.starts_with('/') && !directory_is_live(&cwd) {
         return Err(Errno::ENOENT);
     }
-    if !has_ext4() {
-        return Err(Errno::EOPNOTSUPP);
+    let name = match hx_vfs_core::resolve_lookup(&root, &cwd, path, follow_final)? {
+        PathLookup::Existing(dentry) => dentry.full_path(),
+        PathLookup::Missing { parent, name } => {
+            let parent_path = parent.full_path();
+            alloc::format!("{}/{}", parent_path.trim_end_matches('/'), name)
+        }
+    };
+    Ok(String::from(name.trim_start_matches('/')))
+}
+
+pub(crate) fn inode_at(dentry: &Dentry) -> SysResult<Arc<dyn Inode>> {
+    dentry.inode().filter(|inode| inode.is_live()).ok_or(Errno::ENOENT)
+}
+
+pub(crate) fn metadata(dentry: &Dentry) -> SysResult<InodeMeta> {
+    inode_at(dentry)?.metadata()
+}
+
+pub(crate) fn require_directory(dentry: &Dentry) -> SysResult<()> {
+    if metadata(dentry)?.kind == FileType::Directory {
+        Ok(())
+    } else {
+        Err(Errno::ENOTDIR)
     }
-    let (mount, rel) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
-    mount.fs.symlink(name, rel, target)
+}
+
+pub(crate) fn directory_is_live(dentry: &Arc<Dentry>) -> bool {
+    dentry.is_connected() && dentry.inode().map_or(false, |inode| inode.is_live())
+}
+
+pub(crate) fn working_directory(name: &str) -> SysResult<Arc<Dentry>> {
+    let root = root_dentry();
+    let dentry = hx_vfs_core::resolve_path(&root, &root, name, true)?;
+    require_directory(&dentry)?;
+    Ok(dentry)
+}
+
+pub(crate) fn create_spec(parent: &Dentry, kind: FileType, mut mode: u16, rdev: (u32, u32)) -> SysResult<CreateSpec> {
+    let meta = metadata(parent)?;
+    let (uid, gid, keep_setgid) = crate::task::current_task()
+        .and_then(|task| task.process.upgrade())
+        .map_or((0, 0, true), |process| {
+            let inner = process.inner_exclusive_access();
+            (inner.fsuid, inner.fsgid, inner.euid == 0 || inner.egid == meta.gid || inner.groups.contains(&meta.gid))
+        });
+    let gid = if meta.mode & 0o2000 != 0 {
+        if kind == FileType::Directory {
+            mode |= 0o2000;
+        } else if !keep_setgid {
+            mode &= !0o2000;
+        }
+        meta.gid
+    } else {
+        gid
+    };
+    Ok(CreateSpec { kind, mode, uid, gid, rdev })
+}
+
+pub(crate) fn open_dentry(mut dentry: Arc<Dentry>, flags: OpenFlags, mode: u16) -> SysResult<Arc<dyn OpenFile>> {
+    if flags.contains(OpenFlags::DIRECTORY) && !flags.contains(OpenFlags::TMPFILE)
+        && metadata(&dentry)?.kind == FileType::Regular && mount::is_legacy_mount(&dentry)
+    {
+        dentry = dentry.logical_parent().ok_or(Errno::ENOTDIR)?;
+    }
+    let inode = inode_at(&dentry)?;
+    let filesystem = dentry.fs();
+    let kind = inode.metadata()?.kind;
+    let opened = if flags.contains(OpenFlags::TMPFILE) {
+        if !flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR) || flags.contains(OpenFlags::CREAT) {
+            return Err(Errno::EINVAL);
+        }
+        require_directory(&dentry)?;
+        let spec = create_spec(&dentry, FileType::Regular, mode, (0, 0))?;
+        inode.create_tmpfile(spec)?.open(None, flags)?
+    } else {
+        if flags.contains(OpenFlags::DIRECTORY) && kind != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if flags.contains(OpenFlags::PATH) {
+            Arc::new(PathOpenFile { dentry, flags, filesystem })
+        } else {
+            if kind == FileType::Symlink {
+                return Err(Errno::ELOOP);
+            }
+            inode.open(Some(dentry), flags)?
+        }
+    };
+    Ok(opened)
+}
+
+pub fn open_dyn_with_mode(name: &str, flags: OpenFlags, mode: u16) -> SysResult<Arc<dyn OpenFile>> {
+    let dentry = match lookup_global(name, !flags.contains(OpenFlags::NOFOLLOW))? {
+        PathLookup::Existing(_) if flags.contains(OpenFlags::CREAT | OpenFlags::EXCL) => return Err(Errno::EEXIST),
+        PathLookup::Existing(dentry) => dentry,
+        PathLookup::Missing { parent, name } if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
+            let spec = create_spec(&parent, FileType::Regular, mode, (0, 0))?;
+            parent.create_child(&name, spec)?
+        }
+        _ => return Err(Errno::ENOENT),
+    };
+    open_dentry(dentry, flags, mode)
+}
+
+pub(crate) fn readdir(dentry: &Arc<Dentry>) -> SysResult<Vec<DirEntry>> {
+    let inode = inode_at(dentry)?;
+    let parent_ino = dentry.logical_parent().and_then(|parent| parent.inode())
+        .map_or(inode.ino(), |parent| parent.ino());
+    let mut entries = alloc::vec![
+        DirEntry { name: String::from("."), ino: inode.ino(), kind: FileType::Directory },
+        DirEntry { name: String::from(".."), ino: parent_ino, kind: FileType::Directory },
+    ];
+    entries.extend(inode.readdir(0)?.into_iter().filter(|entry| entry.name != "." && entry.name != ".."));
+    let cached: Vec<_> = dentry.children.read().values().cloned().collect();
+    for child in cached {
+        if !child.is_mountpoint() {
+            continue;
+        }
+        let Some(inode) = child.effective_dentry().inode() else { continue };
+        let name = child.name();
+        let mounted = DirEntry { name, ino: inode.ino(), kind: inode.metadata()?.kind };
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.name == mounted.name) {
+            *entry = mounted;
+        } else {
+            entries.push(mounted);
+        }
+    }
+    Ok(entries)
 }
 
 pub fn init_runtime_dirs() {
     if !has_ext4() {
         return;
     }
-    mount_tmpfs_at_boot("dev/shm");
-    for name in ["tmp", "var", "var/tmp"] {
-        if let Ok(path) = resolve_from(name, "", true) {
-            let mode = if name == "var" { 0o755 } else { 0o1777 };
-            let _ = mkdir(&path, mode);
+    if let Ok(directory) = working_directory("dev/shm") {
+        let _ = mount::mount_tmpfs_at_boot(directory);
+    }
+    for (path, mode) in [("tmp", 0o1777), ("var", 0o755), ("var/tmp", 0o1777)] {
+        if let Ok(PathLookup::Missing { parent, name }) = lookup_global(path, true) {
+            let _ = parent.create_child(&name, CreateSpec::new(FileType::Directory, mode));
         }
     }
-    for name in ["tmp", "var/tmp"] {
-        if let Ok(path) = resolve_from(name, "", true) {
-            if !path.is_empty() && !lower_dir_has_entries(&path) {
-                mount_tmpfs_at_boot(&path);
+    for path in ["tmp", "var/tmp"] {
+        if let Ok(directory) = working_directory(path) {
+            if readdir(&directory).map_or(false, |entries| entries.len() == 2) {
+                let _ = mount::mount_tmpfs_at_boot(directory);
             }
         }
     }
-    let has_lib = exists("lib");
-    let has_lib64 = exists("lib64");
-    if has_lib && !has_lib64 {
-        let _ = overlay_symlink("lib64", Vec::from(&b"/lib"[..]));
-    } else if has_lib64 && !has_lib {
-        let _ = overlay_symlink("lib", Vec::from(&b"/lib64"[..]));
+    let root = root_dentry();
+    if exists("lib") && !exists("lib64") {
+        let _ = root.symlink_child("lib64", "/lib");
+    } else if exists("lib64") && !exists("lib") {
+        let _ = root.symlink_child("lib", "/lib64");
     }
-}
-
-pub fn mkdir(name: &str, permissions: u16) -> SysResult<()> {
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.mkdir(name, rel, permissions);
-    }
-    // easy-fs 本身只有扁平目录，保留模拟实现。
-    open_file(name, OpenFlags::CREAT | OpenFlags::RDONLY)
-        .map(|_| ())
-        .ok_or(Errno::EPERM)
-}
-
-pub fn mknod_path(name: &str, mode: u16, rdev: (u32, u32)) -> SysResult<()> {
-    if !has_ext4() {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let ftype = mode & 0o170000;
-    if !matches!(ftype, 0 | 0o100000 | 0o010000 | 0o020000 | 0o060000 | 0o140000) {
-        return Err(Errno::EINVAL);
-    }
-    let (mount, rel) = resolve_mount(name).ok_or(Errno::EOPNOTSUPP)?;
-    mount.fs.mknod(name, rel, mode, rdev)
-}
-
-pub fn link_path(old: &str, new: &str) -> SysResult<()> {
-    if !has_ext4() {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    if is_root_path(old) || is_root_path(new) {
-        return Err(Errno::EPERM);
-    }
-    require_parent_directories(old)?;
-    require_parent_directories(new)?;
-    let (old_mount, old_rel) = resolve_mount(old).ok_or(Errno::EXDEV)?;
-    let (new_mount, new_rel) = resolve_mount(new).ok_or(Errno::EXDEV)?;
-    if old_mount.id != new_mount.id {
-        return Err(Errno::EXDEV); // EXDEV
-    }
-    if exists(new) || find_symlink(new)?.is_some() {
-        return Err(Errno::EEXIST); // EEXIST
-    }
-    old_mount.fs.link(old, old_rel, new, new_rel)
-}
-
-pub fn xattr_path_op(
-    name: &str,
-    follow: bool,
-    attr: &str,
-    set_val: Option<(&[u8], usize)>,
-    remove: bool,
-) -> SysResult<Vec<u8>> {
-    if !follow {
-        if let Some(link) = find_symlink(name)? {
-            return link.xattr_op(attr, set_val, remove);
-        }
-    }
-    if set_val.is_some() || remove {
-        if let Some((mount, rel)) = resolve_mount(name) {
-            mount.fs.copy_up_for_meta(name, rel)?;
-        }
-    }
-    open_for_stat(name)?.xattr_op(attr, set_val, remove)
-}
-
-pub fn set_path_timestamps(
-    name: &str,
-    follow: bool,
-    atime: Option<(i64, i64)>,
-    mtime: Option<(i64, i64)>,
-) -> SysResult<()> {
-    if !follow {
-        if find_symlink(name)?.is_some() {
-            return Ok(());
-        }
-    }
-    if let Some((mount, rel)) = resolve_mount(name) {
-        mount.fs.copy_up_for_meta(name, rel)?;
-    }
-    let rc = open_for_stat(name)?.set_timestamps(atime, mtime);
-    if rc < 0 {
-        Err(Errno::from_ret(rc).unwrap_err())
-    } else {
-        Ok(())
-    }
-}
-
-pub fn unlink(name: &str, remove_directory: bool) -> SysResult<()> {
-    if is_root_path(name) || is_mount_point(name) {
-        return Err(if remove_directory { Errno::EBUSY } else { Errno::EISDIR });
-    }
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.unlink(name, rel, remove_directory);
-    }
-    if remove_directory {
-        return Err(Errno::ENOTDIR);
-    }
-    if !exists(name) {
-        return Err(Errno::ENOENT);
-    }
-    mark_unlinked(name);
-    Ok(())
-}
-
-pub fn rename_overlay(old: &str, new: &str, no_replace: bool) -> SysResult<()> {
-    if !has_ext4() {
-        return Err(Errno::EXDEV);
-    }
-    if [old, new]
-        .iter()
-        .any(|path| is_root_path(path) || is_mount_point(path))
-    {
-        return Err(Errno::EBUSY);
-    }
-    if path::is_virtual_namespace(old) || path::is_virtual_namespace(new) {
-        return Err(Errno::EROFS);
-    }
-    require_parent_directories(old)?;
-    require_parent_directories(new)?;
-    let is_directory = path_is_directory(old)?;
-    let destination = path_is_directory(new).ok();
-    if no_replace && destination.is_some() {
-        return Err(Errno::EEXIST);
-    }
-    let (old_mount, old_rel) = resolve_mount(old).ok_or(Errno::EXDEV)?;
-    let (new_mount, new_rel) = resolve_mount(new).ok_or(Errno::EXDEV)?;
-    if old_mount.id != new_mount.id {
-        return Err(Errno::EXDEV); // EXDEV across mounts
-    }
-    if old == new {
-        return Ok(());
-    }
-    if is_directory {
-        if new
-            .strip_prefix(old)
-            .map_or(false, |suffix| suffix.starts_with('/'))
-        {
-            return Err(Errno::EINVAL);
-        }
-        if destination == Some(false) {
-            return Err(Errno::ENOTDIR);
-        }
-        if destination == Some(true)
-            && list_dir_path(new)
-                .iter()
-                .any(|(child, _, _)| child != "." && child != "..")
-        {
-            return Err(Errno::ENOTEMPTY);
-        }
-    } else if destination == Some(true) {
-        return Err(Errno::EISDIR);
-    }
-
-    old_mount
-        .fs
-        .rename(old, old_rel, new, new_rel, is_directory, no_replace)
 }
 
 pub(crate) fn sync_mounts() -> SysResult<()> {
-    sync_all_mounts()?;
+    mount::sync_all_mounts()?;
     persistent::PersistentFs::sync_active()
 }
 
-pub(crate) fn space_usage(path: &str) -> Option<(easy_fs::SpaceUsage, bool)> {
-    resolve_mount(path)?.0.fs.space_usage()
+pub(crate) fn filesystem_stats(fs: &dyn FileSystem) -> SysResult<StatFs> {
+    mount::statfs(fs)
 }
 
-pub fn statfs_magic(path: &str) -> u64 {
-    resolve_mount(path).map_or(EXT4_MAGIC, |(mount, _)| mount.magic())
+pub(crate) fn statfs_by_dev(dev: u64) -> SysResult<StatFs> {
+    mount::filesystem_for_dev(dev).map_or_else(
+        || Ok(default_statfs(mount::EXT4_MAGIC)),
+        |fs| filesystem_stats(fs.as_ref()),
+    )
 }
 
-pub fn statfs_magic_for_dev(dev: u64) -> u64 {
-    if dev == OVERLAY_DEVICE {
-        EXT4_MAGIC
-    } else if dev == DEV_DEVICE {
-        mount::TMPFS_MAGIC
+pub(crate) fn file_identity(file: &dyn OpenFile) -> Option<(u64, u64)> {
+    let meta = file.metadata().ok()?;
+    (meta.ino != 0).then_some((meta.dev, meta.ino))
+}
+
+pub(crate) fn mapping_size(file: &dyn OpenFile) -> Option<usize> {
+    let inode = file.inode()?;
+    let meta = inode.metadata().ok()?;
+    (meta.kind == FileType::Regular
+        && (inode.page_cache().is_some() || inode.as_any().is::<overlay::OverlayInode>()))
+        .then_some(meta.size as usize)
+}
+
+pub(crate) fn supports_mapped_writes(file: &dyn OpenFile) -> bool {
+    file.inode().map_or(false, |inode| {
+        overlay::supports_mapped_writes(inode.as_ref()) || persistent::supports_mapped_writes(inode.as_ref())
+    })
+}
+
+pub(crate) fn mapping_page(file: &dyn OpenFile, offset: usize, shared: bool) -> Option<Arc<crate::mm::FrameTracker>> {
+    let inode = file.inode()?;
+    if let Some(frame) = overlay::mapping_page(inode.as_ref(), offset, shared) {
+        return Some(frame);
+    }
+    let index = (offset / crate::config::PAGE_SIZE) as u64;
+    let access = if shared && file.writable() {
+        hx_vfs_core::CacheAccess::Write
     } else {
-        magic_for_dev(dev).unwrap_or(EXT4_MAGIC)
+        hx_vfs_core::CacheAccess::Fault
+    };
+    let page = inode.page_cache()?.get_or_load_page(index, access).ok().flatten()?;
+    Some(page.backing().as_any().downcast_ref::<page_cache::FramePageBacking>()?.frame().clone())
+}
+
+fn default_statfs(magic: u64) -> StatFs {
+    StatFs {
+        f_type: magic as i64,
+        f_bsize: 4096,
+        f_blocks: 16384,
+        f_bfree: 12000,
+        f_bavail: 12000,
+        f_files: 4096,
+        f_ffree: 3000,
+        f_namelen: 255,
+        f_frsize: 4096,
+        ..StatFs::default()
     }
 }
 
@@ -415,21 +350,6 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
     Some(Vec::from(text.as_bytes()))
 }
 
-/// 最小 /proc 虚拟文件（供 busybox 的 df/free/uptime 等使用）
-pub fn virtual_file(name: &str) -> Option<Vec<u8>> {
-    let n = name.trim_start_matches("./").trim_start_matches('/');
-    if let Some((mount, rel)) = resolve_mount(n) {
-        if let Some(bytes) = mount.fs.virtual_file_bytes(rel) {
-            return Some(bytes);
-        }
-    }
-    if n == "proc" || n.starts_with("proc/") {
-        return virtual_file_for_proc_path(n);
-    }
-    None
-}
-
-/// /proc 下有哪些文件
 pub const PROC_FILES: &[&str] = &[
     "meminfo",
     "loadavg",
@@ -442,65 +362,3 @@ pub const PROC_FILES: &[&str] = &[
     "mounts",
     "page_cache",
 ];
-
-fn merge_child_mounts(dir: &str, entries: &mut Vec<(String, u32, u8)>) {
-    for (child, ino) in child_mounts(dir) {
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.0 == child) {
-            *entry = (child, ino, 2);
-        } else {
-            entries.push((child, ino, 2));
-        }
-    }
-}
-
-/// 列出某个目录下的条目（名字, inode, 类型）
-pub fn list_dir_path(name: &str) -> Vec<(String, u32, u8)> {
-    let name = name.trim_start_matches("./").trim_start_matches('/');
-    if let Some((mount, rel)) = resolve_mount(name) {
-        let mut entries = mount.fs.list_dir(name, rel);
-        let dir_key = if is_root_path(name) { "" } else { name };
-        merge_child_mounts(dir_key, &mut entries);
-        return entries;
-    }
-    // easy-fs：只有扁平根目录
-    let mut entries: Vec<_> = root_names()
-        .into_iter()
-        .enumerate()
-        .map(|(i, n)| (n, (i + 1) as u32, 1u8))
-        .collect();
-    if is_root_path(name) {
-        merge_child_mounts("", &mut entries);
-    }
-    entries
-}
-
-pub fn path_mode_owner(name: &str) -> SysResult<(u16, u32, u32)> {
-    if is_root_path(name) {
-        return Ok((0o40755, 0, 0));
-    }
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.path_mode_owner(rel);
-    }
-    open_file(name, OpenFlags::RDONLY)
-        .map(|_| (0o100755, 0, 0))
-        .ok_or(Errno::ENOENT)
-}
-
-pub fn mutate_path_meta(
-    name: &str,
-    update: impl FnOnce(u16, u32, u32) -> SysResult<(Option<u16>, Option<u32>, Option<u32>)>,
-) -> SysResult<()> {
-    if is_root_path(name) {
-        let _ = update(0o40755, 0, 0)?;
-        return Ok(());
-    }
-    require_parent_directories(name)?;
-    let mut once = Some(update);
-    let mut adapter = |mode, uid, gid| once.take().unwrap()(mode, uid, gid);
-    if let Some((mount, rel)) = resolve_mount(name) {
-        return mount.fs.mutate_path_meta(name, rel, &mut adapter);
-    }
-    let _ = open_file(name, OpenFlags::RDONLY).ok_or(Errno::ENOENT)?;
-    let _ = adapter(0o100755, 0, 0)?;
-    Ok(())
-}

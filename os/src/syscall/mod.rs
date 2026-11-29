@@ -215,7 +215,7 @@ const SYSCALL_CONDVAR_WAIT: usize = 1032;
 
 pub(crate) mod epoll;
 pub(crate) mod eventfd;
-mod fs;
+pub(crate) mod fs;
 pub(crate) mod futex;
 pub(crate) mod lock;
 mod net;

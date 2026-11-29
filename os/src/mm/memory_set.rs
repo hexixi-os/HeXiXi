@@ -7,7 +7,7 @@ use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
-use crate::fs::{open_executable, resolve_path, Executable};
+use crate::fs::{open_dentry_executable, open_executable, resolve_path, Executable};
 use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -104,7 +104,7 @@ impl MemorySet {
     }
 
     pub(crate) fn mapped_file_ranges(&self, range: &Range<VirtPageNum>)
-        -> Vec<(Arc<dyn crate::fs::File + Send + Sync>, usize, usize)>
+        -> Vec<(Arc<dyn crate::fs::OpenFile>, usize, usize)>
     {
         self.vmas.mapped_file_ranges(range)
     }
@@ -409,7 +409,7 @@ impl MemorySet {
                 {
                     None
                 } else {
-                    match resolve_path(interpreter).and_then(|p| open_executable(&p)) {
+                    match resolve_path(interpreter).and_then(|dentry| open_dentry_executable(&dentry)) {
                         Ok(source) => Some(source),
                         Err(Errno::ENOENT) if crate::config::legacy_oscomp_image() => {
                             let name = interpreter.rsplit('/').next().ok_or(Errno::ENOEXEC)?;

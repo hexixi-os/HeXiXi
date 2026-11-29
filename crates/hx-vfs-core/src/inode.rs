@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use hx_abi::{Errno, OpenFlags, SysResult};
 
-use crate::{Dentry, DirEntry, FileType, InodeMeta, MetaPatch, OpenFile, PageCacheView};
+use crate::{CacheAccess, CreateSpec, Dentry, DirEntry, InodeMeta, MetaPatch, OpenFile, PageCacheView};
 
 /// Layer 4 of the five-layer VFS: index node representing an underlying filesystem object
 /// (regular file, directory, symlink, FIFO, device node, or socket inode).
@@ -27,14 +27,33 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTDIR)
     }
 
-    /// Creates a new child entry of type `kind` and permission bits `mode`.
-    fn create(&self, _name: &str, _kind: FileType, _mode: u16) -> SysResult<Arc<dyn Inode>> {
+    /// Revalidates child lookups against the filesystem on every traversal.
+    fn is_volatile(&self) -> bool {
+        false
+    }
+
+    /// Whether the object represented by a cached inode still exists.
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    /// Creates a new child entry, including a device inode when supported.
+    fn create(&self, _name: &str, _spec: CreateSpec) -> SysResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
+    }
+
+    /// Creates an unnamed regular inode in this directory.
+    fn create_tmpfile(&self, _spec: CreateSpec) -> SysResult<Arc<dyn Inode>> {
+        Err(Errno::EOPNOTSUPP)
     }
 
     /// Creates a symbolic link named `name` pointing to `target`.
     fn symlink(&self, _name: &str, _target: &str) -> SysResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
+    }
+
+    fn symlink_bytes(&self, name: &str, target: &[u8]) -> SysResult<Arc<dyn Inode>> {
+        self.symlink(name, core::str::from_utf8(target).map_err(|_| Errno::EILSEQ)?)
     }
 
     /// Creates a hard link named `name` referencing `target`.
@@ -53,6 +72,7 @@ pub trait Inode: Send + Sync + Any {
         _old_name: &str,
         _new_dir: &Arc<dyn Inode>,
         _new_name: &str,
+        _flags: u32,
     ) -> SysResult<()> {
         Err(Errno::EROFS)
     }
@@ -67,6 +87,11 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::EINVAL)
     }
 
+    /// Reads the raw link target, including bytes that are not UTF-8.
+    fn readlink_bytes(&self) -> SysResult<Vec<u8>> {
+        self.readlink().map(String::into_bytes)
+    }
+
     // --- Data & unified PageCache hooks ---
 
     /// Optional unified [`PageCacheView`] attached to this inode.
@@ -77,6 +102,10 @@ pub trait Inode: Send + Sync + Any {
     /// Reads file data starting at byte `offset`.
     fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> SysResult<usize> {
         Err(Errno::EINVAL)
+    }
+
+    fn read_with_hint(&self, offset: usize, buf: &mut [u8], _access: CacheAccess) -> SysResult<usize> {
+        self.read_at(offset, buf)
     }
 
     /// Writes file data starting at byte `offset`.
@@ -92,6 +121,26 @@ pub trait Inode: Send + Sync + Any {
     /// Flushes dirty data/metadata of this inode to backing storage (`fsync`/`fdatasync`).
     fn sync_data(&self) -> SysResult<()> {
         Ok(())
+    }
+
+    /// Flushes dirty file data intersecting a byte range.
+    fn sync_range(&self, _offset: usize, _length: usize) -> SysResult<()> {
+        self.sync_data()
+    }
+
+    /// Reserves or deallocates backing blocks in a byte range.
+    fn fallocate(&self, _mode: u32, _offset: usize, _length: usize) -> SysResult<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Lists, reads, sets or removes an extended attribute.
+    fn xattr_op(
+        &self,
+        _name: &str,
+        _set_val: Option<(&[u8], usize)>,
+        _remove: bool,
+    ) -> SysResult<Vec<u8>> {
+        Err(Errno::EOPNOTSUPP)
     }
 
     /// Creates an [`OpenFile`] description bound to this inode and optional `dentry`.

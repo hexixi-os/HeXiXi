@@ -37,6 +37,8 @@ cargo +stable build --target-dir "$tmp/host"
 cp "$tmp/host/debug/ext4_probe" ext4_probe
 cargo +stable build --target-dir "$tmp/host" --features page_cache_adaptive
 cp "$tmp/host/debug/ext4_probe" ext4_probe_adaptive
+cargo +stable build --target-dir "$tmp/host" --features page_cache_none
+"$tmp/host/debug/ext4_probe"
 
 truncate -s 32M fixture.img
 mkfs.ext4 -q -F -b 4096 fixture.img
@@ -55,6 +57,7 @@ debugfs -w -R 'write expected sparse' fixture.img
 debugfs -w -R 'write expected unwritten' fixture.img
 debugfs -w -R 'write tree.expected tree' fixture.img
 debugfs -w -R 'write dense.expected dense' fixture.img
+debugfs -w -R 'symlink /dense_link dense' fixture.img
 debugfs -w -R 'fallocate /unwritten 1 1' fixture.img
 block=$(debugfs -R 'bmap /unwritten 1' fixture.img)
 python3 - "$block" <<'PY'
