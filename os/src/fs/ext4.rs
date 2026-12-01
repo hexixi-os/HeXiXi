@@ -24,7 +24,7 @@ mod native;
 mod write;
 
 #[allow(unused_imports)]
-pub(super) use native::{Ext4FsType, Ext4Inode};
+pub(super) use native::{supports_mapped_writes, Ext4FsType, Ext4Inode};
 
 pub const EXT4_MAGIC: u16 = 0xEF53;
 pub(super) const EXTENT_MAGIC: u16 = 0xF30A;

@@ -158,6 +158,13 @@ impl Ext4Fs {
     }
 }
 
+pub(crate) fn supports_mapped_writes(inode: &dyn Inode) -> bool {
+    inode
+        .as_any()
+        .downcast_ref::<Ext4Inode>()
+        .map_or(false, |node| !node.storage.readonly && node.inode.lock().is_file())
+}
+
 impl Ext4Storage {
     fn build_page_cache(
         self: &Arc<Self>,
@@ -392,9 +399,14 @@ impl Inode for Ext4Inode {
                 let count = remaining.len().min(PAGE_SIZE - in_page);
                 let (chunk, rest) = remaining.split_at_mut(count);
                 if let Some(frame) = cache.get_or_load_frame(page_idx, access)? {
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts(frame.ppn.bytes_ptr(), PAGE_SIZE) };
-                    chunk.copy_from_slice(&bytes[in_page..in_page + count]);
+                    // `chunk` may alias the same page-cache frame when reading into a MAP_SHARED buffer.
+                    unsafe {
+                        core::ptr::copy(
+                            frame.ppn.bytes_ptr().add(in_page),
+                            chunk.as_mut_ptr(),
+                            count,
+                        );
+                    }
                 } else {
                     self.storage.read_file_at(&node, pos, chunk);
                 }
@@ -471,6 +483,11 @@ impl Inode for Ext4Inode {
         let updated = self.storage.truncate_inode(self.ino, new_size_u64)?;
         self.live_size.store(updated.size, Ordering::Release);
         *self.inode.lock() = updated;
+        #[cfg(target_os = "none")]
+        crate::task::invalidate_file_pages(
+            (self.storage.id as u64, u64::from(self.ino)),
+            (new_size + PAGE_SIZE - 1) / PAGE_SIZE,
+        );
         Ok(())
     }
 

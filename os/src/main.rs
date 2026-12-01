@@ -51,7 +51,6 @@ fn secondary_cpu_main(kernel_token: usize) -> ! {
     timer::set_next_trigger();
     let hart = arch::hart_id();
     arch::mark_cpu_online(hart);
-    sync::enter_kernel();
     println!("[smp] hart {} online", hart);
     task::run_tasks()
 }
@@ -60,7 +59,6 @@ fn secondary_cpu_main(kernel_token: usize) -> ! {
 pub fn rust_main() -> ! {
     clear_bss();
     sync::init_hooks();
-    sync::enter_kernel();
     println!("[kernel] Hello, world!");
     let boot = arch::boot_info();
     if let Some(freq) = boot.timebase_freq {

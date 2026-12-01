@@ -36,7 +36,6 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 #[no_mangle]
 pub fn trap_handler() -> ! {
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
-    crate::sync::enter_kernel();
     // 在别人的内核栈上析构已退出线程（不能在自己的栈上析构）
     crate::task::drain_recycled_tasks();
     let (cause, address, pc) = arch::trap_info();
@@ -147,7 +146,7 @@ pub fn trap_return() -> ! {
             trap_cx,
             trap_cx_user_va,
             user_token,
-            crate::sync::leave_kernel,
+            || {},
         )
     }
 }

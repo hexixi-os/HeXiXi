@@ -182,7 +182,7 @@ impl MemorySet {
         }
         let mut tables = Vec::new();
         let retired = self.vmas.unmap(&mut self.page_table, range, &mut tables);
-        crate::arch::local_flush_tlb();
+        crate::arch::flush_tlb();
         drop((retired, tables));
         Ok(())
     }
@@ -242,7 +242,7 @@ impl MemorySet {
             &mut tables,
         );
         if remapped.is_ok() || !tables.is_empty() {
-            crate::arch::local_flush_tlb();
+            crate::arch::flush_tlb();
         }
         let (start, retired) = remapped?;
         drop((retired, tables));
@@ -310,7 +310,7 @@ impl MemorySet {
                 self.page_table.set_flags(vpn, page.resident.flags(permissions));
             }
         }
-        crate::arch::local_flush_tlb();
+        crate::arch::flush_tlb();
         if permissions.contains(MapPermission::X) {
             crate::arch::fence_icache();
         }
@@ -505,7 +505,7 @@ impl MemorySet {
             }
         }
         self.vmas.write_protect_private(&mut self.page_table);
-        crate::arch::local_flush_tlb();
+        crate::arch::flush_tlb();
         Ok(child)
     }
     pub fn activate(&self) {
@@ -518,7 +518,7 @@ impl MemorySet {
         self.vmas = VmaSpace::default();
         self.areas.clear();
         if CurrentArch::FLUSH_TLB_ON_DROP {
-            crate::arch::local_flush_tlb();
+            crate::arch::flush_tlb();
         }
     }
 }
@@ -527,7 +527,7 @@ impl Drop for MemorySet {
     fn drop(&mut self) {
         // Guard against reusing a freed root page table PPN with stale ASID-0 TLB entries.
         if CurrentArch::FLUSH_TLB_ON_DROP {
-            crate::arch::local_flush_tlb();
+            crate::arch::flush_tlb();
         }
     }
 }

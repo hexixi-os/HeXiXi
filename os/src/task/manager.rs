@@ -20,17 +20,7 @@ impl TaskManager {
         self.ready_queue.push_back(task);
     }
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        #[cfg(feature = "smp")]
-        {
-            let hart = crate::arch::hart_id();
-            // A process's threads share its affinity, including across exec.
-            let index = self.ready_queue.iter().position(|task| {
-                task.process.upgrade().expect("ready task without process").affinity_hart() == hart
-            })?;
-            self.ready_queue.remove(index)
-        }
-        #[cfg(not(feature = "smp"))]
-        { self.ready_queue.pop_front() }
+        self.ready_queue.pop_front()
     }
     pub fn remove(&mut self, task: Arc<TaskControlBlock>) {
         if let Some((id, _)) = self.ready_queue
@@ -41,19 +31,7 @@ impl TaskManager {
             }
     }
     pub fn has_ready(&self) -> bool {
-        #[cfg(feature = "smp")]
-        {
-            let hart = crate::arch::hart_id();
-            self.ready_queue.iter().any(|task| {
-                task.process
-                    .upgrade()
-                    .map_or(false, |process| process.affinity_hart() == hart)
-            })
-        }
-        #[cfg(not(feature = "smp"))]
-        {
-            !self.ready_queue.is_empty()
-        }
+        !self.ready_queue.is_empty()
     }
 }
 
@@ -98,6 +76,11 @@ pub(crate) fn wake_blocked_task(task: Arc<TaskControlBlock>) {
     let mut inner = task.inner_exclusive_access();
     if inner.task_status == TaskStatus::Blocking && !inner.job_parked && inner.exit_code.is_none() {
         inner.task_status = TaskStatus::Ready;
+        if inner.on_cpu {
+            // The owning hart is still switching out; defer enqueue until it lands on its idle stack.
+            inner.pending_wakeup = true;
+            return;
+        }
         drop(inner);
         add_task(task);
     }

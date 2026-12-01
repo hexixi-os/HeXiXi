@@ -1,6 +1,3 @@
-#[cfg(feature = "smp")]
-mod kernel_lock;
-
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -13,15 +10,6 @@ pub use hx_sync::{
     Pollable, RwSpinLock, RwSpinReadGuard, RwSpinWriteGuard, SleepMutex, SleepMutexGuard,
     WaitQueue as HxWaitQueue, WaitToken, WakeCallback, MAX_CPUS,
 };
-
-#[cfg(feature = "smp")]
-pub(crate) use kernel_lock::{enter_kernel, leave_kernel};
-
-#[cfg(not(feature = "smp"))]
-pub(crate) fn enter_kernel() {}
-
-#[cfg(not(feature = "smp"))]
-pub(crate) fn leave_kernel() {}
 
 struct KernelTaskWaker {
     task: Weak<crate::task::TaskControlBlock>,

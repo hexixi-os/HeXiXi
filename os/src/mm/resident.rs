@@ -96,7 +96,7 @@ impl ResidentPage {
             Err(fault) => return fault,
         };
         table.remap(vpn, self.frame.ppn, self.flags(permissions));
-        crate::arch::local_flush_tlb();
+        crate::arch::flush_tlb();
         drop(retired);
         PageFault::Resolved
     }

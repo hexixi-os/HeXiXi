@@ -34,8 +34,6 @@ const DEFAULT_LIMITS: [[usize; 2]; 16] = {
 pub struct ProcessControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
-    #[cfg(feature = "smp")]
-    hart: usize,
     // mutable
     inner: IrqSpinLock<ProcessControlBlockInner>,
 }
@@ -224,13 +222,6 @@ impl ProcessControlBlock {
         Err(Errno::ESRCH)
     }
 
-    pub(crate) fn affinity_hart(&self) -> usize {
-        #[cfg(feature = "smp")]
-        { self.hart }
-        #[cfg(not(feature = "smp"))]
-        { 0 }
-    }
-
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessControlBlockInner> {
         self.inner.lock()
     }
@@ -262,8 +253,6 @@ impl ProcessControlBlock {
         };
         let process = Arc::new(Self {
             pid: pid_handle,
-            #[cfg(feature = "smp")]
-            hart: crate::arch::hart_id(),
             inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
                     memory_set,
@@ -636,8 +625,6 @@ impl ProcessControlBlock {
         // create child process pcb
         let child = Arc::new(Self {
             pid,
-            #[cfg(feature = "smp")]
-            hart: crate::arch::next_hart(),
             inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
                     memory_set,

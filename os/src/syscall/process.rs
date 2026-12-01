@@ -1151,11 +1151,11 @@ pub fn sys_sched_getaffinity(tid: i32, size: usize, mask: *mut u8) -> SysResult 
     if tid < 0 || size < word || size % word != 0 {
         return Err(Errno::EINVAL);
     }
-    let process = match sched_target_process(tid) {
+    let _process = match sched_target_process(tid) {
         Ok(process) => process,
         Err(e) => return Err(e),
     };
-    let cpuset = (1usize << process.affinity_hart()).to_le_bytes();
+    let cpuset = crate::arch::online_hart_mask().to_le_bytes();
     let buffers = match translated_byte_buffer(current_user_token(), mask, word, MapPermission::W) {
         Some(buffers) => UserBuffer::new(buffers),
         None => return Err(Errno::EFAULT),

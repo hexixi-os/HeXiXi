@@ -65,7 +65,7 @@ fn cpu_id(node: *mut u32) -> u32 {
         core::mem::size_of_val(&mask) as isize,
         "sched_getaffinity failed"
     );
-    assert_eq!(mask, 1usize << cpu, "affinity must match the current hart");
+    assert_ne!(mask & (1usize << cpu), 0, "affinity must include the current hart");
     cpu
 }
 

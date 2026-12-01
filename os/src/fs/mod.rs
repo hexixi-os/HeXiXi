@@ -271,7 +271,9 @@ pub(crate) fn mapping_size(file: &dyn OpenFile) -> Option<usize> {
 
 pub(crate) fn supports_mapped_writes(file: &dyn OpenFile) -> bool {
     file.inode().map_or(false, |inode| {
-        overlay::supports_mapped_writes(inode.as_ref()) || persistent::supports_mapped_writes(inode.as_ref())
+        overlay::supports_mapped_writes(inode.as_ref())
+            || persistent::supports_mapped_writes(inode.as_ref())
+            || ext4::supports_mapped_writes(inode.as_ref())
     })
 }
 

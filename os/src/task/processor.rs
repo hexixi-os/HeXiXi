@@ -1,5 +1,5 @@
 use super::__switch;
-use super::{fetch_task, TaskStatus};
+use super::{add_task, fetch_task, TaskStatus};
 use super::{ProcessControlBlock, TaskContext, TaskControlBlock};
 use crate::sync::{IrqSpinLock, PerCpu};
 use crate::trap::TrapContext;
@@ -27,8 +27,18 @@ pub(super) fn report_switch_stats() {
     );
 }
 
+/// Deferred action executed on this hart's idle stack *after* `__switch` finishes saving
+/// the outgoing task's registers, preventing any other hart from reusing its kernel stack
+/// or unmapping it while it is still active on this CPU.
+pub(super) enum PostSwitch {
+    Requeue(Arc<TaskControlBlock>),
+    Parked(Arc<TaskControlBlock>),
+    Recycle(Arc<TaskControlBlock>),
+}
+
 pub struct Processor {
     current: Option<Arc<TaskControlBlock>>,
+    post_switch: Option<PostSwitch>,
     idle_task_cx: TaskContext,
     dispatch_ticks: usize,
 }
@@ -37,6 +47,7 @@ impl Processor {
     pub fn new() -> Self {
         Self {
             current: None,
+            post_switch: None,
             idle_task_cx: TaskContext::zero_init(),
             dispatch_ticks: 0,
         }
@@ -61,8 +72,49 @@ fn local_processor() -> &'static IrqSpinLock<Processor> {
     PROCESSORS.current()
 }
 
+fn finish_post_switch() {
+    let action = local_processor().lock().post_switch.take();
+    match action {
+        Some(PostSwitch::Requeue(task)) => {
+            {
+                let mut inner = task.inner_exclusive_access();
+                inner.on_cpu = false;
+                inner.pending_wakeup = false;
+                inner.task_status = TaskStatus::Ready;
+            }
+            add_task(task);
+        }
+        Some(PostSwitch::Parked(task)) => {
+            let should_requeue = {
+                let mut inner = task.inner_exclusive_access();
+                inner.on_cpu = false;
+                if inner.pending_wakeup {
+                    inner.pending_wakeup = false;
+                    inner.task_status = TaskStatus::Ready;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_requeue {
+                add_task(task);
+            }
+        }
+        Some(PostSwitch::Recycle(task)) => {
+            {
+                let mut inner = task.inner_exclusive_access();
+                inner.on_cpu = false;
+                inner.pending_wakeup = false;
+            }
+            drop(task);
+        }
+        None => {}
+    }
+}
+
 pub fn run_tasks() -> ! {
     loop {
+        finish_post_switch();
         super::drain_recycled_tasks();
         let mut processor = local_processor().lock();
         if let Some(task) = fetch_task() {
@@ -71,6 +123,8 @@ pub fn run_tasks() -> ! {
             let mut task_inner = task.inner_exclusive_access();
             let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
             task_inner.task_status = TaskStatus::Running;
+            task_inner.on_cpu = true;
+            task_inner.pending_wakeup = false;
             drop(task_inner);
             // release coming task TCB manually
             processor.current = Some(task);
@@ -87,15 +141,10 @@ pub fn run_tasks() -> ! {
             }
         } else {
             drop(processor);
-            // 内核态中断被屏蔽，不能依赖时钟中断唤醒休眠任务，
-            // 空闲时主动轮询定时器，否则所有任务都阻塞时系统死锁。
+            // 内核态中断被屏蔽，空闲核主动检查定时器并礼让总线的自旋等待。
             crate::timer::check_timer();
+            core::hint::spin_loop();
         }
-        // Allow other harts into the kernel after every completed switch.
-        // The previous task's context has been saved and no RefCell is borrowed.
-        crate::sync::leave_kernel();
-        core::hint::spin_loop();
-        crate::sync::enter_kernel();
     }
 }
 
@@ -145,11 +194,18 @@ pub fn current_slice_elapsed() -> bool {
     crate::arch::read_ticks().wrapping_sub(dispatch) >= min_slice
 }
 
-pub fn schedule(switched_task_cx_ptr: *mut TaskContext) {
+pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, action: Option<PostSwitch>) {
     let mut processor = local_processor().lock();
+    debug_assert!(processor.post_switch.is_none());
+    processor.post_switch = action;
     let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
     drop(processor);
     unsafe {
         __switch(switched_task_cx_ptr, idle_task_cx_ptr);
     }
+}
+
+#[allow(dead_code)]
+pub fn schedule(switched_task_cx_ptr: *mut TaskContext) {
+    schedule_with_action(switched_task_cx_ptr, None);
 }

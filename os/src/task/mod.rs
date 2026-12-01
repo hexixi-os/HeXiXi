@@ -54,17 +54,14 @@ pub fn suspend_current_and_run_next() {
     // ---- access current TCB exclusively
     let mut task_inner = task.inner_exclusive_access();
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
-    // Change status to Ready
-    task_inner.task_status = TaskStatus::Ready;
+    // Defer status change & enqueue until this hart has switched onto its idle stack.
     drop(task_inner);
     // ---- release current TCB
 
-    // push back to ready queue.
-    add_task(task);
     #[cfg(feature = "sched_switch_stats")]
     processor::record_ready_yield();
     // jump to scheduling cycle
-    schedule(task_cx_ptr);
+    processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Requeue(task)));
 }
 
 pub fn block_current_and_run_next() {
@@ -73,8 +70,7 @@ pub fn block_current_and_run_next() {
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     task_inner.task_status = TaskStatus::Blocking;
     drop(task_inner);
-    drop(task); // The process owns the task while its context is blocked.
-    schedule(task_cx_ptr);
+    processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Parked(task)));
 }
 
 pub(crate) fn park_current_unless_permitted() -> bool {
@@ -87,8 +83,7 @@ pub(crate) fn park_current_unless_permitted() -> bool {
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     task_inner.task_status = TaskStatus::Blocking;
     drop(task_inner);
-    drop(task);
-    schedule(task_cx_ptr);
+    processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Parked(task)));
     true
 }
 
@@ -141,6 +136,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     drop(task);
     // however, if this is the main thread of current process
     // the process should terminate at once
+    let mut post_recycle: Option<Arc<TaskControlBlock>> = None;
     if group || last_thread || (tid == 0 && legacy_exit) {
         process.flush_tty();
         let pid = process.getpid();
@@ -252,23 +248,18 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         for file in old_fds.into_iter().flatten() {
             crate::syscall::lock::on_file_closed(pid, &file);
         }
-        // 交给延迟回收队列，下次在别的内核栈上再真正析构
-        if let Some(t) = exiting_task {
-            recycle_task(t);
-        }
+        // 切回 idle 栈后再析构本线程内核栈，避免无 BKL 时被其他核提前 unmap
+        post_recycle = exiting_task;
     } else if linux_thread {
-        // 从进程线程表摘除，TCB 交给延迟回收队列
         let mut process_inner = process.inner_exclusive_access();
         if tid < process_inner.tasks.len() {
-            if let Some(task_arc) = process_inner.tasks[tid].take() {
-                recycle_task(task_arc);
-            }
+            post_recycle = process_inner.tasks[tid].take();
         }
     }
     drop(process);
     // we do not have to save task context
     let mut _unused = TaskContext::zero_init();
-    schedule(&mut _unused as *mut _);
+    processor::schedule_with_action(&mut _unused as *mut _, post_recycle.map(processor::PostSwitch::Recycle));
 }
 
 lazy_static! {
@@ -367,6 +358,7 @@ lazy_static! {
         crate::sync::IrqSpinLock::new(Vec::new());
 }
 
+#[allow(dead_code)]
 pub fn recycle_task(task: Arc<TaskControlBlock>) {
     RECYCLE_QUEUE.lock().push(task);
     HAS_RECYCLED.store(true, core::sync::atomic::Ordering::Release);

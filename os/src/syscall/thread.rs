@@ -21,27 +21,30 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
-    // add new task to scheduler
-    add_task(Arc::clone(&new_task));
-    let new_task_inner = new_task.inner_exclusive_access();
-    let new_task_res = new_task_inner.res.as_ref().unwrap();
-    let new_task_tid = new_task_res.tid;
-    let mut process_inner = process.inner_exclusive_access();
-    // add new thread to current process
-    let tasks = &mut process_inner.tasks;
-    while tasks.len() < new_task_tid + 1 {
-        tasks.push(None);
-    }
-    tasks[new_task_tid] = Some(Arc::clone(&new_task));
-    let new_task_trap_cx = new_task_inner.get_trap_cx();
-    *new_task_trap_cx = TrapContext::new_user(
-        entry,
-        new_task_res.ustack_top(),
-        kernel_token(),
-        new_task.kstack.get_top(),
-        trap_handler as *const () as usize,
-    );
-    new_task_trap_cx.set_arg(0, arg);
+    let new_task_tid = {
+        let new_task_inner = new_task.inner_exclusive_access();
+        let new_task_res = new_task_inner.res.as_ref().unwrap();
+        let new_task_tid = new_task_res.tid;
+        let mut process_inner = process.inner_exclusive_access();
+        // add new thread to current process
+        let tasks = &mut process_inner.tasks;
+        while tasks.len() < new_task_tid + 1 {
+            tasks.push(None);
+        }
+        tasks[new_task_tid] = Some(Arc::clone(&new_task));
+        let new_task_trap_cx = new_task_inner.get_trap_cx();
+        *new_task_trap_cx = TrapContext::new_user(
+            entry,
+            new_task_res.ustack_top(),
+            kernel_token(),
+            new_task.kstack.get_top(),
+            trap_handler as *const () as usize,
+        );
+        new_task_trap_cx.set_arg(0, arg);
+        new_task_tid
+    };
+    // Publish to the ready queue only after TrapContext and PCB registration are complete.
+    add_task(new_task);
     Ok(new_task_tid as usize)
 }
 pub fn sys_gettid() -> SysResult {

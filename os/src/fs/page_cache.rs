@@ -578,8 +578,10 @@ impl InodePageCache {
         };
         let n = src.len().min(PAGE_SIZE.saturating_sub(offset));
         if n > 0 {
-            let bytes = frame.ppn.get_bytes_array();
-            bytes[offset..offset + n].copy_from_slice(&src[..n]);
+            // `src` may alias the same page-cache frame when writing from a MAP_SHARED buffer.
+            unsafe {
+                core::ptr::copy(src.as_ptr(), frame.ppn.bytes_ptr().add(offset), n);
+            }
             self.pin_dirty(page_idx, frame);
         }
         let dirty_len = self.dirty_pages.lock().len();
