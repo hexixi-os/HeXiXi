@@ -1,11 +1,12 @@
 //! Mounted filesystem instances and their dentry attachments.
 
 use super::devfs::{DevFs, DevFsType};
+use super::ext4::{Ext4Fs, Ext4FsType};
 use super::inode::EasyFsRootFs;
 use super::overlay::{MemFs, MemFsType, OverlayFsType};
 use super::persistent::{PersistentFs, PersistentFsType};
 use super::procfs::{ProcFs, ProcFsType};
-use crate::drivers::block::secondary_disk;
+use crate::drivers::block::{secondary_disk, BLOCK_DEVICE};
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use hx_abi::{Errno, StatFs, SysResult};
@@ -35,7 +36,7 @@ fn build_registry() -> FileSystemRegistry {
         Arc::new(DevFsType),
         Arc::new(MemFsType::tmpfs()),
         Arc::new(MemFsType::vfat()),
-        Arc::new(MemFsType::ext4()),
+        Arc::new(Ext4FsType),
         Arc::new(PersistentFsType),
         Arc::new(OverlayFsType),
     ] {
@@ -46,7 +47,13 @@ fn build_registry() -> FileSystemRegistry {
 
 fn boot_mounts() -> Vec<Mount> {
     let filesystem: Arc<dyn FileSystem> = if super::has_ext4() {
-        MemFs::overlay_root()
+        if crate::config::legacy_oscomp_image() || BLOCK_DEVICE.is_read_only() {
+            MemFs::overlay_root()
+        } else {
+            Ext4Fs::new_writable()
+                .map(|fs| fs as Arc<dyn FileSystem>)
+                .unwrap_or_else(|| MemFs::overlay_root())
+        }
     } else {
         EasyFsRootFs::new()
     };
@@ -199,7 +206,12 @@ pub fn mount_fs(source: &str, target: &Arc<Dentry>, fstype: &str, flags: usize) 
     } else {
         None
     };
-    let fs = FS_REGISTRY.mount(fstype, source, dev, MountFlags::from_bits_truncate(flags as u32))?;
+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);
+    let fs = if fstype == "ext4" && dev.is_none() {
+        MemFsType::ext4().mount(source, None, mount_flags)?
+    } else {
+        FS_REGISTRY.mount(fstype, source, dev, mount_flags)?
+    };
 
     let covered = target.effective_dentry();
     if legacy_cover {

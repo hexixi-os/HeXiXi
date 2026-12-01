@@ -4,16 +4,16 @@ use alloc::sync::Arc;
 use hx_abi::{Errno, SysResult};
 use hx_sync::IrqSpinLock;
 use lazy_static::lazy_static;
-use virtio_pci::{
+use virtio_drivers::{
     device::blk::VirtIOBlk,
     transport::{DeviceType, Transport},
     Error,
 };
 
 #[cfg(target_arch = "riscv64")]
-use virtio_pci::transport::mmio::MmioTransport as BlockTransport;
+use virtio_drivers::transport::mmio::MmioTransport as BlockTransport;
 #[cfg(target_arch = "loongarch64")]
-use virtio_pci::transport::pci::PciTransport as BlockTransport;
+use virtio_drivers::transport::pci::PciTransport as BlockTransport;
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 
@@ -114,7 +114,7 @@ fn block_errno(error: Error) -> Errno {
 fn probe_transport() -> Option<BlockTransport> {
     use crate::board::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_SLOT_SIZE};
     use core::ptr::NonNull;
-    use virtio_pci::transport::mmio::VirtIOHeader;
+    use virtio_drivers::transport::mmio::VirtIOHeader;
 
     const DEVICE_ID_OFFSET: usize = 0x008;
     const STATUS_OFFSET: usize = 0x070;

@@ -18,6 +18,7 @@ pub(super) fn new_fs_id() -> usize {
 }
 
 pub(super) const CAPACITY: usize = 256;
+const DIRTY_WATERMARK: usize = CAPACITY / 2;
 const HISTORY_LIMIT: usize = CAPACITY * 2;
 const SCAN_PAGES: usize = 8;
 
@@ -153,6 +154,37 @@ struct PageCache {
 }
 
 static CACHE: IrqSpinLock<Option<PageCache>> = IrqSpinLock::new(None);
+static DIRTY_CACHES: IrqSpinLock<Vec<Weak<InodePageCache>>> = IrqSpinLock::new(Vec::new());
+
+pub(super) fn register_inode_cache(cache: &Arc<InodePageCache>) {
+    let mut list = DIRTY_CACHES.lock();
+    list.retain(|entry| entry.strong_count() > 0);
+    if !list.iter().any(|entry| entry.ptr_eq(&Arc::downgrade(cache))) {
+        list.push(Arc::downgrade(cache));
+    }
+}
+
+/// Flushes up to `budget` dirty pages across registered inode caches without holding `CACHE`.
+pub(super) fn writeback_some(mut budget: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let caches: Vec<Arc<InodePageCache>> = {
+        let mut list = DIRTY_CACHES.lock();
+        list.retain(|entry| entry.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut flushed = 0usize;
+    for cache in caches {
+        if budget == 0 {
+            break;
+        }
+        let done = cache.flush_dirty_batch(budget);
+        flushed += done;
+        budget = budget.saturating_sub(done);
+    }
+    flushed
+}
 
 impl PageCache {
     fn touch(&mut self, key: FilePageKey) -> Option<Arc<FrameTracker>> {
@@ -277,6 +309,18 @@ pub(super) fn get_or_load(
     };
     load(frame.ppn.get_bytes_array());
     if retain {
+        let needs_writeback = {
+            let mut state = CACHE.lock();
+            let cache = state.as_mut().unwrap();
+            cache.entries.len() >= CAPACITY
+                && !cache
+                    .entries
+                    .values()
+                    .any(|entry| Arc::strong_count(&entry.frame) == 1)
+        };
+        if needs_writeback {
+            writeback_some(16);
+        }
         Ok(Some(CACHE.lock().as_mut().unwrap().admit(key, frame)))
     } else {
         Ok(Some(frame))
@@ -285,6 +329,12 @@ pub(super) fn get_or_load(
 
 pub(super) fn existing(key: FilePageKey) -> Option<Arc<FrameTracker>> {
     CACHE.lock().as_ref()?.entries.get(&key).map(|entry| entry.frame.clone())
+}
+
+pub(super) fn touch_existing(key: FilePageKey) {
+    if let Some(cache) = CACHE.lock().as_mut() {
+        let _ = cache.touch(key);
+    }
 }
 
 pub(super) fn contains(key: FilePageKey) -> bool {
@@ -439,6 +489,8 @@ impl InodePageCache {
                         entry.writable_mapping = true;
                         entry.unsynced = Some(frame.clone());
                     }
+                    drop(tracked);
+                    touch_existing(self.key(page_idx));
                     return Ok(Some(frame));
                 }
             }
@@ -478,6 +530,105 @@ impl InodePageCache {
         }
         tracked.retain(|_, entry| entry.frame.strong_count() != 0);
     }
+
+    pub(super) fn pin_dirty(&self, page_idx: u64, frame: Arc<FrameTracker>) {
+        {
+            let mut tracked = self.tracked.lock();
+            let entry = tracked.entry(page_idx).or_insert_with(|| TrackedPage {
+                frame: Arc::downgrade(&frame),
+                writable_mapping: false,
+                unsynced: None,
+            });
+            if entry.frame.strong_count() == 0 {
+                entry.frame = Arc::downgrade(&frame);
+            }
+            entry.unsynced = Some(frame);
+        }
+        self.dirty_pages.lock().insert(page_idx);
+    }
+
+    /// Writes `src` into a cached page when caching is enabled, marking it dirty and triggering
+    /// bounded writeback when dirty pages exceed [`DIRTY_WATERMARK`].
+    ///
+    /// Returns `Ok(false)` when `POLICY == Policy::None` so callers can write directly to storage.
+    pub(super) fn write_cached_page(
+        &self,
+        page_idx: u64,
+        offset: usize,
+        src: &[u8],
+        full_overwrite: bool,
+    ) -> SysResult<bool> {
+        if POLICY == Policy::None || self.flusher.is_none() {
+            return Ok(false);
+        }
+        let frame = if full_overwrite {
+            if let Some(existing) = self.resident_frame(page_idx) {
+                existing
+            } else {
+                let Some(loaded) = self.get_or_load_frame(page_idx, CacheAccess::Write)? else {
+                    return Ok(false);
+                };
+                loaded
+            }
+        } else {
+            let Some(loaded) = self.get_or_load_frame(page_idx, CacheAccess::Write)? else {
+                return Ok(false);
+            };
+            loaded
+        };
+        let n = src.len().min(PAGE_SIZE.saturating_sub(offset));
+        if n > 0 {
+            let bytes = frame.ppn.get_bytes_array();
+            bytes[offset..offset + n].copy_from_slice(&src[..n]);
+            self.pin_dirty(page_idx, frame);
+        }
+        let dirty_len = self.dirty_pages.lock().len();
+        if dirty_len >= DIRTY_WATERMARK {
+            self.flush_dirty_batch(dirty_len / 2);
+        }
+        Ok(true)
+    }
+
+    /// Flushes up to `max_pages` dirty pages belonging to this inode and releases their unsynced pin.
+    pub(super) fn flush_dirty_batch(&self, max_pages: usize) -> usize {
+        if max_pages == 0 {
+            return 0;
+        }
+        let Some(flusher) = &self.flusher else {
+            return 0;
+        };
+        let dirty_indices: Vec<u64> = self
+            .dirty_pages
+            .lock()
+            .iter()
+            .take(max_pages)
+            .copied()
+            .collect();
+        if dirty_indices.is_empty() {
+            return 0;
+        }
+        let mut flushed = 0usize;
+        let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+        for page_idx in dirty_indices {
+            if let Some(frame) = self.resident_frame(page_idx) {
+                unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), PAGE_SIZE) };
+                if flusher(page_idx, &scratch).is_ok() {
+                    self.dirty_pages.lock().remove(&page_idx);
+                    self.finish_flush(page_idx, page_idx.saturating_add(1));
+                    flushed += 1;
+                } else {
+                    break;
+                }
+            } else {
+                self.dirty_pages.lock().remove(&page_idx);
+            }
+        }
+        flushed
+    }
+
+    pub(super) fn flush_all(&self) -> SysResult<()> {
+        self.flush_range(0, u64::MAX)
+    }
 }
 
 impl PageCacheView for InodePageCache {
@@ -497,7 +648,11 @@ impl PageCacheView for InodePageCache {
     }
 
     fn mark_dirty(&self, page_idx: u64) {
-        self.dirty_pages.lock().insert(page_idx);
+        if let Some(frame) = self.resident_frame(page_idx) {
+            self.pin_dirty(page_idx, frame);
+        } else {
+            self.dirty_pages.lock().insert(page_idx);
+        }
     }
 
     fn flush_range(&self, start_page: u64, end_page: u64) -> SysResult<()> {
@@ -505,7 +660,7 @@ impl PageCacheView for InodePageCache {
         {
             let tracked = self.tracked.lock();
             for (&page_idx, entry) in tracked.range(start_page..end_page) {
-                if entry.writable_mapping {
+                if entry.writable_mapping || entry.unsynced.is_some() {
                     if let Some(frame) = entry.frame.upgrade() {
                         pages.insert(page_idx, frame);
                     }
@@ -532,6 +687,7 @@ impl PageCacheView for InodePageCache {
                 flusher(page_idx, &scratch)?;
                 self.dirty_pages.lock().remove(&page_idx);
             }
+            self.finish_flush(start_page, end_page);
         } else {
             self.dirty_pages
                 .lock()

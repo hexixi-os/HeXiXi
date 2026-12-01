@@ -18,7 +18,7 @@ hx-driver-core = { path = "../crates/hx-driver-core" }
 hx-mm-types = { path = "../crates/hx-mm-types" }
 hx-sync = { path = "../crates/hx-sync" }
 hx-vfs-core = { path = "../crates/hx-vfs-core" }
-virtio-pci = { package = "virtio-drivers", version = "=0.7.0" }
+virtio-drivers = "=0.7.0"
 smoltcp = { version = "=0.8.2", default-features = false, features = [
     "alloc",
     "medium-ethernet",
@@ -27,9 +27,6 @@ smoltcp = { version = "=0.8.2", default-features = false, features = [
     "socket-tcp",
     "socket-udp",
 ] }
-
-[target.'cfg(target_arch = "riscv64")'.dependencies]
-virtio-drivers = { git = "https://gitee.com/rcore-os/virtio-drivers", rev = "4ee80e5" }
 
 [features]
 smp = ["hx-arch/smp"]

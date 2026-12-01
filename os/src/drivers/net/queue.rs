@@ -3,7 +3,7 @@ use crate::config::PAGE_SIZE;
 use core::mem::{align_of, size_of};
 use core::ptr::{addr_of, addr_of_mut, NonNull};
 use core::sync::atomic::{fence, Ordering};
-use virtio_pci::{transport::Transport, BufferDirection, Hal};
+use virtio_drivers::{transport::Transport, BufferDirection, Hal};
 
 pub(super) const QUEUE_SIZE: usize = 16;
 pub(super) const BUFFER_SIZE: usize = 2048;

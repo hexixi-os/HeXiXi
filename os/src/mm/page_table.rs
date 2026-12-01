@@ -117,11 +117,6 @@ impl PageTable {
         self.0.translate(vpn)
     }
 
-    #[cfg(target_arch = "riscv64")]
-    pub(crate) fn translate_token_va(token: usize, va: VirtAddr) -> Option<PhysAddr> {
-        Self::from_token(token).0.translate_va(va)
-    }
-
     pub fn token(&self) -> usize {
         CurrentArch::root_to_token(self.0.root_ppn())
     }

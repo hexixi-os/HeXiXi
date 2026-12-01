@@ -2,7 +2,7 @@ use crate::arch::{kernel_virt_to_phys, mmio_phys_to_virt, phys_to_virt};
 use crate::config::PAGE_SIZE;
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use core::ptr::{copy_nonoverlapping, NonNull};
-use virtio_pci::{BufferDirection, Hal};
+use virtio_drivers::{BufferDirection, Hal};
 
 pub(super) struct VirtioHal;
 

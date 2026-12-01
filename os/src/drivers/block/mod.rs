@@ -1,15 +1,9 @@
 mod secondary;
-#[cfg(target_arch = "riscv64")]
 mod virtio_blk;
-#[cfg(target_arch = "loongarch64")]
-mod virtio_pci;
 
 pub use hx_driver_core::{validate_block_range, BlockDevice, SECTOR_SIZE};
 pub use secondary::secondary_disk;
-#[cfg(target_arch = "riscv64")]
 pub use virtio_blk::VirtIOBlock;
-#[cfg(target_arch = "loongarch64")]
-pub use virtio_pci::VirtIOBlock;
 
 use crate::board::BlockDeviceImpl;
 use alloc::sync::Arc;

@@ -9,15 +9,15 @@ use hx_abi::{Errno, SysResult};
 use hx_driver_core::NetDevice;
 use hx_sync::IrqSpinLock;
 use queue::{NetQueue, BUFFER_SIZE, QUEUE_SIZE};
-use virtio_pci::{
+use virtio_drivers::{
     transport::{DeviceStatus, DeviceType, Transport},
     Error,
 };
 
 #[cfg(target_arch = "riscv64")]
-use virtio_pci::transport::mmio::MmioTransport as NetTransport;
+use virtio_drivers::transport::mmio::MmioTransport as NetTransport;
 #[cfg(target_arch = "loongarch64")]
-use virtio_pci::transport::pci::PciTransport as NetTransport;
+use virtio_drivers::transport::pci::PciTransport as NetTransport;
 
 const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
@@ -242,7 +242,7 @@ fn reset(transport: &mut NetTransport) -> bool {
 fn probe_transport() -> Option<NetTransport> {
     use crate::board::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_SLOT_SIZE};
     use core::ptr::NonNull;
-    use virtio_pci::transport::mmio::VirtIOHeader;
+    use virtio_drivers::transport::mmio::VirtIOHeader;
 
     const DEVICE_ID_OFFSET: usize = 0x008;
 

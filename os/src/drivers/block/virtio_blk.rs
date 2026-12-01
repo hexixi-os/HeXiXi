@@ -1,36 +1,55 @@
+//! Unified VirtIO block device driver (`virtio-drivers 0.7.0`) for RV64 MMIO and LA64 PCI.
+//!
+//! Supports native multi-sector (including 4 KiB page-sized) DMA transfers and explicit
+//! `VIRTIO_BLK_F_FLUSH` barriers through [`hx_driver_core::BlockDevice`].
+
 use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
-use crate::board::VIRTIO_MMIO_BASE;
-use crate::config::PAGE_SIZE;
-use crate::mm::{
-    frame_alloc, frame_dealloc, kernel_token, FrameTracker, PageTable, PhysAddr, PhysPageNum,
-    StepByOne, VirtAddr,
-};
-use alloc::vec::Vec;
+use crate::drivers::virtio_hal::VirtioHal;
 use hx_abi::{Errno, SysResult};
 use hx_sync::IrqSpinLock;
-use lazy_static::*;
-use virtio_drivers::{Hal, VirtIOBlk, VirtIOHeader};
+use virtio_drivers::{
+    device::blk::VirtIOBlk,
+    transport::Transport,
+    Error,
+};
 
-/// Level 5 IrqSpinLock-protected RV64 VirtIO-MMIO block device implementing [`BlockDevice`].
+#[cfg(target_arch = "riscv64")]
+use virtio_drivers::transport::mmio::MmioTransport as BlockTransport;
+#[cfg(target_arch = "loongarch64")]
+use virtio_drivers::transport::pci::PciTransport as BlockTransport;
+
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+
+/// Level 5 `IrqSpinLock`-protected primary VirtIO block device supporting native multi-sector I/O.
+///
+/// `VirtioHal::share` copies arbitrary buffers into physically contiguous heap DMA bounce buffers,
+/// so `read_blocks` / `write_blocks` forward 4 KiB and larger multi-sector transfers directly.
 pub struct VirtIOBlock {
-    inner: IrqSpinLock<VirtIOBlk<'static, VirtioHal>>,
+    inner: IrqSpinLock<VirtIOBlk<VirtioHal, BlockTransport>>,
     capacity: u64,
+    readonly: bool,
+    supports_flush: bool,
 }
 
-// `VirtIOBlk` owns its MMIO header pointer and DMA virtqueue; all access is serialized by `IrqSpinLock`.
+// The transport refers to global MMIO/PCI and the driver owns its DMA rings;
+// all access is serialized through a Level 5 `IrqSpinLock`.
 unsafe impl Send for VirtIOBlock {}
 unsafe impl Sync for VirtIOBlock {}
 
-lazy_static! {
-    static ref QUEUE_FRAMES: IrqSpinLock<Vec<FrameTracker>> = IrqSpinLock::new(Vec::new());
-}
-
-#[repr(align(512))]
-struct AlignedSector([u8; SECTOR_SIZE]);
-
-#[inline]
-fn within_single_page(ptr: usize, len: usize) -> bool {
-    len != 0 && (ptr / PAGE_SIZE) == ((ptr + len - 1) / PAGE_SIZE)
+impl VirtIOBlock {
+    pub fn new() -> Self {
+        let mut transport = probe_primary_transport();
+        let supports_flush = transport.read_device_features() & VIRTIO_BLK_F_FLUSH != 0;
+        let blk = VirtIOBlk::new(transport).expect("virtio primary block initialization failed");
+        let capacity = blk.capacity();
+        let readonly = blk.readonly();
+        Self {
+            inner: IrqSpinLock::new(blk),
+            capacity,
+            readonly,
+            supports_flush,
+        }
+    }
 }
 
 impl BlockDevice for VirtIOBlock {
@@ -42,89 +61,60 @@ impl BlockDevice for VirtIOBlock {
         self.capacity
     }
 
+    fn is_read_only(&self) -> bool {
+        self.readonly
+    }
+
     fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()> {
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
-        let mut blk = self.inner.lock();
-        let mut bounce = AlignedSector([0u8; SECTOR_SIZE]);
-        for (i, chunk) in buf.chunks_exact_mut(SECTOR_SIZE).enumerate() {
-            let block_id = (start_block + i as u64) as usize;
-            if within_single_page(chunk.as_ptr() as usize, SECTOR_SIZE) {
-                blk.read_block(block_id, chunk).map_err(|_| Errno::EIO)?;
-            } else {
-                blk.read_block(block_id, &mut bounce.0)
-                    .map_err(|_| Errno::EIO)?;
-                chunk.copy_from_slice(&bounce.0);
-            }
-        }
-        Ok(())
+        self.inner
+            .lock()
+            .read_blocks(start_block as usize, buf)
+            .map_err(block_errno)
     }
 
     fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()> {
+        if self.readonly {
+            return Err(Errno::EROFS);
+        }
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
-        let mut blk = self.inner.lock();
-        let mut bounce = AlignedSector([0u8; SECTOR_SIZE]);
-        for (i, chunk) in buf.chunks_exact(SECTOR_SIZE).enumerate() {
-            let block_id = (start_block + i as u64) as usize;
-            if within_single_page(chunk.as_ptr() as usize, SECTOR_SIZE) {
-                blk.write_block(block_id, chunk).map_err(|_| Errno::EIO)?;
-            } else {
-                bounce.0.copy_from_slice(chunk);
-                blk.write_block(block_id, &bounce.0)
-                    .map_err(|_| Errno::EIO)?;
-            }
+        self.inner
+            .lock()
+            .write_blocks(start_block as usize, buf)
+            .map_err(block_errno)
+    }
+
+    fn flush(&self) -> SysResult<()> {
+        if !self.supports_flush {
+            return Ok(());
         }
-        Ok(())
+        self.inner.lock().flush().map_err(block_errno)
     }
 }
 
-impl VirtIOBlock {
-    pub fn new() -> Self {
-        unsafe {
-            let header = &mut *(VIRTIO_MMIO_BASE as *mut VirtIOHeader);
-            let capacity = (header.config_space() as *const u64).read_volatile();
-            let blk = VirtIOBlk::<VirtioHal>::new(header).unwrap();
-            Self {
-                inner: IrqSpinLock::new(blk),
-                capacity,
-            }
-        }
+fn block_errno(error: Error) -> Errno {
+    log::warn!("VirtIO primary block request failed: {:?}", error);
+    match error {
+        Error::Unsupported => Errno::EOPNOTSUPP,
+        _ => Errno::EIO,
     }
 }
 
-pub struct VirtioHal;
+#[cfg(target_arch = "riscv64")]
+fn probe_primary_transport() -> BlockTransport {
+    use crate::board::VIRTIO_MMIO_BASE;
+    use core::ptr::NonNull;
+    use virtio_drivers::transport::mmio::VirtIOHeader;
 
-impl Hal for VirtioHal {
-    fn dma_alloc(pages: usize) -> usize {
-        let mut ppn_base = PhysPageNum(0);
-        for i in 0..pages {
-            let frame = frame_alloc().unwrap();
-            if i == 0 {
-                ppn_base = frame.ppn;
-            }
-            assert_eq!(frame.ppn.0, ppn_base.0 + i);
-            QUEUE_FRAMES.lock().push(frame);
-        }
-        let pa: PhysAddr = ppn_base.into();
-        pa.0
-    }
+    let header = NonNull::new(VIRTIO_MMIO_BASE as *mut VirtIOHeader)
+        .expect("VIRTIO_MMIO_BASE must be non-null");
+    unsafe { BlockTransport::new(header) }.expect("virtio MMIO primary block device not found")
+}
 
-    fn dma_dealloc(pa: usize, pages: usize) -> i32 {
-        let pa = PhysAddr::from(pa);
-        let mut ppn_base: PhysPageNum = pa.into();
-        for _ in 0..pages {
-            frame_dealloc(ppn_base);
-            ppn_base.step();
-        }
-        0
-    }
+#[cfg(target_arch = "loongarch64")]
+fn probe_primary_transport() -> BlockTransport {
+    use virtio_drivers::transport::DeviceType;
 
-    fn phys_to_virt(addr: usize) -> usize {
-        addr
-    }
-
-    fn virt_to_phys(vaddr: usize) -> usize {
-        PageTable::translate_token_va(kernel_token(), VirtAddr::from(vaddr))
-            .unwrap()
-            .0
-    }
+    crate::drivers::pci::probe_virtio(DeviceType::Block)
+        .expect("virtio PCI primary block device not found")
 }

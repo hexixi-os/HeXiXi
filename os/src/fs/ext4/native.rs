@@ -1,13 +1,41 @@
+use super::super::page_cache::{self, InodePageCache};
 use super::super::{open_directory_dentry, open_regular};
 use super::{directory_entry, Ext4Fs, Ext4Storage, Inode as DiskInode, EXT4_MAGIC};
+use crate::config::PAGE_SIZE;
+use crate::mm::PhysPageNumExt;
+use crate::sync::IrqSpinLock;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::any::Any;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hx_abi::{Errno, OpenFlags, StatFs, SysResult};
+use hx_driver_core::BlockDevice;
 use hx_vfs_core::{
-    CacheAccess, Dentry, DirEntry, FileSystem, FileType, Inode, InodeMeta, OpenFile, PageCacheView,
+    CacheAccess, CreateSpec, Dentry, DirEntry, FileSystem, FileSystemType, FileType, Inode,
+    InodeMeta, MetaPatch, MountFlags, OpenFile, PageCacheView,
 };
 
-use super::super::page_cache::InodePageCache;
+pub(crate) struct Ext4FsType;
+
+impl FileSystemType for Ext4FsType {
+    fn name(&self) -> &'static str {
+        "ext4"
+    }
+
+    fn requires_block_device(&self) -> bool {
+        true
+    }
+
+    fn mount(
+        &self,
+        _source: &str,
+        device: Option<Arc<dyn BlockDevice>>,
+        flags: MountFlags,
+    ) -> SysResult<Arc<dyn FileSystem>> {
+        let readonly = flags.contains(MountFlags::RDONLY);
+        let dev = device.ok_or(Errno::ENODEV)?;
+        Ok(Ext4Fs::mount_device_rw(dev, readonly)? as Arc<dyn FileSystem>)
+    }
+}
 
 impl FileSystem for Ext4Fs {
     fn fs_id(&self) -> usize {
@@ -27,11 +55,15 @@ impl FileSystem for Ext4Fs {
     }
 
     fn statfs(&self) -> SysResult<StatFs> {
-        Ok(self.stat)
+        Ok(self.statfs_snapshot())
+    }
+
+    fn sync(&self) -> SysResult<()> {
+        self.sync_all_inodes()
     }
 
     fn is_read_only(&self) -> bool {
-        true
+        self.readonly
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -41,41 +73,127 @@ impl FileSystem for Ext4Fs {
 
 pub(crate) struct Ext4Inode {
     storage: Arc<Ext4Storage>,
-    inode: DiskInode,
-    cache: Option<Arc<dyn PageCacheView>>,
+    ino: u32,
+    inode: Arc<IrqSpinLock<DiskInode>>,
+    live_size: Arc<AtomicU64>,
+    cache: Option<Arc<InodePageCache>>,
+    unlinked: AtomicBool,
 }
 
 impl Ext4Inode {
     pub(super) fn new(storage: Arc<Ext4Storage>, inode: DiskInode) -> Arc<Self> {
-        let cache = storage.page_cache(&inode);
+        let ino = inode.ino;
+        let live_size = Arc::new(AtomicU64::new(inode.size));
+        let disk_inode = Arc::new(IrqSpinLock::new(inode.clone()));
+        let cache = storage.build_page_cache(&inode, Arc::clone(&disk_inode), Arc::clone(&live_size));
         Arc::new(Self {
             storage,
-            inode,
+            ino,
+            inode: disk_inode,
+            live_size,
             cache,
+            unlinked: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn refresh_disk_inode(&self, disk: DiskInode) {
+        let mut guard = self.inode.lock();
+        let current_size = self.live_size.load(Ordering::Acquire);
+        *guard = disk;
+        if current_size > guard.size {
+            guard.size = current_size;
+        } else {
+            self.live_size.store(guard.size, Ordering::Release);
+        }
+    }
+
+    pub(super) fn set_link_count(&self, count: u16) {
+        self.inode.lock().link_count = count;
+        if count == 0 {
+            self.unlinked.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn sync_dirty_pages(&self) -> SysResult<()> {
+        if self.storage.readonly {
+            return Ok(());
+        }
+        if let Some(cache) = &self.cache {
+            cache.flush_all()?;
+        }
+        // Ensure on-disk inode size reflects cached writes (e.g. extending writes)
+        let target_size = self.live_size.load(Ordering::Acquire);
+        let disk_size = self.inode.lock().size;
+        if target_size != disk_size {
+            let updated = self.storage.truncate_inode(self.ino, target_size)?;
+            *self.inode.lock() = updated;
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> DiskInode {
+        let mut disk = self.inode.lock().clone();
+        disk.size = self.live_size.load(Ordering::Acquire);
+        disk
+    }
+}
+
+impl Drop for Ext4Inode {
+    fn drop(&mut self) {
+        if self.unlinked.load(Ordering::Acquire) {
+            if let Some(cache) = &self.cache {
+                cache.truncate_from(0);
+            }
+            let is_dir = self.inode.lock().is_dir();
+            self.storage.reclaim_unlinked_inode(self.ino, is_dir);
+        } else if !self.storage.readonly {
+            let _ = self.sync_dirty_pages();
+        }
     }
 }
 
 impl Ext4Fs {
-    pub(in crate::fs) fn open_inode(&self, inode: DiskInode) -> Arc<Ext4Inode> {
-        Ext4Inode::new(Arc::clone(&self.storage), inode)
+    pub(crate) fn open_inode(&self, inode: DiskInode) -> Arc<Ext4Inode> {
+        self.storage.intern_inode(inode)
     }
-
 }
 
 impl Ext4Storage {
-    fn page_cache(self: &Arc<Self>, inode: &DiskInode) -> Option<Arc<dyn PageCacheView>> {
-        inode.is_file().then(|| {
-            let backing = Arc::clone(self);
-            let raw = inode.clone();
-            Arc::new(InodePageCache::new(
-                self.id,
-                inode.ino,
-                move |page_idx, buf| {
-                    backing.load_raw_page(&raw, page_idx, buf);
-                },
-            )) as Arc<dyn PageCacheView>
-        })
+    fn build_page_cache(
+        self: &Arc<Self>,
+        inode: &DiskInode,
+        disk_inode: Arc<IrqSpinLock<DiskInode>>,
+        live_size: Arc<AtomicU64>,
+    ) -> Option<Arc<InodePageCache>> {
+        if !inode.is_file() {
+            return None;
+        }
+        let read_backing = Arc::clone(self);
+        let ino = inode.ino;
+        let read_meta = Arc::clone(&disk_inode);
+        let mut cache = InodePageCache::new(self.id, ino, move |page_idx, buf| {
+            let disk = read_meta.lock().clone();
+            read_backing.load_raw_page(&disk, page_idx, buf);
+        });
+        if !self.readonly {
+            let write_backing = Arc::clone(self);
+            let write_meta = disk_inode;
+            cache = cache.with_flusher(move |page_idx, buf| {
+                let start = page_idx * PAGE_SIZE as u64;
+                let file_size = live_size.load(Ordering::Acquire);
+                let count = file_size.saturating_sub(start).min(PAGE_SIZE as u64) as usize;
+                if count > 0 {
+                    let updated = write_backing.write_file_range(ino, start, &buf[..count])?;
+                    *write_meta.lock() = updated;
+                }
+                Ok(())
+            });
+        }
+        let arc = Arc::new(cache);
+        if !self.readonly {
+            page_cache::register_inode_cache(&arc);
+        }
+        Some(arc)
     }
 }
 
@@ -94,31 +212,141 @@ impl DiskInode {
 
 impl Inode for Ext4Inode {
     fn ino(&self) -> u64 {
-        u64::from(self.inode.ino)
+        u64::from(self.ino)
+    }
+
+    fn is_live(&self) -> bool {
+        !self.unlinked.load(Ordering::Acquire)
     }
 
     fn metadata(&self) -> SysResult<InodeMeta> {
-        Ok(self.inode.metadata(self.storage.id as u64))
+        Ok(self.snapshot().metadata(self.storage.id as u64))
+    }
+
+    fn set_metadata(&self, patch: MetaPatch) -> SysResult<()> {
+        if let Some(new_size) = patch.size {
+            self.truncate(new_size as usize)?;
+        }
+        let meta_only = MetaPatch {
+            size: None,
+            ..patch
+        };
+        let updated = self.storage.update_inode_meta(self.ino, meta_only)?;
+        let mut guard = self.inode.lock();
+        guard.mode = updated.mode;
+        guard.uid = updated.uid;
+        guard.gid = updated.gid;
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> SysResult<Arc<dyn Inode>> {
-        if !self.inode.is_dir() {
+        let dir = self.snapshot();
+        if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
         let child = self
             .storage
-            .lookup_child(&self.inode, name)
+            .lookup_child(&dir, name)
             .ok_or(Errno::ENOENT)?;
-        Ok(Self::new(Arc::clone(&self.storage), child))
+        Ok(self.storage.intern_inode(child))
+    }
+
+    fn create(&self, name: &str, spec: CreateSpec) -> SysResult<Arc<dyn Inode>> {
+        let child = self.storage.create_child(self.ino, name, spec)?;
+        if let Some(refreshed) = self.storage.inode(self.ino) {
+            *self.inode.lock() = refreshed;
+        }
+        Ok(self.storage.intern_inode(child))
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> SysResult<Arc<dyn Inode>> {
+        self.symlink_bytes(name, target.as_bytes())
+    }
+
+    fn symlink_bytes(&self, name: &str, target: &[u8]) -> SysResult<Arc<dyn Inode>> {
+        let dir = self.snapshot();
+        let child = self
+            .storage
+            .create_symlink(self.ino, name, target, dir.uid, dir.gid)?;
+        if let Some(refreshed) = self.storage.inode(self.ino) {
+            *self.inode.lock() = refreshed;
+        }
+        Ok(self.storage.intern_inode(child))
+    }
+
+    fn link(&self, name: &str, target: &Arc<dyn Inode>) -> SysResult<()> {
+        let target_ext4 = target
+            .as_any()
+            .downcast_ref::<Ext4Inode>()
+            .ok_or(Errno::EXDEV)?;
+        if !Arc::ptr_eq(&self.storage, &target_ext4.storage) {
+            return Err(Errno::EXDEV);
+        }
+        let new_links = self.storage.link_entry(self.ino, name, target_ext4.ino)?;
+        target_ext4.set_link_count(new_links);
+        if let Some(refreshed) = self.storage.inode(self.ino) {
+            *self.inode.lock() = refreshed;
+        }
+        Ok(())
+    }
+
+    fn unlink(&self, name: &str, is_dir: bool) -> SysResult<()> {
+        let (target_ino, new_links, target_is_dir) =
+            self.storage.unlink_entry(self.ino, name, is_dir)?;
+        if let Some(refreshed) = self.storage.inode(self.ino) {
+            *self.inode.lock() = refreshed;
+        }
+        if let Some(active) = self.storage.active_inode_by_ino(target_ino) {
+            active.set_link_count(new_links);
+        } else if new_links == 0 {
+            self.storage.reclaim_unlinked_inode(target_ino, target_is_dir);
+        }
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        old_name: &str,
+        new_dir: &Arc<dyn Inode>,
+        new_name: &str,
+        flags: u32,
+    ) -> SysResult<()> {
+        let dst_dir = new_dir
+            .as_any()
+            .downcast_ref::<Ext4Inode>()
+            .ok_or(Errno::EXDEV)?;
+        if !Arc::ptr_eq(&self.storage, &dst_dir.storage) {
+            return Err(Errno::EXDEV);
+        }
+        let displaced =
+            self.storage
+                .rename_entry(self.ino, old_name, dst_dir.ino, new_name, flags)?;
+        if let Some(refreshed) = self.storage.inode(self.ino) {
+            *self.inode.lock() = refreshed;
+        }
+        if dst_dir.ino != self.ino {
+            if let Some(refreshed) = self.storage.inode(dst_dir.ino) {
+                *dst_dir.inode.lock() = refreshed;
+            }
+        }
+        if let Some((ino, links, is_dir)) = displaced {
+            if let Some(active) = self.storage.active_inode_by_ino(ino) {
+                active.set_link_count(links);
+            } else if links == 0 {
+                self.storage.reclaim_unlinked_inode(ino, is_dir);
+            }
+        }
+        Ok(())
     }
 
     fn readdir(&self, offset: usize) -> SysResult<Vec<DirEntry>> {
-        if !self.inode.is_dir() {
+        let dir = self.snapshot();
+        if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
         Ok(self
             .storage
-            .directory_entries(&self.inode)
+            .directory_entries(&dir)
             .iter()
             .skip(offset)
             .cloned()
@@ -131,14 +359,17 @@ impl Inode for Ext4Inode {
     }
 
     fn readlink_bytes(&self) -> SysResult<Vec<u8>> {
-        if !self.inode.is_symlink() {
+        let node = self.snapshot();
+        if !node.is_symlink() {
             return Err(Errno::EINVAL);
         }
-        self.storage.read_symlink(&self.inode)
+        self.storage.read_symlink(&node)
     }
 
     fn page_cache(&self) -> Option<Arc<dyn PageCacheView>> {
-        self.cache.clone()
+        self.cache
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn PageCacheView>)
     }
 
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> SysResult<usize> {
@@ -146,10 +377,139 @@ impl Inode for Ext4Inode {
     }
 
     fn read_with_hint(&self, offset: usize, buf: &mut [u8], access: CacheAccess) -> SysResult<usize> {
-        if self.inode.is_dir() {
+        let node = self.snapshot();
+        if node.is_dir() {
             return Err(Errno::EISDIR);
         }
-        Ok(self.storage.read_cached_at(&self.inode, offset as u64, buf, access))
+        if let Some(cache) = &self.cache {
+            let file_size = self.live_size.load(Ordering::Acquire);
+            let len = file_size.saturating_sub(offset as u64).min(buf.len() as u64) as usize;
+            let mut remaining = &mut buf[..len];
+            let mut pos = offset as u64;
+            while !remaining.is_empty() {
+                let page_idx = pos / PAGE_SIZE as u64;
+                let in_page = (pos % PAGE_SIZE as u64) as usize;
+                let count = remaining.len().min(PAGE_SIZE - in_page);
+                let (chunk, rest) = remaining.split_at_mut(count);
+                if let Some(frame) = cache.get_or_load_frame(page_idx, access)? {
+                    let bytes =
+                        unsafe { core::slice::from_raw_parts(frame.ppn.bytes_ptr(), PAGE_SIZE) };
+                    chunk.copy_from_slice(&bytes[in_page..in_page + count]);
+                } else {
+                    self.storage.read_file_at(&node, pos, chunk);
+                }
+                pos += count as u64;
+                remaining = rest;
+            }
+            return Ok(len);
+        }
+        Ok(self.storage.read_cached_at(&node, offset as u64, buf, access))
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> SysResult<usize> {
+        self.storage.check_writable()?;
+        if self.inode.lock().is_dir() {
+            return Err(Errno::EISDIR);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let end = (offset as u64)
+            .checked_add(buf.len() as u64)
+            .ok_or(Errno::EFBIG)?;
+        if let Some(cache) = &self.cache {
+            let mut pos = offset as u64;
+            let mut src = buf;
+            let mut used_cache = true;
+            while !src.is_empty() {
+                let page_idx = pos / PAGE_SIZE as u64;
+                let in_page = (pos % PAGE_SIZE as u64) as usize;
+                let count = src.len().min(PAGE_SIZE - in_page);
+                let full_overwrite = in_page == 0 && count == PAGE_SIZE;
+                if !cache.write_cached_page(page_idx, in_page, &src[..count], full_overwrite)? {
+                    used_cache = false;
+                    break;
+                }
+                pos += count as u64;
+                src = &src[count..];
+            }
+            if used_cache {
+                let prev = self.live_size.fetch_max(end, Ordering::AcqRel);
+                if end > prev {
+                    self.inode.lock().size = end;
+                }
+                return Ok(buf.len());
+            }
+        }
+        let updated = self.storage.write_file_range(self.ino, offset as u64, buf)?;
+        self.live_size.store(updated.size, Ordering::Release);
+        *self.inode.lock() = updated;
+        Ok(buf.len())
+    }
+
+    fn truncate(&self, new_size: usize) -> SysResult<()> {
+        self.storage.check_writable()?;
+        let new_size_u64 = new_size as u64;
+        if let Some(cache) = &self.cache {
+            // Flush any dirty pages before the new EOF first
+            let keep_pages = (new_size_u64 + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+            if keep_pages > 0 {
+                let _ = cache.flush_range(0, keep_pages);
+            }
+            cache.truncate_from(keep_pages);
+            // If shrinking into the middle of a cached page, zero its tail in RAM too
+            let rem = new_size % PAGE_SIZE;
+            if rem != 0 {
+                let tail_page = new_size_u64 / PAGE_SIZE as u64;
+                if let Some(frame) = cache.resident_frame(tail_page) {
+                    let bytes = frame.ppn.get_bytes_array();
+                    bytes[rem..].fill(0);
+                    cache.pin_dirty(tail_page, frame);
+                }
+            }
+        }
+        let updated = self.storage.truncate_inode(self.ino, new_size_u64)?;
+        self.live_size.store(updated.size, Ordering::Release);
+        *self.inode.lock() = updated;
+        Ok(())
+    }
+
+    fn sync_data(&self) -> SysResult<()> {
+        self.sync_dirty_pages()?;
+        if !self.storage.readonly {
+            self.storage.sync_device()?;
+        }
+        Ok(())
+    }
+
+    fn sync_range(&self, offset: usize, length: usize) -> SysResult<()> {
+        if self.storage.readonly {
+            return Ok(());
+        }
+        if let Some(cache) = &self.cache {
+            let start_page = (offset / PAGE_SIZE) as u64;
+            let end_page = if length == 0 {
+                u64::MAX
+            } else {
+                ((offset.saturating_add(length) + PAGE_SIZE - 1) / PAGE_SIZE) as u64
+            };
+            cache.flush_range(start_page, end_page)?;
+        }
+        self.storage.sync_device()
+    }
+
+    fn fallocate(&self, mode: u32, offset: usize, length: usize) -> SysResult<()> {
+        const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+        if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
+        let updated = self
+            .storage
+            .fallocate_inode(self.ino, offset as u64, length as u64, keep_size)?;
+        self.live_size.store(updated.size, Ordering::Release);
+        *self.inode.lock() = updated;
+        Ok(())
     }
 
     fn xattr_op(
@@ -166,17 +526,18 @@ impl Inode for Ext4Inode {
         dentry: Option<Arc<Dentry>>,
         flags: OpenFlags,
     ) -> SysResult<Arc<dyn OpenFile>> {
-        if self.inode.is_dir() {
+        let node = self.snapshot();
+        if node.is_dir() {
             return open_directory_dentry(self, dentry, flags);
         }
         let (_, writable) = flags.read_write()?;
-        if writable || flags.contains(OpenFlags::TRUNC) {
+        if self.storage.readonly && (writable || flags.contains(OpenFlags::TRUNC)) {
             return Err(Errno::EROFS);
         }
         if flags.contains(OpenFlags::DIRECTORY) {
             return Err(Errno::ENOTDIR);
         }
-        if self.inode.is_symlink() {
+        if node.is_symlink() {
             return Err(Errno::ELOOP);
         }
         open_regular(self, dentry, flags)

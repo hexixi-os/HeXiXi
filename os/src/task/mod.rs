@@ -147,6 +147,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         if pid == IDLE_PID {
             #[cfg(feature = "sched_switch_stats")]
             processor::report_switch_stats();
+            let _ = crate::fs::sync_mounts();
             println!(
                 "[kernel] Idle process exit with exit_code {} ...",
                 exit_code

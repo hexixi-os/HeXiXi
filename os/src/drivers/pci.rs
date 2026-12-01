@@ -2,7 +2,7 @@ use super::virtio_hal::VirtioHal;
 use crate::arch::mmio_address;
 use crate::board::{PCI_ECAM, PCI_MMIO_END, PCI_MMIO_START};
 use core::sync::atomic::{AtomicU64, Ordering};
-use virtio_pci::transport::{
+use virtio_drivers::transport::{
     pci::{
         bus::{Cam, Command, PciRoot},
         virtio_device_type, PciTransport,

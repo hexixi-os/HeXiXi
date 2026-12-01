@@ -1,30 +1,34 @@
-//! 极简 EXT4 只读实现（目标：读取官方评测盘根目录里的测试脚本与 ELF）
+//! EXT4 文件系统实现（支持只读与可写持久化模式）
 //!
-//! 目前支持：超级块、连续布局的块组描述符、inode、extent 树和目录项遍历。
+//! 支持：超级块、32/64 字节块组描述符、跨块组块/inode 分配、extent 树读写与自动分裂、
+//! 线性目录增删改、CRC32C 元数据校验和、统一 PageCache 与脏页回写。
 
-use hx_abi::{Errno, StatFs, SysResult};
 use super::page_cache::{self, FilePageKey};
-use hx_vfs_core::CacheAccess;
 use crate::config::PAGE_SIZE;
 use crate::drivers::block::BLOCK_DEVICE;
 use crate::mm::{FrameTracker, PhysPageNumExt};
-use crate::sync::IrqSpinLock;
-use alloc::collections::VecDeque;
-use alloc::sync::{Arc, Weak};
+use crate::sync::{IrqSpinLock, SleepMutex};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_abi::{Errno, StatFs, SysResult};
 use hx_driver_core::BlockDevice;
-use hx_vfs_core::{Dentry, DirEntry, FileSystem, FileType};
+use hx_vfs_core::{CacheAccess, Dentry, DirEntry, FileSystem, FileType};
 
 #[path = "ext4/native.rs"]
 mod native;
-pub(super) use native::Ext4Inode;
+#[path = "ext4/write.rs"]
+mod write;
+
+#[allow(unused_imports)]
+pub(super) use native::{Ext4FsType, Ext4Inode};
 
 pub const EXT4_MAGIC: u16 = 0xEF53;
-const EXTENT_MAGIC: u16 = 0xF30A;
-const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+pub(super) const EXTENT_MAGIC: u16 = 0xF30A;
+pub(super) const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const SECTOR_SIZE: usize = 512;
 const LOOKUP_CACHE_CAPACITY: usize = 512;
 const DIRECTORY_CACHE_CAPACITY: usize = 16;
@@ -71,15 +75,15 @@ pub(crate) fn sectors_read() -> usize {
 #[repr(align(512))]
 struct SectorBuffer([u8; SECTOR_SIZE]);
 
-fn le16(b: &[u8], o: usize) -> u16 {
+pub(super) fn le16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
-fn le32(b: &[u8], o: usize) -> u32 {
+pub(super) fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
 /// 从磁盘字节偏移读入缓冲区，优先使用多扇区批量读（最大 4 KiB），只访问覆盖请求范围的扇区。
-fn read_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &mut [u8]) -> SysResult<()> {
+pub(super) fn read_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &mut [u8]) -> SysResult<()> {
     let mut sector = SectorBuffer([0; SECTOR_SIZE]);
     while !buf.is_empty() {
         let start = (offset % SECTOR_SIZE as u64) as usize;
@@ -103,6 +107,31 @@ fn read_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &mut [u8]) -> SysRes
     Ok(())
 }
 
+/// 将缓冲区写入磁盘字节偏移，优先使用 4 KiB 多扇区批量写，不对齐扇区执行 read-modify-write。
+pub(super) fn write_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &[u8]) -> SysResult<()> {
+    let mut sector = SectorBuffer([0; SECTOR_SIZE]);
+    while !buf.is_empty() {
+        let start = (offset % SECTOR_SIZE as u64) as usize;
+        if start == 0 && buf.len() >= SECTOR_SIZE {
+            let max_bytes = buf.len().min(PAGE_SIZE);
+            let sectors = max_bytes / SECTOR_SIZE;
+            let aligned_len = sectors * SECTOR_SIZE;
+            dev.write_blocks(offset / SECTOR_SIZE as u64, &buf[..aligned_len])?;
+            buf = &buf[aligned_len..];
+            offset += aligned_len as u64;
+            continue;
+        }
+        let len = buf.len().min(SECTOR_SIZE - start);
+        let lba = offset / SECTOR_SIZE as u64;
+        dev.read_blocks(lba, &mut sector.0)?;
+        sector.0[start..start + len].copy_from_slice(&buf[..len]);
+        dev.write_blocks(lba, &sector.0)?;
+        buf = &buf[len..];
+        offset += len as u64;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Inode {
     pub ino: u32,
@@ -113,7 +142,9 @@ pub struct Inode {
     pub blocks: [u8; 60],
     pub flags: u32,
     pub link_count: u16,
-    inline_symlink: bool,
+    pub(super) inline_symlink: bool,
+    pub(super) sectors_512: u64,
+    pub(super) generation: u32,
 }
 
 impl Inode {
@@ -135,16 +166,33 @@ pub struct Ext4Fs {
 
 impl Ext4Fs {
     pub fn new() -> Option<Arc<Self>> {
-        Self::mount_device(Arc::clone(&BLOCK_DEVICE)).ok()
+        Self::mount_device_rw(Arc::clone(&BLOCK_DEVICE), true).ok()
+    }
+
+    pub fn new_writable() -> Option<Arc<Self>> {
+        let dev = Arc::clone(&BLOCK_DEVICE);
+        let readonly = dev.is_read_only();
+        Self::mount_device_rw(dev, readonly).ok()
     }
 
     pub(super) fn mount_device(dev: Arc<dyn BlockDevice>) -> SysResult<Arc<Self>> {
-        let storage = Arc::new(Ext4Storage::read_superblock(dev)?);
+        Self::mount_device_rw(dev, true)
+    }
+
+    pub(super) fn mount_device_rw(
+        dev: Arc<dyn BlockDevice>,
+        readonly: bool,
+    ) -> SysResult<Arc<Self>> {
+        let effective_ro = readonly || dev.is_read_only();
+        let storage = Arc::new(Ext4Storage::read_superblock(dev, effective_ro)?);
         let root = storage.inode(2).filter(Inode::is_dir).ok_or(Errno::EINVAL)?;
-        let inode = Ext4Inode::new(Arc::clone(&storage), root);
+        let inode = storage.intern_inode(root);
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
             let fs: Weak<dyn FileSystem> = weak.clone();
-            Self { storage, root: Dentry::new_root(fs, inode) }
+            Self {
+                storage,
+                root: Dentry::new_root(fs, inode),
+            }
         }))
     }
 }
@@ -160,31 +208,43 @@ impl core::ops::Deref for Ext4Fs {
 pub struct Ext4Storage {
     device: Arc<dyn BlockDevice>,
     id: usize,
+    pub readonly: bool,
     pub block_size: usize,
     pub inode_size: usize,
     inode_count: u32,
-    stat: StatFs,
+    blocks_count: u64,
+    reserved_blocks: u64,
+    blocks_per_group: u32,
+    first_data_block: u64,
+    first_ino: u32,
+    group_count: u32,
+    incompat_features: u32,
+    ro_compat_features: u32,
+    csum_seed: u32,
+    stat: IrqSpinLock<StatFs>,
     /// 每个块组的 inode 数：官方盘 4GB 有 32 个块组，inode 可能落在任意块组
     inodes_per_group: u32,
     /// 块组描述符表的起始字节偏移与单个描述符大小
     group_desc_offset: u64,
     group_desc_size: usize,
+    write_lock: SleepMutex<()>,
+    active_inodes: IrqSpinLock<BTreeMap<u32, Weak<Ext4Inode>>>,
     lookup_cache: IrqSpinLock<VecDeque<(u32, String, Inode)>>,
     directory_cache: IrqSpinLock<VecDeque<(u32, Arc<Vec<DirectoryEntry>>)>>,
 }
 
-enum BlockMapping {
+pub(super) enum BlockMapping {
     Hole,
     Unwritten,
     Physical(u64),
 }
 
 impl Ext4Storage {
-    fn read_superblock(device: Arc<dyn BlockDevice>) -> SysResult<Self> {
+    fn read_superblock(device: Arc<dyn BlockDevice>, readonly: bool) -> SysResult<Self> {
         if device.block_size() != SECTOR_SIZE {
             return Err(Errno::EINVAL);
         }
-        let mut sb = [0u8; 512];
+        let mut sb = [0u8; 1024];
         read_at(device.as_ref(), 1024, &mut sb)?;
         if le16(&sb, 56) != EXT4_MAGIC {
             return Err(Errno::EINVAL);
@@ -194,27 +254,55 @@ impl Ext4Storage {
             return Err(Errno::EINVAL);
         }
         let block_size = 1024usize << block_log;
-        let inode_size = if le16(&sb, 88) == 0 { 128 } else { le16(&sb, 88) as usize };
+        let inode_size = if le16(&sb, 88) == 0 {
+            128
+        } else {
+            le16(&sb, 88) as usize
+        };
         let inode_count = le32(&sb, 0);
+        let blocks_per_group = le32(&sb, 32);
         let inodes_per_group = le32(&sb, 40);
-        if inodes_per_group == 0 || inode_size < 128 || inode_size > block_size {
+        if inodes_per_group == 0
+            || blocks_per_group == 0
+            || inode_size < 128
+            || inode_size > block_size
+        {
             return Err(Errno::EINVAL);
         }
         let first_data_block = le32(&sb, 20) as u64;
+        let first_ino = {
+            let raw = le32(&sb, 84);
+            if raw == 0 { 11 } else { raw }
+        };
         let incompat = le32(&sb, 96);
-        let desc_size = if incompat & 0x80 != 0 {
+        let ro_compat = le32(&sb, 100);
+        let desc_size = if incompat & write::INCOMPAT_64BIT != 0 {
             let d = le16(&sb, 254);
             if d == 0 { 32 } else { d as usize }
         } else {
             32
         };
         let block_count = |low, high| {
-            let upper = if incompat & 0x80 != 0 { le32(&sb, high) } else { 0 };
+            let upper = if incompat & write::INCOMPAT_64BIT != 0 {
+                le32(&sb, high)
+            } else {
+                0
+            };
             u64::from(le32(&sb, low)) | (u64::from(upper) << 32)
         };
         let blocks = block_count(4, 336);
         let reserved = block_count(8, 340);
         let free = block_count(12, 344);
+        let group_count = ((blocks.saturating_sub(first_data_block)
+            + u64::from(blocks_per_group)
+            - 1)
+            / u64::from(blocks_per_group))
+        .max(1) as u32;
+        let csum_seed = if incompat & write::INCOMPAT_CSUM_SEED != 0 {
+            le32(&sb, 0x270)
+        } else {
+            write::crc32c(!0u32, &sb[0x68..0x78])
+        };
         let stat = StatFs {
             f_type: i64::from(EXT4_MAGIC),
             f_bsize: block_size as i64,
@@ -225,26 +313,72 @@ impl Ext4Storage {
             f_ffree: u64::from(le32(&sb, 16)),
             f_namelen: 255,
             f_frsize: block_size as i64,
-            f_flags: 1,
+            f_flags: if readonly { 1 } else { 0 },
             ..StatFs::default()
         };
         Ok(Self {
             device,
             id: super::page_cache::new_fs_id(),
+            readonly,
             block_size,
             inode_size,
             inode_count,
-            stat,
+            blocks_count: blocks,
+            reserved_blocks: reserved,
+            blocks_per_group,
+            first_data_block,
+            first_ino,
+            group_count,
+            incompat_features: incompat,
+            ro_compat_features: ro_compat,
+            csum_seed,
+            stat: IrqSpinLock::new(stat),
             inodes_per_group,
             // 块组描述符表紧跟在超级块所在块之后：(first_data_block + 1) 号块
             group_desc_offset: (first_data_block + 1) * block_size as u64,
             group_desc_size: desc_size,
+            write_lock: SleepMutex::new(()),
+            active_inodes: IrqSpinLock::new(BTreeMap::new()),
             lookup_cache: IrqSpinLock::new(VecDeque::new()),
             directory_cache: IrqSpinLock::new(VecDeque::new()),
         })
     }
 
-    fn read_block(&self, block: u64) -> Vec<u8> {
+    pub(super) fn intern_inode(self: &Arc<Self>, inode: Inode) -> Arc<Ext4Inode> {
+        let mut table = self.active_inodes.lock();
+        if let Some(existing) = table.get(&inode.ino).and_then(Weak::upgrade) {
+            existing.refresh_disk_inode(inode);
+            return existing;
+        }
+        let node = Ext4Inode::new(Arc::clone(self), inode.clone());
+        table.insert(inode.ino, Arc::downgrade(&node));
+        node
+    }
+
+    pub(super) fn active_inode_by_ino(&self, ino: u32) -> Option<Arc<Ext4Inode>> {
+        self.active_inodes.lock().get(&ino).and_then(Weak::upgrade)
+    }
+
+    pub(super) fn sync_all_inodes(&self) -> SysResult<()> {
+        let nodes: Vec<Arc<Ext4Inode>> = {
+            let mut table = self.active_inodes.lock();
+            table.retain(|_, weak| weak.strong_count() > 0);
+            table.values().filter_map(Weak::upgrade).collect()
+        };
+        for node in nodes {
+            node.sync_dirty_pages()?;
+        }
+        if !self.readonly {
+            self.sync_device()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn statfs_snapshot(&self) -> StatFs {
+        *self.stat.lock()
+    }
+
+    pub(super) fn read_block(&self, block: u64) -> Vec<u8> {
         let mut b = vec![0u8; self.block_size];
         let _ = read_at(self.device.as_ref(), block * self.block_size as u64, &mut b);
         b
@@ -254,8 +388,6 @@ impl Ext4Storage {
         if ino == 0 || ino > self.inode_count {
             return None;
         }
-        // inode 可能在任意块组里：按块组描述符找到该组的 inode 表。
-        // （4GB 的官方盘有 32 个块组，只读块组 0 会让别组的 inode 全错）
         let group = (ino - 1) / self.inodes_per_group;
         let idx = (ino - 1) % self.inodes_per_group;
         let mut desc = [0u8; 64];
@@ -264,8 +396,8 @@ impl Ext4Storage {
             self.device.as_ref(),
             self.group_desc_offset + group as u64 * self.group_desc_size as u64,
             &mut desc[..desc_len],
-        ).ok()?;
-        // bg_inode_table_lo(偏移 8) + bg_inode_table_hi(偏移 40，仅 64 字节描述符有)
+        )
+        .ok()?;
         let mut inode_table_block = le32(&desc, 8) as u64;
         if self.group_desc_size >= 64 {
             inode_table_block |= (le32(&desc, 40) as u64) << 32;
@@ -273,21 +405,38 @@ impl Ext4Storage {
         if inode_table_block == 0 {
             return None;
         }
-        let off = inode_table_block.checked_mul(self.block_size as u64)?
+        let off = inode_table_block
+            .checked_mul(self.block_size as u64)?
             .checked_add(idx as u64 * self.inode_size as u64)?;
         let mut b = vec![0u8; self.inode_size.max(128)];
         read_at(self.device.as_ref(), off, &mut b).ok()?;
         let mut blocks = [0u8; 60];
         blocks.copy_from_slice(&b[40..100]);
-        let size = le32(&b, 4) as u64 | ((le32(&b, 108) as u64) << 32);
+        let mode = le16(&b, 0);
+        let is_dir = mode & 0xF000 == 0x4000;
+        let size_hi = if is_dir { 0 } else { (le32(&b, 108) as u64) << 32 };
+        let size = le32(&b, 4) as u64 | size_hi;
         let sectors = u64::from(le32(&b, 28)) | (u64::from(le16(&b, 116)) << 32);
         let external_xattr = le32(&b, 104) != 0 || le16(&b, 118) != 0;
-        let xattr_sectors = if external_xattr { self.block_size as u64 / 512 } else { 0 };
-        let uid_hi = if b.len() >= 122 { u32::from(le16(&b, 120)) << 16 } else { 0 };
-        let gid_hi = if b.len() >= 124 { u32::from(le16(&b, 122)) << 16 } else { 0 };
+        let xattr_sectors = if external_xattr {
+            self.block_size as u64 / 512
+        } else {
+            0
+        };
+        let uid_hi = if b.len() >= 122 {
+            u32::from(le16(&b, 120)) << 16
+        } else {
+            0
+        };
+        let gid_hi = if b.len() >= 124 {
+            u32::from(le16(&b, 122)) << 16
+        } else {
+            0
+        };
+        let generation = le32(&b, 100);
         Some(Inode {
             ino,
-            mode: le16(&b, 0),
+            mode,
             uid: u32::from(le16(&b, 2)) | uid_hi,
             gid: u32::from(le16(&b, 24)) | gid_hi,
             size,
@@ -295,6 +444,8 @@ impl Ext4Storage {
             flags: le32(&b, 32),
             link_count: le16(&b, 26),
             inline_symlink: sectors == xattr_sectors,
+            sectors_512: sectors,
+            generation,
         })
     }
 
@@ -313,7 +464,6 @@ impl Ext4Storage {
                 let ee_block = le32(e, 0);
                 let raw_len = le16(e, 4);
                 let start = ((le16(e, 6) as u64) << 32) | le32(e, 8) as u64;
-                // ee_len == 0x8000 是 32768 个已写入块，只有更大的值表示未写入。
                 let unwritten = raw_len > 0x8000;
                 let len = if unwritten { raw_len - 0x8000 } else { raw_len } as u32;
                 if logical >= ee_block && logical - ee_block < len {
@@ -336,7 +486,7 @@ impl Ext4Storage {
         }
     }
 
-    fn map_block(&self, inode: &Inode, logical: u64) -> BlockMapping {
+    pub(super) fn map_block(&self, inode: &Inode, logical: u64) -> BlockMapping {
         let logical = match u32::try_from(logical) {
             Ok(block) => block,
             Err(_) => return BlockMapping::Hole,
@@ -344,7 +494,6 @@ impl Ext4Storage {
         if inode.flags & EXT4_EXTENTS_FL != 0 {
             self.map_extent(&inode.blocks, logical, 5)
         } else {
-            // 直接块指针表（小文件）
             if logical < 12 {
                 let block = le32(&inode.blocks, logical as usize * 4);
                 if block != 0 {
@@ -366,14 +515,16 @@ impl Ext4Storage {
             let (chunk, rest) = remaining.split_at_mut(count);
             match self.map_block(inode, offset / block_size) {
                 BlockMapping::Physical(block) => {
-                    if read_at(self.device.as_ref(), block * block_size + in_block as u64, chunk).is_err() {
+                    if read_at(
+                        self.device.as_ref(),
+                        block * block_size + in_block as u64,
+                        chunk,
+                    )
+                    .is_err()
+                    {
                         return len - count - rest.len();
                     }
                 }
-                // 稀疏文件的“洞”（extent 没覆盖的逻辑块）按 POSIX 语义读作全零；
-                // 未写入（fallocate 预分配）的 extent 同样读作零。
-                // 以前把洞当成文件结尾，会让 ELF 被截断、exec 时 panic
-                // （mkfs.ext4 -d / cp 默认都会把全零块做成洞）。
                 BlockMapping::Hole | BlockMapping::Unwritten => chunk.fill(0),
             }
             offset += count as u64;
@@ -398,7 +549,11 @@ impl Ext4Storage {
         } else {
             self.read_file(inode)
         };
-        if target.contains(&0) { Err(Errno::EIO) } else { Ok(target) }
+        if target.contains(&0) {
+            Err(Errno::EIO)
+        } else {
+            Ok(target)
+        }
     }
 
     pub(super) fn inode_identity(&self, inode: &Inode) -> (u64, u64) {
@@ -413,7 +568,9 @@ impl Ext4Storage {
         };
         page_cache::get_or_load(key, access, |bytes| {
             self.read_file_at(inode, index * PAGE_SIZE as u64, bytes);
-        }).ok().flatten()
+        })
+        .ok()
+        .flatten()
     }
 
     pub(super) fn read_cached_at(
@@ -433,7 +590,6 @@ impl Ext4Storage {
             let count = remaining.len().min(PAGE_SIZE - in_page);
             let (chunk, rest) = remaining.split_at_mut(count);
             if let Some(frame) = self.file_page(inode, offset / PAGE_SIZE as u64, access) {
-                // Cache frames stay immutable; writable private mappings copy them first.
                 let bytes =
                     unsafe { core::slice::from_raw_parts(frame.ppn.bytes_ptr(), PAGE_SIZE) };
                 chunk.copy_from_slice(&bytes[in_page..in_page + count]);
@@ -459,8 +615,6 @@ impl Ext4Storage {
     }
 
     fn directory_entries(&self, inode: &Inode) -> Arc<Vec<DirectoryEntry>> {
-        // An EXT4 image is read-only. Keep recently traversed directories so a walk
-        // can stat each sibling without reading and parsing the parent again.
         if inode.size > DIRECTORY_CACHE_MAX_BYTES {
             return Arc::new(self.read_directory(inode));
         }
@@ -484,7 +638,7 @@ impl Ext4Storage {
         entries
     }
 
-    fn read_directory(&self, inode: &Inode) -> Vec<DirectoryEntry> {
+    pub(super) fn read_directory(&self, inode: &Inode) -> Vec<DirectoryEntry> {
         let mut out = Vec::new();
         let data = self.read_file(inode);
         let mut off = 0usize;
@@ -515,10 +669,18 @@ impl Ext4Storage {
         })
     }
 
-    fn lookup_cached(&self, parent: u32, name: &str, load: impl FnOnce() -> Option<Inode>) -> Option<Inode> {
+    fn lookup_cached(
+        &self,
+        parent: u32,
+        name: &str,
+        load: impl FnOnce() -> Option<Inode>,
+    ) -> Option<Inode> {
         {
             let mut cache = self.lookup_cache.lock();
-            if let Some(idx) = cache.iter().position(|(dir, child, _)| *dir == parent && child == name) {
+            if let Some(idx) = cache
+                .iter()
+                .position(|(dir, child, _)| *dir == parent && child == name)
+            {
                 let entry = cache.remove(idx).unwrap();
                 let inode = entry.2.clone();
                 cache.push_back(entry);
@@ -527,7 +689,10 @@ impl Ext4Storage {
         }
         let inode = load()?;
         let mut cache = self.lookup_cache.lock();
-        if !cache.iter().any(|(dir, child, _)| *dir == parent && child == name) {
+        if !cache
+            .iter()
+            .any(|(dir, child, _)| *dir == parent && child == name)
+        {
             if cache.len() == LOOKUP_CACHE_CAPACITY {
                 cache.pop_front();
             }
@@ -543,7 +708,7 @@ impl Drop for Ext4Storage {
     }
 }
 
-/// 启动时探测并在命中时打印根目录（临时验证用）
+/// 启动时探测并在命中时打印根目录
 pub fn probe() -> bool {
     let fs = match Ext4Fs::new() {
         Some(fs) => fs,
@@ -552,11 +717,18 @@ pub fn probe() -> bool {
             return false;
         }
     };
-    println!("[ext4] block_size={} inode_size={}", fs.block_size, fs.inode_size);
+    println!(
+        "[ext4] block_size={} inode_size={}",
+        fs.block_size, fs.inode_size
+    );
     if let Some(root) = fs.inode(2) {
         println!("[ext4] root inode: dir={} size={}", root.is_dir(), root.size);
         for (name, ino, ftype) in fs.list_dir(&root) {
-            let kind = match ftype { 1 => "file", 2 => "dir", _ => "?" };
+            let kind = match ftype {
+                1 => "file",
+                2 => "dir",
+                _ => "?",
+            };
             let size = fs.inode(ino).map(|i| i.size).unwrap_or(0);
             println!("[ext4]   {} ino={} type={} size={}", name, ino, kind, size);
         }
