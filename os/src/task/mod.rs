@@ -156,28 +156,36 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.is_zombie = true;
         // record exit code of main process
         process_inner.wait_status = wait_status;
-        // 子进程退出 → 给父进程投递 SIGCHLD。
-        // libc-test 的 runtest 在 fork 之后用 sigtimedwait(SIGCHLD) 等子进程结束，
-        // 不投递的话每次测试都要空等 5s 超时。
-        let mut parent_waiters = None;
-        if let Some(parent) = process_inner.parent.as_ref().and_then(|p| p.upgrade()) {
+        // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
+        let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
+        drop(process_inner);
+
+        if let Some(parent) = parent_proc {
             let (code, status) = if wait_status & 0x7f == 0 {
                 (1, (wait_status >> 8) & 0xff) // CLD_EXITED
             } else {
                 (2, wait_status & 0x7f) // CLD_KILLED
             };
             let info = crate::syscall::signal::SignalInfo::child(pid, code, status);
-            let mut parent_inner = parent.inner_exclusive_access();
-            crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
-            parent_waiters = Some(parent_inner.child_waiters.clone());
+            let parent_waiters = {
+                let mut parent_inner = parent.inner_exclusive_access();
+                crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
+                parent_inner.child_waiters.clone()
+            };
+            parent_waiters.wake_all(PollEvents::all());
         }
 
+        let mut process_inner = process.inner_exclusive_access();
         let mut init_waiters = None;
         let mut pdeath_targets: Vec<(Arc<ProcessControlBlock>, usize)> = Vec::new();
         if !process_inner.children.is_empty() {
-            // move all child processes under init process
+            // Reparent surviving children under INITPROC. Release child's lock before locking INITPROC.
+            let children = core::mem::take(&mut process_inner.children);
+            let exit_uid_tmp = process_inner.uid;
+            let _ = exit_uid_tmp;
+            drop(process_inner);
             let mut initproc_inner = INITPROC.inner_exclusive_access();
-            for child in process_inner.children.iter() {
+            for child in children.iter() {
                 let sig = {
                     let mut ci = child.inner_exclusive_access();
                     ci.parent = Some(Arc::downgrade(&INITPROC));
@@ -193,11 +201,10 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
                 initproc_inner.children.push(child.clone());
             }
             init_waiters = Some(initproc_inner.child_waiters.clone());
+            drop(initproc_inner);
+            process_inner = process.inner_exclusive_access();
         }
         let exit_uid = process_inner.uid;
-        if let Some(waiters) = parent_waiters {
-            waiters.wake_all(PollEvents::all());
-        }
         if let Some(waiters) = init_waiters {
             waiters.wake_all(PollEvents::all());
         }

@@ -239,8 +239,6 @@ def main():
     args.qemu = args.qemu or f"qemu-system-{args.arch}"
     if not 1 <= args.smp <= 8:
         parser.error("--smp 必须在 1 至 8 之间")
-    if args.arch == "loongarch64" and args.smp != 1:
-        parser.error("LoongArch64 当前只支持单核")
     try:
         names = select_groups(args.groups)
     except ValueError as error:

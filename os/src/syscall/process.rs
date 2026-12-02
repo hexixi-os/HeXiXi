@@ -286,7 +286,12 @@ pub fn sys_waitid(
                 ))
             }
         });
-        let waiters = inner.child_waiters.clone();
+        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 {
+            let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
+            Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
+        } else {
+            None
+        };
         let token = inner.get_user_token();
         drop(inner);
         if let Some((idx, found_pid, cuid, code, status, exited)) = event {
@@ -340,7 +345,9 @@ pub fn sys_waitid(
             }
             return Ok(0);
         }
-        crate::sync::wait_for_event(waiters, None)?;
+        if let Some(wait_token) = wait_token {
+            crate::sync::park_registered(alloc::vec![wait_token], None)?;
+        }
     }
 }
 
@@ -380,7 +387,12 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
             let flag = if status == 0xffff { WCONTINUED } else { WUNTRACED };
             (options & flag != 0).then_some((idx, child.getpid(), status, false))
         });
-        let waiters = inner.child_waiters.clone();
+        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 {
+            let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
+            Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
+        } else {
+            None
+        };
         let token = inner.get_user_token();
         drop(inner); // Copyout may fault in a page through the calling PCB.
         if let Some((idx, found_pid, status, exited)) = event {
@@ -405,7 +417,9 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         if options & WNOHANG != 0 {
             return Ok(0);
         }
-        crate::sync::wait_for_event(waiters, None)?;
+        if let Some(wait_token) = wait_token {
+            crate::sync::park_registered(alloc::vec![wait_token], None)?;
+        }
     }
 }
 
