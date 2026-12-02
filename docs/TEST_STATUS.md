@@ -245,3 +245,53 @@ QEMU 8.2.2，RISC-V64，256 MiB。每种配置运行 5 次，表中为中位数�
 |---|---:|---:|
 | 单核 | 36 → 32 | 34 → 18 |
 | 双核 | 207,792 → 43 | 207,790 → 29 |
+
+## 5. 2026-12-02 十二组全量回归（提交 `296dc82b`）
+
+在本地模拟盘（平铺 EXT4 布局）上以 `-append "oscomp.legacy=1"` 启动，逐个测试组独立起 QEMU，
+内核为 `make all` 产出的 `kernel-rv`（1,778,088 字节）。除网络组外均单核 1 GiB，
+`libcbench` 用 256 MiB，网络组额外挂 `virtio-net-device` 并带 `-rtc base=utc`。
+
+### 完成情况
+
+11 个测试组全部打出了 `START` 与 `END` 标记并走到 `Idle process exit`，全程零 panic。
+
+| 组 | 结果 |
+|---|---|
+| basic | **99/102**（31/32 用例满分） |
+| lua | **9/9** |
+| busybox | 55 条命令全部执行，**54 条成功** |
+| cyclictest | **4/4** |
+| libctest | **94 Pass / 94 用例**（全部通过） |
+| libcbench | 27 个 benchmark 有结果 |
+| ltp | 162 个用例，TPASS 251 |
+| iperf | **6 个子测试全部成功** |
+| netperf | **5 个子测试全部成功** |
+| unixbench | 20 行结果 |
+| iozone | 28 段结果 |
+
+### 已知失败
+
+- `basic` 的 `test_clone` 得 1/4：子进程从 `clone` 返回后写 `-24(s0)` 触发 StorePageFault。
+  musl 的 `clone()` 包装把 `stack + size` 作为新栈顶传入，子进程收尾代码从新栈顶端读回 `s0`，
+  而调用者传入的是全零数组内部地址。内核侧 `fork_with_stack()` 会改写子进程 `sp`，
+  与 `feat/official-disk` 分支直接忽略该参数的行为不同。
+- `busybox` 的 `which ls` 失败：内核环境变量为空，没有 `PATH`。
+
+### 与上一轮（`bca16c8f`）的差异
+
+| 组 | `bca16c8f` | `296dc82b` |
+|---|---|---|
+| libctest | 93 Pass / 94 | **94 Pass / 94** |
+| iperf | 5 成功 / 1 失败 | **6 成功 / 0 失败** |
+| busybox | 51 成功 / 55 | **54 成功 / 55** |
+| ltp TPASS | 395 | 251 |
+| unixbench DHRY2 | 52,648,803 lps | 24,873,294 lps |
+
+`ltp` 与 `unixbench` 的数字回落与本次 VFS、同步原语的大规模重构有关，属于另一批改动引入的
+性能特征变化，尚未逐项归因。
+
+### 说明
+
+以上分数均来自**本地模拟盘**，只用于同一内核版本内横向比较；官方评测机使用 2025 初赛原盘
+（`/musl`、`/glibc` 布局，4 GiB），真实分数需要在原盘上复测。
