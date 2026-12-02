@@ -1,7 +1,13 @@
+mod irq;
+
 use crate::arch::{self, TrapCause, TrapFrameOps};
 use crate::syscall::syscall;
 use crate::task::{check_signals_of_current, current_trap_cx};
 use crate::timer::{check_timer, set_next_trigger};
+
+pub use irq::{dispatch_external_irqs, init_irq_boot_cpu, register_irq};
+#[cfg(feature = "smp")]
+pub use irq::init_irq_secondary_cpu;
 
 pub fn init() {
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
@@ -110,8 +116,11 @@ pub fn trap_handler() -> ! {
                 crate::task::suspend_current_and_run_next();
             }
         }
-        TrapCause::ExternalInterrupt(_) | TrapCause::SoftwareInterrupt => {
-            // Reserved for PR-32 external IRQ dispatch and SMP IPI handling.
+        TrapCause::ExternalInterrupt(_) => {
+            irq::dispatch_external_irqs();
+        }
+        TrapCause::SoftwareInterrupt => {
+            // Reserved for SMP IPI handling.
         }
         TrapCause::Unknown(raw) => {
             panic!("Unsupported trap {:#x}, stval = {:#x}!", raw, address);

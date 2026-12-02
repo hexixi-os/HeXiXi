@@ -47,9 +47,10 @@ fn clear_bss() {
 fn secondary_cpu_main(kernel_token: usize) -> ! {
     arch::activate_kernel_table(kernel_token);
     trap::init();
+    let hart = arch::hart_id();
+    trap::init_irq_secondary_cpu(hart);
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
-    let hart = arch::hart_id();
     arch::mark_cpu_online(hart);
     println!("[smp] hart {} online", hart);
     task::run_tasks()
@@ -77,6 +78,7 @@ pub fn rust_main() -> ! {
     mm::init();
     mm::remap_test();
     trap::init();
+    trap::init_irq_boot_cpu();
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
     #[cfg(feature = "smp")]

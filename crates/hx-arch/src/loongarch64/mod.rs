@@ -1,4 +1,5 @@
 mod boot;
+mod irq;
 mod trap_cx;
 
 pub use boot::boot_info;
@@ -202,8 +203,32 @@ impl ArchSignalFrame for CurrentArch {
     }
 }
 
-/// PR-28 stub for LoongArch EIOINTC+PCH-PIC (wired to live external IRQs in PR-32).
-impl ArchIrqController for CurrentArch {}
+/// LoongArch64 EIOINTC + PCH-PIC external interrupt controller implementation (PR-32).
+impl ArchIrqController for CurrentArch {
+    fn init_boot_cpu() {
+        irq::init_boot_cpu();
+    }
+
+    fn init_secondary_cpu(cpu_id: usize) {
+        irq::init_secondary_cpu(cpu_id);
+    }
+
+    fn enable_irq(irq_num: u32) {
+        irq::enable_irq(irq_num);
+    }
+
+    fn disable_irq(irq_num: u32) {
+        irq::disable_irq(irq_num);
+    }
+
+    fn claim_irq() -> Option<u32> {
+        irq::claim_irq()
+    }
+
+    fn complete_irq(irq_num: u32) {
+        irq::complete_irq(irq_num);
+    }
+}
 impl ArchUserAccess for CurrentArch {}
 
 pub const fn mmio_address(pa: usize) -> usize {

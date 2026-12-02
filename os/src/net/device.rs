@@ -22,6 +22,7 @@ const LOCAL_QUEUE_LIMIT: usize = 64;
 
 pub(super) struct EthernetDevice {
     nic: Option<Arc<dyn NetDevice>>,
+    virtio: Option<Arc<VirtioNetDevice>>,
     pub mac: EthernetAddress,
     local: VecDeque<Vec<u8>>,
     wildcard_udp: BTreeSet<u16>,
@@ -30,13 +31,17 @@ pub(super) struct EthernetDevice {
 
 impl EthernetDevice {
     pub fn new() -> Self {
-        let nic = VirtioNetDevice::probe();
+        let virtio = VirtioNetDevice::probe();
+        let nic = virtio
+            .as_ref()
+            .map(|dev| Arc::clone(dev) as Arc<dyn NetDevice>);
         let mac = EthernetAddress(
             nic.as_ref()
                 .map_or([2, 0, 0, 0, 0, 1], |dev| dev.mac_address()),
         );
         Self {
             nic,
+            virtio,
             mac,
             local: VecDeque::new(),
             wildcard_udp: BTreeSet::new(),
@@ -46,6 +51,14 @@ impl EthernetDevice {
 
     pub fn has_nic(&self) -> bool {
         self.nic.is_some()
+    }
+
+    pub fn virtio_nic(&self) -> Option<Arc<VirtioNetDevice>> {
+        self.virtio.as_ref().map(Arc::clone)
+    }
+
+    pub fn irq_number(&self) -> Option<u32> {
+        self.nic.as_ref().and_then(|dev| dev.irq_number())
     }
 
     pub fn begin_poll(&mut self) {

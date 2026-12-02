@@ -12,8 +12,10 @@ pub(crate) use unix::unix_unlink;
 
 use crate::sync::IrqSpinLock;
 use crate::timer;
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use device::{EthernetDevice, GATEWAY, GUEST, LOOPBACK};
+use hx_driver_core::IrqHandler;
 use smoltcp::iface::{Interface, InterfaceBuilder, NeighborCache, Routes, SocketHandle};
 use smoltcp::socket::{
     TcpSocket, TcpSocketBuffer, TcpState, UdpPacketMetadata, UdpSocket, UdpSocketBuffer,
@@ -30,9 +32,23 @@ const CLOSE_TIMEOUT_MS: usize = 65_000;
 const HANDSHAKE_TIMEOUT_MS: usize = 30_000;
 
 static NETWORK: IrqSpinLock<Option<Network>> = IrqSpinLock::new(None);
+static IRQ_POLL_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct NetIrqHandler {
+    nic: Arc<crate::drivers::net::VirtioNetDevice>,
+}
+
+impl IrqHandler for NetIrqHandler {
+    fn handle_irq(&self, _irq: u32) {
+        self.nic.ack_irq();
+        poll_from_irq();
+    }
+}
 
 pub(crate) fn init() {
     let device = EthernetDevice::new();
+    let nic_irq = device.irq_number();
+    let virtio_nic = device.virtio_nic();
     let mut addresses = vec![IpCidr::new(LOOPBACK.into(), 8)];
     let mut routes = Routes::new(BTreeMap::new());
     if device.has_nic() {
@@ -60,6 +76,10 @@ pub(crate) fn init() {
         socket_count: 0,
         listener_gen: 0,
     });
+    if let (Some(irq), Some(nic)) = (nic_irq, virtio_nic) {
+        crate::trap::register_irq(irq, Arc::new(NetIrqHandler { nic }));
+        println!("[net] VirtIO external IRQ {} enabled", irq);
+    }
 }
 
 pub(crate) fn has_active_sockets() -> bool {
@@ -69,13 +89,29 @@ pub(crate) fn has_active_sockets() -> bool {
         .map_or(false, |network| network.socket_count != 0 || !network.closing.is_empty())
 }
 
+pub(crate) fn poll_from_irq() {
+    if let Some(mut guard) = NETWORK.try_lock() {
+        IRQ_POLL_PENDING.store(false, Ordering::Relaxed);
+        if let Some(network) = guard.as_mut() {
+            if network.socket_count != 0 || !network.closing.is_empty() {
+                network.last_timer_poll = Some(timer::get_time_ms());
+                network.poll();
+            }
+        }
+    } else {
+        IRQ_POLL_PENDING.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) fn poll() {
     if let Some(network) = NETWORK.lock().as_mut() {
         if network.socket_count == 0 && network.closing.is_empty() {
+            IRQ_POLL_PENDING.store(false, Ordering::Relaxed);
             return;
         }
+        let forced = IRQ_POLL_PENDING.swap(false, Ordering::AcqRel);
         let now = timer::get_time_ms();
-        if network.last_timer_poll != Some(now) {
+        if forced || network.last_timer_poll != Some(now) {
             network.last_timer_poll = Some(now);
             network.poll();
         }

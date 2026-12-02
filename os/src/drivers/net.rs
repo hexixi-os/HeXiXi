@@ -30,6 +30,7 @@ pub struct VirtioNet {
     // The library's PCI destructor waits indefinitely for reset. Use our own bounded reset.
     transport: ManuallyDrop<NetTransport>,
     mac: [u8; 6],
+    irq: Option<u32>,
     header_size: usize,
     rx: ManuallyDrop<NetQueue>,
     tx: ManuallyDrop<NetQueue>,
@@ -37,8 +38,8 @@ pub struct VirtioNet {
 
 impl VirtioNet {
     pub fn probe() -> Option<Self> {
-        let transport = probe_transport()?;
-        match Self::new(transport) {
+        let (transport, irq) = probe_transport()?;
+        match Self::new(transport, irq) {
             Ok(driver) => Some(driver),
             Err(error) => {
                 log::warn!("VirtIO network initialization failed: {:?}", error);
@@ -47,7 +48,7 @@ impl VirtioNet {
         }
     }
 
-    fn new(transport: NetTransport) -> Result<Self, Error> {
+    fn new(transport: NetTransport, irq: Option<u32>) -> Result<Self, Error> {
         let mut transport = ManuallyDrop::new(transport);
         if !reset(&mut transport) {
             return Err(Error::NotReady);
@@ -95,6 +96,7 @@ impl VirtioNet {
         Ok(Self {
             transport,
             mac,
+            irq,
             header_size: if legacy {
                 LEGACY_HEADER_SIZE
             } else {
@@ -107,6 +109,14 @@ impl VirtioNet {
 
     pub fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    pub fn irq_number(&self) -> Option<u32> {
+        self.irq
+    }
+
+    pub fn ack_interrupt(&mut self) {
+        self.transport.ack_interrupt();
     }
 
     pub fn can_receive(&self) -> bool {
@@ -173,17 +183,26 @@ unsafe impl Send for VirtioNet {}
 /// Level 5 `IrqSpinLock`-protected VirtIO network driver implementing [`hx_driver_core::NetDevice`].
 pub struct VirtioNetDevice {
     mac: [u8; 6],
+    irq: Option<u32>,
     inner: IrqSpinLock<VirtioNet>,
 }
 
 impl VirtioNetDevice {
-    pub fn probe() -> Option<Arc<dyn NetDevice>> {
+    pub fn probe() -> Option<Arc<Self>> {
         let nic = VirtioNet::probe()?;
         let mac = nic.mac_address();
+        let irq = nic.irq_number();
         Some(Arc::new(Self {
             mac,
+            irq,
             inner: IrqSpinLock::new(nic),
         }))
+    }
+
+    pub fn ack_irq(&self) {
+        if let Some(mut nic) = self.inner.try_lock() {
+            nic.ack_interrupt();
+        }
     }
 }
 
@@ -210,6 +229,10 @@ impl NetDevice for VirtioNetDevice {
         } else {
             Err(Errno::EAGAIN)
         }
+    }
+
+    fn irq_number(&self) -> Option<u32> {
+        self.irq
     }
 }
 
@@ -239,7 +262,7 @@ fn reset(transport: &mut NetTransport) -> bool {
 }
 
 #[cfg(target_arch = "riscv64")]
-fn probe_transport() -> Option<NetTransport> {
+fn probe_transport() -> Option<(NetTransport, Option<u32>)> {
     use crate::board::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_SLOT_SIZE};
     use core::ptr::NonNull;
     use virtio_drivers::transport::mmio::VirtIOHeader;
@@ -254,11 +277,13 @@ fn probe_transport() -> Option<NetTransport> {
             return None;
         }
         let header = NonNull::new(address as *mut VirtIOHeader)?;
-        unsafe { NetTransport::new(header) }.ok()
+        // QEMU riscv64 `virt` wires virtio-mmio slot `k` (0..8) to PLIC IRQ `1 + k`.
+        let transport = unsafe { NetTransport::new(header) }.ok()?;
+        Some((transport, Some((1 + slot) as u32)))
     })
 }
 
 #[cfg(target_arch = "loongarch64")]
-fn probe_transport() -> Option<NetTransport> {
-    super::pci::probe_virtio(DeviceType::Network)
+fn probe_transport() -> Option<(NetTransport, Option<u32>)> {
+    super::pci::probe_virtio(DeviceType::Network).map(|transport| (transport, None))
 }

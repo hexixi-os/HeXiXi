@@ -141,9 +141,17 @@ pub fn run_tasks() -> ! {
             }
         } else {
             drop(processor);
-            // 内核态中断被屏蔽，空闲核主动检查定时器并礼让总线的自旋等待。
+            // 空闲核先处理到期定时器与挂起外部中断/网络事件；若仍无就绪任务，
+            // 装填下一次定时中断并进入低功耗 wfi/idle 等待，避免忙等空转。
+            crate::trap::dispatch_external_irqs();
             crate::timer::check_timer();
-            core::hint::spin_loop();
+            if crate::net::has_active_sockets() {
+                crate::net::poll();
+            }
+            if !super::has_ready_task() {
+                crate::timer::set_next_trigger();
+                crate::arch::wait_for_interrupt();
+            }
         }
     }
 }

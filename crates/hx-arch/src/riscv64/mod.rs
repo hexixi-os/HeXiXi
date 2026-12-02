@@ -1,4 +1,5 @@
 mod fdt;
+mod plic;
 mod sbi;
 #[cfg(feature = "smp")]
 mod smp;
@@ -51,6 +52,7 @@ const VIRTIO_MMIO_SLOTS: usize = 8;
 
 const QEMU_MMIO: &[(&str, usize, usize)] = &[
     ("mmio-virt-test", 0x0010_0000, 0x00_2000),
+    ("mmio-plic", plic::PLIC_BASE, plic::PLIC_SIZE),
     (
         "mmio-virtio",
         VIRTIO_MMIO_BASE,
@@ -292,8 +294,32 @@ impl ArchSignalFrame for CurrentArch {
     }
 }
 
-/// PR-28 stub for RISC-V PLIC (wired to live external IRQs in PR-32).
-impl ArchIrqController for CurrentArch {}
+/// RISC-V64 PLIC external interrupt controller implementation (PR-32).
+impl ArchIrqController for CurrentArch {
+    fn init_boot_cpu() {
+        plic::init_cpu(hart_id());
+    }
+
+    fn init_secondary_cpu(cpu_id: usize) {
+        plic::init_cpu(cpu_id);
+    }
+
+    fn enable_irq(irq: u32) {
+        plic::enable_irq(irq);
+    }
+
+    fn disable_irq(irq: u32) {
+        plic::disable_irq(irq);
+    }
+
+    fn claim_irq() -> Option<u32> {
+        plic::claim_irq()
+    }
+
+    fn complete_irq(irq: u32) {
+        plic::complete_irq(irq);
+    }
+}
 
 #[inline]
 fn hart_id() -> usize {

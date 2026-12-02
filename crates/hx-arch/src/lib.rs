@@ -35,7 +35,7 @@ pub use target::*;
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 mod target {
-    use super::{ArchCpu, ArchMmu, ArchSignalFrame};
+    use super::{ArchCpu, ArchIrqController, ArchMmu, ArchSignalFrame};
     use hx_mm_types::{PhysAddr, VirtAddr};
 
     #[cfg(target_arch = "loongarch64")]
@@ -135,5 +135,40 @@ mod target {
     #[inline]
     pub fn fence_icache() {
         CurrentArch::fence_icache();
+    }
+
+    #[inline]
+    pub fn wait_for_interrupt() {
+        CurrentArch::wait_for_interrupt();
+    }
+
+    #[inline]
+    pub fn init_irq_boot_cpu() {
+        CurrentArch::init_boot_cpu();
+    }
+
+    #[inline]
+    pub fn init_irq_secondary_cpu(cpu_id: usize) {
+        CurrentArch::init_secondary_cpu(cpu_id);
+    }
+
+    #[inline]
+    pub fn enable_irq(irq: u32) {
+        CurrentArch::enable_irq(irq);
+    }
+
+    #[inline]
+    pub fn disable_irq(irq: u32) {
+        CurrentArch::disable_irq(irq);
+    }
+
+    #[inline]
+    pub fn claim_irq() -> Option<u32> {
+        CurrentArch::claim_irq()
+    }
+
+    #[inline]
+    pub fn complete_irq(irq: u32) {
+        CurrentArch::complete_irq(irq);
     }
 }
