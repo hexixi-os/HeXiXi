@@ -393,6 +393,12 @@ pub fn install_kernel_trap(handler: usize) {
     }
 }
 
+pub fn handle_software_interrupt() {
+    unsafe {
+        asm!("csrci sip, 2", options(nomem, nostack));
+    }
+}
+
 pub fn trap_info() -> (TrapCause, usize, usize) {
     let raw = scause::read();
     let cause = match raw.cause() {

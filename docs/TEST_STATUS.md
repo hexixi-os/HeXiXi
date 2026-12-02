@@ -215,6 +215,7 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 | PR-30 统一 VirtIO 0.7.0 与可写 EXT4 回归 | RV64 单核/双核 `SMP=1` 与 LA64 全量零告警构建；`test_ext4.sh`、`test_vfs_abi.sh`（双架构）、`test_overlay_fs.sh`、`test_loongarch_boot.sh`、`test_smp.sh`、`test_net_abi.sh --virtio all`、`test_pipe_wait.sh` 全绿；QEMU 可写 EXT4 根盘用户态写入 `/filea` 并关机刷盘后，宿主机 `e2fsck -fn` 5 Pass 零错误（`EXIT=0`）且 `debugfs` 完整读出落盘数据 |
 | PR-31 移除大内核锁（BKL）与真多核并发回归 | 全仓彻底删除 `kernel_lock`（`enter_kernel`/`leave_kernel`），引入 `PostSwitch` 切栈后延迟入队/唤醒/析构交接，解除进程单核绑定并启用远程 TLB shootdown；RV64 单核/双核 `SMP=1` 零告警通过，LA64 编译通过；无 BKL 双核 `test_smp.sh`、`test_pipe_wait.sh` 与 `test_mmap_vma.sh`、`test_fork_cow.sh`、`test_vfs_abi.sh`（双架构）、`test_loongarch_boot.sh`、`test_ext4.sh` 全部通过 |
 | PR-32 外部中断控制器与低功耗事件等待回归 | `hx-arch` 落地 RISC-V64 PLIC（`0x0c00_0000` 映射 + claim/complete）与 LoongArch64 EIOINTC+PCH-PIC 驱动；内核新增 `trap/irq.rs` 路由表并接入 VirtIO 网卡外部中断（实测 `VirtIO external IRQ 2 enabled`）与非阻塞 `poll_from_irq()`；空闲核切入 `wfi` / `idle 0` 低功耗等待；RV64 单核/双核 `SMP=1` 零告警、LA64 编译通过，`test_net_abi.sh --virtio all`、`test_smp.sh`、`test_pipe_wait.sh`、`test_loongarch_boot.sh` 全绿 |
+| PR-33 LoongArch64 SMP 多核与 Phase B 收官 | `hx-arch` 补齐 LoongArch64 `smp.rs`（IOCSR Mailbox + IPI 唤醒从核、`CSR_CPUID`、`fw_cfg` 核数探测、IPI 远程 TLB 失效）与 `_start_secondary` 汇编入口，`Makefile` 支持 `make kernel-la SMP=1`；RV64 单/双核与 LA64 单/双核共 4 份内核全部编译通过；QEMU `loongarch64 -smp 2` 实测双核上线（`hart 0 online (boot)` + `hart 1 online`），无 BKL 双核通过 `pipe_wait_test` 与 `vfs_abi_test`；宿主机全部基座单测 46/46 全绿 |
 | easy-fs `usertests` | RV64 单核/双核：29 正常用例 + 8 预期失败用例 + 1,000 轮管道测试全部通过 |
 
 ## 3. 关键性能基准（RISC-V64 单核）

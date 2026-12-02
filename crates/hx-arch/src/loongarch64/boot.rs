@@ -6,6 +6,7 @@ use crate::boot::BootInfo;
 // QEMU 8.2 does not pass a command line to a directly loaded LoongArch ELF.
 // The harness supplies test options as named fw_cfg entries.
 const FW_CFG: usize = 0x1e02_0000;
+const FW_CFG_NB_CPUS: u16 = 0x05;
 const FW_CFG_FILE_DIR: u16 = 0x19;
 const GROUP_FILE: &[u8] = b"opt/hexixi/oscomp.group\0";
 const LEGACY_FILE: &[u8] = b"opt/hexixi/oscomp.legacy\0";
@@ -38,6 +39,10 @@ pub fn boot_info() -> BootInfo {
         if &read::<4>() != b"QEMU" {
             return boot;
         }
+        select(FW_CFG_NB_CPUS);
+        let nb_cpus = u16::from_le_bytes(read::<2>()) as usize;
+        let cpus = nb_cpus.clamp(1, crate::traits::MAX_CPUS);
+        boot.hart_mask = (1usize << cpus) - 1;
         select(FW_CFG_FILE_DIR);
         let files = u32::from_be_bytes(read::<4>()) as usize;
         let mut group = None;

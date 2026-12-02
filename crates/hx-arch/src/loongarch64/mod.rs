@@ -1,9 +1,32 @@
 mod boot;
 mod irq;
+#[cfg(feature = "smp")]
+mod smp;
 mod trap_cx;
 
 pub use boot::boot_info;
+#[cfg(feature = "smp")]
+pub use smp::{boot as boot_smp, mark_cpu_online, next_hart, online_hart_mask};
 pub use trap_cx::TrapContext;
+
+#[cfg(not(feature = "smp"))]
+#[no_mangle]
+extern "C" fn rust_la_secondary() -> ! {
+    loop {
+        unsafe {
+            asm!("idle 0");
+        }
+    }
+}
+
+#[inline]
+pub(super) fn cpu_id() -> usize {
+    let id: usize;
+    unsafe {
+        asm!("csrrd {}, 0x20", out(reg) id, options(nomem, nostack));
+    }
+    id & 0x1ff
+}
 
 use crate::codec::{
     la64_decode_mcontext, la64_encode_mcontext, la64_root_to_token, la64_token_to_root,
@@ -40,7 +63,7 @@ impl ArchCpu for CurrentArch {
 
     #[inline]
     fn cpu_id() -> usize {
-        0
+        cpu_id()
     }
 
     #[inline]
@@ -85,6 +108,17 @@ impl ArchCpu for CurrentArch {
         unsafe {
             asm!("idle 0", options(nomem, nostack));
         }
+    }
+
+    #[cfg(feature = "smp")]
+    #[inline]
+    fn send_ipi(cpu_mask: usize) {
+        smp::send_ipi(cpu_mask);
+    }
+
+    #[cfg(feature = "smp")]
+    fn boot_secondary_cpus(hart_mask: usize, kernel_token: usize, secondary_entry: fn(usize) -> !) {
+        smp::boot(hart_mask, kernel_token, secondary_entry);
     }
 
     fn shutdown() -> ! {
@@ -170,6 +204,13 @@ impl ArchMmu for CurrentArch {
                 asm!("dbar 0", "invtlb 0, $zero, $zero");
             },
         }
+    }
+
+    #[inline]
+    fn flush_tlb_all(va: Option<VirtAddr>) {
+        Self::flush_tlb_local(va);
+        #[cfg(feature = "smp")]
+        smp::flush_remote();
     }
 
     #[inline]
@@ -337,6 +378,14 @@ extern "C" {
 pub fn install_kernel_trap(_handler: usize) {
     unsafe {
         asm!("csrwr {}, 0xc", inout(reg) __loongarch_kernel_trap as *const () as usize => _);
+    }
+}
+
+pub fn handle_software_interrupt() {
+    #[cfg(feature = "smp")]
+    {
+        smp::clear_local_ipi();
+        CurrentArch::flush_tlb_local(None);
     }
 }
 

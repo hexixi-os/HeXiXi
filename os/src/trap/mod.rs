@@ -120,7 +120,7 @@ pub fn trap_handler() -> ! {
             irq::dispatch_external_irqs();
         }
         TrapCause::SoftwareInterrupt => {
-            // Reserved for SMP IPI handling.
+            arch::handle_software_interrupt();
         }
         TrapCause::Unknown(raw) => {
             panic!("Unsupported trap {:#x}, stval = {:#x}!", raw, address);

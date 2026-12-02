@@ -11,9 +11,6 @@
 #![cfg_attr(all(target_arch = "riscv64", feature = "smp"), feature(asm_const))]
 #![cfg_attr(target_arch = "riscv64", feature(panic_info_message))]
 
-#[cfg(all(feature = "smp", not(target_arch = "riscv64")))]
-compile_error!("SMP is supported on RISC-V QEMU virt");
-
 pub mod boot;
 pub mod codec;
 pub mod traits;
@@ -45,9 +42,9 @@ mod target {
 
     pub use imp::{
         boot_info, console_getchar, console_putchar, enable_timer_interrupt, frame_pointer,
-        install_kernel_trap, mmio_address, read_ticks, return_to_user, set_timer,
-        set_timer_frequency, timer_frequency, trap_info, write_panic_message, CurrentArch,
-        TrapContext,
+        handle_software_interrupt, install_kernel_trap, mmio_address, read_ticks, return_to_user,
+        set_timer, set_timer_frequency, timer_frequency, trap_info, write_panic_message,
+        CurrentArch, TrapContext,
     };
 
     #[cfg(feature = "smp")]
