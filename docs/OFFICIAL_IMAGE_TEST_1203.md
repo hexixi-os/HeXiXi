@@ -191,11 +191,45 @@ cd ~/wt/wt-oscomp && make all SMP=1
 | 日志最后更新 | 16:22:31 |
 | 停止增长 | 约 22 分钟 |
 
-**性质：死锁，不是崩溃。**
+**性质：死锁，不是崩溃。** 100% 可复现（单组重跑 `oscomp.group=libcbench-musl` 同样卡死）。
 
 关键对照：**单核版同一个用例是通过的**（`b_pthread_createjoin_serial1` 和 `serial2` 在单核 24 组日志里都有结果）。所以这是 **SMP 特有的 pthread 创建/join 死锁**。
 
-**未修复。**
+### 6.4 排查过程与一条未能验证的假设
+
+定位到 `os/src/syscall/futex.rs` 的 `WAIT` 分支存在一个可疑的时序窗口：
+
+```rust
+WAITERS.lock().push_back(Waiter { ..., task: current_task().unwrap() });  // ① 入队
+// ... 中间可被另一核介入 ...
+block_current_and_run_next();   // ② 才把 task_status 改成 Blocking
+```
+
+在 ① 和 ② 之间，若另一核执行 `wake_one()` → `resume()` → `wake_blocked_task()`，
+后者会检查 `task_status == Blocking`，此时条件不满足 → **直接返回，唤醒被丢弃**；
+随后本线程进入 Blocking 且再无人唤醒 → 死锁。
+
+对照 `interrupt_blocked_wait()` 是有 `wake_permit` 原子标记兜底的，而
+`wake_blocked_task()` 没有任何兜底。
+
+**尝试的修法**：把 `task_status = Blocking` 提到 `push_back` 之前，让这个窗口里的唤醒
+走 `on_cpu == true → pending_wakeup = true`，再由 `PostSwitch::Parked` 的
+`finish_post_switch` 补发入队。
+
+**结果：无效。** 修改后 SMP=2 跑 `libcbench-musl` 仍然卡在同一个 benchmark
+（17 个 benchmark 后停住，与修改前完全一致）。说明真正的原因在别处，
+futex 这条路径至少不是唯一的成因。补丁已回退，源码保持与上游一致。
+
+### 6.5 关于 `open_executable_path` 的一处无效改动（已回退）
+
+排查过程中曾把 `open_executable_path()` 从 `fs::resolve_path()` 改成
+`fs::resolve_at_with(AT_FDCWD, ...)`，理由是 `run-all.sh` 里是 `./brk` 相对路径。
+
+**验证结果：这个改动是多余的。** 回退后重新编译、用 `oscomp.legacy=1` 跑
+basic-musl，仍然 **102/102、32/32 用例满分、`not found` 计数为 0**。
+
+说明 12-02 那次「32 个用例全 not found」**纯粹是缺 `oscomp.legacy=1` 参数**，
+内核本身没有缺陷。该改动已完全回退，工作区与上游 `f5bf893e` 一致。
 
 ---
 
