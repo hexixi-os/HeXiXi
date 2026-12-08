@@ -6,7 +6,6 @@ use crate::sync::{CachePadded, IrqSpinLock, PerCpu, MAX_CPUS};
 use crate::task::TaskControlBlock;
 use alloc::collections::BinaryHeap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use lazy_static::*;
 
 const TICKS_PER_SEC: usize = 100;
@@ -182,22 +181,19 @@ pub(crate) fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
 
 pub fn check_timer() {
     crate::net::poll();
-    crate::syscall::signal::check_alarm();
     crate::syscall::futex::check_waiters();
     crate::syscall::eventfd::check_timerfds();
     let current_ms = get_time_ms();
-    let mut expired = Vec::new();
-    {
-        let mut timers = TIMERS.lock();
-        while let Some(timer) = timers.peek() {
-            if timer.expire_ms <= current_ms {
-                expired.push(timers.pop().unwrap().task);
+    loop {
+        let task = {
+            let mut timers = TIMERS.lock();
+            if timers.peek().map_or(false, |timer| timer.expire_ms <= current_ms) {
+                timers.pop().map(|timer| timer.task)
             } else {
-                break;
+                None
             }
-        }
-    }
-    for task in expired {
+        };
+        let Some(task) = task else { break };
         task.wake_permit.store(true, AtomicOrdering::SeqCst);
         crate::task::wake_blocked_task(task);
     }

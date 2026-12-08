@@ -463,8 +463,8 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_SETPGID => sys_setpgid(args[0] as i32, args[1] as i32),
         SYSCALL_GETPGID => sys_getpgid(args[0] as i32),
         SYSCALL_GETSID => sys_getsid(args[0] as i32),
-        SYSCALL_TKILL => signal::sys_thread_kill(None, args[0], args[1]),
-        SYSCALL_TGKILL => signal::sys_thread_kill(Some(args[0]), args[1], args[2]),
+        SYSCALL_TKILL => signal::sys_thread_kill(None, args[0] as i32, args[1] as u32),
+        SYSCALL_TGKILL => signal::sys_thread_kill(Some(args[0] as i32), args[1] as i32, args[2] as u32),
         SYSCALL_RT_TGSIGQUEUEINFO => Err(Errno::ENOSYS), // Queued siginfo delivery is not supported.
         SYSCALL_SENDFILE => sys_sendfile(args[0], args[1], args[2] as *mut i64, args[3]),
         SYSCALL_NEWFSTATAT => sys_newfstatat(

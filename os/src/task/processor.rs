@@ -1,15 +1,14 @@
-use super::__switch;
-use super::{add_task, fetch_task, TaskStatus};
+use super::{__switch, manager};
+use super::{add_task, TaskStatus};
 use super::{ProcessControlBlock, TaskContext, TaskControlBlock};
 use crate::sync::{IrqSpinLock, PerCpu};
 use crate::trap::TrapContext;
 use alloc::sync::Arc;
+use hx_sched::{RoundRobin, Scheduler};
 use lazy_static::*;
 
 #[cfg(feature = "sched_switch_stats")]
 use core::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(feature = "sched_switch_stats")]
-static TASK_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "sched_switch_stats")]
 static READY_YIELDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -22,7 +21,7 @@ pub(super) fn record_ready_yield() {
 pub(super) fn report_switch_stats() {
     println!(
         "[sched] task_dispatches={} ready_yields={}",
-        TASK_DISPATCHES.load(Ordering::Relaxed),
+        manager::dispatch_count(),
         READY_YIELDS.load(Ordering::Relaxed)
     );
 }
@@ -40,7 +39,7 @@ pub struct Processor {
     current: Option<Arc<TaskControlBlock>>,
     post_switch: Option<PostSwitch>,
     idle_task_cx: TaskContext,
-    dispatch_ticks: usize,
+    scheduler: RoundRobin,
 }
 
 impl Processor {
@@ -49,7 +48,7 @@ impl Processor {
             current: None,
             post_switch: None,
             idle_task_cx: TaskContext::zero_init(),
-            dispatch_ticks: 0,
+            scheduler: RoundRobin::new((crate::arch::timer_frequency() / 200).max(1)),
         }
     }
     fn get_idle_task_cx_ptr(&mut self) -> *mut TaskContext {
@@ -116,41 +115,33 @@ pub fn run_tasks() -> ! {
     loop {
         finish_post_switch();
         super::drain_recycled_tasks();
-        let mut processor = local_processor().lock();
-        if let Some(task) = fetch_task() {
-            let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
-            // access coming task TCB exclusively
-            let mut task_inner = task.inner_exclusive_access();
-            let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
-            task_inner.task_status = TaskStatus::Running;
-            task_inner.on_cpu = true;
-            task_inner.pending_wakeup = false;
-            drop(task_inner);
-            // release coming task TCB manually
-            processor.current = Some(task);
-            processor.dispatch_ticks = crate::arch::read_ticks();
-            // release processor manually
-            drop(processor);
+        if let Some((task, next_task_cx_ptr)) = manager::fetch_task() {
+            let idle_task_cx_ptr = {
+                let mut processor = local_processor().lock();
+                processor.current = Some(task);
+                processor.scheduler.on_dispatch(crate::arch::read_ticks());
+                processor.get_idle_task_cx_ptr()
+            };
             if !super::has_ready_task() && !crate::net::has_active_sockets() {
                 crate::timer::set_next_trigger();
             }
-            #[cfg(feature = "sched_switch_stats")]
-            TASK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
             unsafe {
                 __switch(idle_task_cx_ptr, next_task_cx_ptr);
             }
+            manager::finish_dispatch();
         } else {
-            drop(processor);
-            // 空闲核先处理到期定时器与挂起外部中断/网络事件；若仍无就绪任务，
-            // 装填下一次定时中断并进入低功耗 wfi/idle 等待，避免忙等空转。
             crate::trap::dispatch_external_irqs();
             crate::timer::check_timer();
+            crate::syscall::signal::check_alarm();
             if crate::net::has_active_sockets() {
                 crate::net::poll();
             }
-            if !super::has_ready_task() {
+            if manager::publish_idle() {
                 crate::timer::set_next_trigger();
+                manager::record_idle_entry();
+                debug_assert!(!crate::arch::irq_enabled());
                 crate::arch::wait_for_interrupt();
+                manager::clear_idle();
             }
         }
     }
@@ -197,12 +188,11 @@ pub fn current_kstack_top() -> usize {
 }
 
 pub fn current_slice_elapsed() -> bool {
-    let dispatch = local_processor().lock().dispatch_ticks;
-    let min_slice = crate::arch::timer_frequency() / 200;
-    crate::arch::read_ticks().wrapping_sub(dispatch) >= min_slice
+    local_processor().lock().scheduler.on_tick(crate::arch::read_ticks())
 }
 
 pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, action: Option<PostSwitch>) {
+    debug_assert_eq!(crate::sync::current_irq_depth(), 0);
     let mut processor = local_processor().lock();
     debug_assert!(processor.post_switch.is_none());
     processor.post_switch = action;

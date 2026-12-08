@@ -55,10 +55,10 @@ members = [
     "crates/hx-mm-types",     # L0: PhysAddr / VirtAddr / PPN / VPN / 通用页表类型
     "crates/hx-arch",         # L1: RV64 / LA64 双架构 HAL（唯一允许 target_arch 的基座）
     "crates/hx-driver-core",  # L0: BlockDevice(4KiB多扇区) / NetDevice / CharDevice / IrqHandler
+    "crates/hx-sched",        # L0: FIFO run queues / round-robin scheduler
     "crates/hx-vfs-core",     # L0: FileSystem / Dentry / Inode / OpenFile / PageCacheView
 
     # === 后续按需剥离（当前先在 os/src/ 内按同套逻辑分层治理，随功能演进逐个外提） ===
-    # "crates/hx-sched",
     # "crates/hx-mm",
     # "crates/hx-drivers",
     # "crates/hx-fs",
@@ -104,7 +104,7 @@ flowchart TB
         MMT["hx-mm-types (PhysAddr/VirtAddr/PPN/VPN/PageTableTrait)"]
         DRVC["hx-driver-core (BlockDevice/NetDevice/CharDevice/IrqDevice)"]
         VFSC["hx-vfs-core (FS/Dentry/Inode/OpenFile/Pollable/PageCacheHook)"]
-        SCHED["hx-sched (Scheduler Trait + FIFO/RR/CFS)"]
+        SCHED["hx-sched (RunQueue / Scheduler + FIFO/RR)"]
     end
 
     OS --> SYS & MM & TASK & FS & DRV & NET & IPC & ARCH & SYNC
@@ -129,7 +129,7 @@ flowchart TB
 | **L0** | `hx-mm-types` | `PhysAddr`、`VirtAddr`、`PPN`、`VPN`、`MapPerm`、通用页表算法 | 仅受控位操作，尽量无 `unsafe` | 支持 |
 | **L0** | `hx-driver-core` | `BlockDevice`（4 KiB 多扇区）、`NetDevice`、`CharDevice`、`IrqDevice` | `#![forbid(unsafe_code)]` | 支持 |
 | **L0** | `hx-vfs-core` | `FileSystemType`、`FileSystem`、`Dentry`、`Inode`、`OpenFile`、`Pollable`、`PageCache` trait | `#![forbid(unsafe_code)]` | 支持 |
-| **L0** | `hx-sched` | `Scheduler<T>` trait 与 FIFO / RR / CFS 算法实现 | `#![forbid(unsafe_code)]` | 支持 |
+| **L0** | `hx-sched` | `RunQueue<T>` / `Scheduler` trait 与 FIFO / RR 实现 | `#![forbid(unsafe_code)]` | 支持 |
 | **L1** | `hx-arch` | 双架构（RV64/LA64）HAL、汇编入口/上下文切换、CSR/PLIC/SMP/UserAccess/SignalFrame | **集中封装 `unsafe`** | 仅编译检查 + QEMU |
 | **L1** | `hx-sync` | `IrqSpinLock`、`RwSpinLock`、`SleepMutex`、`PerCpu<T>`、回调式 `WaitQueue`/`PollTable` | 仅锁原语与 PerCpu 内部 | 支持（mock `ArchIrq`） |
 | **L2** | `hx-mm` | 位图帧分配器、内核堆、`AddressSpace`/VMA/CoW、按需 ELF、统一 `PageCache` 实现 | 仅堆/帧映射边界 | 算法部分支持 |

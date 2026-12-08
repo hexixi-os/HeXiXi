@@ -16,6 +16,7 @@ hx-abi = { path = "../crates/hx-abi" }
 hx-arch = { path = "../crates/hx-arch" }
 hx-driver-core = { path = "../crates/hx-driver-core" }
 hx-mm-types = { path = "../crates/hx-mm-types" }
+hx-sched = { path = "../crates/hx-sched" }
 hx-sync = { path = "../crates/hx-sync" }
 hx-vfs-core = { path = "../crates/hx-vfs-core" }
 virtio-drivers = "=0.7.0"
@@ -35,3 +36,4 @@ elf_startup_stats = []
 sched_switch_stats = []
 page_cache_none = []
 page_cache_adaptive = []
+page_cache_fixed_256 = []

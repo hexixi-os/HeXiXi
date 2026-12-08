@@ -11,7 +11,8 @@ use crate::mm::{
 };
 use crate::task::{
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
-    process_ids, remove_from_pid2process, suspend_current_and_run_next, ProcessControlBlock,
+    migrate_current_if_disallowed, process_ids, remove_from_pid2process, set_task_affinity,
+    suspend_current_and_run_next, task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1131,53 +1132,73 @@ pub fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SysResult {
     Ok(0)
 }
 
-pub fn sys_sched_setaffinity(tid: i32, size: usize, mask: *const u8) -> SysResult {
-    if tid < 0 || size == 0 {
+fn affinity_target(tid: i32) -> SysResult<Arc<TaskControlBlock>> {
+    if tid < 0 {
         return Err(Errno::EINVAL);
     }
-    let _target = match sched_target_process(tid) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
+    if tid == 0 {
+        return Ok(current_task().unwrap());
+    }
+    tid2task(tid as usize).ok_or(Errno::ESRCH)
+}
+
+pub fn sys_sched_setaffinity(tid: i32, size: usize, mask: *const u8) -> SysResult {
+    if size == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let task = affinity_target(tid)?;
+    let caller = current_process();
+    let target = task.process.upgrade().ok_or(Errno::ESRCH)?;
+    if !Arc::ptr_eq(&caller, &target) {
+        let (euid, privileged) = {
+            let inner = caller.inner_exclusive_access();
+            (inner.euid, inner.euid == 0 || inner.caps[0][0] & (1 << 23) != 0)
+        };
+        let inner = target.inner_exclusive_access();
+        if !privileged && euid != inner.euid && euid != inner.uid {
+            return Err(Errno::EPERM);
+        }
+    }
+
+    let mut raw = [0; core::mem::size_of::<usize>()];
+    let check_len = size.min(raw.len());
     if mask.is_null() {
         return Err(Errno::EFAULT);
     }
-    let check_len = size.min(128);
-    let Some(bufs) = translated_byte_buffer(current_user_token(), mask, check_len, MapPermission::R) else {
-        return Err(Errno::EFAULT);
-    };
-    let mut raw = [0u8; 128];
-    for (d, s) in raw[..check_len].iter_mut().zip(UserBuffer::new(bufs)) {
-        *d = s.read();
+    let buffers = translated_byte_buffer(current_user_token(), mask, check_len, MapPermission::R)
+        .ok_or(Errno::EFAULT)?;
+    for (output, input) in raw.iter_mut().zip(UserBuffer::new(buffers)) {
+        *output = input.read();
     }
-    #[cfg(feature = "smp")]
-    let online_mask: u8 = crate::arch::online_hart_mask() as u8;
-    #[cfg(not(feature = "smp"))]
-    let online_mask: u8 = 1;
-    if (raw[0] & online_mask) == 0 {
-        return Err(Errno::EINVAL); // EINVAL: no online CPUs in mask
+    let effective = usize::from_le_bytes(raw) & crate::arch::online_hart_mask();
+    if effective == 0 {
+        return Err(Errno::EINVAL);
+    }
+
+    set_task_affinity(&task, effective)?;
+    let is_current = Arc::ptr_eq(&task, &current_task().unwrap());
+    drop((task, caller, target));
+    if is_current {
+        migrate_current_if_disallowed();
     }
     Ok(0)
 }
 
 pub fn sys_sched_getaffinity(tid: i32, size: usize, mask: *mut u8) -> SysResult {
     let word = core::mem::size_of::<usize>();
-    if tid < 0 || size < word || size % word != 0 {
+    if size < word || size % word != 0 {
         return Err(Errno::EINVAL);
     }
-    let _process = match sched_target_process(tid) {
-        Ok(process) => process,
-        Err(e) => return Err(e),
-    };
-    let cpuset = crate::arch::online_hart_mask().to_le_bytes();
-    let buffers = match translated_byte_buffer(current_user_token(), mask, word, MapPermission::W) {
-        Some(buffers) => UserBuffer::new(buffers),
-        None => return Err(Errno::EFAULT),
-    };
-    for (output, byte) in buffers.into_iter().zip(cpuset) {
+    let cpuset = task_affinity(affinity_target(tid)?.as_ref())?.to_le_bytes();
+    if mask.is_null() {
+        return Err(Errno::EFAULT);
+    }
+    let buffers = translated_byte_buffer(current_user_token(), mask, word, MapPermission::W)
+        .ok_or(Errno::EFAULT)?;
+    for (output, byte) in UserBuffer::new(buffers).into_iter().zip(cpuset) {
         output.write(byte);
     }
-    Ok(word as usize)
+    Ok(word)
 }
 
 /// pselect6(72)：按真实 fd 就绪状态轮询。
@@ -1873,7 +1894,7 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
         return Err(Errno::ENOMEM);
     }
     let proc = current_process();
-    let mut inner = proc.inner_exclusive_access();
+    let inner = proc.inner_exclusive_access();
     if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 {
         let limit = inner.resource_limits[8][0]; // RLIMIT_MEMLOCK
         if limit == 0 {
@@ -1887,7 +1908,8 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
     let res = if flags & 1 != 0 {
         inner.memory_set.check_user_range(&range, MapPermission::empty())
     } else {
-        inner.memory_set.populate_range(range)
+        drop(inner);
+        crate::mm::populate_process_range(&proc, range)
     };
     res.map(|_| 0)
 }

@@ -34,10 +34,14 @@ pub(crate) fn kernel_current_waker() -> Option<Arc<dyn WakeCallback>> {
 
 /// Wait for a readiness change. The caller drops its condition guard first.
 pub(crate) fn wait_for_event(queue: HxWaitQueue, deadline_ns: Option<usize>) -> SysResult<()> {
-    let waker = kernel_current_waker().expect("event wait outside a task");
-    let token = queue.register_oneshot(PollEvents::all(), waker);
-    drop(queue);
+    let token = register_event(&queue);
     park_registered(alloc::vec![token], deadline_ns)
+}
+
+/// Register while the lock protecting the readiness condition is still held.
+pub(crate) fn register_event(queue: &HxWaitQueue) -> WaitToken {
+    let waker = kernel_current_waker().expect("event wait outside a task");
+    queue.register_oneshot(PollEvents::all(), waker)
 }
 
 pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>) -> SysResult<()> {
@@ -49,6 +53,14 @@ pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>
         };
     }
     park_with_tokens(tokens, deadline_ns.map(|ns| ns as u64), true)
+}
+
+pub(crate) fn park_until_timer(deadline_ns: usize, interruptible: bool) -> SysResult<()> {
+    crate::task::current_task()
+        .unwrap()
+        .wake_permit
+        .store(false, Ordering::SeqCst);
+    park_with_tokens(Vec::new(), Some(deadline_ns as u64), interruptible)
 }
 
 fn kernel_park_current(

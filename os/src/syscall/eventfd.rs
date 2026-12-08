@@ -473,9 +473,6 @@ pub fn sys_timerfd_settime(fd: usize, flags: u32, new_val: usize, old_val: usize
 }
 
 pub fn sys_timerfd_gettime(fd: usize, curr_val: usize) -> SysResult {
-    if curr_val == 0 {
-        return Err(Errno::EFAULT);
-    }
     let file = match super::fs::file_by_fd(fd) {
         Ok(f) => f,
         Err(e) => return Err(e),

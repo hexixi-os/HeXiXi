@@ -1,5 +1,5 @@
 use super::overlay::{self, FifoNode};
-use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::sync::{park_registered, register_event, HxWaitQueue, PollEvents};
 use crate::sync::IrqSpinLock;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -56,13 +56,14 @@ impl Pipe {
                 if peer_ready {
                     break;
                 }
-                let wq = if readable {
-                    ring.readers.clone()
+                let queue = if readable {
+                    &ring.readers
                 } else {
-                    ring.writers.clone()
+                    &ring.writers
                 };
+                let token = register_event(queue);
                 drop(ring);
-                if let Err(error) = wait_for_event(wq, None) {
+                if let Err(error) = park_registered(alloc::vec![token], None) {
                     let mut ring = buffer.lock();
                     if readable {
                         ring.readers_open -= 1;
@@ -175,10 +176,10 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = waiters.clone();
+            let token = register_event(waiters);
             drop(output_ring);
             drop(input_ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -219,9 +220,9 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = ring.writers.clone();
+            let token = register_event(&ring.writers);
             drop(ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -249,9 +250,9 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = ring.readers.clone();
+            let token = register_event(&ring.readers);
             drop(ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -291,9 +292,9 @@ impl Pipe {
                 if nonblock {
                     return if written == 0 { Err(Errno::EAGAIN) } else { Ok(written) };
                 }
-                let queue = ring.writers.clone();
+                let token = register_event(&ring.writers);
                 drop(ring);
-                if let Err(error) = wait_for_event(queue, None) {
+                if let Err(error) = park_registered(alloc::vec![token], None) {
                     return if written == 0 { Err(error) } else { Ok(written) };
                 }
                 continue;
@@ -565,9 +566,9 @@ impl OpenFile for Pipe {
             if nonblock {
                 return Err(Errno::EAGAIN);
             }
-            let queue = ring.readers.clone();
+            let token = register_event(&ring.readers);
             drop(ring);
-            wait_for_event(queue, None)?;
+            park_registered(alloc::vec![token], None)?;
         }
     }
 

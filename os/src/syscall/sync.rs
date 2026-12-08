@@ -7,16 +7,16 @@ use hx_abi::{
 };
 mod teaching;
 pub(crate) use teaching::{Condvar, Mutex, Semaphore};
-use crate::task::{block_current_and_run_next, current_process, current_task};
-use crate::timer::{add_timer, get_time_ms};
+use crate::task::current_process;
 use alloc::sync::Arc;
 
 pub fn sys_sleep(ms: usize) -> SysResult {
     crate::console::flush_current_tty();
-    let expire_ms = get_time_ms() + ms;
-    let task = current_task().unwrap();
-    add_timer(expire_ms, task);
-    block_current_and_run_next();
+    let deadline = crate::timer::get_time_ns().saturating_add(ms.saturating_mul(1_000_000));
+    while crate::timer::get_time_ns() < deadline {
+        crate::task::check_kill_current();
+        let _ = crate::sync::park_until_timer(deadline, false);
+    }
     Ok(0)
 }
 
@@ -145,19 +145,19 @@ fn sleep_until_ns(expire_ns: usize, rem: usize) -> SysResult {
         if now_ns >= expire_ns {
             return Ok(0);
         }
-        if super::signal::current_wait_interrupted() {
-            if rem != 0 {
-                let left_ns = expire_ns.saturating_sub(crate::timer::get_time_ns());
-                let token = crate::task::current_user_token();
-                let _ = write_abi(token, rem as *mut u8, &Timespec::from_nanos(left_ns as u64));
-            }
-            return Err(Errno::EINTR);
-        }
-        let wake_ms = (expire_ns + 999_999) / 1_000_000;
         crate::console::flush_current_tty();
-        let task = current_task().unwrap();
-        add_timer(wake_ms.max(get_time_ms() + 1), task);
-        block_current_and_run_next();
+        match crate::sync::park_until_timer(expire_ns, true) {
+            Err(Errno::ETIMEDOUT) => return Ok(0),
+            Err(Errno::EINTR) => {
+                if rem != 0 {
+                    let left_ns = expire_ns.saturating_sub(crate::timer::get_time_ns());
+                    let token = crate::task::current_user_token();
+                    let _ = write_abi(token, rem as *mut u8, &Timespec::from_nanos(left_ns as u64));
+                }
+                return Err(Errno::EINTR);
+            }
+            result => result?,
+        }
     }
 }
 

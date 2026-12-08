@@ -661,17 +661,12 @@ impl Inode for OverlayInode {
         if self.metadata()?.kind == FileType::Regular {
             let data = self.write_file()?;
             let mut data = data.lock();
-            if let Some(mode) = patch.mode {
-                data.mode = (data.mode & !0o7777) | (mode & 0o7777);
-            }
+            data.mode = patch.updated_mode(data.mode, FileType::Regular);
             if let Some(uid) = patch.uid {
                 data.uid = uid;
             }
             if let Some(gid) = patch.gid {
                 data.gid = gid;
-            }
-            if patch.uid.is_some() || patch.gid.is_some() {
-                data.mode &= !0o6000;
             }
             if let Some(atime) = patch.atime {
                 data.atime = time_tuple(atime);

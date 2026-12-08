@@ -1353,9 +1353,7 @@ impl Ext4Storage {
         self.check_writable()?;
         let _guard = self.write_lock.lock();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
-        if let Some(mode) = patch.mode {
-            disk.mode = (disk.mode & 0xF000) | (mode & 0o7777);
-        }
+        disk.mode = patch.updated_mode(disk.mode, disk.metadata(self.id as u64).kind);
         if let Some(uid) = patch.uid {
             disk.uid = uid;
         }

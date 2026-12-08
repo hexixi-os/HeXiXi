@@ -95,6 +95,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hx-sched"
+version = "0.1.0"
+
+[[package]]
 name = "hx-sync"
 version = "0.1.0"
 dependencies = [
@@ -154,6 +158,7 @@ dependencies = [
  "hx-arch",
  "hx-driver-core",
  "hx-mm-types",
+ "hx-sched",
  "hx-sync",
  "hx-vfs-core",
  "lazy_static",

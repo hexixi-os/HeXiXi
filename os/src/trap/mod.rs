@@ -41,6 +41,7 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
+    arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
     // 在别人的内核栈上析构已退出线程（不能在自己的栈上析构）
     crate::task::drain_recycled_tasks();
@@ -121,10 +122,21 @@ pub fn trap_handler() -> ! {
         }
         TrapCause::SoftwareInterrupt => {
             arch::handle_software_interrupt();
+            if crate::task::has_ready_task() {
+                if crate::task::current_slice_elapsed() {
+                    crate::task::suspend_current_and_run_next();
+                } else {
+                    crate::timer::arm_within_ms(5);
+                }
+            }
         }
         TrapCause::Unknown(raw) => {
             panic!("Unsupported trap {:#x}, stval = {:#x}!", raw, address);
         }
+    }
+    // Deliver interval signals on the return-to-user path, outside the timer IRQ work.
+    if matches!(cause, TrapCause::TimerInterrupt) {
+        crate::syscall::signal::check_alarm();
     }
     if crate::syscall::signal::deliver_signal(restart) {
         if let Some((errno, msg)) = check_signals_of_current() {
@@ -137,14 +149,25 @@ pub fn trap_handler() -> ! {
 
 #[no_mangle]
 pub fn trap_return() -> ! {
-    let task = crate::task::current_task().unwrap();
-    let user_token = task.get_user_token();
-    let (trap_cx, trap_cx_user_va, child_tid) = {
+    let (task, user_token, trap_cx, trap_cx_user_va, child_tid) = loop {
+        if crate::task::current_process().inner_exclusive_access().group_exit.is_some() {
+            crate::task::exit_current_by_signal(9);
+            unreachable!("exited task resumed");
+        }
+        let task = crate::task::current_task().unwrap();
+        let user_token = task.get_user_token();
         let mut inner = task.inner_exclusive_access();
+        if inner.cpu_affinity & (1 << arch::hart_id()) == 0 {
+            drop(inner);
+            drop(task);
+            crate::task::suspend_current_and_run_next();
+            continue;
+        }
         let trap_cx = inner.get_trap_cx();
         let trap_cx_user_va = inner.res.as_ref().unwrap().trap_cx_user_va();
         let child_tid = inner.set_child_tid.take();
-        (trap_cx, trap_cx_user_va, child_tid)
+        drop(inner);
+        break (task, user_token, trap_cx, trap_cx_user_va, child_tid);
     };
     if let Some(address) = child_tid {
         let _ = crate::mm::try_write_user(user_token, address as *mut i32, task.linux_tid() as i32);

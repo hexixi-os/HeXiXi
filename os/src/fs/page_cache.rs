@@ -17,10 +17,66 @@ pub(super) fn new_fs_id() -> usize {
     NEXT_FS_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) const CAPACITY: usize = 256;
-const DIRTY_WATERMARK: usize = CAPACITY / 2;
-const HISTORY_LIMIT: usize = CAPACITY * 2;
+pub(super) const NUM_SHARDS: usize = 16;
+const FIXED_CAPACITY: usize = 256;
+#[allow(dead_code)]
+pub(super) const CAPACITY: usize = FIXED_CAPACITY;
+const MIN_DYNAMIC_CAPACITY: usize = 256;
+const MAX_DYNAMIC_CAPACITY: usize = 16384;
+const MAX_SHARD_HISTORY: usize = 256;
 const SCAN_PAGES: usize = 8;
+
+static DIRECT_RECLAIMS: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_WRITEBACKS: AtomicUsize = AtomicUsize::new(0);
+static RECLAIM_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn shard_index(key: FilePageKey) -> usize {
+    let base = (key.fs as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (key.inode as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((base.wrapping_add(key.index)) as usize) & (NUM_SHARDS - 1)
+}
+
+/// Computes the current target page-cache capacity in 4 KiB pages based on
+/// physical frame availability and watermarks (or fixed 256 pages when
+/// `page_cache_fixed_256` is enabled for baseline comparisons).
+pub(super) fn dynamic_capacity() -> usize {
+    if cfg!(feature = "page_cache_fixed_256") {
+        return FIXED_CAPACITY;
+    }
+    let total = crate::mm::total_frame_count();
+    if total == 0 {
+        return FIXED_CAPACITY;
+    }
+    let free = crate::mm::free_frame_count();
+    let w = crate::mm::watermarks();
+    let max_cap = (total / 2).clamp(MIN_DYNAMIC_CAPACITY, MAX_DYNAMIC_CAPACITY);
+    if free <= w.min {
+        MIN_DYNAMIC_CAPACITY / 2
+    } else if free < w.low {
+        MIN_DYNAMIC_CAPACITY
+    } else if free < w.high {
+        let span = w.high.saturating_sub(w.low).max(1);
+        let pos = free - w.low;
+        let mid_cap = (max_cap / 2).max(MIN_DYNAMIC_CAPACITY);
+        MIN_DYNAMIC_CAPACITY + (mid_cap - MIN_DYNAMIC_CAPACITY) * pos / span
+    } else {
+        let headroom = free.saturating_sub(w.high);
+        let target = MIN_DYNAMIC_CAPACITY + headroom;
+        target.clamp(MIN_DYNAMIC_CAPACITY, max_cap)
+    }
+}
+
+#[inline]
+fn shard_capacity() -> usize {
+    (dynamic_capacity() / NUM_SHARDS).max(8)
+}
+
+#[inline]
+fn dirty_watermark() -> usize {
+    (dynamic_capacity() / 2).clamp(128, 2048)
+}
 
 #[cfg(all(feature = "page_cache_none", feature = "page_cache_adaptive"))]
 compile_error!("select at most one optional page cache policy");
@@ -98,6 +154,7 @@ impl ReadStream {
 struct Entry {
     frame: Arc<FrameTracker>,
     used_at: u64,
+    active: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,11 +172,12 @@ struct History {
 }
 
 impl History {
-    fn remember(&mut self, key: FilePageKey, stamp: u64, reason: Departure) {
+    fn remember(&mut self, key: FilePageKey, stamp: u64, reason: Departure, limit: usize) {
         if self.entries.contains_key(&key) {
             return;
         }
-        if self.order.len() == HISTORY_LIMIT {
+        let limit = limit.clamp(1, MAX_SHARD_HISTORY);
+        while self.order.len() >= limit {
             let (old, stamp) = self.order.pop_front().unwrap();
             if self.entries.get(&old).map(|entry| entry.0) == Some(stamp) {
                 self.entries.remove(&old);
@@ -146,15 +204,24 @@ impl History {
 }
 
 #[derive(Default)]
-struct PageCache {
+struct CacheShard {
     entries: BTreeMap<FilePageKey, Entry>,
     history: History,
     stats: PageCacheStats,
     clock: u64,
 }
 
-static CACHE: IrqSpinLock<Option<PageCache>> = IrqSpinLock::new(None);
+const EMPTY_SHARD: IrqSpinLock<Option<CacheShard>> = IrqSpinLock::new(None);
+static SHARDS: [IrqSpinLock<Option<CacheShard>>; NUM_SHARDS] = [EMPTY_SHARD; NUM_SHARDS];
 static DIRTY_CACHES: IrqSpinLock<Vec<Weak<InodePageCache>>> = IrqSpinLock::new(Vec::new());
+
+pub(super) struct ExtendedStats {
+    pub base: PageCacheStats,
+    pub active_pages: usize,
+    pub inactive_pages: usize,
+    pub direct_reclaims: usize,
+    pub dirty_writebacks: usize,
+}
 
 pub(super) fn register_inode_cache(cache: &Arc<InodePageCache>) {
     let mut list = DIRTY_CACHES.lock();
@@ -186,17 +253,19 @@ pub(super) fn writeback_some(mut budget: usize) -> usize {
     flushed
 }
 
-impl PageCache {
+impl CacheShard {
     fn touch(&mut self, key: FilePageKey) -> Option<Arc<FrameTracker>> {
         let entry = self.entries.get_mut(&key)?;
         self.clock = self.clock.saturating_add(1);
         entry.used_at = self.clock;
+        entry.active = true;
         Some(entry.frame.clone())
     }
 
     fn remember(&mut self, key: FilePageKey, reason: Departure) {
         self.clock = self.clock.saturating_add(1);
-        self.history.remember(key, self.clock, reason);
+        let limit = shard_capacity().saturating_mul(2);
+        self.history.remember(key, self.clock, reason, limit);
     }
 
     fn bypass(&mut self, key: FilePageKey) {
@@ -206,13 +275,22 @@ impl PageCache {
         }
     }
 
+    /// Evicts one unpinned clean page, preferring the oldest Inactive entry
+    /// before falling back to the oldest Active entry.
     fn evict_one(&mut self) -> bool {
-        let victim = self
+        let inactive_victim = self
             .entries
             .iter()
-            .filter(|(_, entry)| Arc::strong_count(&entry.frame) == 1)
+            .filter(|(_, entry)| !entry.active && Arc::strong_count(&entry.frame) == 1)
             .min_by_key(|(_, entry)| entry.used_at)
             .map(|(key, _)| *key);
+        let victim = inactive_victim.or_else(|| {
+            self.entries
+                .iter()
+                .filter(|(_, entry)| Arc::strong_count(&entry.frame) == 1)
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(key, _)| *key)
+        });
         match victim {
             Some(key) => {
                 self.entries.remove(&key);
@@ -224,17 +302,30 @@ impl PageCache {
         }
     }
 
-    fn admit(&mut self, key: FilePageKey, frame: Arc<FrameTracker>) -> Arc<FrameTracker> {
+    fn admit(
+        &mut self,
+        key: FilePageKey,
+        frame: Arc<FrameTracker>,
+        cap: usize,
+        promoted: bool,
+    ) -> Arc<FrameTracker> {
         if let Some(existing) = self.touch(key) {
             return existing;
         }
-        if self.entries.len() < CAPACITY || self.evict_one() {
+        // Shrink excess entries if dynamic capacity dropped under memory pressure.
+        while self.entries.len() > cap {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        if self.entries.len() < cap || self.evict_one() {
             self.clock = self.clock.saturating_add(1);
             self.entries.insert(
                 key,
                 Entry {
                     frame: frame.clone(),
                     used_at: self.clock,
+                    active: promoted,
                 },
             );
         } else {
@@ -244,25 +335,48 @@ impl PageCache {
         frame
     }
 
-    fn statistics(&self) -> PageCacheStats {
-        PageCacheStats {
-            resident_pages: self.entries.len(),
-            pinned_pages: self
-                .entries
-                .values()
-                .filter(|entry| Arc::strong_count(&entry.frame) > 1)
-                .count(),
-            history_entries: self.history.entries.len(),
-            ..self.stats
+    fn accumulate_stats(&self, out: &mut ExtendedStats) {
+        out.base.hits = out.base.hits.saturating_add(self.stats.hits);
+        out.base.misses = out.base.misses.saturating_add(self.stats.misses);
+        out.base.evictions = out.base.evictions.saturating_add(self.stats.evictions);
+        out.base.bypasses = out.base.bypasses.saturating_add(self.stats.bypasses);
+        out.base.refaults = out.base.refaults.saturating_add(self.stats.refaults);
+        out.base.resident_pages = out.base.resident_pages.saturating_add(self.entries.len());
+        out.base.history_entries = out
+            .base
+            .history_entries
+            .saturating_add(self.history.entries.len());
+        for entry in self.entries.values() {
+            if Arc::strong_count(&entry.frame) > 1 {
+                out.base.pinned_pages = out.base.pinned_pages.saturating_add(1);
+            }
+            if entry.active {
+                out.active_pages = out.active_pages.saturating_add(1);
+            } else {
+                out.inactive_pages = out.inactive_pages.saturating_add(1);
+            }
         }
     }
 }
 
+pub(super) fn extended_statistics() -> ExtendedStats {
+    let mut out = ExtendedStats {
+        base: PageCacheStats::default(),
+        active_pages: 0,
+        inactive_pages: 0,
+        direct_reclaims: DIRECT_RECLAIMS.load(Ordering::Relaxed),
+        dirty_writebacks: DIRTY_WRITEBACKS.load(Ordering::Relaxed),
+    };
+    for shard in &SHARDS {
+        if let Some(cache) = shard.lock().as_ref() {
+            cache.accumulate_stats(&mut out);
+        }
+    }
+    out
+}
+
 pub(super) fn statistics() -> PageCacheStats {
-    CACHE
-        .lock()
-        .as_ref()
-        .map_or_else(PageCacheStats::default, PageCache::statistics)
+    extended_statistics().base
 }
 
 pub(super) fn get_or_load(
@@ -270,9 +384,11 @@ pub(super) fn get_or_load(
     access: CacheAccess,
     load: impl FnOnce(&mut [u8]),
 ) -> SysResult<Option<Arc<FrameTracker>>> {
-    let retain = {
-        let mut state = CACHE.lock();
-        let cache = state.get_or_insert_with(PageCache::default);
+    let shard_idx = shard_index(key);
+    let cap = shard_capacity();
+    let (retain, promoted) = {
+        let mut state = SHARDS[shard_idx].lock();
+        let cache = state.get_or_insert_with(CacheShard::default);
         if let Some(hit) = cache.touch(key) {
             cache.stats.hits = cache.stats.hits.saturating_add(1);
             return Ok(Some(hit));
@@ -284,82 +400,124 @@ pub(super) fn get_or_load(
         }
         let bypass_scan = POLICY == Policy::Adaptive
             && is_sequential(access)
-            && cache.entries.len() >= CAPACITY
+            && cache.entries.len() >= cap
             && reused.is_none();
         if POLICY == Policy::None || bypass_scan {
             cache.bypass(key);
             if matches!(access, CacheAccess::Read { .. }) {
                 return Ok(None); // The caller reads its byte range directly.
             }
-            false
+            (false, false)
         } else {
-            true
+            (true, reused.is_some())
         }
     };
 
-    // Frame allocation may reclaim a cache entry. Keep its borrow outside allocation and I/O.
+    // Frame allocation may reclaim cache entries across shards. Keep shard locks released during allocation and I/O.
     let frame = match frame_alloc() {
         Some(frame) => Arc::new(frame),
         None => {
             if retain {
-                CACHE.lock().as_mut().unwrap().bypass(key);
+                if let Some(cache) = SHARDS[shard_idx].lock().as_mut() {
+                    cache.bypass(key);
+                }
             }
             return Err(Errno::ENOMEM);
         }
     };
     load(frame.ppn.get_bytes_array());
     if retain {
+        let cap = shard_capacity();
         let needs_writeback = {
-            let mut state = CACHE.lock();
-            let cache = state.as_mut().unwrap();
-            cache.entries.len() >= CAPACITY
-                && !cache
-                    .entries
-                    .values()
-                    .any(|entry| Arc::strong_count(&entry.frame) == 1)
+            let state = SHARDS[shard_idx].lock();
+            state.as_ref().map_or(false, |cache| {
+                cache.entries.len() >= cap
+                    && !cache
+                        .entries
+                        .values()
+                        .any(|entry| Arc::strong_count(&entry.frame) == 1)
+            })
         };
         if needs_writeback {
             writeback_some(16);
         }
-        Ok(Some(CACHE.lock().as_mut().unwrap().admit(key, frame)))
+        let mut state = SHARDS[shard_idx].lock();
+        let cache = state.get_or_insert_with(CacheShard::default);
+        Ok(Some(cache.admit(key, frame, cap, promoted)))
     } else {
         Ok(Some(frame))
     }
 }
 
 pub(super) fn existing(key: FilePageKey) -> Option<Arc<FrameTracker>> {
-    CACHE.lock().as_ref()?.entries.get(&key).map(|entry| entry.frame.clone())
+    SHARDS[shard_index(key)]
+        .lock()
+        .as_ref()?
+        .entries
+        .get(&key)
+        .map(|entry| entry.frame.clone())
 }
 
 pub(super) fn touch_existing(key: FilePageKey) {
-    if let Some(cache) = CACHE.lock().as_mut() {
+    if let Some(cache) = SHARDS[shard_index(key)].lock().as_mut() {
         let _ = cache.touch(key);
     }
 }
 
 pub(super) fn contains(key: FilePageKey) -> bool {
-    CACHE.lock().as_ref().map_or(false, |cache| cache.entries.contains_key(&key))
+    SHARDS[shard_index(key)]
+        .lock()
+        .as_ref()
+        .map_or(false, |cache| cache.entries.contains_key(&key))
 }
 
 pub(super) fn discard_inode_pages(fs: usize, inode: u32, first: u64) {
-    if let Some(cache) = CACHE.lock().as_mut() {
-        let retained = |key: &FilePageKey| key.fs != fs || key.inode != inode || key.index < first;
-        cache.entries.retain(|key, _| retained(key));
-        cache.history.entries.retain(|key, _| retained(key));
-        cache.history.order.retain(|(key, _)| retained(key));
+    let retained = |key: &FilePageKey| key.fs != fs || key.inode != inode || key.index < first;
+    for shard in &SHARDS {
+        if let Some(cache) = shard.lock().as_mut() {
+            cache.entries.retain(|key, _| retained(key));
+            cache.history.entries.retain(|key, _| retained(key));
+            cache.history.order.retain(|(key, _)| retained(key));
+        }
     }
 }
 
+/// Non-blocking direct reclaim across shards for `frame_alloc()` memory pressure.
+/// Uses `try_lock()` only so it can never invert lock order or self-deadlock.
+pub(crate) fn reclaim_batch(target: usize) -> usize {
+    if target == 0 {
+        return 0;
+    }
+    let start = RECLAIM_CURSOR.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
+    let mut reclaimed = 0usize;
+    for step in 0..(NUM_SHARDS * 2) {
+        if reclaimed >= target {
+            break;
+        }
+        let idx = (start + step) & (NUM_SHARDS - 1);
+        if let Some(mut guard) = SHARDS[idx].try_lock() {
+            if guard.as_mut().map_or(false, CacheShard::evict_one) {
+                reclaimed += 1;
+            }
+        }
+    }
+    if reclaimed > 0 {
+        DIRECT_RECLAIMS.fetch_add(reclaimed, Ordering::Relaxed);
+    }
+    reclaimed
+}
+
+#[allow(dead_code)]
 pub(crate) fn reclaim_one() -> bool {
-    CACHE.try_lock().map_or(false, |mut cache| {
-        cache.as_mut().map_or(false, PageCache::evict_one)
-    })
+    reclaim_batch(1) > 0
 }
 
 pub(super) fn discard_fs(fs: usize) {
-    if let Some(cache) = CACHE.lock().as_mut() {
-        cache.entries.retain(|key, _| key.fs != fs);
-        cache.history.discard_fs(fs);
+    for shard in &SHARDS {
+        if let Some(cache) = shard.lock().as_mut() {
+            cache.entries.retain(|key, _| key.fs != fs);
+            cache.history.discard_fs(fs);
+        }
     }
 }
 
@@ -585,7 +743,7 @@ impl InodePageCache {
             self.pin_dirty(page_idx, frame);
         }
         let dirty_len = self.dirty_pages.lock().len();
-        if dirty_len >= DIRTY_WATERMARK {
+        if dirty_len >= dirty_watermark() {
             self.flush_dirty_batch(dirty_len / 2);
         }
         Ok(true)
@@ -624,6 +782,9 @@ impl InodePageCache {
             } else {
                 self.dirty_pages.lock().remove(&page_idx);
             }
+        }
+        if flushed > 0 {
+            DIRTY_WRITEBACKS.fetch_add(flushed, Ordering::Relaxed);
         }
         flushed
     }

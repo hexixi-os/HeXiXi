@@ -1,9 +1,22 @@
 use super::{PhysAddr, PhysPageNum, PhysPageNumExt};
 use crate::config::MEMORY_END;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::{IrqSpinLock, PerCpu};
+use alloc::{vec, vec::Vec};
+use core::fmt::{self, Debug, Formatter};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use lazy_static::*;
 
 /// 实际可用的物理内存末尾（由 DTB 动态探测，缺省用配置值）
 static RAM_END: AtomicUsize = AtomicUsize::new(MEMORY_END);
+static TOTAL_FRAMES: AtomicUsize = AtomicUsize::new(0);
+static FREE_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Watermarks {
+    pub min: usize,
+    pub low: usize,
+    pub high: usize,
+}
 
 pub fn set_ram_end(v: usize) {
     RAM_END.store(v, Ordering::Relaxed);
@@ -12,10 +25,22 @@ pub fn set_ram_end(v: usize) {
 pub fn ram_end() -> usize {
     RAM_END.load(Ordering::Relaxed)
 }
-use crate::sync::IrqSpinLock;
-use alloc::{vec, vec::Vec};
-use core::fmt::{self, Debug, Formatter};
-use lazy_static::*;
+
+pub(crate) fn total_frame_count() -> usize {
+    TOTAL_FRAMES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn watermarks() -> Watermarks {
+    let total = TOTAL_FRAMES.load(Ordering::Relaxed);
+    let min = (total / 50).max(64).min(total / 4);
+    let low = (total * 3 / 50).max(192).min(total / 3);
+    let high = (total * 3 / 25).max(384).min(total / 2);
+    Watermarks {
+        min,
+        low: low.max(min),
+        high: high.max(low),
+    }
+}
 
 pub struct FrameTracker {
     pub ppn: PhysPageNum,
@@ -66,6 +91,8 @@ impl BitmapFrameAllocator {
         self.allocated = vec![0; (count + BITS_PER_WORD - 1) / BITS_PER_WORD];
         // Start with space for all frames so deallocation never grows the stack.
         self.free = (self.start..self.end).rev().map(PhysPageNum).collect();
+        TOTAL_FRAMES.store(count, Ordering::Relaxed);
+        FREE_FRAMES.store(count, Ordering::Relaxed);
         println!("last {} Physical Frames.", count);
     }
 
@@ -79,6 +106,7 @@ impl BitmapFrameAllocator {
         let ppn = self.free.pop()?;
         let (word, mask) = self.allocation_bit(ppn);
         *word |= mask;
+        FREE_FRAMES.fetch_sub(1, Ordering::Relaxed);
         Some(ppn)
     }
 
@@ -97,12 +125,24 @@ impl BitmapFrameAllocator {
         );
         *word &= !mask;
         self.free.push(ppn);
+        FREE_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 lazy_static! {
     static ref FRAME_ALLOCATOR: IrqSpinLock<BitmapFrameAllocator> =
         IrqSpinLock::new(BitmapFrameAllocator::default());
+    static ref RECLAIMING: PerCpu<AtomicBool> = PerCpu::new_default();
+}
+
+fn try_direct_reclaim(target: usize) -> usize {
+    let guard = RECLAIMING.current();
+    if guard.swap(true, Ordering::Acquire) {
+        return 0;
+    }
+    let reclaimed = crate::fs::page_cache::reclaim_batch(target);
+    guard.store(false, Ordering::Release);
+    reclaimed
 }
 
 pub fn init_frame_allocator() {
@@ -125,8 +165,12 @@ pub fn init_frame_allocator() {
 }
 
 pub fn frame_alloc() -> Option<FrameTracker> {
+    let wmark = watermarks();
+    if wmark.low > 0 && FREE_FRAMES.load(Ordering::Relaxed) < wmark.low {
+        let _ = try_direct_reclaim(8);
+    }
     let mut ppn = FRAME_ALLOCATOR.lock().alloc();
-    if ppn.is_none() && crate::fs::page_cache::reclaim_one() {
+    if ppn.is_none() && try_direct_reclaim(16) > 0 {
         ppn = FRAME_ALLOCATOR.lock().alloc();
     }
     if ppn.is_none() {
@@ -165,5 +209,5 @@ pub fn frame_dealloc(ppn: PhysPageNum) {
 }
 
 pub(crate) fn free_frame_count() -> usize {
-    FRAME_ALLOCATOR.lock().free.len()
+    FREE_FRAMES.load(Ordering::Relaxed)
 }

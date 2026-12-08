@@ -1,6 +1,6 @@
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
-use crate::mm::{MapPermission, PhysPageNum, VirtAddr, KERNEL_SPACE};
+use crate::mm::{MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
     sync::{Arc, Weak},
@@ -200,15 +200,13 @@ impl TaskUserRes {
         );
     }
 
-    pub(super) fn release_mappings(&mut self) {
-        let process = self.process.upgrade().unwrap();
-        let mut process_inner = process.inner_exclusive_access();
+    pub(super) fn release_mappings(&mut self, memory: &mut MemorySet) {
         if self.owns_stack {
-            process_inner.memory_set.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
+            memory.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
             self.owns_stack = false;
         }
         if self.owns_trap {
-            process_inner.memory_set.remove_area_with_start_vpn(VirtAddr::from(self.trap_cx_user_va()).into());
+            memory.remove_area_with_start_vpn(VirtAddr::from(self.trap_cx_user_va()).into());
             self.owns_trap = false;
         }
     }
@@ -239,8 +237,9 @@ impl Drop for TaskUserRes {
     fn drop(&mut self) {
         // 延迟回收 TCB 时进程可能已经析构（Weak 升级失败），此时直接跳过
         if let Some(process) = self.process.upgrade() {
-            self.release_mappings();
-            process.inner_exclusive_access().dealloc_tid(self.tid);
+            let mut inner = process.inner_exclusive_access();
+            self.release_mappings(&mut inner.memory_set);
+            inner.dealloc_tid(self.tid);
         }
     }
 }

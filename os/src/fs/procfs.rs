@@ -384,11 +384,16 @@ impl Inode for ProcInode {
 }
 
 pub(super) fn memory_info() -> Vec<u8> {
+    let kb_per_page = crate::config::PAGE_SIZE / 1024;
     let total = crate::mm::ram_end().saturating_sub(crate::arch::RAM_BASE) / 1024;
-    let free = crate::mm::free_frame_count() * (crate::config::PAGE_SIZE / 1024);
+    let free = crate::mm::free_frame_count() * kb_per_page;
+    let stats = page_cache::statistics();
+    let cached = stats.resident_pages * kb_per_page;
+    let reclaimable = stats.resident_pages.saturating_sub(stats.pinned_pages) * kb_per_page;
+    let available = free.saturating_add(reclaimable).min(total);
     format!(
-        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\n",
-        total, free, free
+        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nCached:         {:8} kB\n",
+        total, free, available, cached
     )
     .into_bytes()
 }

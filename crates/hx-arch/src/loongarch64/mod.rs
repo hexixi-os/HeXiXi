@@ -108,6 +108,14 @@ impl ArchCpu for CurrentArch {
         unsafe {
             asm!("idle 0", options(nomem, nostack));
         }
+        #[cfg(feature = "smp")]
+        smp::clear_local_ipi();
+    }
+
+    #[cfg(feature = "smp")]
+    #[inline]
+    fn on_user_trap() {
+        smp::enter_kernel();
     }
 
     #[cfg(feature = "smp")]
@@ -383,10 +391,7 @@ pub fn install_kernel_trap(_handler: usize) {
 
 pub fn handle_software_interrupt() {
     #[cfg(feature = "smp")]
-    {
-        smp::clear_local_ipi();
-        CurrentArch::flush_tlb_local(None);
-    }
+    smp::clear_local_ipi();
 }
 
 pub fn trap_info() -> (TrapCause, usize, usize) {
@@ -427,5 +432,7 @@ pub unsafe fn return_to_user(
     before_return: fn(),
 ) -> ! {
     before_return();
+    #[cfg(feature = "smp")]
+    smp::enter_user();
     __loongarch_restore(cx, token)
 }

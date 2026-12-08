@@ -105,6 +105,8 @@ impl ArchCpu for CurrentArch {
         unsafe {
             asm!("wfi", options(nomem, nostack));
         }
+        #[cfg(feature = "smp")]
+        handle_software_interrupt();
     }
 
     #[cfg(feature = "smp")]
@@ -379,6 +381,8 @@ pub fn timer_frequency() -> usize {
 pub fn enable_timer_interrupt() {
     unsafe {
         sie::set_stimer();
+        #[cfg(feature = "smp")]
+        sie::set_ssoft();
     }
 }
 

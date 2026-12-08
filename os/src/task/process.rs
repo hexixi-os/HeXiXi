@@ -40,6 +40,8 @@ pub struct ProcessControlBlock {
 
 pub struct ProcessControlBlockInner {
     pub is_zombie: bool,
+    /// The first group exit selects the exit code and the parent-visible wait status.
+    pub(crate) group_exit: Option<(i32, i32)>,
     pub memory_set: MemorySet,
     pub parent: Option<Weak<ProcessControlBlock>>,
     pub children: Vec<Arc<ProcessControlBlock>>,
@@ -255,6 +257,7 @@ impl ProcessControlBlock {
             pid: pid_handle,
             inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
+                    group_exit: None,
                     memory_set,
                     parent: None,
                     children: Vec::new(),
@@ -627,6 +630,7 @@ impl ProcessControlBlock {
             pid,
             inner: IrqSpinLock::new(ProcessControlBlockInner {
                     is_zombie: false,
+                    group_exit: None,
                     memory_set,
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
@@ -687,40 +691,37 @@ impl ProcessControlBlock {
         });
         // 子进程继承父进程的工作目录与堆/mmap 指针
         let parent_cpu_limit = parent.resource_limits[0];
+        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity) = {
+            let parent_task = parent.get_task(0);
+            let thread = parent_task.inner_exclusive_access();
+            (thread.res.as_ref().unwrap().ustack_base(), *thread.get_trap_cx(),
+             thread.signal_mask, thread.alt_stack, thread.cpu_affinity)
+        };
+        let (brk_base, brk, mmap_top) = (parent.brk_base, parent.brk, parent.mmap_top);
+        drop(parent);
         {
             let mut ci = child.inner_exclusive_access();
-            ci.brk_base = parent.brk_base;
-            ci.brk = parent.brk;
-            ci.mmap_top = parent.mmap_top;
+            ci.brk_base = brk_base;
+            ci.brk = brk;
+            ci.mmap_top = mmap_top;
         }
         if parent_cpu_limit != [usize::MAX; 2] {
             crate::syscall::signal::arm_cpu_limit(&child, parent_cpu_limit[0], parent_cpu_limit[1]);
         }
-        // add child
-        parent.children.push(Arc::clone(&child));
         // create main thread of child process
         let task = Arc::new(TaskControlBlock::for_fork(
             Arc::clone(&child),
-            parent
-                .get_task(0)
-                .inner_exclusive_access()
-                .res
-                .as_ref()
-                .unwrap()
-                .ustack_base(),
+            ustack_base,
             kstack,
+            cpu_affinity,
         ));
         // attach task to child process
         let mut child_inner = child.inner_exclusive_access();
         child_inner.tasks.push(Some(Arc::clone(&task)));
         drop(child_inner);
         let mut task_inner = task.inner_exclusive_access();
-        let parent_task = parent.get_task(0);
-        let parent_thread = parent_task.inner_exclusive_access();
-        let parent_cx = *parent_thread.get_trap_cx();
-        task_inner.signal_mask = parent_thread.signal_mask;
-        task_inner.alt_stack = parent_thread.alt_stack;
-        drop(parent_thread);
+        task_inner.signal_mask = signal_mask;
+        task_inner.alt_stack = alt_stack;
         task_inner.set_child_tid = set_child_tid;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
@@ -732,6 +733,7 @@ impl ProcessControlBlock {
         trap_cx.set_return_value(0);
         drop(task_inner);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
+        self.inner_exclusive_access().children.push(Arc::clone(&child));
         // add this thread to scheduler
         add_task(task);
         #[cfg(feature = "elf_startup_stats")]

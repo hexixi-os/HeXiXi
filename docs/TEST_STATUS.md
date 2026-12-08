@@ -218,6 +218,118 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 | PR-33 LoongArch64 SMP 多核与 Phase B 收官 | `hx-arch` 补齐 LoongArch64 `smp.rs`（IOCSR Mailbox + IPI 唤醒从核、`CSR_CPUID`、`fw_cfg` 核数探测、IPI 远程 TLB 失效）与 `_start_secondary` 汇编入口，`Makefile` 支持 `make kernel-la SMP=1`；修复无 BKL 下 `waitpid`/`exit` 的 `parent↔child` AB-BA 死锁与 Lost-Wakeup；官方 2025 原盘双架构单核/双核 `basic --strict` 验收全满分：RV64 单核 `102/102`、RV64 双核 `SMP=1` 连续 5 轮双库 `102/102`（~1.55s）、LA64 单核 `102/102`、LA64 双核 `SMP=1` 连续 3 轮双库 `102/102`（~1.25s）；宿主机全部基座单测 46/46 全绿 |
 | easy-fs `usertests` | RV64 单核/双核：29 正常用例 + 8 预期失败用例 + 1,000 轮管道测试全部通过 |
 
+### PR-34 双架构 2/4/8 核压测与 Linux ABI
+
+基线为 `5b692579`。扩核压测使用 macOS 原生 QEMU 11.1.3、1 GiB RAM 参数和 `SMP=1` 内核。每次启动校验 384 次并发 fork 的私有页隔离、25,170,816 字节管道传输、256 次 pthread 创建与回收、65,536 次互斥更新、8 次远程映射截断的 `SIGBUS`、8 次带活跃线程和阻塞线程的 `exit_group`。进程和线程分别记录实际执行的 CPU 位图。
+
+| 架构 | 核数 | 基线通过／运行 | PR-34 通过／运行 | 进程／线程 CPU 位图 | 管道与 CoW／pthread 中位耗时 |
+|---|---:|---:|---:|---|---:|
+| RV64 | 2 | 0/1 | **3/3** | `0x03`／`0x03` | 1,139／319 ms |
+| RV64 | 4 | 0/1 | **3/3** | `0x0f`／`0x0f` | 1,180／357 ms |
+| RV64 | 8 | 0/1 | **3/3** | `0xff`／`0xff` | 5,572／1,235 ms |
+| LA64 | 2 | 0/1 | **3/3** | `0x03`／`0x03` | 691／233 ms |
+| LA64 | 4 | 0/1 | **3/3** | `0x0f`／`0x0f` | 724／259 ms |
+| LA64 | 8 | 0/1 | **3/3** | `0xff`／`0xff` | 4,548／4,303 ms |
+
+基线对照用同一负载，每种配置一次，均触发 25 s 宿主机上限。早期对照中 RV64 有通过管道和 pthread 阶段的启动，丢唤醒随调度时序变化。PR-34 的 18 次启动均正常退出，0 次内核 panic，0 次超时，144 次截断探测均在不同 CPU 上检查到预期的 `SIGBUS`。耗时是这批 QEMU TCG 启动的客户机单调时钟读数，部分高核启动与原盘任务并跑。
+
+并发修复包括持管道状态锁登记等待后再释放锁，futex 固定页后串行化值比较与等待登记，在退出状态与线程计数之间保持 PCB 临界区，切到空闲栈后回收当前线程，向空闲 CPU 发送调度 IPI，RV64 串行提交 OpenSBI RFENCE，以及 LA64 在释放映射前等待仍处于用户态的远端 CPU 离开并在恢复用户态及切栈时失效本地 TLB。新增的线程组退出负载在修复前的 LA64 八核内核上连续两次复现 panic。
+
+复跑时可设置 `RV64_CC` 与 `LA64_CC` 为对应的 Linux 交叉 C 编译器。两套需支持静态 libc 和 pthread。默认尝试 `riscv64-linux-gnu-gcc` 与 `loongarch64-linux-gnu-gcc`。本次压测使用 Zig 0.15.2 的双架构 musl 编译器入口。
+
+```sh
+tools/oscomp/test_smp_scale.sh all "$HOME/oscomp-work/smp-scale"
+```
+
+#### 原盘量化对照
+
+双架构单核，QEMU 内存参数 1 GiB，每组宿主机上限 200 s，原盘和判分器沿用第 1 节。以下基线及修订版均使用仓库固定的架构工具链。四组 LTP 均到达同一份 1,394 项清单末尾。LTP 通过数按测试进程退出码 0 计，`Summary.passed` 是 LTP 框架逐项报告的子断言得分。
+
+| 架构／libc | `libctest` 基线 → PR-34 | LTP 通过数 基线 → PR-34 | LTP `Summary.passed` 基线 → PR-34 | LTP `TCONF` 基线 → PR-34 |
+|---|---:|---:|---:|---:|
+| RV64 musl | 217/220 → 217/220 | 711 → **719** | 3,708 → 3,714 | 307 → 307 |
+| RV64 glibc | 179/220 → 179/220 | 717 → **730** | 3,710 → 3,720 | 297 → 303 |
+| LA64 musl | 217/220 → 217/220 | 719 → **727** | 3,728 → 3,732 | 307 → 307 |
+| LA64 glibc | 179/220 → 179/220 | 726 → **735** | 3,785 → 3,758 | 303 → 303 |
+
+以下 9 项在四组原盘中均由失败转为退出码 0。PR-34 第一轮并跑的 LTP 通过数按表序为 717、728、725、733，`Summary.passed` 分别为 3,389、3,701、3,580、3,726。表中采用减少并跑后的复测，RV64 两组各自独占 QEMU 运行。RV64 musl 的 `epoll_ctl03` 在基线、并跑和串行复跑中分别记录 256、33、256 个成功断言，退出码分别是 0、2、0。LA64 glibc 的 `execve05` 在限时前通过的子断言数从 96 降至 64，两轮退出码均为 2。
+
+| 修复聚类 | 四组一致恢复的用例 | 内核语义 |
+|---|---|---|
+| 文件权限 | `chown02`、`chown04`、`fchown02`、`fchown04` | 只读挂载优先返回 `EROFS`，常规文件变更所有权按执行位清除 set-ID，并支持 `fchownat(AT_EMPTY_PATH)` 的路径描述符 |
+| 信号与线程 | `sigaction01`、`tkill02`、`tgkill03` | `SA_RESETHAND` 只重置处理函数，线程 ID 按有符号 `pid_t` 校验并检查发送权限 |
+| 参数与超时 | `futex_wait_bitset01`、`timerfd_gettime01` | 对实时和单调绝对超时采用对应时钟，`timerfd_gettime` 在写回前先区分无效 fd 和非 timerfd |
+
+Linux 语义对照见 [信号实现](https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c)、[timerfd 实现](https://github.com/torvalds/linux/blob/v6.12/fs/timerfd.c) 与 [chown(2)](https://man7.org/linux/man-pages/man2/chown.2.html)。
+
+#### 剩余失败归因
+
+| 根因 | 代表用例与证据 |
+|---|---|
+| 未实现或实现不完整 | LTP 的 `clone301`、`clone303` 涉及 `clone3`，`clock_nanosleep03` 缺时间命名空间及 `unshare`。`close_range02` 的 fd 子断言成功，后续 clone 子项失败。`renameat201`、`renameat202` 缺 `RENAME_EXCHANGE`。 |
+| 参数与状态语义 | LTP 仍有 `sched_setattr01`、`sched_getattr01/02`、`futex_cmp_requeue01`、`madvise02/03/10` 等调度、同步或参数差异。 |
+| 信号与线程取消 | `tgkill02` 仍缺 `RLIMIT_SIGPENDING` 队列限额。glibc 动态 `pthread_cancel_points`、`pthread_cancel`、`pthread_exit_cancel` 日志明确缺 `libgcc_s.so.1`。原盘 glibc 静态 `pthread_cancel_points` 的非阻塞 join 断言在 Linux 上用同一 RV64 ELF 和 QEMU user mode 复现。 |
+| 文件权限与挂载 | 所有权聚类之外仍有 `capset02` 的继承集与 bounding set 校验，以及依赖只读挂载和设备环境的用例，如 `fchmod06`。 |
+| 用户态库差异 | glibc 静态和动态各有 13 个 locale、扫描、宽字符与正则案例失分，包括 `clocale_mbfuncs`、`fnmatch`、`fscanf`、`fwscanf`、`mbc`、`sscanf`、`strftime`、`strtol`、`swprintf`、`wcstol`、`fgetwc_buffering`、`regex_ere_backref`、`regex_escaped_high_byte`。`daemon_failure` 原测例注明依赖 musl 行为。glibc 的静态 `daemon_failure`、`dn_expand_empty`、`dn_expand_ptr_0`、`clocale_mbfuncs` 和 `setvbuf_unget` 的失败或超时也在 Linux 上复现。 |
+| 镜像与测试环境 | musl 官方分缺静态和动态 `crypt` 及静态 `pleval`，原盘日志没有这三项的执行标记，直接调用原盘静态入口在 Linux 上返回 255。glibc 判分同样缺这些项。LTP 的 loop、hugetlbfs、NUMA、core dump 及原盘执行器单项限时分别影响 `statx04`、`futex_wake04`、`get_mempolicy02`、`abort01` 与部分耗时或高迭代数用例。 |
+
+#### 构建与专项验收
+
+- 宿主测试 **51/51**，分别为 `hx-abi` 8、`hx-sync` 12、`hx-mm-types` 7、`hx-arch` 5、`hx-driver-core` 3、`hx-vfs-core` 7、`easy-fs` 9。
+- `make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 各 **0 条告警**，分别使用仓库固定的 RV64 nightly 与 LA64 Rust 1.98.1。
+- `test_smp.sh`（RV64 双核）、`test_smp_scale.sh`（双架构 2/4/8 核）、`test_pipe_wait.sh`（RV64 单／双核和 LA64 单核）、`test_fork_cow.sh`（RV64）、`test_pthread_abi.sh`（RV64 动态 musl、glibc 及动态 BusyBox）、`test_vfs_abi.sh`（双架构单／双核）全部通过。
+- 官方双核 `basic --strict` 的双架构双库均为 **102/102**，评测矩阵解析单测 **9/9**。
+
+- 锁序审查记录的文件映射首次缺页边界已收口：将 `VmaSpace` 缺页拆分为两阶段（`prepare_fault` 在进程自旋锁内校验并克隆 `VmaBacking`，随后释放进程锁执行可能进入 OverlayFS `SleepMutex` 或块设备 I/O 的 `VmaBacking::load`，最后重新加锁复核并通过 `finish_fault` 安装页表项），并同步覆盖 `handle_user_page_fault`、`resolve_user_page`、`resolve_futex_word` 与 `mlock` 的 `populate_process_range`。已在 `tools/oscomp/tests/smp_scale.c` 中新增 16 线程并发 OverlayFS 文件 `MAP_SHARED`/`MAP_PRIVATE` 首次缺页压测（`smp-scale-file-fault-ok`），双架构 2/4/8 核连续 12/12 通过（全核参与 `0x3`/`0xf`/`0xff`，0 panic），`test_overlay_fs.sh`、`test_mmap_vma.sh`、`test_fork_cow.sh` 全绿。
+
+### PR-35 可扩展 SMP 调度器（`hx-sched` + Per-CPU RunQueue + Affinity + Work Stealing）
+
+新建 Layer 0 纯算法 crate `crates/hx-sched`（`#![forbid(unsafe_code)]`，含预分配侵入式节点 `FifoRunQueue`、`RoundRobin` 时间片调度器与局部性优先选核算法），将主内核全局单一 `TASK_MANAGER` 演进为 64B 对齐的 `PerCpu<IrqSpinLock<LocalRunQueue>>` + 无锁负载计数 + 非阻塞 `try_lock` 队尾 Work Stealing + 空闲核精准唤醒 IPI，打通真实 `sched_setaffinity` / `sched_getaffinity`（含跨核迁移）并新增 `/proc/schedstat` 观测接口，完整保留 `PostSwitch` 安全切栈交接不变量；同时修复 `os/src/fs/stdio.rs` 中 `buffer_line_output` 误用 `try_inner_exclusive_access()` 导致多核下 TTY 行缓冲被单字节绕过乱序的竞态。设计细节见 [SMP 调度器设计](design/sched.md)。
+
+#### 2/4/8 核压测对照（PR-34 全局 FIFO → PR-35 Per-CPU RunQueue + Work Stealing）
+
+使用相同 `tools/oscomp/test_smp_scale.sh` 负载（macOS 原生 QEMU 11.1.3，1 GiB RAM，每种配置 3 轮中位数，双架构共 18/18 通过，0 panic，0 超时）：
+
+| 架构 | 核数 | 通过／运行 | 管道与 CoW 耗时（PR-34 → PR-35） | pthread 耗时（PR-34 → PR-35） |
+|---|---:|---:|---:|---:|
+| RV64 | 2 | **3/3** | 1,139 → 1,164 ms | 319 → 313 ms |
+| RV64 | 4 | **3/3** | 1,180 → 1,225 ms | 357 → 329 ms |
+| RV64 | 8 | **3/3** | 5,572 → **3,795 ms**（-31.9%） | 1,235 → **770 ms**（-37.7%） |
+| LA64 | 2 | **3/3** | 691 → **552 ms**（-20.1%） | 233 → **185 ms**（-20.6%） |
+| LA64 | 4 | **3/3** | 724 → **471 ms**（-34.9%） | 259 → **183 ms**（-29.3%） |
+| LA64 | 8 | **3/3** | 4,548 → **663 ms**（-85.4%，6.86×） | 4,303 → **231 ms**（-94.6%，18.6×） |
+
+#### 构建与专项验收
+
+- **宿主机单测 55/55 全绿**：`hx-sched` 4、`hx-abi` 8、`hx-sync` 12、`hx-mm-types` 7、`hx-arch` 5、`hx-driver-core` 3、`hx-vfs-core` 7、`easy-fs` 9。
+- **四套内核构建 0 条告警**：`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1`。
+- **亲和性与多核回归全绿**：`test_sched_affinity.sh`（RV64 2/4 核、LA64 2/4 核，验证 `sched_setaffinity`/`getcpu` 绑定迁移与 `/proc/schedstat` 计数）、`test_smp_scale.sh`（双架构 2/4/8 核 18/18）、`test_smp.sh`、`test_pipe_wait.sh`、`test_fork_cow.sh`。
+- **官方原盘 `basic --strict`**：RV64 2 核与 4 核（连续 2 轮）、LA64 2 核与 4 核（连续 3 轮）双库均 **102/102**。
+
+### PR-36 统一内存压力感知与动态分片 Adaptive 页缓存
+
+在 `os/src/mm/frame_allocator.rs` 中引入 `TOTAL_FRAMES`/`FREE_FRAMES` 无锁原子统计、三级物理内存水位线（`WMARK_MIN` / `WMARK_LOW` / `WMARK_HIGH`）与每核防递归直接回收触发；将 `os/src/fs/page_cache.rs` 从单一全局固定 256 页升级为 **16 分片条带化 `IrqSpinLock<Option<CacheShard>>` + 水位驱动动态容量（支持 `PAGE_CACHE_FIXED_256=1` 基线对照）+ Active/Inactive 与 Adaptive 抗扫描污染淘汰 + 全路径非阻塞 `try_lock` 批量直接回收 `reclaim_batch()`**；同步扩展 `/proc/page_cache` 与 `/proc/meminfo`（含 `Cached` 与可回收 `MemAvailable`）。设计细节见 [统一内存压力感知与动态分片页缓存设计](design/page_cache_reclaim.md)。
+
+#### 页缓存策略对照（128 MiB 单核，`mixed128` 128 页热点 + 1,024 页顺序扫描）
+
+| 模式与策略 | 容量（页） | 磁盘扇区读（512 B） | 热点命中／未命中 | 耗时 |
+|---|---:|---:|---:|---:|
+| 固定 256 页 `lru`（`PAGE_CACHE_FIXED_256=1`） | 256 | 28,672 | 0 ／ 384 | 279.2 ms |
+| 固定 256 页 `adaptive`（`PAGE_CACHE_FIXED_256=1`） | 256 | 23,968 | **384 ／ 0** | 222.7 ms |
+| 动态 16 分片 `lru`（默认） | 动态（~7,570） | **9,216**（-67.9%） | **384 ／ 0** | **161.6 ms** |
+| 动态 16 分片 `adaptive` | 动态（~7,570） | **9,216**（-67.9%） | **384 ／ 0** | **164.5 ms** |
+
+#### 低内存直接回收与多核并发压测（`test_page_cache_reclaim.sh`，RV64 4 核，128 MiB RAM）
+
+- 8 MiB 文件预热 + 4 线程并发分片读：`shards=16`，动态容量扩展至 `7,513` 页，驻留 `2,072` 页（`active=2,052`）；
+- 匿名页分配压入 `wmark_low` 后：动态容量自动收缩至 `259` 页，驻留页降至 `1,792` 页，触发 **`direct_reclaims=280`**，全程 **0 OOM panic**。
+
+#### 构建与全量回归验收
+
+- **宿主机单测**：**55/55** 全绿；**四套内核构建**（RV64/LA64 × UP/SMP）均 **0 条告警**。
+- **专项回归全绿**：`test_page_cache_policy.sh`（固定/动态 × `lru`/`adaptive`、`mixed128`/`reuse`）、`test_page_cache_reclaim.sh`（4 核 128 MiB）、`test_ext4.sh`（含 16 分片 LRU/Adaptive/可写持久化）、`test_overlay_fs.sh`、`test_mmap_vma.sh`、`test_fork_cow.sh`、`test_smp_scale.sh`（双架构 2/4/8 核 6/6）。
+- **官方原盘双核 `basic --strict`**：RV64 与 LA64 双库均为 **102/102**。
+
 ## 3. 关键性能基准（RISC-V64 单核）
 
 | 场景 | 基线 | 当前 |

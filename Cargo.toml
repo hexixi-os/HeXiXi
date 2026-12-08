@@ -9,6 +9,7 @@ members = [
     "crates/hx-mm-types",     # L0: PhysAddr / VirtAddr / PPN / VPN / 通用页表类型
     "crates/hx-arch",         # L1: RV64 / LA64 双架构 HAL（唯一允许 target_arch 的基座）
     "crates/hx-driver-core",  # L0: BlockDevice(4KiB多扇区) / NetDevice / CharDevice / IrqHandler
+    "crates/hx-sched",        # L0: FIFO run queues / round-robin scheduler
     "crates/hx-vfs-core",     # L0: FileSystem / Dentry / Inode / OpenFile / PageCacheView
 ]
 exclude = ["user", "easy-fs-fuse"]

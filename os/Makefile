@@ -25,6 +25,9 @@ FEATURES += page_cache_adaptive
 else ifneq ($(PAGE_CACHE_POLICY),lru)
 $(error PAGE_CACHE_POLICY must be lru, adaptive or none)
 endif
+ifeq ($(PAGE_CACHE_FIXED_256),1)
+FEATURES += page_cache_fixed_256
+endif
 ifeq ($(ELF_STARTUP_STATS),1)
 FEATURES += elf_startup_stats
 endif

@@ -16,6 +16,14 @@ pub enum PageFault {
     FileUnavailable,
 }
 
+pub(super) enum PreparedFault {
+    Done(PageFault),
+    Load {
+        backing: VmaBacking,
+        offset: usize,
+    },
+}
+
 #[derive(Clone)]
 pub enum VmaBacking {
     Anonymous,
@@ -80,7 +88,11 @@ impl VmaBacking {
         true
     }
 
-    fn load(&self, bytes: usize) -> Result<ResidentPage, PageFault> {
+    pub(super) fn needs_unlocked_load(&self) -> bool {
+        matches!(self, Self::File { .. } | Self::Executable { .. })
+    }
+
+    pub(super) fn load(&self, bytes: usize) -> Result<ResidentPage, PageFault> {
         let (frame, copy_on_write) = match self {
             Self::Anonymous => (alloc_page()?, false),
             Self::SharedAnonymous { pages, offset } => {
@@ -319,24 +331,48 @@ impl VmaSpace {
         retired
     }
 
-    pub(super) fn fault(
+    pub(super) fn prepare_fault(
         &mut self,
         table: &mut PageTable,
         vpn: VirtPageNum,
         access: MapPermission,
-    ) -> PageFault {
+    ) -> PreparedFault {
         let (start, area) = match Self::covering(&self.areas, vpn) {
+            Some(mapping) if mapping.1.permissions.contains(access) => mapping,
+            _ => return PreparedFault::Done(PageFault::Invalid),
+        };
+        let permissions = area.permissions;
+        if let Some(page) = self.pages.get_mut(&vpn) {
+            return PreparedFault::Done(page.write_fault(table, vpn, permissions, access));
+        }
+        let offset = (vpn.0 - start.0) * PAGE_SIZE;
+        if area.backing.needs_unlocked_load() {
+            return PreparedFault::Load {
+                backing: area.backing.clone(),
+                offset,
+            };
+        }
+        match area.backing.load(offset) {
+            Ok(page) => PreparedFault::Done(self.finish_fault(table, vpn, access, page)),
+            Err(fault) => PreparedFault::Done(fault),
+        }
+    }
+
+    pub(super) fn finish_fault(
+        &mut self,
+        table: &mut PageTable,
+        vpn: VirtPageNum,
+        access: MapPermission,
+        mut page: ResidentPage,
+    ) -> PageFault {
+        let (_, area) = match Self::covering(&self.areas, vpn) {
             Some(mapping) if mapping.1.permissions.contains(access) => mapping,
             _ => return PageFault::Invalid,
         };
         let permissions = area.permissions;
-        if let Some(page) = self.pages.get_mut(&vpn) {
-            return page.write_fault(table, vpn, permissions, access);
+        if let Some(existing) = self.pages.get_mut(&vpn) {
+            return existing.write_fault(table, vpn, permissions, access);
         }
-        let mut page = match area.backing.load((vpn.0 - start.0) * PAGE_SIZE) {
-            Ok(page) => page,
-            Err(fault) => return fault,
-        };
         if access == MapPermission::W {
             if let Err(fault) = page.make_writable() {
                 return fault;

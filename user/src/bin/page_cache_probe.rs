@@ -217,12 +217,13 @@ fn main() -> i32 {
     let (hot_hits, hot_misses) = exercise(scenario, cold, warm, &mut block);
     let elapsed = now_us() - start;
     let after = snapshot();
-    assert_eq!(after.capacity, 256);
+    assert!(after.capacity >= 128);
     assert!(after.resident <= after.capacity && after.pinned <= after.resident);
     assert!(after.history <= after.capacity * 2);
     assert!(after.refaults - before.refaults <= after.misses - before.misses);
 
     let monitored = matches!(scenario, "mixed32" | "mixed128" | "revisit");
+    let tight_cache = after.capacity < 1024;
     match after.policy {
         Policy::None => {
             assert_eq!(after.resident, 0);
@@ -235,13 +236,20 @@ fn main() -> i32 {
             }
         }
         Policy::Lru if scenario == "mixed32" || scenario == "mixed128" => {
-            assert!(hot_misses != 0);
-            assert!(after.evictions > before.evictions);
+            if tight_cache {
+                assert!(hot_misses != 0);
+                assert!(after.evictions > before.evictions);
+            } else {
+                assert_eq!(hot_misses, 0);
+                assert!(hot_hits != 0);
+            }
         }
         Policy::Adaptive if monitored => {
             assert_eq!(hot_misses, 0);
             assert!(hot_hits != 0);
-            assert!(after.bypasses > before.bypasses);
+            if tight_cache {
+                assert!(after.bypasses > before.bypasses);
+            }
         }
         _ => {}
     }

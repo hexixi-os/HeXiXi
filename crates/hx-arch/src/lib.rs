@@ -85,6 +85,11 @@ mod target {
     }
 
     #[inline]
+    pub fn on_user_trap() {
+        CurrentArch::on_user_trap();
+    }
+
+    #[inline]
     pub fn shutdown() -> ! {
         CurrentArch::shutdown()
     }
@@ -137,6 +142,12 @@ mod target {
     #[inline]
     pub fn wait_for_interrupt() {
         CurrentArch::wait_for_interrupt();
+    }
+
+    #[cfg(feature = "smp")]
+    #[inline]
+    pub fn send_ipi(cpu_mask: usize) {
+        CurrentArch::send_ipi(cpu_mask);
     }
 
     #[inline]

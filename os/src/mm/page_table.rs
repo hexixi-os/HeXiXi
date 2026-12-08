@@ -193,13 +193,11 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
     }
     if let Some(task) = crate::task::current_task() {
         if let Some(process) = task.process.upgrade() {
-            if let Some(mut inner) = process.try_inner_exclusive_access() {
-                if inner.memory_set.token() == table.token()
-                    && inner.memory_set.handle_page_fault(vpn, access) == PageFault::Resolved
-                {
-                    crate::arch::local_flush_tlb_page(va);
-                    return table.translate(vpn).map(|(ppn, _)| ppn);
-                }
+            if crate::mm::fault_process_page(&process, Some(table.token()), vpn, access, true)
+                == PageFault::Resolved
+            {
+                crate::arch::local_flush_tlb_page(va);
+                return table.translate(vpn).map(|(ppn, _)| ppn);
             }
         }
     }

@@ -32,6 +32,7 @@ hx-vfs-core = { path = '$repo/crates/hx-vfs-core' }
 [features]
 page_cache_adaptive = []
 page_cache_none = []
+page_cache_fixed_256 = []
 EOF
 cargo +stable build --target-dir "$tmp/host"
 cp "$tmp/host/debug/ext4_probe" ext4_probe

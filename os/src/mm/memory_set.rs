@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
-use super::vma::{PageFault, VmaBacking, VmaSpace, USER_END};
+use super::vma::{PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
@@ -113,11 +113,27 @@ impl MemorySet {
         self.vmas.insert(range, permissions, backing);
     }
 
-    pub fn handle_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PageFault {
+    pub(super) fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PreparedFault {
         if let Some(page) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
-            return page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access);
+            return PreparedFault::Done(
+                page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access),
+            );
         }
-        self.vmas.fault(&mut self.page_table, vpn, access)
+        self.vmas.prepare_fault(&mut self.page_table, vpn, access)
+    }
+
+    pub(super) fn finish_page_fault(
+        &mut self,
+        vpn: VirtPageNum,
+        access: MapPermission,
+        page: ResidentPage,
+    ) -> PageFault {
+        if let Some(existing) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
+            return existing
+                .resident
+                .write_fault(&mut self.page_table, vpn, existing.permissions, access);
+        }
+        self.vmas.finish_fault(&mut self.page_table, vpn, access, page)
     }
 
     pub(crate) fn pin_user_page(&self, vpn: VirtPageNum) -> Option<Arc<FrameTracker>> {
@@ -126,6 +142,17 @@ impl MemorySet {
                 area.data_frames.get(&vpn).map(|page| page.resident.frame.clone())
             })
         })
+    }
+
+    pub(crate) fn pin_present_readable_user_page(&self, va: usize) -> Option<Arc<FrameTracker>> {
+        if va >= USER_END {
+            return None;
+        }
+        let vpn = VirtAddr::from(va).floor();
+        let required = PTEFlags::U | PTEFlags::R;
+        let (ppn, flags) = self.page_table.translate(vpn)?;
+        let frame = self.pin_user_page(vpn)?;
+        (flags.contains(required) && frame.ppn == ppn).then_some(frame)
     }
 
     pub(crate) fn has_device_mapping(&self, dev: u64) -> bool {
@@ -148,27 +175,18 @@ impl MemorySet {
         Ok(out)
     }
 
-    pub(crate) fn populate_range(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
-        self.check_user_range(&range, MapPermission::empty())?;
-        for raw in range.start.0..range.end.0 {
-            let vpn = VirtPageNum(raw);
-            if self.translate(vpn).is_some() {
-                continue;
-            }
-            if let Some(perms) = self.vmas.permissions_at(vpn) {
-                let access = if perms.contains(MapPermission::R) {
-                    MapPermission::R
-                } else if perms.contains(MapPermission::X) {
-                    MapPermission::X
-                } else {
-                    continue;
-                };
-                if !matches!(self.vmas.fault(&mut self.page_table, vpn, access), PageFault::Resolved) {
-                    return Err(Errno::ENOMEM);
-                }
-            }
+    pub(crate) fn vma_populate_access(&self, vpn: VirtPageNum) -> Option<MapPermission> {
+        if self.translate(vpn).is_some() {
+            return None;
         }
-        Ok(())
+        let perms = self.vmas.permissions_at(vpn)?;
+        if perms.contains(MapPermission::R) {
+            Some(MapPermission::R)
+        } else if perms.contains(MapPermission::X) {
+            Some(MapPermission::X)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn is_shared_at(&self, vpn: VirtPageNum) -> bool {
@@ -515,11 +533,11 @@ impl MemorySet {
         self.page_table.translate(vpn).map(|(ppn, _)| ppn)
     }
     pub fn recycle_data_pages(&mut self) {
-        self.vmas = VmaSpace::default();
-        self.areas.clear();
+        let retired = (core::mem::take(&mut self.vmas), core::mem::take(&mut self.areas));
         if CurrentArch::FLUSH_TLB_ON_DROP {
             crate::arch::flush_tlb();
         }
+        drop(retired);
     }
 }
 
@@ -628,6 +646,76 @@ pub enum MapType {
     Framed,
 }
 
+/// 两阶段缺页处理：在进程自旋锁内完成 VMA 校验与快速路径；
+/// 若需加载文件或 ELF 后备页，先释放进程锁再执行可能进入 OverlayFS `SleepMutex` 或磁盘 I/O 的加载，
+/// 随后重新加锁复核并安装页表项，避免持自旋锁睡眠或逆序加锁。
+pub(crate) fn fault_process_page(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    expected_token: Option<usize>,
+    vpn: VirtPageNum,
+    access: MapPermission,
+    try_lock: bool,
+) -> PageFault {
+    let prepared = {
+        let mut inner = if try_lock {
+            let Some(guard) = process.try_inner_exclusive_access() else {
+                return PageFault::Invalid;
+            };
+            guard
+        } else {
+            process.inner_exclusive_access()
+        };
+        if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+            return PageFault::Invalid;
+        }
+        inner.memory_set.prepare_page_fault(vpn, access)
+    };
+    match prepared {
+        PreparedFault::Done(fault) => fault,
+        PreparedFault::Load { backing, offset } => {
+            let page = match backing.load(offset) {
+                Ok(page) => page,
+                Err(fault) => return fault,
+            };
+            let mut inner = if try_lock {
+                let Some(guard) = process.try_inner_exclusive_access() else {
+                    return PageFault::Invalid;
+                };
+                guard
+            } else {
+                process.inner_exclusive_access()
+            };
+            if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+                return PageFault::Invalid;
+            }
+            inner.memory_set.finish_page_fault(vpn, access, page)
+        }
+    }
+}
+
+pub(crate) fn populate_process_range(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    range: Range<VirtPageNum>,
+) -> SysResult<()> {
+    process
+        .inner_exclusive_access()
+        .memory_set
+        .check_user_range(&range, MapPermission::empty())?;
+    for raw in range.start.0..range.end.0 {
+        let vpn = VirtPageNum(raw);
+        let access = process
+            .inner_exclusive_access()
+            .memory_set
+            .vma_populate_access(vpn);
+        if let Some(access) = access {
+            if fault_process_page(process, None, vpn, access, false) != PageFault::Resolved {
+                return Err(Errno::ENOMEM);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 用户态缺页入口：找到当前进程，交给它的 MemorySet 处理。
 pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault {
     if stval >= USER_END {
@@ -635,8 +723,7 @@ pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault 
     }
     let vpn = VirtPageNum(stval / PAGE_SIZE);
     let process = crate::task::current_process();
-    let mut inner = process.inner_exclusive_access();
-    inner.memory_set.handle_page_fault(vpn, access)
+    fault_process_page(&process, None, vpn, access, false)
 }
 
 pub fn remap_test() {

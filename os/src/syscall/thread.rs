@@ -11,13 +11,13 @@ use alloc::sync::Arc;
 pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
-    let ustack_base = task
-        .inner_exclusive_access()
-        .res
-        .as_ref()
-        .unwrap()
-        .ustack_base;
-    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), Some(ustack_base)) {
+    let (ustack_base, cpu_affinity) = {
+        let inner = task.inner_exclusive_access();
+        (inner.res.as_ref().unwrap().ustack_base, inner.cpu_affinity)
+    };
+    let new_task = match TaskControlBlock::try_thread(
+        Arc::clone(&process), Some(ustack_base), cpu_affinity,
+    ) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
@@ -25,13 +25,6 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         let new_task_inner = new_task.inner_exclusive_access();
         let new_task_res = new_task_inner.res.as_ref().unwrap();
         let new_task_tid = new_task_res.tid;
-        let mut process_inner = process.inner_exclusive_access();
-        // add new thread to current process
-        let tasks = &mut process_inner.tasks;
-        while tasks.len() < new_task_tid + 1 {
-            tasks.push(None);
-        }
-        tasks[new_task_tid] = Some(Arc::clone(&new_task));
         let new_task_trap_cx = new_task_inner.get_trap_cx();
         *new_task_trap_cx = TrapContext::new_user(
             entry,
@@ -43,6 +36,14 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         new_task_trap_cx.set_arg(0, arg);
         new_task_tid
     };
+    {
+        let mut process_inner = process.inner_exclusive_access();
+        let tasks = &mut process_inner.tasks;
+        while tasks.len() < new_task_tid + 1 {
+            tasks.push(None);
+        }
+        tasks[new_task_tid] = Some(Arc::clone(&new_task));
+    }
     // Publish to the ready queue only after TrapContext and PCB registration are complete.
     add_task(new_task);
     Ok(new_task_tid as usize)
@@ -63,12 +64,12 @@ pub fn sys_gettid() -> SysResult {
 pub fn sys_waittid(tid: usize) -> i32 {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
-    let task_inner = task.inner_exclusive_access();
-    let mut process_inner = process.inner_exclusive_access();
+    let caller_tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
     // a thread cannot wait for itself
-    if task_inner.res.as_ref().unwrap().tid == tid {
+    if caller_tid == tid {
         return -1;
     }
+    let mut process_inner = process.inner_exclusive_access();
     let exited = match process_inner.tasks.get(tid).and_then(Option::as_ref) {
         Some(waited) => waited.inner_exclusive_access().exit_code,
         None => return -1,
@@ -159,11 +160,11 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
         None
     };
     // 复制父线程的用户上下文
-    let (parent_cx, signal_mask) = {
+    let (parent_cx, signal_mask, cpu_affinity) = {
         let parent_inner = task.inner_exclusive_access();
-        (*parent_inner.get_trap_cx(), parent_inner.signal_mask)
+        (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity)
     };
-    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None) {
+    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
@@ -176,15 +177,6 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     new_task_inner.set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(ctid);
     let new_task_res = new_task_inner.res.as_ref().unwrap();
     let new_tid = new_task_res.tid;
-    {
-        let mut process_inner = process.inner_exclusive_access();
-        process_inner.legacy_thread_exit = false;
-        let tasks = &mut process_inner.tasks;
-        while tasks.len() < new_tid + 1 {
-            tasks.push(None);
-        }
-        tasks[new_tid] = Some(Arc::clone(&new_task));
-    }
     // CLONE_CHILD_CLEARTID：线程退出时由内核清零该地址（musl 的 pthread_join 依赖它）
     if flags & CLONE_CHILD_CLEARTID != 0 {
         new_task_inner.clear_child_tid = ctid;
@@ -201,6 +193,15 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     }
     new_cx.set_return_value(0);
     drop(new_task_inner);
+    {
+        let mut process_inner = process.inner_exclusive_access();
+        process_inner.legacy_thread_exit = false;
+        let tasks = &mut process_inner.tasks;
+        while tasks.len() < new_tid + 1 {
+            tasks.push(None);
+        }
+        tasks[new_tid] = Some(Arc::clone(&new_task));
+    }
     add_task(new_task);
     Ok(linux_tid as usize)
 }

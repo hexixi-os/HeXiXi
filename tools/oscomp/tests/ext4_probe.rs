@@ -66,6 +66,29 @@ mod mm {
         })
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct Watermarks {
+        pub min: usize,
+        pub low: usize,
+        pub high: usize,
+    }
+
+    pub(crate) fn total_frame_count() -> usize {
+        0
+    }
+
+    pub(crate) fn free_frame_count() -> usize {
+        0
+    }
+
+    pub(crate) fn watermarks() -> Watermarks {
+        Watermarks {
+            min: 64,
+            low: 192,
+            high: 384,
+        }
+    }
+
     pub fn live_frames() -> usize {
         LIVE_FRAMES.load(Ordering::Relaxed)
     }
@@ -279,7 +302,7 @@ fn check_cache_bound(file: &Arc<dyn OpenFile>) {
     let _ = mapping_frame(file, cap * PAGE);
     let _ = mapping_frame(file, 0);
     assert_eq!(SECTORS_READ.load(Ordering::Relaxed) - before, PAGE / 512);
-    let _ = mapping_frame(file, PAGE);
+    let _ = mapping_frame(file, page_cache::NUM_SHARDS * PAGE);
     assert_eq!(
         SECTORS_READ.load(Ordering::Relaxed) - before,
         2 * PAGE / 512

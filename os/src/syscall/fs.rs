@@ -1787,25 +1787,28 @@ pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> S
     result.map(|_| 0)
 }
 
-pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
-    };
-    if file.path_only() {
-        return Err(Errno::EBADF);
+fn chown_inode(inode: Arc<dyn Inode>, filesystem: Option<Arc<dyn hx_vfs_core::FileSystem>>,
+               uid: u32, gid: u32) -> SysResult {
+    if filesystem.map_or(false, |fs| fs.is_read_only()) {
+        return Err(Errno::EROFS);
     }
     let (euid, egid, groups) = {
         let p = current_process();
         let inner = p.inner_exclusive_access();
         (inner.euid, inner.egid, inner.groups.clone())
     };
-    let meta = file.metadata()?;
-    let (nu, ng) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
-    file.inode()
-        .ok_or(Errno::EROFS)?
-        .set_metadata(MetaPatch { uid: nu, gid: ng, ..MetaPatch::default() })
+    let meta = inode.metadata()?;
+    let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
+    inode.set_metadata(MetaPatch { uid, gid, clear_setid: true, ..MetaPatch::default() })
         .map(|()| 0)
+}
+
+pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> SysResult {
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    chown_inode(file.inode().ok_or(Errno::EROFS)?, file.filesystem(), uid, gid)
 }
 
 pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: usize) -> SysResult {
@@ -1813,28 +1816,22 @@ pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: us
     let Some(flags) = AtFlags::from_user_bits(flags, allowed) else {
         return Err(Errno::EINVAL);
     };
-    let result = (|| {
-        let raw = translated_path(current_user_token(), path)?;
-        if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
-            return sys_fchown(dirfd as usize, uid, gid).map(|_| ());
+    let raw = translated_path(current_user_token(), path)?;
+    if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
+        if dirfd == AT_FDCWD {
+            let cwd = current_process().inner_exclusive_access().cwd.clone();
+            return chown_inode(fs::inode_at(&cwd)?, cwd.fs(), uid, gid);
         }
-        let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
-        let resolved = resolve_at_with(dirfd, &raw, follow)?;
-        check_path_search(&resolved)?;
-        if raw.ends_with('/') {
-            fs::require_directory(&resolved)?;
-        }
-        let (euid, egid, groups) = {
-            let p = current_process();
-            let inner = p.inner_exclusive_access();
-            (inner.euid, inner.egid, inner.groups.clone())
-        };
-        let inode = fs::inode_at(&resolved)?;
-        let meta = inode.metadata()?;
-        let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
-        inode.set_metadata(MetaPatch { uid, gid, ..MetaPatch::default() })
-    })();
-    result.map(|_| 0)
+        let file = file_by_fd(dirfd as usize)?;
+        return chown_inode(file.inode().ok_or(Errno::EROFS)?, file.filesystem(), uid, gid);
+    }
+    let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
+    let resolved = resolve_at_with(dirfd, &raw, follow)?;
+    check_path_search(&resolved)?;
+    if raw.ends_with('/') {
+        fs::require_directory(&resolved)?;
+    }
+    chown_inode(fs::inode_at(&resolved)?, resolved.fs(), uid, gid)
 }
 
 pub fn sys_linkat(

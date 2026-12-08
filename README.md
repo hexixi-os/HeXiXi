@@ -46,6 +46,7 @@ docs/           项目文档
 
 | 文档 | 内容 |
 |---|---|
+| [系统设计手册](docs/DESIGN_MANUAL.md) | HeXiXi 操作系统整体设计说明书（架构、双架构 HAL、并发基座、进程/内存/驱动/VFS/信号/网络与评测数据） |
 | [架构与基座规范](docs/ARCHITECTURE.md) | 轻量基座 Workspace 分层、核心 Trait 契约、全局锁序约束与模块设计文档模板 |
 | [并发与事件基座设计](docs/design/sync.md) | `hx-abi`、`hx-sync` 契约、全局锁序与双核控制台串行化设计 |
 | [构建与运行](docs/BUILD.md) | 环境安装、RISC-V64 / LoongArch64 / SMP 构建、usertests、持久化数据盘与常见问题 |

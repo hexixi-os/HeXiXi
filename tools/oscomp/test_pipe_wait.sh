@@ -17,7 +17,8 @@ case $arch in
         ;;
     loongarch64)
         target=loongarch64-unknown-none-softfloat
-        qemu_args=(-machine virt -smp 1 -m 1G -monitor none -nic none)
+        smp=${QEMU_SMP:-1}
+        qemu_args=(-machine virt -smp "$smp" -m 1G -monitor none -nic none)
         device=virtio-blk-pci,drive=x0,disable-legacy=on,romfile=
         ;;
     *) die "unsupported ARCH: $arch" ;;
@@ -34,11 +35,11 @@ if [ -z "${USER_BIN_DIR:-}" ]; then
 fi
 if [ -z "${KERNEL:-}" ]; then
     KERNEL="$tmp/kernel"
+    smp_feature=1
+    if [ "$smp" = 1 ]; then smp_feature=0; fi
     if [ "$arch" = loongarch64 ]; then
-        make -C "$REPO" kernel-la LA_KERNEL_OUT="$KERNEL" SCHED_SWITCH_STATS="${PIPE_BENCH:-0}"
+        make -C "$REPO" kernel-la SMP="$smp_feature" LA_KERNEL_OUT="$KERNEL" SCHED_SWITCH_STATS="${PIPE_BENCH:-0}"
     else
-        smp_feature=1
-        if [ "$smp" = 1 ]; then smp_feature=0; fi
         make -C "$REPO" all SMP="$smp_feature" KERNEL_OUT="$KERNEL" SCHED_SWITCH_STATS="${PIPE_BENCH:-0}"
     fi
 fi

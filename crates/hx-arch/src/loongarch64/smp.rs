@@ -19,6 +19,23 @@ static NEXT_HART: AtomicUsize = AtomicUsize::new(0);
 static SECONDARY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SECONDARY_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
+const IN_USER: usize = 1;
+const FLUSH_REQUESTED: usize = 2;
+static CPU_STATE: [AtomicUsize; MAX_HARTS] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+];
+
+pub(super) fn enter_kernel() {
+    // After leaving user mode, the hart accesses user pages through the direct map.
+    CPU_STATE[cpu_id()].swap(0, Ordering::AcqRel);
+}
+
+pub(super) fn enter_user() {
+    // Order any remote PTE updates before the unconditional flush in the restore stub.
+    CPU_STATE[cpu_id()].swap(IN_USER, Ordering::AcqRel);
+}
+
 #[inline]
 unsafe fn iocsr_write32(addr: usize, val: u32) {
     asm!("iocsrwr.w {}, {}", in(reg) val as usize, in(reg) addr, options(nomem, nostack));
@@ -139,8 +156,22 @@ pub fn send_ipi(cpu_mask: usize) {
 }
 
 pub(super) fn flush_remote() {
-    let remote = ONLINE.load(Ordering::Acquire) & !(1usize << cpu_id());
-    if remote != 0 {
-        send_ipi(remote);
+    let online = ONLINE.load(Ordering::Acquire) & !(1usize << cpu_id());
+    let mut targets = 0;
+    for (cpu, state) in CPU_STATE.iter().enumerate() {
+        if online & (1 << cpu) != 0 && state.fetch_or(FLUSH_REQUESTED, Ordering::AcqRel) & IN_USER != 0 {
+            targets |= 1 << cpu;
+        }
+    }
+    send_ipi(targets);
+    for (cpu, state) in CPU_STATE.iter().enumerate() {
+        if targets & (1 << cpu) != 0 {
+            // Wait only for harts that can still use the old user translation. A
+            // hart joining the wait from kernel mode cannot create a dependency
+            // here, even when its caller is holding an address-space lock.
+            while state.load(Ordering::Acquire) == (IN_USER | FLUSH_REQUESTED) {
+                core::hint::spin_loop();
+            }
+        }
     }
 }
