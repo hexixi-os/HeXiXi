@@ -109,8 +109,12 @@ pub fn trap_handler() -> ! {
         TrapCause::Breakpoint => handle_user_fault(cause, pc, 5, 1),
         TrapCause::FloatingPoint => handle_user_fault(cause, pc, 8, 1),
         TrapCause::TimerInterrupt => {
-            check_timer();
-            set_next_trigger();
+            {
+                #[cfg(feature = "lockdep")]
+                let _irq = hx_sync::lockdep::enter_interrupt();
+                check_timer();
+                set_next_trigger();
+            }
             // 时间片轮转：仅在就绪队列有其它可运行任务且当前任务已运行足够时间片时让出 CPU，
             // 避免单任务基准测试空切产生抖动，也避免刚切入的子任务在残余 tick 上立刻被抢占。
             if crate::task::has_ready_task() && crate::task::current_slice_elapsed() {
@@ -121,7 +125,11 @@ pub fn trap_handler() -> ! {
             irq::dispatch_external_irqs();
         }
         TrapCause::SoftwareInterrupt => {
-            arch::handle_software_interrupt();
+            {
+                #[cfg(feature = "lockdep")]
+                let _irq = hx_sync::lockdep::enter_interrupt();
+                arch::handle_software_interrupt();
+            }
             if crate::task::has_ready_task() {
                 if crate::task::current_slice_elapsed() {
                     crate::task::suspend_current_and_run_next();

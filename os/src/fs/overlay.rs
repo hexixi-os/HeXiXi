@@ -354,9 +354,9 @@ impl MemFs {
             flags,
             mounted,
             root_dentry,
-            entries: SleepMutex::new(Namespace::default()),
+            entries: SleepMutex::new_leveled(Namespace::default(), 1, "Overlay entries"),
             lower,
-            transactions: SleepMutex::new(()),
+            transactions: SleepMutex::new_leveled((), 1, "Overlay namespace transaction"),
         }})
     }
 
@@ -404,7 +404,7 @@ impl MemFs {
                 nlink: AtomicU32::new(1),
                 times: IrqSpinLock::new((ts, ts, ts)),
                 xattrs: IrqSpinLock::new(BTreeMap::new()),
-                buffer: Arc::new(IrqSpinLock::new(PipeRingBuffer::new_fifo())),
+                buffer: Arc::new(IrqSpinLock::new_leveled(PipeRingBuffer::new_fifo(), 5, "FIFO")),
                 _charge: InodeCharge::new()?,
             })),
             FileType::Symlink => return Err(Errno::EINVAL),
@@ -543,6 +543,53 @@ impl MemFs {
             entries.insert(String::from(old), OverlayEntry::Whiteout);
         }
         detach(entries.insert(String::from(new), source));
+        Ok(())
+    }
+
+    pub(super) fn exchange(
+        &self,
+        old: &str,
+        new: &str,
+        source: OverlayEntry,
+        target: OverlayEntry,
+    ) -> SysResult<()> {
+        let mut entries = self.entries.lock();
+        let old_children = child_paths(&entries.entries, old);
+        let new_children = child_paths(&entries.entries, new);
+        let prefix_extra = self.root_dentry.mountpoint_dentry().map_or(0, |mountpoint| {
+            mountpoint.full_path().len()
+        });
+        let paths = old_children.iter().map(|path| (path, old, new))
+            .chain(new_children.iter().map(|path| (path, new, old)));
+        let mut bytes = entries.path_bytes;
+        let mut count = entries.entries.len();
+        for path in [old, new] {
+            if !entries.entries.contains_key(path) {
+                bytes += path.len();
+                count += 1;
+            }
+        }
+        for (path, from, to) in paths.clone() {
+            let moved_len = path.len() - from.len() + to.len();
+            if prefix_extra + moved_len >= 4096 {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            bytes = bytes - path.len() + moved_len;
+        }
+        entries.check_capacity(count, bytes)?;
+
+        let mut moved: Vec<_> = paths.map(|(path, from, to)| {
+            let key = alloc::format!("{}{}", to, &path[from.len()..]);
+            (key, entries.remove(path).unwrap())
+        }).collect();
+        moved.push((String::from(new), source));
+        moved.push((String::from(old), target));
+        for (path, entry) in moved {
+            if let OverlayEntry::Directory(dir) = &entry {
+                *dir.path.lock() = path.clone();
+            }
+            entries.insert(path, entry);
+        }
         Ok(())
     }
 

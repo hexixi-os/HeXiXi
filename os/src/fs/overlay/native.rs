@@ -19,7 +19,7 @@ use hx_driver_core::BlockDevice;
 use hx_sync::SleepMutex;
 use hx_vfs_core::{
     CacheAccess, CreateSpec, Dentry, DirEntry, FileSystem, FileSystemType, FileType, Inode,
-    InodeMeta, MetaPatch, MountFlags, OpenFile, PageCacheView, RENAME_NOREPLACE,
+    InodeMeta, MetaPatch, MountFlags, OpenFile, PageCacheView, RENAME_EXCHANGE, RENAME_NOREPLACE,
 };
 
 impl FileSystem for MemFs {
@@ -172,7 +172,7 @@ impl LowerRoot {
         Some(Self {
             root: disk.inode(2).filter(DiskInode::is_dir)?,
             disk: disk.clone(),
-            files: SleepMutex::new(BTreeMap::new()),
+            files: SleepMutex::new_leveled(BTreeMap::new(), 1, "Overlay lower file index"),
         })
     }
 
@@ -814,7 +814,7 @@ impl Inode for OverlayInode {
     ) -> SysResult<()> {
         let fs = self.fs()?;
         fs.check_writable()?;
-        if flags & !RENAME_NOREPLACE != 0 {
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(Errno::EINVAL);
         }
         let new_dir = new_dir
@@ -842,6 +842,32 @@ impl Inode for OverlayInode {
             Err(Errno::ENOENT) => None,
             Err(error) => return Err(error),
         };
+        if flags == RENAME_EXCHANGE {
+            let target = target.ok_or(Errno::ENOENT)?;
+            if source.ino() == target.ino() {
+                return Ok(());
+            }
+            let target_dir = target.metadata()?.kind == FileType::Directory;
+            if target_dir && old_path.strip_prefix(&new_path).map_or(false, |rest| rest.starts_with('/')) {
+                return Err(Errno::EINVAL);
+            }
+            if source_dir && matches!(source.backing, Backing::Lower { .. })
+                || target_dir && matches!(target.backing, Backing::Lower { .. })
+            {
+                return Err(Errno::EXDEV);
+            }
+            let (source_entry, source_charge) = source.link_entry()?;
+            let (target_entry, target_charge) = target.link_entry()?;
+            fs.exchange(&old_path, &new_path, source_entry.clone(), target_entry.clone())?;
+            for (entry, charge) in [(source_entry, source_charge), (target_entry, target_charge)] {
+                if let (OverlayEntry::Symlink(link), Some(charge)) = (entry, charge) {
+                    link.commit_copy_up(charge);
+                }
+            }
+            source.lower_name_removed(&fs, true);
+            target.lower_name_removed(&fs, true);
+            return Ok(());
+        }
         if let Some(target) = &target {
             if flags & RENAME_NOREPLACE != 0 {
                 return Err(Errno::EEXIST);

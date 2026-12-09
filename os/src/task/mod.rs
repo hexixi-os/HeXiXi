@@ -18,6 +18,7 @@ use crate::timer::remove_timer;
 
 pub use context::TaskContext;
 pub use id::{kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
+pub(crate) use id::pid_alloc_exact;
 pub(crate) use manager::{
     has_shared_writable_mapping, invalidate_file_pages, mount_is_busy, process_ids, schedstat,
     set_task_affinity, task_affinity,
@@ -32,6 +33,7 @@ pub use signal::SignalFlags;
 pub(crate) use manager::{has_ready_task, wake_blocked_task};
 pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait};
 pub use task::{TaskControlBlock, TaskStatus};
+pub(crate) use task::SchedAttr;
 pub(crate) use task::TaskControlBlockInner;
 use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
@@ -132,6 +134,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         }
         let mut task_inner = task.inner_exclusive_access();
         task_inner.exit_code = Some(exit_code);
+        task_inner.pending_signals = 0;
+        task_inner.signal_info.clear();
         if let Some(res) = task_inner.res.as_mut() {
             res.release_mappings(&mut process_inner.memory_set);
         }
@@ -168,9 +172,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);
         // mark this process as a zombie process
         process_inner.is_zombie = true;
+        process_inner.signal_pending = 0;
+        process_inner.signal_info.clear();
         // record exit code of main process
         process_inner.wait_status = wait_status;
         // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
+        let exit_signal = process_inner.exit_signal;
         let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
         drop(process_inner);
 
@@ -180,10 +187,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             } else {
                 (2, wait_status & 0x7f) // CLD_KILLED
             };
-            let info = crate::syscall::signal::SignalInfo::child(pid, code, status);
             let parent_waiters = {
                 let mut parent_inner = parent.inner_exclusive_access();
-                crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
+                if exit_signal != 0 {
+                    let info = crate::syscall::signal::SignalInfo::child_exit(exit_signal, pid, code, status);
+                    crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
+                }
                 parent_inner.child_waiters.clone()
             };
             parent_waiters.wake_all(PollEvents::all());
@@ -203,6 +212,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
                 let sig = {
                     let mut ci = child.inner_exclusive_access();
                     ci.parent = Some(Arc::downgrade(&INITPROC));
+                    ci.exit_signal = 17;
                     if !ci.is_zombie && ci.pdeathsig != 0 {
                         Some(ci.pdeathsig as usize)
                     } else {
@@ -312,7 +322,11 @@ pub fn add_initproc(oscomp_group: Option<&str>) {
         }
     }
     #[cfg(not(feature = "oscomp_runner"))]
-    let _ = (initproc, oscomp_group);
+    let _ = oscomp_group;
+    // Publish the task only after its working directory and startup arguments
+    // are ready. Another CPU can steal it as soon as it is enqueued.
+    let task = initproc.inner_exclusive_access().get_task(0);
+    add_task(task);
 }
 
 /// 进程被 kill(SIGKILL) 后，在内核里的轮询/等待循环中尽快退出。
@@ -365,7 +379,7 @@ static HAS_RECYCLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 lazy_static! {
     /// 已退出线程的 TCB 延迟回收（不能在自己的内核栈上析构）
     static ref RECYCLE_QUEUE: crate::sync::IrqSpinLock<Vec<Arc<TaskControlBlock>>> =
-        crate::sync::IrqSpinLock::new(Vec::new());
+        crate::sync::IrqSpinLock::new_leveled(Vec::new(), 6, "Task recycle queue");
 }
 
 #[allow(dead_code)]

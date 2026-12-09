@@ -137,8 +137,9 @@ int main(void)
     size_t target_pages = warm.free_frames > warm.wmark_low
                               ? (warm.free_frames - warm.wmark_low + 256)
                               : 512;
-    if (target_pages > 14000)
-        target_pages = 14000;
+    // LA64's 256 MiB guest has roughly twice the allocator pool of RV64's 128 MiB guest.
+    if (target_pages > 32000)
+        target_pages = 32000;
     size_t alloc_bytes = target_pages * PAGE_SIZE;
     unsigned char *anon = mmap(NULL, alloc_bytes, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

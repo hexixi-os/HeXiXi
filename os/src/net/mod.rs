@@ -31,7 +31,7 @@ const FIRST_EPHEMERAL: u16 = 49152;
 const CLOSE_TIMEOUT_MS: usize = 65_000;
 const HANDSHAKE_TIMEOUT_MS: usize = 30_000;
 
-static NETWORK: IrqSpinLock<Option<Network>> = IrqSpinLock::new(None);
+static NETWORK: IrqSpinLock<Option<Network>> = IrqSpinLock::new_leveled(None, 5, "Network stack");
 static IRQ_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct NetIrqHandler {

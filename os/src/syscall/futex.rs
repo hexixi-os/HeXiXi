@@ -22,7 +22,7 @@ struct Waiter {
     bits: u32,
     deadline: Option<FutexDeadline>,
     task: Arc<TaskControlBlock>,
-    frame: Arc<FrameTracker>,
+    frame: Option<Arc<FrameTracker>>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,7 +38,7 @@ impl FutexDeadline {
 }
 
 lazy_static! {
-    static ref WAITERS: IrqSpinLock<VecDeque<Waiter>> = IrqSpinLock::new(VecDeque::new());
+    static ref WAITERS: IrqSpinLock<VecDeque<Waiter>> = IrqSpinLock::new_leveled(VecDeque::new(), 6, "Futex waiters");
 }
 
 struct FutexWord {
@@ -303,7 +303,7 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
     const PRIVATE_FLAG: usize = 128;
     const FUTEX_CLOCK_REALTIME: usize = 256;
     let private = op & PRIVATE_FLAG != 0;
-    let command = op & !(PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    let command = (op as u32 as usize) & !(PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     if op & FUTEX_CLOCK_REALTIME != 0 && command != WAIT_BITSET {
         return Err(Errno::ENOSYS);
     }
@@ -341,7 +341,7 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
                     key: word.key,
                     bits,
                     deadline,
-                    frame: word.frame,
+                    frame: matches!(word.key, Key::Shared { .. }).then(|| Arc::clone(&word.frame)),
                     task: Arc::clone(&task),
                 });
             }
@@ -367,43 +367,64 @@ pub(super) fn sys_futex([address, op, value, arg4, address2, arg6]: [usize; 6]) 
             let count = value as i32;
             let requeue = matches!(command, REQUEUE | CMP_REQUEUE);
             if count < 0
-                || (requeue && ((arg4 as i32) < 0 || address2 % 4 != 0 || address == address2))
+                || (requeue && ((arg4 as i32) < 0 || address2 % 4 != 0))
             {
                 return Err(Errno::EINVAL);
             }
-            let word = resolve_futex_word(token, address, private).ok_or(Errno::EFAULT)?;
-            let target = if requeue {
-                let target = resolve_futex_word(token, address2, private).ok_or(Errno::EFAULT)?;
-                if target.key == word.key {
-                    return Err(Errno::EINVAL);
+            let key_and_pin = |addr| -> SysResult<(Key, Option<Arc<FrameTracker>>)> {
+                if private {
+                    if addr >= crate::mm::USER_END {
+                        return Err(Errno::EFAULT);
+                    }
+                    Ok((Key::Private { token, address: addr }, None))
+                } else {
+                    let word = resolve_futex_word(token, addr, false).ok_or(Errno::EFAULT)?;
+                    Ok((word.key, Some(word.frame)))
                 }
-                Some(target)
+            };
+            let source = if command == CMP_REQUEUE {
+                Some(resolve_futex_word(token, address, private).ok_or(Errno::EFAULT)?)
             } else {
                 None
             };
+            let (key, _pin) = match &source {
+                Some(word) => (word.key, None),
+                None => key_and_pin(address)?,
+            };
+            let target = if requeue { Some(key_and_pin(address2)?) } else { None };
             let mut waiters = WAITERS.lock();
-            if command == CMP_REQUEUE && word.load() != arg6 as u32 {
-                return Err(Errno::EAGAIN);
+            if let Some(word) = &source {
+                if word.load() != arg6 as u32 {
+                    return Err(Errno::EAGAIN);
+                }
             }
             let mut wake = Vec::new();
             let mut index = 0;
             while index < waiters.len() && wake.len() < count as usize {
-                if waiters[index].key == word.key && waiters[index].bits & bits != 0 {
+                if waiters[index].key == key && waiters[index].bits & bits != 0 {
                     wake.push(waiters.remove(index).unwrap());
                 } else {
                     index += 1;
                 }
             }
             let mut moved = 0;
-            if let Some(target) = target {
-                for waiter in waiters
-                    .iter_mut()
-                    .filter(|waiter| waiter.key == word.key)
-                    .take(arg4 as u32 as usize)
-                {
-                    waiter.key = target.key;
-                    waiter.frame = Arc::clone(&target.frame);
-                    moved += 1;
+            if let Some((target_key, target_pin)) = target {
+                let limit = arg4 as u32 as usize;
+                if target_key == key {
+                    moved = waiters.iter().filter(|waiter| waiter.key == key).take(limit).count();
+                } else {
+                    // Put moved waiters after the destination's existing waiters.
+                    while index < waiters.len() - moved && moved < limit {
+                        if waiters[index].key == key {
+                            let mut waiter = waiters.remove(index).unwrap();
+                            waiter.key = target_key;
+                            waiter.frame = target_pin.clone();
+                            waiters.push_back(waiter);
+                            moved += 1;
+                        } else {
+                            index += 1;
+                        }
+                    }
                 }
             }
             drop(waiters);

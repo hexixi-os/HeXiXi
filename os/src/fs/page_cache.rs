@@ -1,14 +1,14 @@
 use crate::config::PAGE_SIZE;
 use crate::mm::{copy_live_bytes, frame_alloc, FrameTracker, PhysPageNumExt};
-use crate::sync::IrqSpinLock;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
+use hx_sync::{current_irq_depth, IrqSpinLock, PollEvents, WaitQueue};
 use hx_vfs_core::{CacheAccess, CachedPage, PageCacheStats, PageCacheView};
 
 static NEXT_FS_ID: AtomicUsize = AtomicUsize::new(1);
@@ -204,16 +204,35 @@ impl History {
 }
 
 #[derive(Default)]
+struct LoadingPage {
+    result: IrqSpinLock<Option<SysResult<Arc<FrameTracker>>>>,
+    waiters: WaitQueue,
+}
+
+impl LoadingPage {
+    fn wait(&self) -> SysResult<Arc<FrameTracker>> {
+        if current_irq_depth() != 0 {
+            // The loader may be parked on this CPU while its I/O completes.
+            return Err(Errno::EAGAIN);
+        }
+        self.waiters
+            .wait_until_uninterruptible(|| self.result.lock().is_some());
+        self.result.lock().as_ref().unwrap().clone()
+    }
+}
+
+#[derive(Default)]
 struct CacheShard {
     entries: BTreeMap<FilePageKey, Entry>,
+    loading: BTreeMap<FilePageKey, Arc<LoadingPage>>,
     history: History,
     stats: PageCacheStats,
     clock: u64,
 }
 
-const EMPTY_SHARD: IrqSpinLock<Option<CacheShard>> = IrqSpinLock::new(None);
+const EMPTY_SHARD: IrqSpinLock<Option<CacheShard>> = IrqSpinLock::new_leveled(None, 3, "PageCache shard");
 static SHARDS: [IrqSpinLock<Option<CacheShard>>; NUM_SHARDS] = [EMPTY_SHARD; NUM_SHARDS];
-static DIRTY_CACHES: IrqSpinLock<Vec<Weak<InodePageCache>>> = IrqSpinLock::new(Vec::new());
+static DIRTY_CACHES: IrqSpinLock<Vec<Weak<InodePageCache>>> = IrqSpinLock::new_leveled(Vec::new(), 3, "PageCache dirty caches");
 
 pub(super) struct ExtendedStats {
     pub base: PageCacheStats,
@@ -382,16 +401,23 @@ pub(super) fn statistics() -> PageCacheStats {
 pub(super) fn get_or_load(
     key: FilePageKey,
     access: CacheAccess,
-    load: impl FnOnce(&mut [u8]),
+    load: impl FnOnce(&mut [u8]) -> SysResult<()>,
 ) -> SysResult<Option<Arc<FrameTracker>>> {
-    let shard_idx = shard_index(key);
+    let shard = &SHARDS[shard_index(key)];
     let cap = shard_capacity();
-    let (retain, promoted) = {
-        let mut state = SHARDS[shard_idx].lock();
+    let (flight, retain, promoted) = {
+        let mut state = shard.lock();
         let cache = state.get_or_insert_with(CacheShard::default);
         if let Some(hit) = cache.touch(key) {
             cache.stats.hits = cache.stats.hits.saturating_add(1);
             return Ok(Some(hit));
+        }
+        if POLICY != Policy::None || !matches!(access, CacheAccess::Read { .. }) {
+            if let Some(flight) = cache.loading.get(&key).cloned() {
+                cache.stats.hits = cache.stats.hits.saturating_add(1);
+                drop(state);
+                return flight.wait().map(Some);
+            }
         }
         cache.stats.misses = cache.stats.misses.saturating_add(1);
         let reused = cache.history.observe(key, access);
@@ -402,51 +428,60 @@ pub(super) fn get_or_load(
             && is_sequential(access)
             && cache.entries.len() >= cap
             && reused.is_none();
-        if POLICY == Policy::None || bypass_scan {
+        let retain = POLICY != Policy::None && !bypass_scan;
+        if !retain {
             cache.bypass(key);
             if matches!(access, CacheAccess::Read { .. }) {
                 return Ok(None); // The caller reads its byte range directly.
             }
-            (false, false)
-        } else {
-            (true, reused.is_some())
         }
+        let flight = Arc::new(LoadingPage::default());
+        cache.loading.insert(key, flight.clone());
+        (flight, retain, reused.is_some())
     };
 
-    // Frame allocation may reclaim cache entries across shards. Keep shard locks released during allocation and I/O.
-    let frame = match frame_alloc() {
-        Some(frame) => Arc::new(frame),
-        None => {
-            if retain {
-                if let Some(cache) = SHARDS[shard_idx].lock().as_mut() {
-                    cache.bypass(key);
-                }
-            }
-            return Err(Errno::ENOMEM);
-        }
-    };
-    load(frame.ppn.get_bytes_array());
-    if retain {
-        let cap = shard_capacity();
+    // Frame allocation may reclaim entries across shards. No shard lock spans
+    // allocation, disk I/O, writeback or a wait.
+    let loaded = (|| {
+        let frame = Arc::new(frame_alloc().ok_or(Errno::ENOMEM)?);
+        load(frame.ppn.get_bytes_array())?;
+        Ok(frame)
+    })();
+    if retain && loaded.is_ok() && current_irq_depth() == 0 {
         let needs_writeback = {
-            let state = SHARDS[shard_idx].lock();
-            state.as_ref().map_or(false, |cache| {
-                cache.entries.len() >= cap
-                    && !cache
-                        .entries
-                        .values()
-                        .any(|entry| Arc::strong_count(&entry.frame) == 1)
-            })
+            let state = shard.lock();
+            let cache = state.as_ref().unwrap();
+            cache.entries.len() >= shard_capacity()
+                && !cache.entries.values().any(|entry| Arc::strong_count(&entry.frame) == 1)
         };
         if needs_writeback {
             writeback_some(16);
         }
-        let mut state = SHARDS[shard_idx].lock();
-        let cache = state.get_or_insert_with(CacheShard::default);
-        Ok(Some(cache.admit(key, frame, cap, promoted)))
-    } else {
-        Ok(Some(frame))
     }
+
+    let result = {
+        let mut state = shard.lock();
+        let cache = state.as_mut().unwrap();
+        if !cache.loading.get(&key).map_or(false, |entry| Arc::ptr_eq(entry, &flight)) {
+            // Truncate or unmount removed this placeholder before the load finished.
+            Err(Errno::EAGAIN)
+        } else {
+            cache.loading.remove(&key);
+            match loaded {
+                Ok(frame) if retain => Ok(cache.admit(key, frame, shard_capacity(), promoted)),
+                Err(err) => {
+                    if retain && err == Errno::ENOMEM {
+                        cache.bypass(key);
+                    }
+                    Err(err)
+                }
+                result => result,
+            }
+        }
+    };
+    *flight.result.lock() = Some(result.clone());
+    flight.waiters.wake_all(PollEvents::IN);
+    result.map(Some)
 }
 
 pub(super) fn existing(key: FilePageKey) -> Option<Arc<FrameTracker>> {
@@ -464,18 +499,12 @@ pub(super) fn touch_existing(key: FilePageKey) {
     }
 }
 
-pub(super) fn contains(key: FilePageKey) -> bool {
-    SHARDS[shard_index(key)]
-        .lock()
-        .as_ref()
-        .map_or(false, |cache| cache.entries.contains_key(&key))
-}
-
 pub(super) fn discard_inode_pages(fs: usize, inode: u32, first: u64) {
     let retained = |key: &FilePageKey| key.fs != fs || key.inode != inode || key.index < first;
     for shard in &SHARDS {
         if let Some(cache) = shard.lock().as_mut() {
             cache.entries.retain(|key, _| retained(key));
+            cache.loading.retain(|key, _| retained(key));
             cache.history.entries.retain(|key, _| retained(key));
             cache.history.order.retain(|(key, _)| retained(key));
         }
@@ -516,6 +545,7 @@ pub(super) fn discard_fs(fs: usize) {
     for shard in &SHARDS {
         if let Some(cache) = shard.lock().as_mut() {
             cache.entries.retain(|key, _| key.fs != fs);
+            cache.loading.retain(|key, _| key.fs != fs);
             cache.history.discard_fs(fs);
         }
     }
@@ -582,30 +612,71 @@ struct TrackedPage {
     unsynced: Option<Arc<FrameTracker>>,
 }
 
+#[derive(Default)]
+struct InodePages {
+    tracked: BTreeMap<u64, TrackedPage>,
+    dirty: BTreeMap<u64, u64>,
+    dirty_gen: u64,
+}
+
+impl InodePages {
+    fn mark_dirty(&mut self, page_idx: u64) {
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        self.dirty.insert(page_idx, self.dirty_gen);
+    }
+}
+
+#[derive(Default)]
+struct Writeback {
+    active: AtomicBool,
+    waiters: WaitQueue,
+}
+
+impl Writeback {
+    fn try_reserve(&self) -> bool {
+        self.active.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    fn reserve(&self) -> WritebackReservation<'_> {
+        // Hold no cache lock when the flusher enters the filesystem's write path.
+        self.waiters.wait_until_uninterruptible(|| self.try_reserve());
+        WritebackReservation(self)
+    }
+}
+
+struct WritebackReservation<'a>(&'a Writeback);
+
+impl Drop for WritebackReservation<'_> {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Release);
+        self.0.waiters.wake_all(PollEvents::OUT);
+    }
+}
+
 /// Unified [`hx_vfs_core::PageCacheView`] implementation backed by the global `lru`/`adaptive`/`none`
 /// physical frame page cache (`docs/ARCHITECTURE.md` §3.5).
 pub struct InodePageCache {
     fs_id: usize,
     inode_id: u32,
-    loader: Box<dyn Fn(u64, &mut [u8]) + Send + Sync>,
+    loader: Box<dyn Fn(u64, &mut [u8]) -> SysResult<()> + Send + Sync>,
     flusher: Option<Box<dyn Fn(u64, &[u8]) -> SysResult<()> + Send + Sync>>,
-    dirty_pages: IrqSpinLock<BTreeSet<u64>>,
-    tracked: IrqSpinLock<BTreeMap<u64, TrackedPage>>,
+    pages: IrqSpinLock<InodePages>,
+    writeback: Writeback,
 }
 
 impl InodePageCache {
     pub fn new(
         fs_id: usize,
         inode_id: u32,
-        loader: impl Fn(u64, &mut [u8]) + Send + Sync + 'static,
+        loader: impl Fn(u64, &mut [u8]) -> SysResult<()> + Send + Sync + 'static,
     ) -> Self {
         Self {
             fs_id,
             inode_id,
             loader: Box::new(loader),
             flusher: None,
-            dirty_pages: IrqSpinLock::new(BTreeSet::new()),
-            tracked: IrqSpinLock::new(BTreeMap::new()),
+            pages: IrqSpinLock::new_leveled(InodePages::default(), 3, "PageCache inode pages"),
+            writeback: Writeback::default(),
         }
     }
 
@@ -626,11 +697,9 @@ impl InodePageCache {
     }
 
     pub(super) fn resident_frame(&self, page_idx: u64) -> Option<Arc<FrameTracker>> {
-        self.tracked
-            .lock()
-            .get(&page_idx)
-            .and_then(|entry| entry.frame.upgrade())
-            .or_else(|| existing(self.key(page_idx)))
+        let tracked = self.pages.lock().tracked.get(&page_idx)
+            .and_then(|entry| entry.frame.upgrade());
+        tracked.or_else(|| existing(self.key(page_idx)))
     }
 
     pub(super) fn get_or_load_frame(
@@ -640,14 +709,14 @@ impl InodePageCache {
     ) -> SysResult<Option<Arc<FrameTracker>>> {
         let writable = matches!(access, CacheAccess::Write);
         {
-            let mut tracked = self.tracked.lock();
-            if let Some(entry) = tracked.get_mut(&page_idx) {
+            let mut pages = self.pages.lock();
+            if let Some(entry) = pages.tracked.get_mut(&page_idx) {
                 if let Some(frame) = entry.frame.upgrade() {
                     if writable {
                         entry.writable_mapping = true;
                         entry.unsynced = Some(frame.clone());
                     }
-                    drop(tracked);
+                    drop(pages);
                     touch_existing(self.key(page_idx));
                     return Ok(Some(frame));
                 }
@@ -659,8 +728,8 @@ impl InodePageCache {
             return Ok(None);
         };
         if matches!(access, CacheAccess::Fault | CacheAccess::Write) {
-            let mut tracked = self.tracked.lock();
-            let entry = tracked.entry(page_idx).or_insert_with(|| TrackedPage {
+            let mut pages = self.pages.lock();
+            let entry = pages.tracked.entry(page_idx).or_insert_with(|| TrackedPage {
                 frame: Arc::downgrade(&frame),
                 writable_mapping: false,
                 unsynced: None,
@@ -677,32 +746,85 @@ impl InodePageCache {
         Ok(Some(frame))
     }
 
-    pub(super) fn finish_flush(&self, start_page: u64, end_page: u64) {
-        let mut tracked = self.tracked.lock();
-        for (&page_idx, entry) in tracked.range_mut(start_page..end_page) {
-            let cached = usize::from(contains(self.key(page_idx)));
-            if entry.frame.strong_count() <= cached + usize::from(entry.unsynced.is_some()) {
-                entry.unsynced = None;
-                entry.writable_mapping = false;
-            }
+    pub(super) fn pin_dirty(&self, page_idx: u64, frame: Arc<FrameTracker>) {
+        let mut pages = self.pages.lock();
+        let entry = pages.tracked.entry(page_idx).or_insert_with(|| TrackedPage {
+            frame: Arc::downgrade(&frame),
+            writable_mapping: false,
+            unsynced: None,
+        });
+        if entry.frame.strong_count() == 0 {
+            entry.frame = Arc::downgrade(&frame);
         }
-        tracked.retain(|_, entry| entry.frame.strong_count() != 0);
+        entry.unsynced = Some(frame);
+        pages.mark_dirty(page_idx);
     }
 
-    pub(super) fn pin_dirty(&self, page_idx: u64, frame: Arc<FrameTracker>) {
-        {
-            let mut tracked = self.tracked.lock();
-            let entry = tracked.entry(page_idx).or_insert_with(|| TrackedPage {
-                frame: Arc::downgrade(&frame),
-                writable_mapping: false,
-                unsynced: None,
-            });
-            if entry.frame.strong_count() == 0 {
-                entry.frame = Arc::downgrade(&frame);
-            }
-            entry.unsynced = Some(frame);
+    fn release_clean_pin(entry: &mut TrackedPage, cached: Option<&Arc<FrameTracker>>) {
+        // Count the resident entry and our temporary reference to that same frame.
+        let cached_refs = if cached.map_or(false, |frame| Arc::as_ptr(frame) == entry.frame.as_ptr()) {
+            2
+        } else {
+            0
+        };
+        if entry.frame.strong_count() <= cached_refs + usize::from(entry.unsynced.is_some()) {
+            entry.unsynced = None;
+            entry.writable_mapping = false;
         }
-        self.dirty_pages.lock().insert(page_idx);
+    }
+
+    pub(super) fn finish_flush(&self, start_page: u64, end_page: u64) {
+        let indices: Vec<_> = self.pages.lock().tracked.range(start_page..end_page)
+            .map(|(&index, _)| index)
+            .collect();
+        for index in indices {
+            let cached = existing(self.key(index));
+            let mut pages = self.pages.lock();
+            if !pages.dirty.contains_key(&index) {
+                if let Some(entry) = pages.tracked.get_mut(&index) {
+                    Self::release_clean_pin(entry, cached.as_ref());
+                    if entry.frame.strong_count() == 0 {
+                        pages.tracked.remove(&index);
+                    }
+                }
+            }
+        }
+    }
+
+    fn writeback_page(
+        &self,
+        page_idx: u64,
+        scratch: &mut [u8],
+        flusher: &dyn Fn(u64, &[u8]) -> SysResult<()>,
+    ) -> SysResult<bool> {
+        // Sample the generation before reading any bytes. A writer which completes
+        // after this snapshot must leave a dirty generation for the next writeback.
+        let (generation, frame) = {
+            let pages = self.pages.lock();
+            let frame = pages.tracked.get(&page_idx)
+                .and_then(|entry| entry.frame.upgrade());
+            (pages.dirty.get(&page_idx).copied(), frame)
+        };
+        let wrote = if let Some(frame) = frame.or_else(|| existing(self.key(page_idx))) {
+            unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), PAGE_SIZE) };
+            flusher(page_idx, scratch)?;
+            true
+        } else {
+            false
+        };
+
+        let cached = existing(self.key(page_idx));
+        let mut pages = self.pages.lock();
+        if pages.dirty.get(&page_idx).copied() == generation {
+            pages.dirty.remove(&page_idx);
+            if let Some(entry) = pages.tracked.get_mut(&page_idx) {
+                Self::release_clean_pin(entry, cached.as_ref());
+                if entry.frame.strong_count() == 0 {
+                    pages.tracked.remove(&page_idx);
+                }
+            }
+        }
+        Ok(wrote)
     }
 
     /// Writes `src` into a cached page when caching is enabled, marking it dirty and triggering
@@ -742,7 +864,7 @@ impl InodePageCache {
             }
             self.pin_dirty(page_idx, frame);
         }
-        let dirty_len = self.dirty_pages.lock().len();
+        let dirty_len = self.pages.lock().dirty.len();
         if dirty_len >= dirty_watermark() {
             self.flush_dirty_batch(dirty_len / 2);
         }
@@ -757,30 +879,22 @@ impl InodePageCache {
         let Some(flusher) = &self.flusher else {
             return 0;
         };
-        let dirty_indices: Vec<u64> = self
-            .dirty_pages
-            .lock()
-            .iter()
-            .take(max_pages)
-            .copied()
-            .collect();
+        // Opportunistic reclaim must not wait for another inode's writeback.
+        if current_irq_depth() != 0 || !self.writeback.try_reserve() {
+            return 0;
+        }
+        let _writeback = WritebackReservation(&self.writeback);
+        let dirty_indices: Vec<u64> = self.pages.lock().dirty.keys().take(max_pages).copied().collect();
         if dirty_indices.is_empty() {
             return 0;
         }
         let mut flushed = 0usize;
         let mut scratch = alloc::vec![0u8; PAGE_SIZE];
         for page_idx in dirty_indices {
-            if let Some(frame) = self.resident_frame(page_idx) {
-                unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), PAGE_SIZE) };
-                if flusher(page_idx, &scratch).is_ok() {
-                    self.dirty_pages.lock().remove(&page_idx);
-                    self.finish_flush(page_idx, page_idx.saturating_add(1));
-                    flushed += 1;
-                } else {
-                    break;
-                }
-            } else {
-                self.dirty_pages.lock().remove(&page_idx);
+            match self.writeback_page(page_idx, &mut scratch, flusher) {
+                Ok(true) => flushed += 1,
+                Ok(false) => {}
+                Err(_) => break,
             }
         }
         if flushed > 0 {
@@ -804,7 +918,7 @@ impl PageCacheView for InodePageCache {
             return Ok(None);
         };
         let page = CachedPage::from_backing(page_idx, Arc::new(FramePageBacking::new(frame)));
-        if self.dirty_pages.lock().contains(&page_idx) {
+        if self.pages.lock().dirty.contains_key(&page_idx) {
             page.mark_dirty();
         }
         Ok(Some(Arc::new(page)))
@@ -814,56 +928,43 @@ impl PageCacheView for InodePageCache {
         if let Some(frame) = self.resident_frame(page_idx) {
             self.pin_dirty(page_idx, frame);
         } else {
-            self.dirty_pages.lock().insert(page_idx);
+            self.pages.lock().mark_dirty(page_idx);
         }
     }
 
     fn flush_range(&self, start_page: u64, end_page: u64) -> SysResult<()> {
-        let mut pages: BTreeMap<u64, Arc<FrameTracker>> = BTreeMap::new();
-        {
-            let tracked = self.tracked.lock();
-            for (&page_idx, entry) in tracked.range(start_page..end_page) {
-                if entry.writable_mapping || entry.unsynced.is_some() {
-                    if let Some(frame) = entry.frame.upgrade() {
-                        pages.insert(page_idx, frame);
-                    }
-                }
-            }
-        }
-        let dirty: Vec<u64> = self
-            .dirty_pages
-            .lock()
-            .range(start_page..end_page)
-            .copied()
-            .collect();
-        for page_idx in dirty {
-            if !pages.contains_key(&page_idx) {
-                if let Some(frame) = self.resident_frame(page_idx) {
-                    pages.insert(page_idx, frame);
-                }
-            }
-        }
+        let _writeback = self.writeback.reserve();
         if let Some(flusher) = &self.flusher {
-            let mut scratch = alloc::vec![0u8; PAGE_SIZE];
-            for (page_idx, frame) in pages {
-                unsafe { copy_live_bytes(frame.ppn.bytes_ptr(), scratch.as_mut_ptr(), PAGE_SIZE) };
-                flusher(page_idx, &scratch)?;
-                self.dirty_pages.lock().remove(&page_idx);
+            let indices: BTreeSet<u64> = {
+                let pages = self.pages.lock();
+                pages.dirty.range(start_page..end_page).map(|(&index, _)| index)
+                    .chain(
+                        pages.tracked.range(start_page..end_page)
+                            .filter(|(_, entry)| entry.writable_mapping || entry.unsynced.is_some())
+                            .map(|(&index, _)| index),
+                    )
+                    .collect()
+            };
+            if !indices.is_empty() {
+                let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+                for index in indices {
+                    self.writeback_page(index, &mut scratch, flusher)?;
+                }
             }
-            self.finish_flush(start_page, end_page);
         } else {
-            self.dirty_pages
-                .lock()
-                .retain(|&page_idx| page_idx < start_page || page_idx >= end_page);
+            self.pages.lock().dirty
+                .retain(|&page_idx, _| page_idx < start_page || page_idx >= end_page);
         }
         Ok(())
     }
 
     fn truncate_from(&self, first_drop_page: u64) {
-        let retired = self.tracked.lock().split_off(&first_drop_page);
-        self.dirty_pages
-            .lock()
-            .retain(|&page_idx| page_idx < first_drop_page);
+        let _writeback = self.writeback.reserve();
+        let retired = {
+            let mut pages = self.pages.lock();
+            pages.dirty.retain(|&page_idx, _| page_idx < first_drop_page);
+            pages.tracked.split_off(&first_drop_page)
+        };
         discard_inode_pages(self.fs_id, self.inode_id, first_drop_page);
         drop(retired);
     }

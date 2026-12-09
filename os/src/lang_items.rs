@@ -18,6 +18,18 @@ impl Write for RawConsole {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     let mut c = RawConsole;
+    // Lockdep reports from a critical section, which may already hold the
+    // processor lock needed by the regular panic diagnostics.
+    #[cfg(feature = "lockdep")]
+    if crate::sync::current_irq_depth() != 0 {
+        let _ = write!(c, "\n[kernel] PANIC");
+        if let Some(location) = info.location() {
+            let _ = write!(c, " at {}:{}", location.file(), location.line());
+        }
+        crate::arch::write_panic_message(&mut c, info);
+        let _ = writeln!(c);
+        shutdown()
+    }
     let pid = crate::task::current_task()
         .map(|t| t.process.upgrade().map(|p| p.getpid()).unwrap_or(0))
         .unwrap_or(0);

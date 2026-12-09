@@ -49,6 +49,7 @@ const SYSCALL_GETSOCKOPT: usize = 209;
 const SYSCALL_SHUTDOWN: usize = 210;
 const SYSCALL_ACCEPT4: usize = 242;
 const SYSCALL_CLONE: usize = 220;
+const SYSCALL_CLONE3: usize = 435;
 const SYSCALL_READV: usize = 65;
 const SYSCALL_PREAD64: usize = 67;
 const SYSCALL_PWRITE64: usize = 68;
@@ -177,6 +178,8 @@ const SYSCALL_CLOCK_NANOSLEEP: usize = 115;
 const SYSCALL_TIMES: usize = 153;
 const SYSCALL_UNAME: usize = 160;
 const SYSCALL_YIELD: usize = 124;
+const SYSCALL_SCHED_SETATTR: usize = 274;
+const SYSCALL_SCHED_GETATTR: usize = 275;
 const SYSCALL_SCHED_SETPARAM: usize = 118;
 const SYSCALL_SCHED_SETSCHEDULER: usize = 119;
 const SYSCALL_SCHED_GETSCHEDULER: usize = 120;
@@ -314,6 +317,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_IOCTL => sys_ioctl(args[0], args[1], args[2]),
         SYSCALL_LSEEK => sys_lseek(args[0], args[1] as isize, args[2]),
         SYSCALL_FUTEX => futex::sys_futex(args),
+        SYSCALL_CLONE3 => sys_clone3(args[0] as *const u8, args[1]),
         SYSCALL_CLONE => {
             let (tls, child_tid) = if crate::arch::CLONE_CHILD_TID_FIRST {
                 (args[4], args[3])
@@ -402,7 +406,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_SETSOCKOPT => net::set_option(args),
         SYSCALL_GETSOCKOPT => net::get_option(args),
         SYSCALL_SHUTDOWN => net::shutdown(args),
-        SYSCALL_MADVISE => sys_madvise(args[0], args[1], args[2]),
+        SYSCALL_MADVISE => sys_madvise(args[0], args[1], args[2] as i32),
         SYSCALL_CAPGET => sys_capget(args[0] as *mut u32, args[1] as *mut u32),
         SYSCALL_CAPSET => sys_capset(args[0] as *mut u32, args[1] as *const u32),
         SYSCALL_PERSONALITY => {
@@ -545,6 +549,8 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_UNAME => sys_uname(args[0] as *mut u8),
         SYSCALL_YIELD => sys_yield(),
         SYSCALL_KILL => sys_kill(args[0], args[1] as u32),
+        SYSCALL_SCHED_SETATTR => sys_sched_setattr(args[0] as i32, args[1] as *mut u8, args[2] as u32),
+        SYSCALL_SCHED_GETATTR => sys_sched_getattr(args[0] as i32, args[1] as *mut u8, args[2] as u32, args[3] as u32),
         SYSCALL_SCHED_SETPARAM => sys_sched_setparam(args[0] as i32, args[1] as *const u8),
         SYSCALL_SCHED_SETSCHEDULER => sys_sched_setscheduler(args[0] as i32, args[1] as i32, args[2] as *const u8),
         SYSCALL_SCHED_GETSCHEDULER => sys_sched_getscheduler(args[0] as i32),

@@ -31,14 +31,6 @@ pub fn sys_getpid() -> SysResult {
     Ok(current_task().unwrap().process.upgrade().unwrap().getpid() as usize)
 }
 
-pub(super) fn fork_with_child_tid(
-    stack: usize,
-    set_child_tid: Option<usize>,
-    clear_child_tid: Option<usize>,
-) -> SysResult {
-    current_process().fork(stack, set_child_tid, clear_child_tid)
-}
-
 fn open_executable_path(path: &str) -> SysResult<(Executable, alloc::string::String)> {
     let dentry = crate::fs::resolve_path(path)?;
     open_dentry_executable(&dentry).map(|source| {
@@ -238,6 +230,7 @@ pub fn sys_waitid(
         return Err(Errno::EINVAL);
     }
     crate::console::flush_current_tty();
+    let mut interrupted = false;
     loop {
         let process = current_process();
         let inner = process.inner_exclusive_access();
@@ -259,6 +252,9 @@ pub fn sys_waitid(
                     }
                 }
                 _ => return None,
+            }
+            if options & WALL == 0 && (state.exit_signal != 17) != (options & WCLONE != 0) {
+                return None;
             }
             has_child = true;
             if state.is_zombie {
@@ -287,7 +283,7 @@ pub fn sys_waitid(
                 ))
             }
         });
-        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 {
+        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 && !interrupted {
             let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
             Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
         } else {
@@ -346,8 +342,16 @@ pub fn sys_waitid(
             }
             return Ok(0);
         }
+        if interrupted {
+            return Err(Errno::EINTR);
+        }
         if let Some(wait_token) = wait_token {
-            crate::sync::park_registered(alloc::vec![wait_token], None)?;
+            // Child exit can both queue a signal and make a wait event ready.
+            // Recheck the child before reporting an interrupted wait.
+            match crate::sync::park_registered(alloc::vec![wait_token], None) {
+                Err(Errno::EINTR) => interrupted = true,
+                result => result?,
+            }
         }
     }
 }
@@ -357,7 +361,8 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
     const WUNTRACED: usize = 2;
     const WCONTINUED: usize = 8;
     const WALL: usize = 0x4000_0000;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL) != 0 {
+    const WCLONE: usize = 0x8000_0000;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL | WCLONE) != 0 {
         return Err(Errno::EINVAL);
     }
     let pid = pid as i32;
@@ -370,6 +375,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         _ => None,
     };
     crate::console::flush_current_tty();
+    let mut interrupted = false;
     loop {
         let process = current_process();
         let inner = process.inner_exclusive_access();
@@ -380,6 +386,9 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
                 || group.map_or(false, |group| state.pgid.0 != group) {
                 return None;
             }
+            if options & WALL == 0 && (state.exit_signal != 17) != (options & WCLONE != 0) {
+                return None;
+            }
             has_child = true;
             if state.is_zombie {
                 return Some((idx, child.getpid(), state.wait_status, true));
@@ -388,7 +397,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
             let flag = if status == 0xffff { WCONTINUED } else { WUNTRACED };
             (options & flag != 0).then_some((idx, child.getpid(), status, false))
         });
-        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 {
+        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 && !interrupted {
             let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
             Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
         } else {
@@ -418,8 +427,16 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         if options & WNOHANG != 0 {
             return Ok(0);
         }
+        if interrupted {
+            return Err(Errno::EINTR);
+        }
         if let Some(wait_token) = wait_token {
-            crate::sync::park_registered(alloc::vec![wait_token], None)?;
+            // Child exit can both queue a signal and make a wait event ready.
+            // Recheck the child before reporting an interrupted wait.
+            match crate::sync::park_registered(alloc::vec![wait_token], None) {
+                Err(Errno::EINTR) => interrupted = true,
+                result => result?,
+            }
         }
     }
 }
@@ -1028,91 +1045,170 @@ pub fn sys_sched_get_priority_min(policy: i32) -> SysResult {
     }
 }
 
-pub fn sys_sched_getscheduler(pid: i32) -> SysResult {
-    match sched_target_process(pid) {
-        Ok(p) => Ok(p.inner_exclusive_access().sched_policy as usize),
-        Err(e) => Err(e),
+const SCHED_RESET_ON_FORK: u64 = 1;
+const SCHED_DEADLINE_FLAGS: u64 = 2 | 4;
+const SCHED_KEEP_POLICY: u64 = 8;
+const SCHED_KEEP_PARAMS: u64 = 16;
+const SCHED_UTIL_FLAGS: u64 = 0x20 | 0x40;
+const SCHED_ATTR_V0: usize = 48;
+const SCHED_ATTR_SIZE: usize = core::mem::size_of::<crate::task::SchedAttr>();
+
+unsafe impl super::user_abi::AbiValue for crate::task::SchedAttr {}
+
+fn sched_task(pid: i32) -> SysResult<Arc<TaskControlBlock>> {
+    let task = affinity_target(pid)?;
+    if task.inner_exclusive_access().exit_code.is_some() {
+        return Err(Errno::ESRCH);
     }
+    Ok(task)
+}
+
+fn set_sched(
+    target: &Arc<TaskControlBlock>,
+    attr: crate::task::SchedAttr,
+    keep_policy: bool,
+) -> SysResult {
+    let caller = current_process();
+    let (euid, privileged) = {
+        let creds = caller.inner_exclusive_access();
+        (creds.euid, creds.caps[0][0] & (1 << 23) != 0)
+    };
+    let process = target.process.upgrade().ok_or(Errno::ESRCH)?;
+    let creds = process.inner_exclusive_access();
+    let mut thread = target.inner_exclusive_access();
+    if thread.exit_code.is_some() {
+        return Err(Errno::ESRCH);
+    }
+    let old = thread.sched;
+    let mut next = attr;
+    if keep_policy {
+        next = crate::task::SchedAttr { priority: attr.priority, ..old };
+    } else {
+        if attr.flags & SCHED_KEEP_POLICY != 0 {
+            next.policy = old.policy;
+        }
+        if attr.flags & SCHED_KEEP_PARAMS != 0 {
+            next = crate::task::SchedAttr { policy: next.policy, flags: attr.flags, ..old };
+        }
+    }
+
+    let maximum = sys_sched_get_priority_max(next.policy as i32)? as u32;
+    let minimum = sys_sched_get_priority_min(next.policy as i32)? as u32;
+    if !(minimum..=maximum).contains(&next.priority) || next.flags & !0x7f != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if next.flags & SCHED_UTIL_FLAGS != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if next.policy == 6 {
+        if next.period == 0 {
+            next.period = next.deadline;
+        }
+        if next.runtime < 1024 || next.runtime > next.deadline || next.deadline > next.period
+            || next.period > i64::MAX as u64
+        {
+            return Err(Errno::EINVAL);
+        }
+        next.nice = old.nice;
+    } else {
+        next.flags &= !SCHED_DEADLINE_FLAGS;
+        next.runtime = 0;
+        next.deadline = 0;
+        next.period = 0;
+        next.nice = if matches!(next.policy, 0 | 3) { next.nice.clamp(-20, 19) } else { old.nice };
+    }
+    if !privileged && (euid != creds.uid && euid != creds.euid
+        || next.policy == 6 || maximum != 0 && (next.policy != old.policy || next.priority > old.priority)
+        || next.nice < old.nice || old.flags & SCHED_RESET_ON_FORK & !next.flags != 0)
+    {
+        return Err(Errno::EPERM);
+    }
+    next.flags &= SCHED_RESET_ON_FORK | SCHED_DEADLINE_FLAGS;
+    thread.sched = next;
+    Ok(0)
+}
+
+pub fn sys_sched_setattr(pid: i32, ptr: *mut u8, flags: u32) -> SysResult {
+    if pid < 0 || ptr.is_null() || flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let token = current_user_token();
+    let size = try_read_user(token, ptr.cast::<u32>()).ok_or(Errno::EFAULT)? as usize;
+    let size = if size == 0 { SCHED_ATTR_V0 } else { size };
+    let result = if (SCHED_ATTR_V0..=PAGE_SIZE).contains(&size) {
+        super::user_abi::read_sized_abi::<crate::task::SchedAttr>(token, ptr, size)
+    } else {
+        Err(Errno::E2BIG)
+    };
+    let attr = match result {
+        Err(Errno::E2BIG) => {
+            try_write_user(token, ptr.cast::<u32>(), SCHED_ATTR_SIZE as u32).ok_or(Errno::EFAULT)?;
+            return Err(Errno::E2BIG);
+        }
+        other => other?,
+    };
+    if attr.policy > i32::MAX as u32 || attr.flags & SCHED_UTIL_FLAGS != 0 && size < SCHED_ATTR_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    set_sched(&sched_task(pid)?, attr, false)
+}
+
+pub fn sys_sched_getattr(pid: i32, ptr: *mut u8, size: u32, flags: u32) -> SysResult {
+    let size = size as usize;
+    if pid < 0 || ptr.is_null() || flags != 0 || !(SCHED_ATTR_V0..=PAGE_SIZE).contains(&size) {
+        return Err(Errno::EINVAL);
+    }
+    let target = sched_task(pid)?;
+    let mut attr = target.inner_exclusive_access().sched;
+    if (ptr as usize).checked_add(size).map_or(true, |end| end > USER_END) {
+        return Err(Errno::EFAULT);
+    }
+    let copied = size.min(SCHED_ATTR_SIZE);
+    attr.size = copied as u32;
+    attr.util_min = 0;
+    attr.util_max = 1024;
+    super::user_abi::write_user_bytes(current_user_token(), ptr, &super::user_abi::abi_bytes(&attr)[..copied])?;
+    Ok(0)
+}
+
+pub fn sys_sched_getscheduler(pid: i32) -> SysResult {
+    let target = sched_task(pid)?;
+    let attr = target.inner_exclusive_access().sched;
+    Ok(attr.policy as usize | if attr.flags & SCHED_RESET_ON_FORK != 0 { 0x4000_0000 } else { 0 })
 }
 
 pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const u8) -> SysResult {
-    const SCHED_RESET_ON_FORK: i32 = 0x4000_0000;
-    if pid < 0 || param.is_null() {
+    let base = policy & !0x4000_0000;
+    if pid < 0 || param.is_null() || !matches!(base, 0 | 1 | 2 | 3 | 5) {
         return Err(Errno::EINVAL);
     }
-    let base_policy = policy & !SCHED_RESET_ON_FORK;
-    if policy != base_policy && (policy & !SCHED_RESET_ON_FORK) != base_policy {
-        return Err(Errno::EINVAL);
-    }
-    if !matches!(base_policy, 0 | 1 | 2 | 3 | 5) {
-        return Err(Errno::EINVAL);
-    }
-    let target = match sched_target_process(pid) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let Some(prio) = try_read_user(current_user_token(), param as *const i32) else {
-        return Err(Errno::EFAULT);
-    };
-    if matches!(base_policy, 1 | 2) {
-        if !(1..=99).contains(&prio) {
-            return Err(Errno::EINVAL);
-        }
-        let caller = current_process();
-        let ci = caller.inner_exclusive_access();
-        if ci.euid != 0 && (ci.caps[0][0] & (1 << 23)) == 0 {
-            return Err(Errno::EPERM); // EPERM (CAP_SYS_NICE)
-        }
-    } else if prio != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let mut ti = target.inner_exclusive_access();
-    ti.sched_policy = base_policy as u32;
-    ti.sched_priority = prio;
-    Ok(0)
+    let target = sched_task(pid)?;
+    let priority = try_read_user(current_user_token(), param.cast::<u32>()).ok_or(Errno::EFAULT)?;
+    let nice = target.inner_exclusive_access().sched.nice;
+    set_sched(&target, crate::task::SchedAttr {
+        policy: base as u32,
+        flags: if policy & 0x4000_0000 != 0 { SCHED_RESET_ON_FORK } else { 0 },
+        nice,
+        priority,
+        ..Default::default()
+    }, false)
 }
 
 pub fn sys_sched_setparam(pid: i32, param: *const u8) -> SysResult {
     if pid < 0 || param.is_null() {
         return Err(Errno::EINVAL);
     }
-    let target = match sched_target_process(pid) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let Some(prio) = try_read_user(current_user_token(), param as *const i32) else {
-        return Err(Errno::EFAULT);
-    };
-    let cur_policy = target.inner_exclusive_access().sched_policy;
-    if matches!(cur_policy, 1 | 2) {
-        if !(1..=99).contains(&prio) {
-            return Err(Errno::EINVAL);
-        }
-        let caller = current_process();
-        let ci = caller.inner_exclusive_access();
-        if ci.euid != 0 && (ci.caps[0][0] & (1 << 23)) == 0 {
-            return Err(Errno::EPERM);
-        }
-    } else if prio != 0 {
-        return Err(Errno::EINVAL);
-    }
-    target.inner_exclusive_access().sched_priority = prio;
-    Ok(0)
+    let target = sched_task(pid)?;
+    let priority = try_read_user(current_user_token(), param.cast::<u32>()).ok_or(Errno::EFAULT)?;
+    set_sched(&target, crate::task::SchedAttr { priority, ..Default::default() }, true)
 }
 
-/// sched_getparam(121)：写一个 4 字节的 sched_priority
 pub fn sys_sched_getparam(pid: i32, param: *mut u8) -> SysResult {
     if pid < 0 || param.is_null() {
         return Err(Errno::EINVAL);
     }
-    let target = match sched_target_process(pid) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let prio = target.inner_exclusive_access().sched_priority;
-    if try_write_user(current_user_token(), param as *mut i32, prio).is_none() {
-        return Err(Errno::EFAULT);
-    }
+    let priority = sched_task(pid)?.inner_exclusive_access().sched.priority;
+    try_write_user(current_user_token(), param.cast::<u32>(), priority).ok_or(Errno::EFAULT)?;
     Ok(0)
 }
 
@@ -1461,7 +1557,7 @@ pub fn sys_mprotect(addr: usize, len: usize, prot: usize) -> SysResult {
     result.map(|_| 0)
 }
 
-pub fn sys_madvise(addr: usize, len: usize, advice: usize) -> SysResult {
+pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     if addr % PAGE_SIZE != 0 {
         return Err(Errno::EINVAL);
     }
@@ -1471,9 +1567,9 @@ pub fn sys_madvise(addr: usize, len: usize, advice: usize) -> SysResult {
     if len == 0 {
         return Ok(0);
     }
-    let Some(range) = round_mapping_size(len).and_then(|size| page_range(addr, size)) else {
-        return Err(Errno::EINVAL);
-    };
+    let size = round_mapping_size(len).ok_or(Errno::EINVAL)?;
+    addr.checked_add(size).ok_or(Errno::EINVAL)?;
+    let range = page_range(addr, size).ok_or(Errno::ENOMEM)?;
     let process = current_process();
     let result = process.inner_exclusive_access().memory_set.madvise(range, advice);
     result.map(|_| 0)
@@ -1595,7 +1691,9 @@ pub fn sys_capset(hdrp: *mut u32, datap: *const u32) -> SysResult {
         if (ne & !np) != 0 || (np & !op) != 0 {
             return Err(Errno::EPERM); // EPERM: eff must be subset of perm, perm cannot exceed old perm
         }
-        if !has_setpcap && (ni & !(oi | op)) != 0 {
+        if (ni & !(oi | inner.cap_bounding[w])) != 0
+            || !has_setpcap && (ni & !(oi | op)) != 0
+        {
             return Err(Errno::EPERM); // EPERM: inh cannot exceed old inh | old perm without CAP_SETPCAP
         }
     }
@@ -1682,23 +1780,23 @@ pub fn sys_prctl(option: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usi
             UserBuffer::new(bufs).copy_from(&comm);
             Ok(0)
         }
-        23 => {
-            // PR_CAPBSET_READ
-            if arg2 > 40 { Err(Errno::EINVAL) } else { Ok(1) }
-        }
-        24 => {
-            // PR_CAPBSET_DROP
+        23 | 24 => {
+            // PR_CAPBSET_READ / PR_CAPBSET_DROP
             if arg2 > 40 {
-                Err(Errno::EINVAL)
-            } else {
-                let proc = current_process();
-                let inner = proc.inner_exclusive_access();
-                if inner.euid != 0 && (inner.caps[0][0] & (1 << 8)) == 0 {
-                    Err(Errno::EPERM)
-                } else {
-                    Ok(0)
-                }
+                return Err(Errno::EINVAL);
             }
+            let proc = current_process();
+            let mut inner = proc.inner_exclusive_access();
+            let word = arg2 / 32;
+            let mask = 1 << (arg2 % 32);
+            if option == 23 {
+                return Ok(usize::from(inner.cap_bounding[word] & mask != 0));
+            }
+            if inner.caps[0][0] & (1 << 8) == 0 {
+                return Err(Errno::EPERM);
+            }
+            inner.cap_bounding[word] &= !mask;
+            Ok(0)
         }
         29 => {
             // PR_SET_TIMERSLACK
@@ -1803,14 +1901,14 @@ pub fn sys_getpriority(which: usize, who: i32) -> SysResult {
         Ok(t) => t,
         Err(e) => return Err(e),
     };
-    let mut best = 19i8;
+    let mut best = 19;
     for p in targets {
-        let n = p.inner_exclusive_access().nice;
+        let n = p.inner_exclusive_access().get_task(0).inner_exclusive_access().sched.nice;
         if n < best {
             best = n;
         }
     }
-    Ok((20 - i32::from(best)) as usize)
+    Ok((20 - best) as usize)
 }
 
 pub fn sys_setpriority(which: usize, who: i32, prio: i32) -> SysResult {
@@ -1818,7 +1916,7 @@ pub fn sys_setpriority(which: usize, who: i32, prio: i32) -> SysResult {
         Ok(t) => t,
         Err(e) => return Err(e),
     };
-    let clamped = prio.clamp(-20, 19) as i8;
+    let clamped = prio.clamp(-20, 19);
     let (caller_uid, caller_euid, has_nice_cap) = {
         let c = current_process();
         let ci = c.inner_exclusive_access();
@@ -1830,13 +1928,13 @@ pub fn sys_setpriority(which: usize, who: i32, prio: i32) -> SysResult {
             if caller_euid != inner.uid && caller_euid != inner.euid && caller_uid != inner.uid {
                 return Err(Errno::EPERM); // EPERM
             }
-            if clamped < inner.nice {
+            if clamped < inner.get_task(0).inner_exclusive_access().sched.nice {
                 return Err(Errno::EACCES); // EACCES when unprivileged tries to lower nice
             }
         }
     }
     for p in targets {
-        p.inner_exclusive_access().nice = clamped;
+        p.inner_exclusive_access().get_task(0).inner_exclusive_access().sched.nice = clamped;
     }
     Ok(0)
 }
@@ -1905,13 +2003,12 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
         }
     }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
-    let res = if flags & 1 != 0 {
-        inner.memory_set.check_user_range(&range, MapPermission::empty())
-    } else {
-        drop(inner);
-        crate::mm::populate_process_range(&proc, range)
-    };
-    res.map(|_| 0)
+    drop(inner);
+    if flags & 1 == 0 {
+        crate::mm::populate_process_range(&proc, range.clone())?;
+    }
+    proc.inner_exclusive_access().memory_set.set_vma_lock(range, true)?;
+    Ok(0)
 }
 
 pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
@@ -1932,7 +2029,7 @@ pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
     current_process()
         .inner_exclusive_access()
         .memory_set
-        .check_user_range(&range, MapPermission::empty())
+        .set_vma_lock(range, false)
         .map(|_| 0)
 }
 

@@ -166,13 +166,13 @@ pub fn sys_eventfd2(initval: u32, flags: u32) -> SysResult {
     let file = Arc::new(EventFdFile {
         semaphore: flags & EFD_SEMAPHORE != 0,
         flags: AtomicU32::new(flags & EFD_NONBLOCK),
-        inner: IrqSpinLock::new(EventFdInner {
+        inner: IrqSpinLock::new_leveled(EventFdInner {
                 counter: u64::from(initval),
                 read_gen: u64::from(initval > 0),
                 write_gen: 1,
                 readers: HxWaitQueue::new(),
                 writers: HxWaitQueue::new(),
-            }),
+            }, 5, "Eventfd"),
     });
     install(file, flags & EFD_CLOEXEC != 0)
 }
@@ -198,7 +198,7 @@ pub struct TimerFdFile {
 
 lazy_static! {
     static ref ARMED_TIMERFDS: IrqSpinLock<BTreeMap<usize, Weak<dyn OpenFile>>> =
-        IrqSpinLock::new(BTreeMap::new());
+        IrqSpinLock::new_leveled(BTreeMap::new(), 5, "Armed timerfds");
 }
 
 fn timerfd_delay_ms(remaining_ns: u64) -> usize {
@@ -384,12 +384,12 @@ pub fn sys_timerfd_create(clockid: i32, flags: u32) -> SysResult {
         waiters: HxWaitQueue::new(),
         clockid,
         flags: AtomicU32::new(flags & TFD_NONBLOCK),
-        inner: IrqSpinLock::new(TimerFdInner {
+        inner: IrqSpinLock::new_leveled(TimerFdInner {
                 deadline_ns: 0,
                 interval_ns: 0,
                 set_gen: 1,
                 expiry_notified: false,
-            }),
+            }, 5, "Timerfd"),
     });
     install(file, flags & TFD_CLOEXEC != 0)
 }
@@ -614,7 +614,7 @@ pub fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: u32) ->
     if fd == -1 {
         let file = Arc::new(SignalFdFile {
         waiters: HxWaitQueue::new(),
-            mask: IrqSpinLock::new(mask),
+            mask: IrqSpinLock::new_leveled(mask, 5, "Signalfd mask"),
             flags: AtomicU32::new(flags & SFD_NONBLOCK),
         });
         install(file, flags & SFD_CLOEXEC != 0)

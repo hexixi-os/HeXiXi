@@ -337,7 +337,7 @@ impl Ext4Storage {
             // 块组描述符表紧跟在超级块所在块之后：(first_data_block + 1) 号块
             group_desc_offset: (first_data_block + 1) * block_size as u64,
             group_desc_size: desc_size,
-            write_lock: SleepMutex::new(()),
+            write_lock: SleepMutex::new_leveled((), 1, "EXT4 write transaction"),
             active_inodes: IrqSpinLock::new(BTreeMap::new()),
             lookup_cache: IrqSpinLock::new(VecDeque::new()),
             directory_cache: IrqSpinLock::new(VecDeque::new()),
@@ -566,9 +566,7 @@ impl Ext4Storage {
             inode: inode.ino,
             index,
         };
-        page_cache::get_or_load(key, access, |bytes| {
-            self.read_file_at(inode, index * PAGE_SIZE as u64, bytes);
-        })
+        page_cache::get_or_load(key, access, |bytes| self.load_raw_page(inode, index, bytes))
         .ok()
         .flatten()
     }
@@ -602,9 +600,14 @@ impl Ext4Storage {
         len
     }
 
-    pub(super) fn load_raw_page(&self, inode: &Inode, page_idx: u64, buf: &mut [u8]) {
+    pub(super) fn load_raw_page(&self, inode: &Inode, page_idx: u64, buf: &mut [u8]) -> SysResult<()> {
         buf.fill(0);
-        self.read_file_at(inode, page_idx * PAGE_SIZE as u64, buf);
+        let offset = page_idx * PAGE_SIZE as u64;
+        let expected = inode.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+        if self.read_file_at(inode, offset, buf) != expected {
+            return Err(Errno::EIO);
+        }
+        Ok(())
     }
 
     pub fn list_dir(&self, inode: &Inode) -> Vec<(String, u32, u8)> {

@@ -1,6 +1,7 @@
 use super::{read_ticks, sbi, timer_frequency};
 use crate::traits::MAX_CPUS;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use hx_mm_types::{VirtAddr, PAGE_SIZE};
 
 pub const MAX_HARTS: usize = MAX_CPUS;
 const SUPPORTED_HARTS: usize = (1 << MAX_HARTS) - 1;
@@ -67,8 +68,8 @@ pub fn next_hart() -> usize {
     mask.trailing_zeros() as usize
 }
 
-pub(super) fn flush_remote(va: Option<usize>) {
-    let remote = ONLINE.load(Ordering::Acquire) & !(1 << super::hart_id());
+pub(crate) fn flush_remote(cpu_mask: usize, va: Option<VirtAddr>) {
+    let remote = ONLINE.load(Ordering::Acquire) & cpu_mask;
     if remote != 0 {
         // Keep only one synchronous RFENCE in the firmware at a time. Other
         // harts stay in S-mode and can still receive the M-mode fence interrupt.
@@ -78,8 +79,10 @@ pub(super) fn flush_remote(va: Option<usize>) {
         {
             core::hint::spin_loop();
         }
+        // Publish the PTE writes even for a remote-only request.
+        fence(Ordering::SeqCst);
         let res = match va {
-            Some(addr) => sbi::remote_sfence_vma_page(remote, addr),
+            Some(addr) => sbi::remote_sfence_vma_page(remote, addr.as_raw() & !(PAGE_SIZE - 1)),
             None => sbi::remote_sfence_vma(remote),
         };
         RFENCE_IN_PROGRESS.store(false, Ordering::Release);

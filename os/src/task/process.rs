@@ -1,7 +1,7 @@
 use crate::sync::HxWaitQueue;
 use hx_abi::Errno;
 use hx_abi::SysResult;
-use super::id::{try_kstack_alloc, RecycleAllocator};
+use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
@@ -77,15 +77,14 @@ pub struct ProcessControlBlockInner {
     pub root: Arc<Dentry>,
     pub executable: Option<String>,
     pub cmdline: Option<Arc<[u8]>>,
-    pub(crate) nice: i8,
-    pub(crate) sched_policy: u32,
-    pub(crate) sched_priority: i32,
     pub(crate) pdeathsig: u8,
+    pub(crate) exit_signal: usize,
     pub(crate) dumpable: u8,
     pub(crate) keepcaps: bool,
     pub(crate) no_new_privs: bool,
     pub(crate) timerslack_ns: u64,
     pub(crate) caps: [[u32; 3]; 2],
+    pub(crate) cap_bounding: [u32; 2],
     pub(crate) shm_attachments: Vec<ShmAttachment>,
     /// 堆起始（可增长下界）
     pub brk_base: usize,
@@ -224,6 +223,7 @@ impl ProcessControlBlock {
         Err(Errno::ESRCH)
     }
 
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessControlBlockInner> {
         self.inner.lock()
     }
@@ -255,7 +255,7 @@ impl ProcessControlBlock {
         };
         let process = Arc::new(Self {
             pid: pid_handle,
-            inner: IrqSpinLock::new(ProcessControlBlockInner {
+            inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
                     memory_set,
@@ -297,15 +297,14 @@ impl ProcessControlBlock {
                     root: crate::fs::root_dentry(),
                     executable: executable.map(String::from),
                     cmdline: None,
-                    nice: 0,
-                    sched_policy: 0,
-                    sched_priority: 0,
                     pdeathsig: 0,
+                    exit_signal: 17,
                     dumpable: 1,
                     keepcaps: false,
                     no_new_privs: false,
                     timerslack_ns: 50_000,
-                    caps: [[u32::MAX, u32::MAX, 0]; 2],
+                    caps: [[u32::MAX, u32::MAX, 0], [0x1ff, 0x1ff, 0]],
+                    cap_bounding: [u32::MAX, 0x1ff],
                     shm_attachments: Vec::new(),
                     brk_base: 0,
                     brk: 0,
@@ -321,7 +320,7 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                }),
+                }, 2, "Process address space and resources"),
         });
         // create a main thread, we should allocate ustack and trap_cx here
         let task = Arc::new(TaskControlBlock::new(
@@ -330,16 +329,13 @@ impl ProcessControlBlock {
             true,
         ));
         // prepare trap_cx of main thread
-        let task_inner = task.inner_exclusive_access();
-        let trap_cx = task_inner.get_trap_cx();
-        let ustack_top = task_inner.res.as_ref().unwrap().ustack_top();
-        let initial_sp = Self::initial_stack(
-            process.inner_exclusive_access().get_user_token(),
-            ustack_top,
-            &[],
-        );
+        let (trap_cx, ustack_top) = {
+            let task_inner = task.inner_exclusive_access();
+            (task_inner.get_trap_cx(), task_inner.res.as_ref().unwrap().ustack_top())
+        };
+        let token = process.inner_exclusive_access().get_user_token();
+        let initial_sp = Self::initial_stack(token, ustack_top, &[]);
         let kstack_top = task.kstack.get_top();
-        drop(task_inner);
         *trap_cx = TrapContext::new_user(
             elf.entry,
             initial_sp,
@@ -352,8 +348,6 @@ impl ProcessControlBlock {
         process_inner.tasks.push(Some(Arc::clone(&task)));
         drop(process_inner);
         insert_into_pid2process(process.getpid(), Arc::clone(&process));
-        // add main thread to scheduler
-        add_task(task);
         process
     }
 
@@ -365,9 +359,11 @@ impl ProcessControlBlock {
         inner.cmdline = Some(args.iter().flat_map(|arg| arg.bytes().chain(core::iter::once(0)))
             .take(PAGE_SIZE).collect::<Vec<_>>().into());
         drop(inner);
-        let inner = task.inner_exclusive_access();
-        let stack_top = inner.res.as_ref().unwrap().ustack_top();
-        inner.get_trap_cx().set_sp(Self::initial_stack(token, stack_top, args));
+        let (trap_cx, stack_top) = {
+            let inner = task.inner_exclusive_access();
+            (inner.get_trap_cx(), inner.res.as_ref().unwrap().ustack_top())
+        };
+        trap_cx.set_sp(Self::initial_stack(token, stack_top, args));
     }
 
     fn initial_stack(token: usize, mut sp: usize, args: &[&str]) -> usize {
@@ -433,11 +429,16 @@ impl ProcessControlBlock {
         for attachment in old_attachments {
             shm_detach_id(attachment.id, self.getpid());
         }
-        // substitute memory_set
-        self.inner_exclusive_access().memory_set = memory_set;
-        // then we alloc user resource for main thread again
-        // since memory_set has been changed
         let task = self.inner_exclusive_access().get_task(0);
+        let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
+        let trap_cx_ppn = TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid);
+        let old = {
+            let mut inner = self.inner_exclusive_access();
+            super::processor::replace_current_address_space(memory_set.active_cpus());
+            core::mem::replace(&mut inner.memory_set, memory_set)
+        };
+        drop(old);
+        // The new address space already contains the main thread's stack and trap frame.
         let mut task_inner = task.inner_exclusive_access();
         task_inner.clear_child_tid = 0;
         task_inner.robust_list = 0;
@@ -450,8 +451,7 @@ impl ProcessControlBlock {
             task_inner.comm = comm;
         }
         task_inner.res.as_mut().unwrap().ustack_base = elf.stack_base;
-        task_inner.res.as_mut().unwrap().alloc_user_res();
-        task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
+        task_inner.trap_cx_ppn = trap_cx_ppn;
         drop(task_inner);
         let (uid, euid, gid, egid, close_fds) = {
             let mut pinner = self.inner_exclusive_access();
@@ -493,8 +493,7 @@ impl ProcessControlBlock {
         }
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
-        let mut task_inner = task.inner_exclusive_access();
-        let mut sp = task_inner.res.as_mut().unwrap().ustack_top();
+        let mut sp = elf.stack_base + USER_STACK_SIZE;
         let argc = args.len();
 
         // 环境变量字符串（和参数字符串一样放高地址）
@@ -587,15 +586,14 @@ impl ProcessControlBlock {
             write_user(new_token, (base + (3 + argc + envc + i * 2) * sz) as *mut usize, *t);
             write_user(new_token, (base + (4 + argc + envc + i * 2) * sz) as *mut usize, *v);
         }
-        let user_sp = base;
-        // initialize trap_cx
-        *task_inner.get_trap_cx() = TrapContext::new_user(
+        let trap_cx = TrapContext::new_user(
             elf.start_entry,
-            user_sp,
+            base,
             KERNEL_SPACE.lock().token(),
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
+        *task.inner_exclusive_access().get_trap_cx() = trap_cx;
         Ok(())
     }
 
@@ -603,8 +601,12 @@ impl ProcessControlBlock {
     pub fn fork(
         self: &Arc<Self>,
         stack: usize,
+        tls: Option<usize>,
+        exit_signal: usize,
+        clear_sighand: bool,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
+        pid: Option<PidHandle>,
     ) -> SysResult<usize> {
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
@@ -620,15 +622,23 @@ impl ProcessControlBlock {
         new_fd_table.extend(parent.fd_table.iter().cloned());
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
         let memory_set = parent.memory_set.fork()?;
-        let pid = Arc::new(pid_alloc());
+        let pid = Arc::new(pid.unwrap_or_else(pid_alloc));
         let shm_cloned = parent.shm_attachments.clone();
         for attachment in &shm_cloned {
             crate::syscall::sysvipc::shm_attach_id(attachment.id);
         }
+        let mut signal_actions = parent.signal_actions;
+        if clear_sighand {
+            for action in &mut signal_actions {
+                if action.handler != 1 {
+                    *action = Default::default();
+                }
+            }
+        }
         // create child process pcb
         let child = Arc::new(Self {
             pid,
-            inner: IrqSpinLock::new(ProcessControlBlockInner {
+            inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
                     memory_set,
@@ -663,15 +673,14 @@ impl ProcessControlBlock {
                     root: parent.root.clone(),
                     executable: parent.executable.clone(),
                     cmdline: parent.cmdline.clone(),
-                    nice: parent.nice,
-                    sched_policy: parent.sched_policy,
-                    sched_priority: parent.sched_priority,
                     pdeathsig: 0,
+                    exit_signal,
                     dumpable: parent.dumpable,
                     keepcaps: parent.keepcaps,
                     no_new_privs: parent.no_new_privs,
                     timerslack_ns: parent.timerslack_ns,
                     caps: parent.caps,
+                    cap_bounding: parent.cap_bounding,
                     shm_attachments: shm_cloned,
                     brk_base: 0,
                     brk: 0,
@@ -679,7 +688,7 @@ impl ProcessControlBlock {
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
-                    signal_actions: parent.signal_actions,
+                    signal_actions,
                     signal_pending: 0,
                     signal_info: Default::default(),
                     legacy_thread_exit: parent.legacy_thread_exit,
@@ -687,15 +696,15 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                }),
+                }, 2, "Process address space and resources"),
         });
         // 子进程继承父进程的工作目录与堆/mmap 指针
         let parent_cpu_limit = parent.resource_limits[0];
-        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity) = {
+        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
             let parent_task = parent.get_task(0);
             let thread = parent_task.inner_exclusive_access();
             (thread.res.as_ref().unwrap().ustack_base(), *thread.get_trap_cx(),
-             thread.signal_mask, thread.alt_stack, thread.cpu_affinity)
+             thread.signal_mask, thread.alt_stack, thread.cpu_affinity, thread.sched.for_fork())
         };
         let (brk_base, brk, mmap_top) = (parent.brk_base, parent.brk, parent.mmap_top);
         drop(parent);
@@ -722,6 +731,7 @@ impl ProcessControlBlock {
         let mut task_inner = task.inner_exclusive_access();
         task_inner.signal_mask = signal_mask;
         task_inner.alt_stack = alt_stack;
+        task_inner.sched = sched;
         task_inner.set_child_tid = set_child_tid;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
@@ -729,6 +739,9 @@ impl ProcessControlBlock {
         trap_cx.set_kernel_sp(task.kstack.get_top());
         if stack != 0 {
             trap_cx.set_sp(stack);
+        }
+        if let Some(tls) = tls {
+            trap_cx.set_tls(tls);
         }
         trap_cx.set_return_value(0);
         drop(task_inner);

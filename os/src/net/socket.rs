@@ -252,7 +252,7 @@ impl SocketFile {
     fn from_state(kind: Kind, state: State) -> Arc<Self> {
         Arc::new(Self {
             kind,
-            state: IrqSpinLock::new(state),
+            state: IrqSpinLock::new_leveled(state, 5, "INET socket"),
         })
     }
 

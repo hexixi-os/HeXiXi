@@ -330,6 +330,229 @@ Linux 语义对照见 [信号实现](https://github.com/torvalds/linux/blob/v6.1
 - **专项回归全绿**：`test_page_cache_policy.sh`（固定/动态 × `lru`/`adaptive`、`mixed128`/`reuse`）、`test_page_cache_reclaim.sh`（4 核 128 MiB）、`test_ext4.sh`（含 16 分片 LRU/Adaptive/可写持久化）、`test_overlay_fs.sh`、`test_mmap_vma.sh`、`test_fork_cow.sh`、`test_smp_scale.sh`（双架构 2/4/8 核 6/6）。
 - **官方原盘双核 `basic --strict`**：RV64 与 LA64 双库均为 **102/102**。
 
+### PR-37 PR-36 基线 2025 初赛 24 组全量复测与回归清零
+
+以 `668ce92e`（PR-36）为基线，使用 macOS 原生 QEMU 11.1.3、单核、1 GiB RAM、`--legacy-image --timeout 120` 串行复测完整 24 组 2025 初赛原盘矩阵（全矩阵 0 次内核 panic）。
+
+1. **发现并修复的回归**：
+   - 首轮 24 组复测暴露双架构 `lmbench-musl` / `lmbench-glibc` 启动失败（`mkdir: can't create directory '/': Resource busy`）。根因为 VFS 五层重构后 `resolve_parent_at("/")` 返回 `Errno::EBUSY`，而创建类系统调用未按 POSIX/Linux 语义映射为 `Errno::EEXIST`。
+   - 在 `os/src/syscall/fs.rs` 新增 `resolve_create_parent_at`，为 `sys_mkdirat`、`sys_symlinkat`、`sys_linkat`、`sys_mknodat` 统一将根目录 `EBUSY` 映射为 `EEXIST`。修复后双架构 `lmbench` 全部 `--strict` 完整通过。
+2. **24 组最新全量基线（对比 PR-26 历史全矩阵，0 次内核 panic）**：
+
+| 测试组 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc |
+|---|---:|---:|---:|---:|
+| `basic` | **102/102** (1.52 s) | **102/102** (1.56 s) | **102/102** (1.32 s) | **102/102** (1.31 s) |
+| `busybox` | **54/55** (2.66 s) | **54/55** (2.55 s) | **54/55** (2.07 s) | **54/55** (2.01 s) |
+| `lua` | **9/9** (0.45 s) | **9/9** (0.45 s) | **9/9** (0.24 s) | **9/9** (0.24 s) |
+| `libctest` | **217/220** (5.65 s) | **179/220** (17.49 s) | **217/220** (4.87 s) | **179/220** (13.47 s) |
+| `libcbench` | **27/27** (6.32 s) | **27/27** (4.64 s) | **27/27** (2.47 s) | **27/27** (1.82 s) |
+| `lmbench`（修复后） | **complete** (113.05 s, `ENOUGH=100ms`) | **complete** (55.27 s) | **complete** (45.16 s) | **complete** (54.30 s) |
+| `unixbench`（120 s 限时） | timeout | timeout | timeout | timeout |
+| `iozone`（20 项总分） | **26.17** (90.94 s) | **28.77** (92.28 s) | **31.66** (86.80 s) | **31.92** (87.59 s) |
+| `cyclictest` | **complete** (67.48 s) | **complete** (69.06 s) | complete (26.89 s, 0/4) | **complete** (47.81 s) |
+| `ltp`（1,394 项，exit0 / `Summary.passed`） | **720 / 3,712** (79.12 s) | **731 / 3,722** (91.33 s) | **728 / 3,734** (58.22 s) | **736 / 3,759** (65.48 s) |
+| `iperf` | **6/6** (12.66 s) | **6/6** (12.68 s) | **6/6** (12.41 s) | **6/6** (12.44 s) |
+| `netperf` | **5/5** (8.53 s) | **5/5** (8.57 s) | **5/5** (8.31 s) | **5/5** (8.39 s) |
+
+> 注：RV64 `lmbench-musl` 因内核变快通过了自动校准（`ENOUGH=100000 us`，未回退到 `5000 us` smoke 采样），单组在 113.05 s 完整完成全部 24 条测项（退出码 0）；四组 `iperf` 在本次串行矩阵与双核回归中均稳定 **6/6（0 error）**；四组 LTP 退出码 0 通过数较 PR-26 提升 21~29 项、耗时缩短 5~21 s。
+
+3. **双架构双核（`SMP=1`, `--smp 2`, `--strict`）核心初赛组验收**：
+   - **RV64 双核**：`basic` 102/102（1.59 s / 1.53 s）、`busybox` 54/55（2.68 s / 2.60 s）、`lua` 9/9（0.40 s / 0.45 s）、`iperf` **6/6**（12.52 s / 12.58 s，0 error）。
+   - **LA64 双核**：`basic` 102/102（1.30 s / 1.32 s）、`busybox` 54/55（2.00 s / 2.03 s）、`lua` 9/9（0.24 s / 0.24 s）、`iperf` **6/6**（12.36 s / 12.37 s，0 error）。
+4. **构建与宿主机单测**：`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 均 **0 条告警**；宿主机单测 **55/55 全绿**。
+
+### PR-38 2025 初赛 LTP ABI 定向复测
+
+与 PR-37 使用相同 SHA-256 的 2025 官方原盘和判分器。QEMU 11.1.3，双架构单核，每组 1 GiB，单组宿主超时 120 s。复测通过 `run_official_matrix.py` 运行 `basic busybox libctest ltp --legacy-image --strict`。LTP 统计串口中测例退出码 0 的次数，以及各用例输出的 `Summary.passed` 总和。
+
+#### 完整矩阵 PR-37 → PR-38 首轮
+
+四组均按原顺序运行了 1,394 项，正常完成，内核 panic 为 0。下表为后续单例修订前的完整实测。
+
+| 平台 | 退出码 0 通过数（净增） | `Summary.passed`（净增） | PR-38 耗时 |
+|---|---:|---:|---:|
+| RV64 musl | 720 → **732（+12）** | 3,712 → **3,744（+32）** | 84.34 s |
+| RV64 glibc | 731 → **742（+11）** | 3,722 → **3,751（+29）** | 88.88 s |
+| LA64 musl | 728 → **737（+9）** | 3,734 → **3,751（+17）** | 59.18 s |
+| LA64 glibc | 736 → **745（+9）** | 3,759 → **3,712（−47）** | 64.94 s |
+
+`basic` 四组均为 **102/102**，`busybox` 四组均为 **54/55**，`libctest` 双架构 musl **217/220**、glibc **179/220**，均与 PR-37 一致。四组的 `renameat201/202`、`sched_setattr01`、`sched_getattr01/02`、`madvise02/03/10`、`tgkill02`、`capset02` 均由非零退出变为退出 0。`clone301` 的两项子进程退出信号验证通过，`clone302` 的 `Summary.passed` 从 1 增至 12。
+
+LA64 glibc 的 `execve05` 在复制辅助程序时中止，单项从 64 条通过断言降至 0。`access02` 的执行子项收到 `EOPNOTSUPP`，`execveat01/02` 和 `pipe2_02` 也在复制辅助程序时中止。另有四组 `madvise01` 从退出 0 变为 1，原因是有效的 `MADV_REMOVE` 请求现在收到 `EOPNOTSUPP`，底层打洞操作仍待实现。LA64 musl 的 `shmctl01` 日志记录了测例限时退出。
+
+#### 构建与专项回归
+
+- 宿主机指定八个 crate 共 **55/55** 项通过。VFS 单测共用 `hx-sync` 的单 CPU 启动桩，在测试内串行使用该桩，避免多个宿主线程共用 IRQ 嵌套计数。
+- 首轮完整验收的 `make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 均成功，分别为 **0、0、0、0 条告警**。
+- RV64 合成探针在可写 EXT4 上通过目录和普通文件跨目录交换、缺失目标、目录循环、非法标志组合与跨挂载检查。探针同时通过共享 futex 唤醒与转移、比较失败、同址转移，以及 `clone3` 结构体大小、坏地址、显式 TID 分配与回收检查。
+- `test_vfs_abi.sh` 双架构单核和双核均通过，`test_pipe_wait.sh` 双架构双核均通过。RV64 的 `test_mmap_vma.sh` 和 `test_fork_cow.sh` 通过。`test_overlay_fs.sh` 首轮的跨挂载断言仍期待 `EROFS`，按 Linux 的 `EXDEV` 更新断言并加入双向交换检查后通过复核。[Linux renameat2 ABI](https://man7.org/linux/man-pages/man2/renameat2.2.html)
+- 评测日志目录为 `~/oscomp-work/pr38/acceptance.S6ZO5c`。探针源码和串口位于同级的 `abi-probe` 目录。
+
+#### 矩阵后的定向修订
+
+glibc 的 `posix_spawn` 使用 `CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND`，会在 `clone3` 返回 `EINVAL` 时回退到旧 clone 接口。首轮 `EOPNOTSUPP` 阻止了回退。修订版对当前内核无法提供的独立进程地址空间共享返回 `EINVAL`，并为常规 fork 型 `clone3` 实现 `CLONE_CLEAR_SIGHAND`。LA64 修订版单核构建零告警，探针验证了子进程的自定义处理器恢复默认、继承忽略状态，以及父进程处置保持原值。[glibc posix_spawn 实现](https://codebrowser.dev/glibc/glibc/sysdeps/unix/sysv/linux/spawni.c.html)
+
+在 LA64 glibc 上逐项复核，以下为独立运行的原始结果。四组合计仍以上一张完整矩阵为准，修订版没有重新跑完整清单。
+
+| 单例 | 修订后退出码 | 修订后 `Summary.passed` | 观察结果 |
+|---|---:|---:|---|
+| `access02` | 0 | 16 | 执行子项通过 |
+| `execve05` | 0 | 8 | 辅助程序复制和用例执行完成 |
+| `execveat01` | 1 | 3 | 完成辅助程序复制，仍有原有的 `EACCES` 差异 |
+| `execveat02` | 1 | 3 | 完成辅助程序复制，仍有原有的 `EACCES` 差异 |
+| `pipe2_02` | 0 | 1 | 辅助程序复制和用例执行完成 |
+| `sched_setscheduler01` | 1 | 6 | 恢复非法策略的 `EINVAL`，坏指针用例仍返回 `ESRCH` |
+
+#### 剩余边界
+
+- `clone3` 复用现有 clone 路径。独立进程的 `CLONE_FS` 共享、PID namespace、PID fd 和 cgroup 迁移仍待实现。`clone303` 在原盘上需要 cgroup v2 环境。调度属性保存在线程上，当前 `hx-sched` 仍使用原有的运行队列策略。[Linux clone3 实现](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable.git/+/refs/tags/v6.1.5/kernel/fork.c#2824) · [Linux sched_attr ABI](https://man7.org/linux/man-pages/man2/sched_getattr.2.html)
+- RV64 musl 单例追踪确认原盘 `futex_cmp_requeue01` 向 `FUTEX_WAIT` 传入 `tv_nsec = -1000000`，等待调用返回 `EINVAL`。使用合法相对超时的独立探针完成了实际共享等待队列的转移。其余三组原盘用例仍报告超时，保留了已执行子项的得分。[Linux futex 超时校验](https://github.com/torvalds/linux/blob/master/kernel/futex/syscalls.c) · [Linux requeue 实现](https://code.googlesource.com/linux/torvalds/linux/+/fdce8bd38037a4a2b2961ca4abffaab195690b30/kernel/futex/requeue.c)
+
+### PR-39 初赛 I/O 复测
+
+VirtIO DMA 在双架构上线性直映射 RAM 时直接提交物理地址，其余缓冲区走 bounce。主盘读写在提交后释放队列自旋锁。RV64 运行期由 PLIC 中断回收完成项并唤醒等待者，LA64 在轮询间让出 CPU。启动挂载阶段使用短锁轮询。RV64 主盘屏蔽了 `virtio-drivers 0.7.0` 中未更新 `used_event` 的 `EVENT_IDX`，以便持续接收完成中断。页缓存以单次加载共享结果，并用脏页版本校验保留回写期间的新写入。
+
+#### 2025 官方原盘 PR-38 → PR-39
+
+基线复用 PR-38 首轮验收归档的四套内核。两版均使用同一批镜像和判分器、QEMU 11.1.3、1 GiB 内存和 `--legacy-image --timeout 200 --strict`。每个架构分别运行单核与双核，每种配置下 musl 和 glibc 的 `iozone`、`lmbench`、`basic` 各启动一次。两版各 **24/24** 组正常完成，内核 panic 均为 **0**，八组 `basic` 各为 **102/102**。
+
+| 架构 | 核数 | libc | iozone 20 项总分 | lmbench 整组墙钟耗时 | lmbench `ENOUGH`（µs） |
+|---|---:|---|---:|---:|---:|
+| RV64 | 1 | musl | 26.42 → 25.99 | 51.37 s → 111.45 s | 5,000 → 50,000 |
+| RV64 | 1 | glibc | 28.83 → 28.45 | 112.76 s → 54.67 s | 50,000 → 5,000 |
+| RV64 | 2 | musl | 28.85 → 28.68 | 112.89 s → 50.64 s | 50,000 → 5,000 |
+| RV64 | 2 | glibc | 29.93 → 29.06 | 53.48 s → 54.24 s | 5,000 → 5,000 |
+| LA64 | 1 | musl | 32.04 → 32.03 | 162.80 s → 161.06 s | 100,000 → 100,000 |
+| LA64 | 1 | glibc | 32.74 → 32.67 | 51.73 s → 52.42 s | 5,000 → 5,000 |
+| LA64 | 2 | musl | 33.38 → 33.19 | 161.88 s → 111.47 s | 100,000 → 50,000 |
+| LA64 | 2 | glibc | 33.59 → 33.71 | 51.49 s → 51.30 s | 5,000 → 5,000 |
+
+本轮 `iozone` 仅 LA64 双核 glibc 上涨 0.12 分，其余七组低于各自基线。四组 `lmbench` 的自动校准采样长度发生变化，这些行的墙钟耗时对应不同的采样量。
+
+#### 构建与专项回归
+
+- 指定八个 crate 的宿主机单测 **55/55**。四套内核分别通过 `make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1`，每套构建均为 **0 条告警**。
+- `test_ext4.sh` 通过，包括官方盘 `/glibc/basic/brk` 的 56,472 字节比对、新增的批量和区间回写丢脏复现，以及加载失败后重试。丢脏复现在修复前断言失败，修复后通过。 `test_overlay_fs.sh` 通过。
+- `test_persistent_fs.sh` 在 RV64 双核与 LA64 单核均通过，两个架构分别记录 `WRITE PASS`、`VERIFY PASS`、`BLANK PASS`、`READONLY PASS`。宿主 vendor 目录缺少 `clap`，初次运行在打包工具构建阶段退出 101。补跑通过 `EASY_FS_FUSE` 复用了本地打包工具和本轮内核。
+- `test_page_cache_reclaim.sh` 使用默认 LRU 的 RV64 SMP 内核通过，4 核、128 MiB 下观测到 `direct_reclaims=280`。 `test_smp_scale.sh` 双架构各在 2、4、8 核运行三次，共 **18/18** 次通过。
+
+原始记录位于 `~/oscomp-work/pr39.FjMWsu`。各矩阵的 `run.meta.json` 记录镜像、内核及 SHA-256，`matrix.json` 记录每组状态、判分和耗时。
+
+### PR-40 初赛进程与内存复测
+
+用户地址空间在调度切入时登记活跃 CPU，阻塞、让出或退出时清除，exec 在替换页表时转移本核登记。CoW 与小范围页表修改按页失效。累积超过 16 页或拆除中间页表时，对该地址空间的活跃 CPU 执行全刷。共享内核映射仍走全核失效。LA64 保留 trap 返回和切栈中的全刷屏障。
+
+物理页分配器给每个 CPU 配置 64 帧缓存，常规补充和回收以 16 帧为一批。三级水位线统计全局池和各 CPU 缓存中的全部空闲帧。全局池耗尽后可以取走其他 CPU 缓存中的空闲帧，低于 `low` 水位线时继续触发直接回收。
+
+#### 构建与专项回归
+
+- 指定八个 crate 的宿主机单测 **55/55**。`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 均退出 0，每套构建 **0 条告警**。
+- `test_smp_scale.sh` 在 RV64 和 LA64 的 2、4、8 核配置各跑三轮，**18/18** 通过。LA64 八核每轮均记录 `smp-scale-shootdown-ok rounds=8 cross_cpu=8`。
+- `test_fork_cow.sh` 通过，包含子进程写隔离和内存不足回滚。`test_mmap_vma.sh` 通过。`test_page_cache_reclaim.sh` 在 RV64 4 核、128 MiB 下通过，记录 `direct_reclaims=280`，内核正常退出。
+
+#### 2025 官方原盘 PR-39 → PR-40
+
+两版均在 macOS 上使用 QEMU 11.1.3，配置双核和 1 GiB 内存，并使用同一 SHA-256 的官方原盘和判分器。通过 `run_official_matrix.py --legacy-image --strict` 串行运行。`basic`、`libcbench`、`lmbench` 每组宿主超时为 200 s。PR-39 的 `basic` 和 `lmbench` 取自上轮归档，其余 PR-39 数据用同一批归档内核复测。耗时为宿主侧计时。
+
+| 架构 | libc | basic 得分及耗时 | libcbench 耗时 | lmbench 耗时 |
+|---|---|---|---:|---:|
+| RV64 | musl | 102/102 → 102/102，1.65 → 1.52 s | 6.09 → 5.95 s | 50.64 → 112.09 s |
+| RV64 | glibc | 102/102 → 102/102，1.59 → 1.51 s | 4.67 → 4.44 s | 54.24 → 51.80 s |
+| LA64 | musl | 102/102 → 102/102，1.36 → 1.32 s | 3.22 → 3.11 s | 111.47 → 51.10 s |
+| LA64 | glibc | 102/102 → 102/102，1.31 → 1.32 s | 1.77 → 1.89 s | 51.30 → 51.69 s |
+
+两版 `libcbench` 各组均输出 27 项结果。`lmbench` 各组均正常结束。两个 musl 组的采样长度变化，整组耗时对应不同的采样量。
+
+| 架构 | libc | lmbench `ENOUGH`（µs） | fork+exit（µs） | fork+execve（µs） | 文件缺页（µs） |
+|---|---|---:|---:|---:|---:|
+| RV64 | musl | 5,000 → 50,000 | 753.62 → 566.76 | 1,814.33 → 1,636.67 | 25.63 → 24.92 |
+| RV64 | glibc | 5,000 → 5,000 | 942.00 → 783.29 | 3,440.00 → 3,436.50 | 26.66 → 26.57 |
+| LA64 | musl | 50,000 → 5,000 | 397.50 → 385.00 | 994.75 → 1,031.83 | 11.79 → 12.85 |
+| LA64 | glibc | 5,000 → 5,000 | 959.00 → 921.17 | 2,906.50 → 2,686.50 | 14.95 → 15.29 |
+
+`ENOUGH` 相同的两组中，RV64 glibc 的 fork+exit 耗时下降 16.8%，LA64 glibc 的 fork+execve 耗时下降 7.6%。LA64 glibc 的 `libcbench` 整组耗时上升 0.12 s。
+
+#### UnixBench 原盘吞吐
+
+PR-39 的 RV64 musl 组首次在 480 s 上限处输出 26/27 项后超时。对照复测统一将宿主超时设为 600 s，沿用原盘脚本和测量时长。两张原盘的 musl、glibc 目录均缺少 `sort.src`，Shell 子项输出缺文件错误。表中列出进程相关子项的原始吞吐，现有判分器没有 UnixBench 总分。
+
+| 架构 | libc | 整组耗时（s）与输出项数 | CONTEXT（lps） | SPAWN（lps） | EXECL（lps） | EXEC（lps） |
+|---|---|---|---:|---:|---:|---:|
+| RV64 | musl | 480.22 → 480.36，27/27 → 27/27 | 75,573 → 61,395 | 10,766 → 11,472 | 3,433 → 3,332 | 4,665 → 4,684 |
+| RV64 | glibc | 480.78 → 480.87，27/27 → 27/27 | 60,029 → 64,361 | 7,908 → 10,564 | 1,593 → 1,569 | 2,232 → 2,001 |
+| LA64 | musl | 479.97 → 478.98，27/27 → 27/27 | 119,797 → 126,185 | 20,043 → 25,528 | 6,359 → 6,665 | 6,670 → 7,232 |
+| LA64 | glibc | 480.12 → 480.16，27/27 → 27/27 | 127,520 → 128,470 | 19,197 → 19,482 | 3,312 → 3,371 | 3,101 → 2,795 |
+
+PR-39 的 LA64 musl 组首轮在 PIPE 之后未输出 SPAWN，600 s 超时，串口没有内核 panic。用同一份 PR-39 内核和原盘补测，第二轮正常结束，表中取第二轮数据。PR-40 的 16 个原盘组均正常结束，内核 panic 为 0。UnixBench 的 SPAWN 在四种配置中均提升，RV64 glibc 提升 33.6%，LA64 musl 提升 27.4%。同次对照中，RV64 musl 的 CONTEXT 和双架构 glibc 的 EXEC 吞吐下降。
+
+原始记录位于 `~/oscomp-work/pr40.BPNqsq`。`acceptance-status` 记录命令退出码，`run.meta.json` 记录镜像和内核 SHA-256，`matrix.json` 记录测试组状态、判分和耗时。
+
+### PR-41 Debug Lockdep 与 2025 初赛多核验收
+
+`LOCKDEP=1` 为每核启用 16 层持锁栈。启用时检查已标级锁的嵌套顺序、同锁递归获取、持自旋锁进入阻塞点，以及硬中断处理期间获取不允许的锁。线程切出时把仍持有的睡眠锁记录保存在该线程的内核栈上，切回时恢复到当前 CPU。启动和 `exec` 在释放任务状态锁后初始化用户栈，`exec` 在发布新地址空间前映射线程栈与 trap frame。
+
+#### 构建与 lockdep 回归
+
+| 门禁 | PR-40 基线 | PR-41 实测 |
+|---|---|---|
+| 指定八个 crate 宿主机单测 | 55/55 | **55/55**，退出 0 |
+| `cargo test -p hx-sync --features lockdep` | — | **22/22**，退出 0 |
+| `make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` | 4/4，0 条告警 | **4/4**，每套退出 0，0 条告警 |
+| `LOCKDEP=1 SMP=1` 双架构构建 | — | **2/2**，每套退出 0，0 条告警 |
+| 双架构双核原盘 `basic`，musl / glibc | 4 组各 102/102 | **4 组各 102/102**，退出 0 |
+| `test_smp_scale.sh`，双架构各跑 2、4、8 核，每种三轮 | 18/18 | **18/18**，退出 0 |
+| `test_ext4.sh`，宿主探针启用 lockdep | — | **两个原盘均通过**，退出 0。原盘 `/glibc/basic/brk` 的 RV64 56,472 字节和 LA64 59,712 字节均与 `debugfs` 一致 |
+| `test_page_cache_reclaim.sh` | RV64 四核 / 128 MiB，回收 280 页 | **RV64 双核 / 128 MiB 回收 280 页，LA64 双核 / 256 MiB 回收 312 页**，均退出 0 |
+
+开启 lockdep 的内核回归中，锁序违规和内核 panic 均为 0。LA64 回收专项使用 256 MiB，覆盖平台启动时采用的 255 MiB 物理内存上限。
+
+#### 2025 初赛核心组双核对照
+
+使用 macOS 原生 QEMU 11.1.3、1 GiB、2025 官方 EXT4 原盘及仓库固定的判分器，串行执行 `run_official_matrix.py --legacy-image --strict --timeout 240`。内核以默认功能集加 `SMP=1` 构建。双架构双库 **32/32** 组正常完成，内核 panic 为 **0**。
+
+箭头左侧是已有实测基线。双核的 `basic`、`lmbench` 取自 PR-40，`iozone` 取自 PR-39，`busybox`、`lua`、`iperf` 取自 PR-37。`libctest`、`netperf` 采用 PR-37 的单核得分作为历史参考。
+
+| 测试组 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc |
+|---|---:|---:|---:|---:|
+| `basic` | 102/102 → 102/102 | 102/102 → 102/102 | 102/102 → 102/102 | 102/102 → 102/102 |
+| `busybox` | 54/55 → 54/55 | 54/55 → 54/55 | 54/55 → 54/55 | 54/55 → 54/55 |
+| `lua` | 9/9 → 9/9 | 9/9 → 9/9 | 9/9 → 9/9 | 9/9 → 9/9 |
+| `libctest` | 217/220 → 217/220 | 179/220 → 179/220 | 217/220 → 217/220 | 179/220 → 179/220 |
+| `iozone`（20 项总分） | 28.68 → 28.97 | 29.06 → 29.00 | 33.19 → 32.99 | 33.71 → 33.26 |
+| `lmbench`（宿主耗时 / `ENOUGH`） | 112.09 s / 50,000 µs → 53.96 s / 5,000 µs | 51.80 s / 5,000 µs → 51.21 s / 5,000 µs | 51.10 s / 5,000 µs → 51.20 s / 5,000 µs | 51.69 s / 5,000 µs → 53.69 s / 5,000 µs |
+| `iperf` | 6/6 → 6/6 | 6/6 → 6/6 | 6/6 → 6/6 | 6/6 → 6/6 |
+| `netperf` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 |
+
+RV64 musl 的 `lmbench` 两次使用了不同的自动校准采样长度。
+
+#### 2025 初赛核心组四核实测
+
+四核沿用双核的镜像、判分器、内核和超时配置。双架构双库 **32/32** 组正常退出，内核 panic 为 **0**。网络组分数来自串口的子项判定。
+
+| 测试组 | RV64 musl | RV64 glibc | LA64 musl | LA64 glibc |
+|---|---:|---:|---:|---:|
+| `basic` | 102/102 | 102/102 | 102/102 | 102/102 |
+| `busybox` | 54/55 | 54/55 | 54/55 | 54/55 |
+| `lua` | 9/9 | 9/9 | 9/9 | 9/9 |
+| `libctest` | 217/220 | 178/220 | 217/220 | 179/220 |
+| `iozone`（20 项总分） | 32.33 | 32.91 | 35.09 | 35.54 |
+| `lmbench`（宿主耗时 / `ENOUGH`） | 114.50 s / 50,000 µs | 57.31 s / 5,000 µs | 49.88 s / 5,000 µs | 50.94 s / 5,000 µs |
+| `iperf` | 6/6 | 6/6 | 6/6 | 0/6 |
+| `netperf` | 5/5 | 5/5 | 5/5 | 5/5 |
+
+RV64 四核 `libctest-glibc` 的动态 `strtod_simple` 报告 NaN 往返检查失败。LA64 四核 `iperf-glibc` 的服务端守护进程启动返回 `Bad file descriptor`，六个客户端子项随即收到 `Connection refused`。该组脚本仍以 0 退出，故执行器状态为 `complete`。
+
+两个组分别用 PR-40 归档内核对照一次，再用同一份 PR-41 四核验收内核单组复测一次。两次均使用同一原盘、四核、1 GiB 和每组 60 s 宿主超时。全量验收的首轮数据保留在上表。
+
+| 四核异常组 | PR-40 对照 | PR-41 首轮 | PR-41 单组复测 |
+|---|---:|---:|---:|
+| RV64 `libctest-glibc` | 179/220 | 178/220 | 179/220 |
+| LA64 `iperf-glibc` | 6/6 | 0/6 | 6/6 |
+
+两处首轮失败在一次定向复测中均未复现，发生条件尚未确认。
+
+原始记录位于 `~/oscomp-work/pr41.lnPhUW`。`acceptance-status` 记录各命令退出码，`run.meta.json` 记录原盘与内核 SHA-256，`matrix.json` 和各组串口日志保留组状态、子项得分及耗时。
+
 ## 3. 关键性能基准（RISC-V64 单核）
 
 | 场景 | 基线 | 当前 |

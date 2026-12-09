@@ -9,6 +9,9 @@ use hx_driver_core::BlockDevice;
 use hx_mm_types::PAGE_SIZE;
 use hx_sync::{IrqSpinLock, PollEvents, Pollable, RwSpinLock, WaitQueue, WaitToken, WakeCallback};
 
+// hx-sync uses a single-CPU boot stub when linked as a test dependency.
+static TEST_MACHINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use crate::{
     resolve_parent, resolve_path, CacheAccess, CachedPage, CreateSpec, Dentry, DirEntry, FileSystem,
     FileSystemRegistry, FileSystemType, FileType, Inode, InodeMeta, MetaPatch, MountFlags,
@@ -772,6 +775,7 @@ impl OpenFile for MockPollableFd {
 
 #[test]
 fn registry_dynamic_mount_and_nested_mount_traversal() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let reg = FileSystemRegistry::new();
     reg.register(Arc::new(TestTmpFsType)).unwrap();
     assert_eq!(reg.register(Arc::new(TestTmpFsType)), Err(Errno::EEXIST));
@@ -813,6 +817,7 @@ fn registry_dynamic_mount_and_nested_mount_traversal() {
 
 #[test]
 fn path_resolution_symlinks_and_eloop_detection() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
     let etc = root.create_child("etc", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
@@ -863,6 +868,7 @@ fn path_resolution_symlinks_and_eloop_detection() {
 
 #[test]
 fn rename_semantics_cross_dir_errors_and_exdev() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
     let a = root.create_child("a", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
@@ -895,6 +901,7 @@ fn rename_semantics_cross_dir_errors_and_exdev() {
 
 #[test]
 fn renamed_directory_keeps_open_dentry_and_cached_descendants() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let fs = TestMemFs::new(false);
     let root = fs.root_dentry();
     let source = root.create_child("old", CreateSpec::new(FileType::Directory, 0o755)).unwrap();
@@ -914,6 +921,7 @@ fn renamed_directory_keeps_open_dentry_and_cached_descendants() {
 
 #[test]
 fn rename_respects_noreplace_and_preserves_hard_links() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let fs = TestMemFs::new(false);
     let root = fs.root_dentry();
     let spec = CreateSpec { uid: 42, gid: 17, ..CreateSpec::new(FileType::Regular, 0o640) };
@@ -938,6 +946,7 @@ fn rename_respects_noreplace_and_preserves_hard_links() {
 
 #[test]
 fn page_cache_dirty_flush_truncate_and_open_file_decoupling() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
     let d = root.create_child("data.bin", CreateSpec::new(FileType::Regular, 0o644)).unwrap();
@@ -983,6 +992,7 @@ fn page_cache_dirty_flush_truncate_and_open_file_decoupling() {
 
 #[test]
 fn hard_link_nlink_and_negative_dcache_refresh() {
+    let _machine = TEST_MACHINE.lock().unwrap();
     let root_fs = TestMemFs::new(false);
     let root = root_fs.root_dentry();
 

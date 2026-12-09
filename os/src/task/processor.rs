@@ -4,11 +4,10 @@ use super::{ProcessControlBlock, TaskContext, TaskControlBlock};
 use crate::sync::{IrqSpinLock, PerCpu};
 use crate::trap::TrapContext;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_sched::{RoundRobin, Scheduler};
 use lazy_static::*;
 
-#[cfg(feature = "sched_switch_stats")]
-use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "sched_switch_stats")]
 static READY_YIELDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,6 +36,7 @@ pub(super) enum PostSwitch {
 
 pub struct Processor {
     current: Option<Arc<TaskControlBlock>>,
+    active_cpus: Option<Arc<AtomicUsize>>,
     post_switch: Option<PostSwitch>,
     idle_task_cx: TaskContext,
     scheduler: RoundRobin,
@@ -46,6 +46,7 @@ impl Processor {
     pub fn new() -> Self {
         Self {
             current: None,
+            active_cpus: None,
             post_switch: None,
             idle_task_cx: TaskContext::zero_init(),
             scheduler: RoundRobin::new((crate::arch::timer_frequency() / 200).max(1)),
@@ -54,8 +55,16 @@ impl Processor {
     fn get_idle_task_cx_ptr(&mut self) -> *mut TaskContext {
         &mut self.idle_task_cx as *mut _
     }
-    pub fn take_current(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.current.take()
+    fn set_address_space(&mut self, active_cpus: Option<Arc<AtomicUsize>>) -> Option<Arc<AtomicUsize>> {
+        let bit = 1 << crate::arch::hart_id();
+        let old = core::mem::replace(&mut self.active_cpus, active_cpus);
+        if let Some(mask) = &old {
+            mask.fetch_and(!bit, Ordering::Release);
+        }
+        if let Some(mask) = &self.active_cpus {
+            mask.fetch_or(bit, Ordering::AcqRel);
+        }
+        old
     }
     pub fn current(&self) -> Option<Arc<TaskControlBlock>> {
         self.current.as_ref().map(Arc::clone)
@@ -64,7 +73,7 @@ impl Processor {
 
 lazy_static! {
     static ref PROCESSORS: PerCpu<IrqSpinLock<Processor>> =
-        PerCpu::new_with(|_| IrqSpinLock::new(Processor::new()));
+        PerCpu::new_with(|_| IrqSpinLock::new_leveled(Processor::new(), 7, "Scheduler processor"));
 }
 
 fn local_processor() -> &'static IrqSpinLock<Processor> {
@@ -116,12 +125,20 @@ pub fn run_tasks() -> ! {
         finish_post_switch();
         super::drain_recycled_tasks();
         if let Some((task, next_task_cx_ptr)) = manager::fetch_task() {
+            let process = task.process.upgrade().unwrap();
+            // Serialize publication with PTE changes and exec. Both architectures
+            // invalidate old translations before the dispatched task enters user mode.
+            let address_space = process.inner_exclusive_access();
             let idle_task_cx_ptr = {
                 let mut processor = local_processor().lock();
+                debug_assert!(processor.active_cpus.is_none());
+                processor.set_address_space(Some(address_space.memory_set.active_cpus()));
                 processor.current = Some(task);
                 processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()
             };
+            drop(address_space);
+            drop(process);
             if !super::has_ready_task() && !crate::net::has_active_sockets() {
                 crate::timer::set_next_trigger();
             }
@@ -148,7 +165,19 @@ pub fn run_tasks() -> ! {
 }
 
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
-    local_processor().lock().take_current()
+    let (task, old) = {
+        let mut processor = local_processor().lock();
+        // The task is already in the kernel. Clear its bit before teardown or
+        // requeue, including the park path that already holds the task lock.
+        (processor.current.take(), processor.set_address_space(None))
+    };
+    drop(old);
+    task
+}
+
+pub(super) fn replace_current_address_space(active_cpus: Arc<AtomicUsize>) {
+    let old = local_processor().lock().set_address_space(Some(active_cpus));
+    debug_assert!(old.is_some());
 }
 
 pub fn current_task() -> Option<Arc<TaskControlBlock>> {
@@ -192,15 +221,21 @@ pub fn current_slice_elapsed() -> bool {
 }
 
 pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, action: Option<PostSwitch>) {
+    #[cfg(feature = "lockdep")]
+    hx_sync::lockdep::assert_can_block("schedule");
     debug_assert_eq!(crate::sync::current_irq_depth(), 0);
     let mut processor = local_processor().lock();
     debug_assert!(processor.post_switch.is_none());
     processor.post_switch = action;
     let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
     drop(processor);
+    #[cfg(feature = "lockdep")]
+    let held = hx_sync::lockdep::suspend();
     unsafe {
         __switch(switched_task_cx_ptr, idle_task_cx_ptr);
     }
+    #[cfg(feature = "lockdep")]
+    hx_sync::lockdep::resume(held);
 }
 
 #[allow(dead_code)]

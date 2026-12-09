@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use lazy_static::*;
 
 lazy_static! {
-    pub static ref BLOCK_DEVICE: Arc<dyn BlockDevice> = Arc::new(BlockDeviceImpl::new());
+    pub static ref BLOCK_DEVICE: Arc<dyn BlockDevice> = BlockDeviceImpl::new();
 }
 
 /// Thin compatibility adapter exposing an [`hx_driver_core::BlockDevice`] to the legacy

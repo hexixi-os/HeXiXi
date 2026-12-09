@@ -65,7 +65,7 @@ fn open_regular_inner(
         inode,
         dentry,
         filesystem,
-        state: SleepMutex::new(Cursor::default()),
+        state: SleepMutex::new_leveled(Cursor::default(), 1, "Open file cursor"),
         _lease: lease,
         flags: AtomicU32::new(opened_flags(flags).bits()),
     }))

@@ -31,6 +31,20 @@ pub(super) fn read_abi<T: AbiValue>(token: usize, ptr: *const u8) -> SysResult<T
     Ok(value)
 }
 
+/// Copy a versioned input record, zero-extending older layouts.
+pub(super) fn read_sized_abi<T: AbiValue>(token: usize, ptr: *const u8, size: usize) -> SysResult<T> {
+    let buffers = translated_byte_buffer(token, ptr, size, MapPermission::R).ok_or(Errno::EFAULT)?;
+    let mut input = UserBuffer::new(buffers).into_iter();
+    let mut value = T::default();
+    let bytes = unsafe { slice::from_raw_parts_mut((&mut value as *mut T).cast(), size_of::<T>()) };
+    let copied = size.min(bytes.len());
+    input.copy_to_slice(&mut bytes[..copied]);
+    if input.any(|byte| byte.read() != 0) {
+        return Err(Errno::E2BIG);
+    }
+    Ok(value)
+}
+
 pub(super) fn abi_bytes<T: AbiValue>(value: &T) -> &[u8] {
     // All bytes of an AbiValue are initialized, including explicit reserved fields.
     unsafe { slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }

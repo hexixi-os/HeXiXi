@@ -30,6 +30,7 @@ smoltcp = { version = "=0.8.2", default-features = false, features = [
 ] }
 
 [features]
+lockdep = ["hx-sync/lockdep"]
 smp = ["hx-arch/smp"]
 oscomp_runner = []
 elf_startup_stats = []

@@ -1,10 +1,11 @@
 //! LoongArch64 SMP boot, IOCSR IPI mailbox wakeup, and remote TLB shootdown for QEMU `virt`.
 
-use super::{cpu_id, read_ticks, timer_frequency};
+use super::{cpu_id, read_ticks, timer_frequency, CurrentArch};
 use crate::codec::LA64_PA_MASK;
-use crate::traits::MAX_CPUS;
+use crate::traits::{ArchMmu, MAX_CPUS};
 use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_mm_types::{VirtAddr, PAGE_SIZE};
 
 pub const MAX_HARTS: usize = MAX_CPUS;
 const SUPPORTED_HARTS: usize = (1 << MAX_HARTS) - 1;
@@ -20,7 +21,9 @@ static SECONDARY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SECONDARY_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
 const IN_USER: usize = 1;
-const FLUSH_REQUESTED: usize = 2;
+const FLUSH_ALL: usize = 2;
+const FLUSH_PAGE: usize = 4;
+const FLUSH_PENDING: usize = FLUSH_ALL | FLUSH_PAGE;
 static CPU_STATE: [AtomicUsize; MAX_HARTS] = [
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
@@ -28,7 +31,13 @@ static CPU_STATE: [AtomicUsize; MAX_HARTS] = [
 
 pub(super) fn enter_kernel() {
     // After leaving user mode, the hart accesses user pages through the direct map.
-    CPU_STATE[cpu_id()].swap(0, Ordering::AcqRel);
+    // It can acknowledge immediately. The restore stub still flushes before any user access.
+    let request = CPU_STATE[cpu_id()].swap(0, Ordering::AcqRel);
+    if request & FLUSH_ALL != 0 {
+        CurrentArch::flush_tlb_local(None);
+    } else if request & FLUSH_PAGE != 0 {
+        CurrentArch::flush_tlb_local(Some(VirtAddr::new_raw(request & !(PAGE_SIZE - 1))));
+    }
 }
 
 pub(super) fn enter_user() {
@@ -155,11 +164,27 @@ pub fn send_ipi(cpu_mask: usize) {
     }
 }
 
-pub(super) fn flush_remote() {
-    let online = ONLINE.load(Ordering::Acquire) & !(1usize << cpu_id());
+pub(crate) fn flush_remote(cpu_mask: usize, va: Option<VirtAddr>) {
+    let remote = ONLINE.load(Ordering::Acquire) & cpu_mask;
+    let request = va.map_or(FLUSH_ALL, |addr| (addr.as_raw() & !(PAGE_SIZE - 1)) | FLUSH_PAGE);
     let mut targets = 0;
     for (cpu, state) in CPU_STATE.iter().enumerate() {
-        if online & (1 << cpu) != 0 && state.fetch_or(FLUSH_REQUESTED, Ordering::AcqRel) & IN_USER != 0 {
+        if remote & (1 << cpu) == 0 {
+            continue;
+        }
+        let previous = state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                let pending = old & !IN_USER;
+                // Requests for different pages can race on the same target.
+                let merged = if pending == 0 || pending == request {
+                    request
+                } else {
+                    FLUSH_ALL
+                };
+                Some((old & IN_USER) | merged)
+            })
+            .unwrap();
+        if previous & IN_USER != 0 {
             targets |= 1 << cpu;
         }
     }
@@ -169,7 +194,10 @@ pub(super) fn flush_remote() {
             // Wait only for harts that can still use the old user translation. A
             // hart joining the wait from kernel mode cannot create a dependency
             // here, even when its caller is holding an address-space lock.
-            while state.load(Ordering::Acquire) == (IN_USER | FLUSH_REQUESTED) {
+            while {
+                let current = state.load(Ordering::Acquire);
+                current & IN_USER != 0 && current & FLUSH_PENDING != 0
+            } {
                 core::hint::spin_loop();
             }
         }

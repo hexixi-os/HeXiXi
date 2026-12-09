@@ -1,54 +1,304 @@
-//! Unified VirtIO block device driver (`virtio-drivers 0.7.0`) for RV64 MMIO and LA64 PCI.
-//!
-//! Supports native multi-sector (including 4 KiB page-sized) DMA transfers and explicit
-//! `VIRTIO_BLK_F_FLUSH` barriers through [`hx_driver_core::BlockDevice`].
+//! VirtIO block I/O for RV64 MMIO and LA64 PCI.
 
 use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
-use crate::drivers::virtio_hal::VirtioHal;
+use crate::drivers::virtio_hal::{direct_dma_address, VirtioHal};
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    cell::UnsafeCell,
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use hx_abi::{Errno, SysResult};
-use hx_sync::IrqSpinLock;
+use hx_sync::{current_irq_depth, IrqSpinLock, PollEvents, WaitQueue};
 use virtio_drivers::{
-    device::blk::VirtIOBlk,
-    transport::Transport,
+    device::blk::{BlkReq, BlkResp, VirtIOBlk},
+    transport::{DeviceType, Transport},
     Error,
 };
 
-#[cfg(target_arch = "riscv64")]
-use virtio_drivers::transport::mmio::MmioTransport as BlockTransport;
 #[cfg(target_arch = "loongarch64")]
 use virtio_drivers::transport::pci::PciTransport as BlockTransport;
+#[cfg(target_arch = "riscv64")]
+use virtio_drivers::transport::{mmio::MmioTransport, DeviceStatus};
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+type Driver = VirtIOBlk<VirtioHal, BlockTransport>;
 
-/// Level 5 `IrqSpinLock`-protected primary VirtIO block device supporting native multi-sector I/O.
-///
-/// `VirtioHal::share` copies arbitrary buffers into physically contiguous heap DMA bounce buffers,
-/// so `read_blocks` / `write_blocks` forward 4 KiB and larger multi-sector transfers directly.
+#[cfg(target_arch = "riscv64")]
+struct BlockTransport(MmioTransport);
+
+#[cfg(target_arch = "riscv64")]
+impl Transport for BlockTransport {
+    fn device_type(&self) -> DeviceType {
+        self.0.device_type()
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        // 0.7 never updates used_event, so negotiating EVENT_IDX would
+        // suppress completion interrupts after the first used entry.
+        const VIRTIO_F_RING_EVENT_IDX: u64 = 1 << 29;
+        self.0.read_device_features() & !VIRTIO_F_RING_EVENT_IDX
+    }
+
+    fn write_driver_features(&mut self, features: u64) {
+        self.0.write_driver_features(features);
+    }
+
+    fn max_queue_size(&mut self, queue: u16) -> u32 {
+        self.0.max_queue_size(queue)
+    }
+
+    fn notify(&mut self, queue: u16) {
+        self.0.notify(queue);
+    }
+
+    fn get_status(&self) -> DeviceStatus {
+        self.0.get_status()
+    }
+
+    fn set_status(&mut self, status: DeviceStatus) {
+        self.0.set_status(status);
+    }
+
+    fn set_guest_page_size(&mut self, size: u32) {
+        self.0.set_guest_page_size(size);
+    }
+
+    fn requires_legacy_layout(&self) -> bool {
+        self.0.requires_legacy_layout()
+    }
+
+    fn queue_set(&mut self, queue: u16, size: u32, desc: usize, avail: usize, used: usize) {
+        self.0.queue_set(queue, size, desc, avail, used);
+    }
+
+    fn queue_unset(&mut self, queue: u16) {
+        self.0.queue_unset(queue);
+    }
+
+    fn queue_used(&mut self, queue: u16) -> bool {
+        self.0.queue_used(queue)
+    }
+
+    fn ack_interrupt(&mut self) -> bool {
+        self.0.ack_interrupt()
+    }
+
+    fn config_space<T: 'static>(&self) -> virtio_drivers::Result<NonNull<T>> {
+        self.0.config_space()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DmaData {
+    Read(NonNull<[u8]>),
+    Write(NonNull<[u8]>),
+}
+
+// Allocated in directly mapped RAM. The queue lock serializes software access to
+// req/resp, and VirtIO owns them between submission and completion.
+struct Request {
+    req: UnsafeCell<BlkReq>,
+    resp: UnsafeCell<BlkResp>,
+    result: IrqSpinLock<Option<Result<(), Error>>>,
+    waiters: WaitQueue,
+}
+
+unsafe impl Sync for Request {}
+
+struct InFlight {
+    request: Arc<Request>,
+    data: DmaData,
+}
+
+struct Queue {
+    driver: Option<Driver>,
+    in_flight: Vec<Option<InFlight>>,
+    pending: usize,
+    flushing: bool,
+}
+
+// The driver owns global DMA rings. Software either holds the queue lock or
+// owns the empty driver during FLUSH. submit_and_wait pins all token buffers.
+unsafe impl Send for Queue {}
+
 pub struct VirtIOBlock {
-    inner: IrqSpinLock<VirtIOBlk<VirtioHal, BlockTransport>>,
+    queue: IrqSpinLock<Queue>, // Level 5
+    progress: AtomicUsize,
+    queue_waiters: WaitQueue,
     capacity: u64,
     readonly: bool,
     supports_flush: bool,
+    #[cfg(target_arch = "riscv64")]
+    mmio: usize,
 }
 
-// The transport refers to global MMIO/PCI and the driver owns its DMA rings;
-// all access is serialized through a Level 5 `IrqSpinLock`.
-unsafe impl Send for VirtIOBlock {}
-unsafe impl Sync for VirtIOBlock {}
-
 impl VirtIOBlock {
-    pub fn new() -> Self {
-        let mut transport = probe_primary_transport();
+    pub fn new() -> Arc<Self> {
+        #[cfg(target_arch = "riscv64")]
+        let (mut transport, mmio, irq) = probe_primary_transport();
+        #[cfg(target_arch = "loongarch64")]
+        let mut transport = crate::drivers::pci::probe_virtio(DeviceType::Block)
+            .expect("virtio PCI primary block device not found");
         let supports_flush = transport.read_device_features() & VIRTIO_BLK_F_FLUSH != 0;
-        let blk = VirtIOBlk::new(transport).expect("virtio primary block initialization failed");
-        let capacity = blk.capacity();
-        let readonly = blk.readonly();
-        Self {
-            inner: IrqSpinLock::new(blk),
+        let driver = Driver::new(transport).expect("virtio primary block initialization failed");
+        let capacity = driver.capacity();
+        let readonly = driver.readonly();
+        let in_flight = (0..driver.virt_queue_size()).map(|_| None).collect();
+        let block = Arc::new(Self {
+            queue: IrqSpinLock::new_leveled(Queue {
+                driver: Some(driver),
+                in_flight,
+                pending: 0,
+                flushing: false,
+            }, 5, "VirtIO block queue"),
+            progress: AtomicUsize::new(0),
+            queue_waiters: WaitQueue::new(),
             capacity,
             readonly,
             supports_flush,
+            #[cfg(target_arch = "riscv64")]
+            mmio,
+        });
+        #[cfg(target_arch = "riscv64")]
+        crate::trap::register_irq(irq, block.clone());
+        block
+    }
+
+    fn notify_progress(&self) {
+        self.progress.fetch_add(1, Ordering::Release);
+        self.queue_waiters.wake_all(PollEvents::OUT);
+    }
+
+    fn service_queue(&self, interrupt: bool) {
+        let mut queue = self.queue.lock();
+        let Queue {
+            driver,
+            in_flight,
+            pending,
+            ..
+        } = &mut *queue;
+        let Some(driver) = driver else {
+            // virtio-drivers 0.7 only offers synchronous FLUSH. Its owner has taken
+            // the empty queue out of the lock, so just acknowledge its MMIO IRQ.
+            #[cfg(target_arch = "riscv64")]
+            if interrupt {
+                // InterruptStatus and InterruptACK are independent of the ring.
+                unsafe {
+                    let status = ((self.mmio + 0x60) as *const u32).read_volatile();
+                    if status != 0 {
+                        ((self.mmio + 0x64) as *mut u32).write_volatile(status);
+                    }
+                }
+            }
+            return;
+        };
+        if !interrupt && driver.peek_used().is_none() {
+            return;
         }
+        driver.ack_interrupt();
+        let before = *pending;
+        while let Some(token) = driver.peek_used() {
+            let InFlight { request, data } = in_flight[usize::from(token)]
+                .take()
+                .expect("VirtIO used an unsubmitted block token");
+            // The used ring transfers ownership back to the driver. The buffers are
+            // identical to submission and directly mapped, so unshare cannot copy.
+            let result = unsafe {
+                let req = &*request.req.get();
+                let resp = &mut *request.resp.get();
+                match data {
+                    DmaData::Read(mut buf) => {
+                        driver.complete_read_blocks(token, req, buf.as_mut(), resp)
+                    }
+                    DmaData::Write(buf) => {
+                        driver.complete_write_blocks(token, req, buf.as_ref(), resp)
+                    }
+                }
+            };
+            *pending -= 1;
+            *request.result.lock() = Some(result);
+            request.waiters.wake_one(PollEvents::IN);
+        }
+        let freed = before != *pending;
+        drop(queue);
+        if freed {
+            self.notify_progress();
+        }
+    }
+
+    fn wait_for(&self, waiters: &WaitQueue, mut ready: impl FnMut() -> bool) {
+        // The RV64 scheduler dispatches external IRQs on its idle path even
+        // when SIE is clear in kernel context. Before tasks exist, poll instead.
+        let in_task = current_irq_depth() == 0 && crate::task::current_task().is_some();
+        self.service_queue(false);
+        if in_task && cfg!(target_arch = "riscv64") {
+            waiters.wait_until_uninterruptible(ready);
+            return;
+        }
+        while !ready() {
+            if in_task && crate::task::has_ready_task() {
+                crate::task::suspend_current_and_run_next();
+            } else {
+                core::hint::spin_loop();
+            }
+            self.service_queue(false);
+        }
+    }
+
+    fn wait_for_progress(&self, generation: usize) {
+        self.wait_for(&self.queue_waiters, || {
+            self.progress.load(Ordering::Acquire) != generation
+        });
+    }
+
+    /// The caller must keep the directly mapped buffer valid and exclusively
+    /// borrowed (for reads) until this function returns.
+    unsafe fn submit_and_wait(&self, sector: usize, data: DmaData) -> SysResult<()> {
+        let request = Arc::new(Request {
+            req: UnsafeCell::new(BlkReq::default()),
+            resp: UnsafeCell::new(BlkResp::default()),
+            result: IrqSpinLock::new_leveled(None, 5, "VirtIO block request"),
+            waiters: WaitQueue::new(),
+        });
+        loop {
+            let generation = self.progress.load(Ordering::Acquire);
+            let result = {
+                let mut queue = self.queue.lock();
+                if queue.flushing {
+                    Err(Error::QueueFull)
+                } else {
+                    let driver = queue.driver.as_mut().unwrap();
+                    let req = &mut *request.req.get();
+                    let resp = &mut *request.resp.get();
+                    match data {
+                        DmaData::Read(mut buf) => {
+                            driver.read_blocks_nb(sector, req, buf.as_mut(), resp)
+                        }
+                        DmaData::Write(buf) => {
+                            driver.write_blocks_nb(sector, req, buf.as_ref(), resp)
+                        }
+                    }
+                    .map(|token| {
+                        queue.in_flight[usize::from(token)] = Some(InFlight {
+                            request: request.clone(),
+                            data,
+                        });
+                        queue.pending += 1;
+                    })
+                }
+            };
+            match result {
+                Ok(()) => break,
+                Err(Error::QueueFull) => self.wait_for_progress(generation),
+                Err(err) => return Err(block_errno(err)),
+            }
+        }
+
+        // Even a fatal signal cannot release the buffer while the device owns it.
+        self.wait_for(&request.waiters, || request.result.lock().is_some());
+        let result = request.result.lock().take().unwrap();
+        result.map_err(block_errno)
     }
 }
 
@@ -67,10 +317,20 @@ impl BlockDevice for VirtIOBlock {
 
     fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()> {
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
-        self.inner
-            .lock()
-            .read_blocks(start_block as usize, buf)
-            .map_err(block_errno)
+        let ptr = NonNull::from(&mut *buf);
+        if direct_dma_address(ptr).is_some() {
+            return unsafe { self.submit_and_wait(start_block as usize, DmaData::Read(ptr)) };
+        }
+        // Stage non-linear buffers in task context so IRQ completion stays bounded.
+        let mut bounce = vec![0; buf.len()];
+        unsafe {
+            self.submit_and_wait(
+                start_block as usize,
+                DmaData::Read(NonNull::from(bounce.as_mut_slice())),
+            )?;
+        }
+        buf.copy_from_slice(&bounce);
+        Ok(())
     }
 
     fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()> {
@@ -78,17 +338,63 @@ impl BlockDevice for VirtIOBlock {
             return Err(Errno::EROFS);
         }
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
-        self.inner
-            .lock()
-            .write_blocks(start_block as usize, buf)
-            .map_err(block_errno)
+        let ptr = NonNull::from(buf);
+        if direct_dma_address(ptr).is_some() {
+            return unsafe { self.submit_and_wait(start_block as usize, DmaData::Write(ptr)) };
+        }
+        let bounce = buf.to_vec();
+        unsafe {
+            self.submit_and_wait(
+                start_block as usize,
+                DmaData::Write(NonNull::from(bounce.as_slice())),
+            )
+        }
     }
 
     fn flush(&self) -> SysResult<()> {
         if !self.supports_flush {
             return Ok(());
         }
-        self.inner.lock().flush().map_err(block_errno)
+
+        // Exclude new submissions, drain previous requests, then take exclusive
+        // ownership for the synchronous FLUSH API without holding a spinlock.
+        loop {
+            let generation = self.progress.load(Ordering::Acquire);
+            {
+                let mut queue = self.queue.lock();
+                if !queue.flushing {
+                    queue.flushing = true;
+                    break;
+                }
+            }
+            self.wait_for_progress(generation);
+        }
+        let mut driver = loop {
+            let generation = self.progress.load(Ordering::Acquire);
+            {
+                let mut queue = self.queue.lock();
+                if queue.pending == 0 {
+                    break queue.driver.take().unwrap();
+                }
+            }
+            self.wait_for_progress(generation);
+        };
+        let result = driver.flush();
+        {
+            let mut queue = self.queue.lock();
+            driver.ack_interrupt();
+            queue.driver = Some(driver);
+            queue.flushing = false;
+        }
+        self.notify_progress();
+        result.map_err(block_errno)
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl hx_driver_core::IrqHandler for VirtIOBlock {
+    fn handle_irq(&self, _: u32) {
+        self.service_queue(true);
     }
 }
 
@@ -101,20 +407,21 @@ fn block_errno(error: Error) -> Errno {
 }
 
 #[cfg(target_arch = "riscv64")]
-fn probe_primary_transport() -> BlockTransport {
-    use crate::board::VIRTIO_MMIO_BASE;
-    use core::ptr::NonNull;
+fn probe_primary_transport() -> (BlockTransport, usize, u32) {
+    use crate::board::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_SLOT_SIZE};
     use virtio_drivers::transport::mmio::VirtIOHeader;
 
-    let header = NonNull::new(VIRTIO_MMIO_BASE as *mut VirtIOHeader)
-        .expect("VIRTIO_MMIO_BASE must be non-null");
-    unsafe { BlockTransport::new(header) }.expect("virtio MMIO primary block device not found")
-}
-
-#[cfg(target_arch = "loongarch64")]
-fn probe_primary_transport() -> BlockTransport {
-    use virtio_drivers::transport::DeviceType;
-
-    crate::drivers::pci::probe_virtio(DeviceType::Block)
-        .expect("virtio PCI primary block device not found")
+    (0..VIRTIO_MMIO_SLOTS)
+        .find_map(|slot| {
+            let address = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_SLOT_SIZE;
+            // Only construct a transport for a block device. Dropping a transport resets it.
+            let device_id = unsafe { ((address + 0x008) as *const u32).read_volatile() };
+            if device_id != DeviceType::Block as u32 {
+                return None;
+            }
+            let header = NonNull::new(address as *mut VirtIOHeader)?;
+            let transport = unsafe { MmioTransport::new(header) }.ok()?;
+            Some((BlockTransport(transport), address, (1 + slot) as u32))
+        })
+        .expect("virtio MMIO primary block device not found")
 }

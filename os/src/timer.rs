@@ -136,7 +136,7 @@ impl Ord for TimerCondVar {
 
 lazy_static! {
     static ref TIMERS: IrqSpinLock<BinaryHeap<TimerCondVar>> =
-        IrqSpinLock::new(BinaryHeap::<TimerCondVar>::new());
+        IrqSpinLock::new_leveled(BinaryHeap::<TimerCondVar>::new(), 6, "TimerWheel");
 }
 
 pub fn add_timer(expire_ms: usize, task: Arc<TaskControlBlock>) {

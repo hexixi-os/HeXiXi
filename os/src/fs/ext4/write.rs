@@ -11,7 +11,7 @@ use super::{
 use alloc::vec;
 use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
-use hx_vfs_core::{CreateSpec, FileType, MetaPatch, RENAME_NOREPLACE};
+use hx_vfs_core::{CreateSpec, FileType, MetaPatch, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
 pub(super) const RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
 pub(super) const INCOMPAT_64BIT: u32 = 0x0080;
@@ -1269,6 +1269,65 @@ impl Ext4Storage {
         Ok((target.ino, target.link_count, target.is_dir()))
     }
 
+    fn exchange_entries_locked(
+        &self,
+        old: (&Inode, &str, &Inode),
+        new: (&Inode, &str, &Inode),
+    ) -> SysResult<()> {
+        let (old_dir, old_name, src) = old;
+        let (new_dir, new_name, dst) = new;
+        if src.ino == dst.ino {
+            return Ok(());
+        }
+        let file_type = |entry: &Inode| {
+            file_type_to_ext4_ft(FileType::from_mode(entry.mode).unwrap_or(FileType::Regular))
+        };
+        let mut edits = Vec::with_capacity(4);
+        edits.push((old_dir, old_name, src.ino, file_type(src), dst.ino, file_type(dst)));
+        edits.push((new_dir, new_name, dst.ino, file_type(dst), src.ino, file_type(src)));
+        let cross_dir = old_dir.ino != new_dir.ino;
+        if cross_dir && src.is_dir() {
+            edits.push((src, "..", old_dir.ino, EXT4_FT_DIR, new_dir.ino, EXT4_FT_DIR));
+        }
+        if cross_dir && dst.is_dir() {
+            edits.push((dst, "..", new_dir.ino, EXT4_FT_DIR, old_dir.ino, EXT4_FT_DIR));
+        }
+        let mut parents = None;
+        if cross_dir && src.is_dir() != dst.is_dir() {
+            let (loses, gains) = if src.is_dir() { (old_dir, new_dir) } else { (new_dir, old_dir) };
+            let mut lose = loses.clone();
+            let mut gain = gains.clone();
+            lose.link_count = lose.link_count.saturating_sub(1);
+            gain.link_count = gain.link_count.checked_add(1).ok_or(Errno::EMLINK)?;
+            parents = Some((loses, gains, lose, gain));
+        }
+
+        let mut applied = 0;
+        let result = (|| {
+            for &(dir, name, _, _, ino, kind) in &edits {
+                applied += 1;
+                self.dir_replace_entry_ino_locked(dir, name, ino, kind)?;
+            }
+            if let Some((_, _, lose, gain)) = &parents {
+                self.write_inode_locked(lose)?;
+                self.write_inode_locked(gain)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            if applied == edits.len() {
+                if let Some((loses, gains, _, _)) = &parents {
+                    let _ = self.write_inode_locked(loses);
+                    let _ = self.write_inode_locked(gains);
+                }
+            }
+            for &(dir, name, ino, kind, _, _) in edits[..applied].iter().rev() {
+                let _ = self.dir_replace_entry_ino_locked(dir, name, ino, kind);
+            }
+        }
+        result
+    }
+
     pub(super) fn rename_entry(
         &self,
         old_dir_ino: u32,
@@ -1283,7 +1342,7 @@ impl Ext4Storage {
         {
             return Err(Errno::EINVAL);
         }
-        if flags & !RENAME_NOREPLACE != 0 {
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(Errno::EINVAL);
         }
         let _guard = self.write_lock.lock();
@@ -1298,6 +1357,11 @@ impl Ext4Storage {
         }
         let src = self.lookup_child_uncached(&old_dir, old_name).ok_or(Errno::ENOENT)?;
         let existing = self.lookup_child_uncached(&new_dir, new_name);
+        if flags == RENAME_EXCHANGE {
+            let dst = existing.ok_or(Errno::ENOENT)?;
+            self.exchange_entries_locked((&old_dir, old_name, &src), (&new_dir, new_name, &dst))?;
+            return Ok(None);
+        }
         if let Some(ref dst) = existing {
             if flags & RENAME_NOREPLACE != 0 {
                 return Err(Errno::EEXIST);

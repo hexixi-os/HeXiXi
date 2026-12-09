@@ -3,6 +3,7 @@ use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE,
 use crate::mm::{MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
+    collections::BTreeSet,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -39,11 +40,18 @@ impl RecycleAllocator {
     }
 }
 
+struct PidAllocator {
+    sequential: RecycleAllocator,
+    reserved: BTreeSet<usize>,
+}
+
 lazy_static! {
-    static ref PID_ALLOCATOR: IrqSpinLock<RecycleAllocator> =
-        IrqSpinLock::new(RecycleAllocator::new());
+    static ref PID_ALLOCATOR: IrqSpinLock<PidAllocator> = IrqSpinLock::new_leveled(PidAllocator {
+        sequential: RecycleAllocator::new(),
+        reserved: BTreeSet::new(),
+    }, 6, "PID allocator");
     static ref KSTACK_ALLOCATOR: IrqSpinLock<RecycleAllocator> =
-        IrqSpinLock::new(RecycleAllocator::new());
+        IrqSpinLock::new_leveled(RecycleAllocator::new(), 6, "Kernel stack allocator");
 }
 
 pub const IDLE_PID: usize = 0;
@@ -51,12 +59,36 @@ pub const IDLE_PID: usize = 0;
 pub struct PidHandle(pub usize);
 
 pub fn pid_alloc() -> PidHandle {
-    PidHandle(PID_ALLOCATOR.lock().alloc())
+    let mut ids = PID_ALLOCATOR.lock();
+    loop {
+        let pid = ids.sequential.alloc();
+        if !ids.reserved.contains(&pid) {
+            return PidHandle(pid);
+        }
+    }
+}
+
+pub(crate) fn pid_alloc_exact(pid: usize) -> hx_abi::SysResult<PidHandle> {
+    let mut ids = PID_ALLOCATOR.lock();
+    if pid >= ids.sequential.current {
+        if !ids.reserved.insert(pid) {
+            return Err(hx_abi::Errno::EEXIST);
+        }
+    } else {
+        let available = ids.sequential.recycled.iter().position(|&id| id == pid)
+            .ok_or(hx_abi::Errno::EEXIST)?;
+        ids.sequential.recycled.swap_remove(available);
+    }
+    Ok(PidHandle(pid))
 }
 
 impl Drop for PidHandle {
     fn drop(&mut self) {
-        PID_ALLOCATOR.lock().dealloc(self.0);
+        let mut ids = PID_ALLOCATOR.lock();
+        ids.reserved.remove(&self.0);
+        if self.0 < ids.sequential.current {
+            ids.sequential.dealloc(self.0);
+        }
     }
 }
 
@@ -179,25 +211,31 @@ impl TaskUserRes {
         Some(res)
     }
 
-    pub fn alloc_user_res(&self) {
+    fn alloc_user_res(&self) {
         let process = self.process.upgrade().unwrap();
         let mut process_inner = process.inner_exclusive_access();
-        // alloc user stack
-        let ustack_bottom = self.ustack_base;
+        Self::map_user_res(&mut process_inner.memory_set, self.ustack_base, self.tid);
+    }
+
+    pub(super) fn map_user_res(
+        memory: &mut MemorySet,
+        ustack_bottom: usize,
+        tid: usize,
+    ) -> PhysPageNum {
         let ustack_top = ustack_bottom + USER_STACK_SIZE;
-        process_inner.memory_set.insert_framed_area(
+        memory.insert_framed_area(
             ustack_bottom.into(),
             ustack_top.into(),
             MapPermission::R | MapPermission::W | MapPermission::U,
         );
-        // alloc trap_cx
-        let trap_cx_bottom = trap_cx_bottom_from_tid(self.tid);
+        let trap_cx_bottom = trap_cx_bottom_from_tid(tid);
         let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
-        process_inner.memory_set.insert_framed_area(
+        memory.insert_framed_area(
             trap_cx_bottom.into(),
             trap_cx_top.into(),
             MapPermission::R | MapPermission::W,
         );
+        memory.translate(VirtAddr::from(trap_cx_bottom).into()).unwrap()
     }
 
     pub(super) fn release_mappings(&mut self, memory: &mut MemorySet) {

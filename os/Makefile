@@ -13,6 +13,9 @@ DISASM ?= -x
 TEST ?=
 
 FEATURES :=
+ifeq ($(LOCKDEP),1)
+FEATURES += lockdep
+endif
 ifeq ($(SMP),1)
 FEATURES += smp
 endif

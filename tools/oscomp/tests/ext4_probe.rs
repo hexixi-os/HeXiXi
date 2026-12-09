@@ -417,10 +417,74 @@ fn check_writable_roundtrip(image_path: &std::ffi::OsStr) {
     println!("Writable EXT4 persistence roundtrip passed ({} bytes)", payload.len());
 }
 
+fn check_redirty_during_writeback() {
+    for batch in [true, false] {
+        let fs_id = page_cache::new_fs_id();
+        let cache = Arc::new_cyclic(|weak: &std::sync::Weak<page_cache::InodePageCache>| {
+            let weak = weak.clone();
+            let writes = AtomicUsize::new(0);
+            page_cache::InodePageCache::new(fs_id, 1, |_, _| Ok(()))
+                .with_flusher(move |index, snapshot| {
+                    if writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                        assert_eq!(snapshot[0], 1);
+                        let cache = weak.upgrade().unwrap();
+                        assert!(cache.write_cached_page(index, 0, &[2], false)?);
+                    } else {
+                        assert_eq!(snapshot[0], 2);
+                    }
+                    Ok(())
+                })
+        });
+        assert!(cache.write_cached_page(0, 0, &[1], false).unwrap());
+        if batch {
+            assert_eq!(cache.flush_dirty_batch(1), 1);
+        } else {
+            cache.flush_range(0, 1).unwrap();
+        }
+        assert_eq!(cache.flush_dirty_batch(1), 1, "write during writeback was lost");
+        assert_eq!(cache.flush_dirty_batch(1), 0);
+        page_cache::discard_fs(fs_id);
+    }
+    println!("Page-cache batch and range writeback preserve concurrent dirtying");
+}
+
+fn check_failed_page_load() {
+    let key = page_cache::FilePageKey {
+        fs: page_cache::new_fs_id(),
+        inode: 1,
+        index: 0,
+    };
+    let failed = page_cache::get_or_load(key, CacheAccess::Fault, |bytes| {
+        bytes[0] = 1;
+        Err(Errno::EIO)
+    });
+    assert_eq!(failed.err(), Some(Errno::EIO));
+    assert!(page_cache::existing(key).is_none());
+    let loaded = page_cache::get_or_load(key, CacheAccess::Fault, |bytes| {
+        bytes[0] = 2;
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(loaded.ppn.get_bytes_array()[0], 2);
+    page_cache::discard_fs(key.fs);
+    println!("Page-cache load failure discards the placeholder and permits retry");
+}
+
+#[test]
+#[cfg(not(feature = "page_cache_none"))]
+fn page_cache_writeback_and_load_failure() {
+    check_redirty_during_writeback();
+    check_failed_page_load();
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if page_cache::policy_name() == "none" {
-        let cache = page_cache::InodePageCache::new(1, 1, |_, bytes| bytes.fill(42));
+        let cache = page_cache::InodePageCache::new(1, 1, |_, bytes| {
+            bytes.fill(42);
+            Ok(())
+        });
         assert!(cache.get_or_load_page(0, CacheAccess::read()).unwrap().is_none());
         assert_eq!(mm::live_frames(), 0);
         let page = cache.get_or_load_page(0, CacheAccess::Fault).unwrap().unwrap();
@@ -458,6 +522,8 @@ fn main() {
         check_native(&ext4, &expected);
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
+            check_redirty_during_writeback();
+            check_failed_page_load();
         }
     }
     drop(file);

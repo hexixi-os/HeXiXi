@@ -10,6 +10,8 @@ mod user_access;
 pub use sbi::{console_getchar, console_putchar, set_timer};
 #[cfg(feature = "smp")]
 pub use smp::{boot as boot_smp, mark_cpu_online, next_hart, online_hart_mask};
+#[cfg(feature = "smp")]
+pub(crate) use smp::flush_remote;
 pub use trap_cx::TrapContext;
 
 #[cfg(not(feature = "smp"))]
@@ -190,8 +192,7 @@ impl ArchMmu for CurrentArch {
     #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_all(va: Option<VirtAddr>) {
-        Self::flush_tlb_local(va);
-        smp::flush_remote(va.map(VirtAddr::as_raw));
+        crate::flush_tlb_mask(smp::online_hart_mask() | (1 << hart_id()), va);
     }
 
     #[inline]

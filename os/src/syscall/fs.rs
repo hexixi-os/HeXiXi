@@ -1,5 +1,5 @@
 use hx_sync::{PollEvents, WaitToken, WakeCallback};
-use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, MetaPatch, PathLookup, RENAME_NOREPLACE};
+use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, MetaPatch, PathLookup, RENAME_EXCHANGE, RENAME_NOREPLACE};
 use hx_abi::SysResult;
 use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
@@ -456,6 +456,16 @@ fn resolve_parent_at(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, String
     hx_vfs_core::resolve_parent(&root, &cwd, path)
 }
 
+fn resolve_create_parent_at(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, String)> {
+    resolve_parent_at(dirfd, path).map_err(|err| {
+        if err == Errno::EBUSY {
+            Errno::EEXIST
+        } else {
+            err
+        }
+    })
+}
+
 fn path_base(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, Arc<Dentry>)> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
@@ -646,7 +656,7 @@ pub fn sys_symlinkat(target: *const u8, dirfd: isize, link: *const u8) -> SysRes
     let token = current_user_token();
     let target = crate::mm::translated_c_bytes(token, target)?;
     let raw = translated_path(token, link)?;
-    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
     check_parent_write(&parent)?;
     if raw.ends_with('/') {
         parent.lookup_child(&name)?;
@@ -741,7 +751,7 @@ fn creation_permissions(mode: u32) -> u16 {
 
 pub fn sys_mkdirat(dirfd: isize, path: *const u8, mode: u32) -> SysResult {
     let raw = translated_path(current_user_token(), path)?;
-    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
     check_parent_write(&parent)?;
     let spec = fs::create_spec(&parent, FileType::Directory, creation_permissions(mode), (0, 0))?;
     parent.create_child(&name, spec).map(|_| 0)
@@ -1028,28 +1038,39 @@ pub fn sys_statx(dirfd: isize, path: *const u8, flags: usize, mask: u32, st: *mu
 }
 
 pub fn sys_renameat(oldfd: isize, oldpath: *const u8, newfd: isize, newpath: *const u8, flags: usize) -> SysResult {
-    if flags & !(RENAME_NOREPLACE as usize) != 0 {
+    if flags != 0 && flags != RENAME_NOREPLACE as usize && flags != RENAME_EXCHANGE as usize {
         return Err(Errno::EINVAL);
     }
+    let exchange = flags == RENAME_EXCHANGE as usize;
     let token = current_user_token();
     let old = translated_path(token, oldpath)?;
     let new = translated_path(token, newpath)?;
     let (old_parent, old_name) = resolve_parent_at(oldfd, &old)?;
     let (new_parent, new_name) = resolve_parent_at(newfd, &new)?;
+    if old_parent.fs().map(|fs| fs.fs_id()) != new_parent.fs().map(|fs| fs.fs_id()) {
+        return Err(Errno::EXDEV);
+    }
     if fs::mount::is_virtual(&old_parent) || fs::mount::is_virtual(&new_parent) {
         return Err(Errno::EROFS);
     }
     let source = old_parent.lookup_child(&old_name)?;
-    if old.ends_with('/') || new.ends_with('/') {
+    if old.ends_with('/') || !exchange && new.ends_with('/') {
         fs::require_directory(&source)?;
     }
     check_sticky_delete(&check_parent_write(&old_parent)?, &source)?;
     let parent_meta = check_parent_write(&new_parent)?;
-    if let Ok(target) = new_parent.lookup_child(&new_name) {
-        check_sticky_delete(&parent_meta, &target)?;
-        if fs::mount::has_descendant_mount(&target) {
-            return Err(Errno::EBUSY);
+    match new_parent.lookup_child(&new_name) {
+        Ok(target) => {
+            if exchange && new.ends_with('/') {
+                fs::require_directory(&target)?;
+            }
+            check_sticky_delete(&parent_meta, &target)?;
+            if fs::mount::has_descendant_mount(&target) {
+                return Err(Errno::EBUSY);
+            }
         }
+        Err(Errno::ENOENT) if !exchange => {}
+        Err(err) => return Err(err),
     }
     if fs::mount::has_descendant_mount(&source) {
         return Err(Errno::EBUSY);
@@ -1864,7 +1885,7 @@ pub fn sys_linkat(
             }
             p
         };
-        let (parent, name) = resolve_parent_at(newdirfd, &new_raw)?;
+        let (parent, name) = resolve_create_parent_at(newdirfd, &new_raw)?;
         check_parent_write(&parent)?;
         if new_raw.ends_with('/') {
             parent.lookup_child(&name)?;
@@ -1891,7 +1912,7 @@ pub fn sys_mknodat(dirfd: isize, path: *const u8, mode: u32, dev: usize) -> SysR
     }
     let result = (|| {
         let raw = translated_path(current_user_token(), path)?;
-        let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+        let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
         check_parent_write(&parent)?;
         if raw.ends_with('/') {
             parent.lookup_child(&name)?;

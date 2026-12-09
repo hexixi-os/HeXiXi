@@ -180,7 +180,7 @@ impl Ext4Storage {
         let read_meta = Arc::clone(&disk_inode);
         let mut cache = InodePageCache::new(self.id, ino, move |page_idx, buf| {
             let disk = read_meta.lock().clone();
-            read_backing.load_raw_page(&disk, page_idx, buf);
+            read_backing.load_raw_page(&disk, page_idx, buf)
         });
         if !self.readonly {
             let write_backing = Arc::clone(self);

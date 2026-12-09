@@ -426,7 +426,7 @@ impl PipeRingBuffer {
 
 /// Return (read_end, write_end)
 pub fn make_pipe_with_flags(flags: u32) -> (Arc<Pipe>, Arc<Pipe>) {
-    let buffer = Arc::new(IrqSpinLock::new(PipeRingBuffer::new()));
+    let buffer = Arc::new(IrqSpinLock::new_leveled(PipeRingBuffer::new(), 5, "Pipe"));
     let read_end = Arc::new(Pipe {
         readable: true,
         writable: false,

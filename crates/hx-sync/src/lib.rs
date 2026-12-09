@@ -15,6 +15,8 @@ extern crate alloc;
 
 pub mod hooks;
 mod irq;
+#[cfg(feature = "lockdep")]
+pub mod lockdep;
 mod percpu;
 mod rwlock;
 mod sleep_mutex;

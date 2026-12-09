@@ -41,6 +41,7 @@ impl TaskControlBlock {
             .map_or_else(|| self.process.upgrade().unwrap().getpid(), |tid| tid.0)
     }
 
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, TaskControlBlockInner> {
         self.inner.lock()
     }
@@ -54,6 +55,35 @@ impl TaskControlBlock {
         let process = self.process.upgrade().unwrap();
         let inner = process.inner_exclusive_access();
         inner.memory_set.token()
+    }
+}
+
+/// Linux scheduling attributes associated with one thread.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SchedAttr {
+    pub size: u32,
+    pub policy: u32,
+    pub flags: u64,
+    pub nice: i32,
+    pub priority: u32,
+    pub runtime: u64,
+    pub deadline: u64,
+    pub period: u64,
+    pub util_min: u32,
+    pub util_max: u32,
+}
+
+impl SchedAttr {
+    pub(crate) fn for_fork(self) -> Self {
+        if self.flags & 1 == 0 {
+            return self;
+        }
+        Self {
+            policy: if matches!(self.policy, 1 | 2 | 6) { 0 } else { self.policy },
+            nice: self.nice.max(0),
+            ..Self::default()
+        }
     }
 }
 
@@ -86,6 +116,7 @@ pub struct TaskControlBlockInner {
     pub(crate) user_io_file: Option<Arc<dyn crate::fs::OpenFile>>,
     pub(crate) buffered_io: Option<alloc::boxed::Box<BufferedIo>>,
     pub(crate) comm: [u8; 16],
+    pub(crate) sched: SchedAttr,
 }
 
 impl TaskControlBlockInner {
@@ -122,6 +153,7 @@ impl TaskControlBlock {
         process: Arc<ProcessControlBlock>,
         stack_hint: Option<usize>,
         cpu_affinity: usize,
+        tid: Option<PidHandle>,
     ) -> Option<Self> {
         let kstack = try_kstack_alloc()?;
         let res = TaskUserRes::try_for_thread(&process, stack_hint)?;
@@ -129,7 +161,7 @@ impl TaskControlBlock {
             process,
             res,
             kstack,
-            Some(pid_alloc()),
+            Some(tid.unwrap_or_else(pid_alloc)),
             stack_hint.is_none(),
             cpu_affinity,
         ))
@@ -152,7 +184,7 @@ impl TaskControlBlock {
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
-            inner: IrqSpinLock::new(TaskControlBlockInner {
+            inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     res: Some(res),
                     trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
@@ -180,7 +212,8 @@ impl TaskControlBlock {
                     user_io_file: None,
                     buffered_io: None,
                     comm: [0; 16],
-                }),
+                    sched: SchedAttr::default(),
+                }, 6, "Task scheduler and signal state"),
         }
     }
 }

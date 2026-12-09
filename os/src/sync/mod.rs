@@ -77,6 +77,8 @@ fn park_with_tokens(
     deadline: Option<u64>,
     interruptible: bool,
 ) -> SysResult<()> {
+    #[cfg(feature = "lockdep")]
+    hx_sync::lockdep::assert_can_block("park");
     debug_assert_eq!(
         current_irq_depth(),
         0,

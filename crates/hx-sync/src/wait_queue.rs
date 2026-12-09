@@ -5,7 +5,9 @@ use core::fmt;
 use hx_abi::{Errno, SysResult};
 
 use crate::hooks;
-use crate::{current_irq_depth, IrqSpinLock};
+#[cfg(not(feature = "lockdep"))]
+use crate::current_irq_depth;
+use crate::IrqSpinLock;
 
 bitflags::bitflags! {
     /// Unified readiness bitmask matching POSIX `poll` / Linux `epoll` event flags
@@ -135,7 +137,7 @@ pub struct WaitQueue {
 impl WaitQueue {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(IrqSpinLock::new(WaitQueueState::new())),
+            inner: Arc::new(IrqSpinLock::new_leveled(WaitQueueState::new(), 6, "WaitQueue")),
         }
     }
 
@@ -196,6 +198,9 @@ impl WaitQueue {
     where
         F: FnMut() -> bool,
     {
+        #[cfg(feature = "lockdep")]
+        crate::lockdep::assert_can_block("WaitQueue::wait_until");
+        #[cfg(not(feature = "lockdep"))]
         debug_assert_eq!(
             current_irq_depth(),
             0,

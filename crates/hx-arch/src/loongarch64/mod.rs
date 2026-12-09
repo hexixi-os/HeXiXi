@@ -7,6 +7,8 @@ mod trap_cx;
 pub use boot::boot_info;
 #[cfg(feature = "smp")]
 pub use smp::{boot as boot_smp, mark_cpu_online, next_hart, online_hart_mask};
+#[cfg(feature = "smp")]
+pub(crate) use smp::flush_remote;
 pub use trap_cx::TrapContext;
 
 #[cfg(not(feature = "smp"))]
@@ -216,9 +218,7 @@ impl ArchMmu for CurrentArch {
 
     #[inline]
     fn flush_tlb_all(va: Option<VirtAddr>) {
-        Self::flush_tlb_local(va);
-        #[cfg(feature = "smp")]
-        smp::flush_remote();
+        crate::flush_tlb_mask(crate::online_hart_mask() | (1 << cpu_id()), va);
     }
 
     #[inline]

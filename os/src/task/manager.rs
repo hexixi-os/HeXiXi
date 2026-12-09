@@ -26,10 +26,10 @@ struct CpuSched {
 
 lazy_static! {
     static ref RUN_QUEUES: PerCpu<IrqSpinLock<LocalRunQueue>> =
-        PerCpu::new_with(|_| IrqSpinLock::new(LocalRunQueue::new()));
+        PerCpu::new_with(|_| IrqSpinLock::new_leveled(LocalRunQueue::new(), 7, "Scheduler run queue"));
     static ref CPU_SCHED: PerCpu<CpuSched> = PerCpu::new_default();
     pub static ref PID2PCB: RwSpinLock<BTreeMap<usize, Arc<ProcessControlBlock>>> =
-        RwSpinLock::new(BTreeMap::new());
+        RwSpinLock::new_leveled(BTreeMap::new(), 0, "PID2PROCESS");
 }
 
 struct EnqueueTarget {

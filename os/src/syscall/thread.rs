@@ -16,11 +16,12 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         (inner.res.as_ref().unwrap().ustack_base, inner.cpu_affinity)
     };
     let new_task = match TaskControlBlock::try_thread(
-        Arc::clone(&process), Some(ustack_base), cpu_affinity,
+        Arc::clone(&process), Some(ustack_base), cpu_affinity, None,
     ) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
+    let kernel_token = kernel_token();
     let new_task_tid = {
         let new_task_inner = new_task.inner_exclusive_access();
         let new_task_res = new_task_inner.res.as_ref().unwrap();
@@ -29,7 +30,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         *new_task_trap_cx = TrapContext::new_user(
             entry,
             new_task_res.ustack_top(),
-            kernel_token(),
+            kernel_token,
             new_task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
@@ -84,21 +85,134 @@ pub fn sys_waittid(tid: usize) -> i32 {
     code
 }
 
+const CLONE_VM: usize = 0x100;
+const CLONE_SETTLS: usize = 0x80000;
+const CLONE_PARENT_SETTID: usize = 0x100000;
+const CLONE_CHILD_CLEARTID: usize = 0x200000;
+const CLONE_DETACHED: usize = 0x400000;
+const CLONE_CHILD_SETTID: usize = 0x1000000;
+const CLONE_THREAD: usize = 0x10000;
+const CLONE_VFORK: usize = 0x4000;
+const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+unsafe impl super::user_abi::AbiValue for CloneArgs {}
+
+pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
+    const CLONE_INTO_CGROUP: usize = 1 << 33;
+    const CLONE_SIGHAND: usize = 0x800;
+    const CLONE_PARENT: usize = 0x8000;
+    const CLONE_NEWTIME: usize = 0x80;
+    const CLONE_PIDFD: usize = 0x1000;
+    const CLONE_FS: usize = 0x200;
+    const CLONE_NEWNS: usize = 0x20000;
+    const CLONE_NEWUSER: usize = 0x10000000;
+    const CLONE_NEWPID: usize = 0x20000000;
+    if size < 64 {
+        return Err(Errno::EINVAL);
+    }
+    if size > crate::config::PAGE_SIZE {
+        return Err(Errno::E2BIG);
+    }
+    let token = crate::task::current_user_token();
+    let args: CloneArgs = super::user_abi::read_sized_abi(token, ptr, size)?;
+    let flags = args.flags as usize;
+    if flags & !(0xffff_ff00 | CLONE_NEWTIME | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) != 0
+        || flags & CLONE_DETACHED != 0
+        || flags & CLONE_SIGHAND != 0 && flags & (CLONE_CLEAR_SIGHAND | CLONE_VM) != CLONE_VM
+        || flags & CLONE_THREAD != 0 && (flags & CLONE_SIGHAND == 0
+            || flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0)
+        || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
+        || flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0
+        || flags & (CLONE_THREAD | CLONE_PARENT) != 0 && args.exit_signal != 0
+        || args.exit_signal > 64
+        || args.set_tid_size > 1
+        || (args.set_tid == 0) != (args.set_tid_size == 0)
+        || flags & CLONE_INTO_CGROUP != 0 && (size < 88 || args.cgroup > i32::MAX as u64)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let stack = match (args.stack, args.stack_size) {
+        (0, 0) => 0,
+        (0, _) | (_, 0) => return Err(Errno::EINVAL),
+        (base, len) => base.checked_add(len)
+            .filter(|&end| end <= crate::mm::USER_END as u64)
+            .ok_or(Errno::EINVAL)? as usize,
+    };
+    let requested_tid = if args.set_tid_size != 0 {
+        let tid = crate::mm::try_read_user(token, args.set_tid as *const i32).ok_or(Errno::EFAULT)?;
+        if !(1..32768).contains(&tid) {
+            return Err(Errno::EINVAL);
+        }
+        let process = crate::task::current_process();
+        let cred = process.inner_exclusive_access();
+        // CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE in the initial namespace.
+        if cred.caps[0][0] & (1 << 21) == 0 && cred.caps[1][0] & (1 << 8) == 0 {
+            return Err(Errno::EPERM);
+        }
+        Some(tid as usize)
+    } else {
+        None
+    };
+    if flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_PARENT_SETTID != 0 && args.pidfd == args.parent_tid {
+            return Err(Errno::EINVAL);
+        }
+        crate::mm::prepare_user_write(token, args.pidfd as *mut i32).ok_or(Errno::EFAULT)?;
+        return Err(Errno::EOPNOTSUPP);
+    }
+    // Process clone uses a CoW address space. Report unsupported VM sharing
+    // with EINVAL so libc can select its existing clone compatibility path.
+    if flags & CLONE_VM != 0 && flags & CLONE_THREAD == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & (CLONE_INTO_CGROUP | CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID) != 0
+    {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    clone_task(flags, stack, args.parent_tid as usize, args.tls as usize,
+               args.child_tid as usize, args.exit_signal as usize, requested_tid)
+}
+
 /// clone(220) 的线程语义：CLONE_VM|CLONE_THREAD 时创建同进程内的新线程。
 /// musl 的 __clone 在子线程里需要：sp = stack 参数、tp = tls 参数、a0 = 0。
 pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> SysResult {
-    const CLONE_VM: usize = 0x100;
+    let exit_signal = flags & 0xff;
+    if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // Preserve the legacy clone entry point's waitable-child convention.
+    clone_task(flags & !0xff, stack, ptid, tls, ctid, 17, None)
+}
+
+fn clone_task(
+    flags: usize,
+    stack: usize,
+    ptid: usize,
+    tls: usize,
+    ctid: usize,
+    exit_signal: usize,
+    requested_tid: Option<usize>,
+) -> SysResult {
     const CLONE_FILES: usize = 0x400;
     const CLONE_FS: usize = 0x200;
     const CLONE_SIGHAND: usize = 0x800;
-    const CLONE_THREAD: usize = 0x10000;
     const CLONE_SYSVSEM: usize = 0x40000;
-    const CLONE_SETTLS: usize = 0x80000;
-    const CLONE_PARENT_SETTID: usize = 0x100000;
-    const CLONE_CHILD_CLEARTID: usize = 0x200000;
-    const CLONE_DETACHED: usize = 0x400000;
-    const CLONE_CHILD_SETTID: usize = 0x1000000;
-    const CLONE_VFORK: usize = 0x4000;
     const GROUP: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
     const THREAD_FLAGS: usize = GROUP
         | CLONE_SYSVSEM
@@ -108,13 +222,14 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
         | CLONE_DETACHED
         | CLONE_CHILD_SETTID;
     if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
-        const FORK_ALLOWED: usize = 0xff
-            | CLONE_VM
+        const FORK_ALLOWED: usize = CLONE_VM
+            | CLONE_CLEAR_SIGHAND
+            | CLONE_SETTLS
             | CLONE_VFORK
             | CLONE_PARENT_SETTID
             | CLONE_CHILD_SETTID
             | CLONE_CHILD_CLEARTID;
-        if (flags & 0xff) > 64 || flags & !FORK_ALLOWED != 0 {
+        if flags & !FORK_ALLOWED != 0 {
             return Err(Errno::EINVAL);
         }
         let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
@@ -126,10 +241,15 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
         } else {
             None
         };
-        let child_pid = super::process::fork_with_child_tid(
+        let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
+        let child_pid = crate::task::current_process().fork(
             stack,
+            (flags & CLONE_SETTLS != 0).then_some(tls),
+            exit_signal,
+            flags & CLONE_CLEAR_SIGHAND != 0,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
+            pid,
         )?;
         if child_pid > 0 {
             if let Some(word) = parent_tid {
@@ -160,11 +280,12 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
         None
     };
     // 复制父线程的用户上下文
-    let (parent_cx, signal_mask, cpu_affinity) = {
+    let (parent_cx, signal_mask, cpu_affinity, sched) = {
         let parent_inner = task.inner_exclusive_access();
-        (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity)
+        (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity, parent_inner.sched.for_fork())
     };
-    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity) {
+    let tid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
+    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity, tid) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
@@ -174,6 +295,7 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     }
     let mut new_task_inner = new_task.inner_exclusive_access();
     new_task_inner.signal_mask = signal_mask;
+    new_task_inner.sched = sched;
     new_task_inner.set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(ctid);
     let new_task_res = new_task_inner.res.as_ref().unwrap();
     let new_tid = new_task_res.tid;

@@ -12,7 +12,7 @@ use lazy_static::lazy_static;
 
 lazy_static! {
     static ref IRQ_TABLE: IrqSpinLock<BTreeMap<u32, Arc<dyn IrqHandler>>> =
-        IrqSpinLock::new(BTreeMap::new());
+        IrqSpinLock::new_leveled(BTreeMap::new(), 6, "IRQ handler table");
 }
 
 pub fn init_irq_boot_cpu() {
@@ -30,6 +30,8 @@ pub fn register_irq(irq: u32, handler: Arc<dyn IrqHandler>) {
 }
 
 pub fn dispatch_external_irqs() {
+    #[cfg(feature = "lockdep")]
+    let _irq = hx_sync::lockdep::enter_interrupt();
     // Bounded drain loop to prevent livelock under interrupt storms.
     for _ in 0..32 {
         let Some(irq) = arch::claim_irq() else {

@@ -59,7 +59,7 @@ const CPU_LIMIT_HARD_TIMER: usize = 4;
 lazy_static! {
     // Keyed by (deadline_us, pid, timer_kind) so wakeups and periodic timers stay ordered.
     static ref ALARMS: IrqSpinLock<BTreeMap<(u64, usize, usize), Weak<ProcessControlBlock>>> =
-        IrqSpinLock::new(BTreeMap::new());
+        IrqSpinLock::new_leveled(BTreeMap::new(), 6, "Signal timer deadlines");
 }
 
 /// Install the user-mode rt_sigreturn trampoline and legacy signal-context VMA.
@@ -311,7 +311,32 @@ pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> SysResult {
 }
 
 // Standard signals coalesce, while each real-time occurrence retains its own siginfo.
-pub(crate) type PendingInfo = BTreeMap<usize, VecDeque<SignalInfo>>;
+pub(crate) type PendingInfo = BTreeMap<usize, VecDeque<PendingSignal>>;
+
+const RLIMIT_SIGPENDING: usize = 11;
+
+lazy_static! {
+    static ref SIGPENDING_COUNTS: IrqSpinLock<BTreeMap<u32, usize>> =
+        IrqSpinLock::new(BTreeMap::new());
+}
+
+pub(crate) struct PendingSignal {
+    info: SignalInfo,
+    charged_uid: Option<u32>,
+}
+
+impl Drop for PendingSignal {
+    fn drop(&mut self) {
+        if let Some(uid) = self.charged_uid {
+            let mut counts = SIGPENDING_COUNTS.lock();
+            let count = counts.get_mut(&uid).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&uid);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum SignalSource {
@@ -338,7 +363,11 @@ impl SignalInfo {
     }
 
     pub(crate) fn child(pid: usize, code: i32, status: i32) -> Self {
-        Self { signo: 17, code, source: SignalSource::Child { pid: pid as u32, status } }
+        Self::child_exit(17, pid, code, status)
+    }
+
+    pub(crate) fn child_exit(signo: usize, pid: usize, code: i32, status: i32) -> Self {
+        Self { signo, code, source: SignalSource::Child { pid: pid as u32, status } }
     }
 
     pub(crate) fn code(self) -> i32 {
@@ -390,12 +419,29 @@ impl SignalInfo {
     }
 }
 
-fn enqueue(signals: &mut u64, details: &mut PendingInfo, info: SignalInfo) {
+fn enqueue(
+    signals: &mut u64,
+    details: &mut PendingInfo,
+    info: SignalInfo,
+    charge: Option<(u32, usize)>,
+) -> SysResult<()> {
     let bit = signal_bit(info.signo);
-    if *signals & bit == 0 || info.signo >= 32 {
-        details.entry(info.signo).or_default().push_back(info);
-        *signals |= bit;
+    if *signals & bit != 0 && info.signo < 32 {
+        return Ok(());
     }
+    if let Some((uid, limit)) = charge {
+        let mut counts = SIGPENDING_COUNTS.lock();
+        if counts.get(&uid).copied().unwrap_or(0) >= limit {
+            return Err(Errno::EAGAIN);
+        }
+        *counts.entry(uid).or_default() += 1;
+    }
+    details.entry(info.signo).or_default().push_back(PendingSignal {
+        info,
+        charged_uid: charge.map(|(uid, _)| uid),
+    });
+    *signals |= bit;
+    Ok(())
 }
 
 fn dequeue(signals: &mut u64, details: &mut PendingInfo, signo: usize) -> SignalInfo {
@@ -405,7 +451,7 @@ fn dequeue(signals: &mut u64, details: &mut PendingInfo, signo: usize) -> Signal
         details.remove(&signo);
         *signals &= !signal_bit(signo);
     }
-    info
+    info.info
 }
 
 fn discard_pending(inner: &mut ProcessControlBlockInner, signo: usize) {
@@ -439,7 +485,8 @@ pub(crate) fn queue_process_signal(inner: &mut ProcessControlBlockInner, info: S
     if action.handler == 1 {
         return;
     }
-    enqueue(&mut inner.signal_pending, &mut inner.signal_info, info);
+    let _ = enqueue(&mut inner.signal_pending, &mut inner.signal_info, info,
+                    Some((inner.uid, usize::MAX)));
     wake_signal_fd_readers(inner, info.signo);
     if interrupts_for_action(action, info.signo) {
         let bit = signal_bit(info.signo);
@@ -485,10 +532,10 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
     }
 }
 
-fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>>, info: SignalInfo) {
+fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>>, info: SignalInfo) -> SysResult<()> {
     let signo = info.signo;
     if signo == 0 {
-        return;
+        return Ok(());
     }
     match signo {
         18 => {
@@ -503,7 +550,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
             discard_pending(&mut process.inner_exclusive_access(), 18);
             if signo == 19 {
                 set_job_state(process, true, signo);
-                return;
+                return Ok(());
             }
         }
         9 => set_job_state(process, false, signo),
@@ -513,12 +560,18 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
     if let Some(task) = target.filter(|_| signo != 9) {
         let action = inner.signal_actions[signo - 1];
         if action.handler == 1 {
-            return;
+            return Ok(());
         }
+        let limit = if signo >= 32 { inner.resource_limits[RLIMIT_SIGPENDING][0] } else { usize::MAX };
+        let uid = inner.uid;
         let interrupt = {
             let mut inner = task.inner_exclusive_access();
             let thread = &mut *inner;
-            enqueue(&mut thread.pending_signals, &mut thread.signal_info, info);
+            if thread.exit_code.is_some() {
+                return Ok(());
+            }
+            enqueue(&mut thread.pending_signals, &mut thread.signal_info, info,
+                    Some((uid, limit)))?;
             thread.signal_mask & signal_bit(signo) == 0 && interrupts_for_action(action, signo)
         };
         if interrupt {
@@ -528,6 +581,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
     } else {
         queue_process_signal(&mut inner, info);
     }
+    Ok(())
 }
 
 pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, pid: usize, uid: u32) {
@@ -536,12 +590,12 @@ pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, p
             return;
         }
     }
-    generate(process, None, SignalInfo::sender(signo, 0, pid, uid));
+    let _ = generate(process, None, SignalInfo::sender(signo, 0, pid, uid));
 }
 
 pub(crate) fn terminate_thread_group(process: &ProcessControlBlock) {
     // SIGKILL stops each sibling at a trap boundary and wakes interruptible waits.
-    generate(process, None, SignalInfo::kernel(9));
+    let _ = generate(process, None, SignalInfo::kernel(9));
 }
 
 pub fn sys_thread_kill(tgid: Option<i32>, tid: i32, signo: u32) -> SysResult {
@@ -566,7 +620,7 @@ pub fn sys_thread_kill(tgid: Option<i32>, tid: i32, signo: u32) -> SysResult {
             return Err(Errno::EPERM);
         }
     }
-    generate(&process, Some(&task), SignalInfo::sender(signo as usize, -6, caller.getpid(), uid));
+    generate(&process, Some(&task), SignalInfo::sender(signo as usize, -6, caller.getpid(), uid))?;
     Ok(0)
 }
 
@@ -633,7 +687,7 @@ pub fn check_alarm() {
                 queue_process_signal(&mut inner, SignalInfo::kernel(24)); // SIGXCPU
             } else if which == CPU_LIMIT_HARD_TIMER {
                 process.inner_exclusive_access().cpu_hard_deadline_us = 0;
-                generate(&process, None, SignalInfo::kernel(9)); // SIGKILL
+                let _ = generate(&process, None, SignalInfo::kernel(9)); // SIGKILL
             }
             if let Some(ms) = rearm_ms {
                 crate::timer::arm_within_ms(ms);
@@ -651,7 +705,7 @@ fn queue_thread(info: SignalInfo) {
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();
     let thread = &mut *inner;
-    enqueue(&mut thread.pending_signals, &mut thread.signal_info, info);
+    let _ = enqueue(&mut thread.pending_signals, &mut thread.signal_info, info, None);
 }
 
 pub(crate) fn queue_current(signo: usize) {
@@ -669,10 +723,11 @@ pub(crate) fn queue_fault(signo: usize, code: i32, address: usize) {
         process_inner.signal_actions[signo - 1] = SignalAction::default();
         thread.signal_mask &= !bit;
     }
-    enqueue(
+    let _ = enqueue(
         &mut thread.pending_signals,
         &mut thread.signal_info,
         SignalInfo { signo, code, source: SignalSource::Fault(address) },
+        None,
     );
 }
 

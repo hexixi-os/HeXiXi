@@ -3,7 +3,7 @@ use crate::sync::IrqSpinLock;
 use core::fmt::{self, Write};
 
 /// Level-7 leaf spinlock serializing UART byte emission across harts and IRQ contexts.
-static CONSOLE_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static CONSOLE_LOCK: IrqSpinLock<()> = IrqSpinLock::new_leveled((), 7, "Console");
 
 struct RawStdout;
 

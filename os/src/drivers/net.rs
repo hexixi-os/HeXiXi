@@ -195,7 +195,7 @@ impl VirtioNetDevice {
         Some(Arc::new(Self {
             mac,
             irq,
-            inner: IrqSpinLock::new(nic),
+            inner: IrqSpinLock::new_leveled(nic, 5, "VirtIO net queue"),
         }))
     }
 

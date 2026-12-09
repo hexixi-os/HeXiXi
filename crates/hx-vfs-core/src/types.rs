@@ -13,6 +13,7 @@ pub const NAME_MAX: usize = 255;
 pub const PATH_MAX: usize = 4096;
 
 pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
 
 bitflags::bitflags! {
     /// Linux `mount(2)` flags (`docs/ARCHITECTURE.md` §3.5).

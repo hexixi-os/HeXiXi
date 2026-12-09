@@ -1,7 +1,7 @@
 use super::{PhysAddr, PhysPageNum, PhysPageNumExt};
 use crate::config::MEMORY_END;
 use crate::sync::{IrqSpinLock, PerCpu};
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lazy_static::*;
@@ -74,64 +74,174 @@ impl Drop for FrameTracker {
 }
 
 const BITS_PER_WORD: usize = usize::BITS as usize;
+const MAGAZINE_CAPACITY: usize = 64;
+const MAGAZINE_BATCH: usize = 16;
 
-#[derive(Default)]
+struct FrameMagazine {
+    frames: [AtomicUsize; MAGAZINE_CAPACITY],
+    // Only the owning CPU updates the stack index, with local IRQs masked.
+    len: AtomicUsize,
+}
+
+impl FrameMagazine {
+    const fn new() -> Self {
+        const EMPTY: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            frames: [EMPTY; MAGAZINE_CAPACITY],
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(slot: &AtomicUsize) -> Option<PhysPageNum> {
+        slot.swap(0, Ordering::Acquire).checked_sub(1).map(PhysPageNum)
+    }
+
+    fn pop(&self) -> Option<PhysPageNum> {
+        let mut len = self.len.load(Ordering::Relaxed);
+        while len != 0 {
+            len -= 1;
+            // A remote allocation under pressure may have emptied this slot.
+            if let Some(ppn) = Self::take(&self.frames[len]) {
+                self.len.store(len, Ordering::Relaxed);
+                return Some(ppn);
+            }
+        }
+        self.len.store(0, Ordering::Relaxed);
+        None
+    }
+
+    fn is_full(&self) -> bool {
+        self.len.load(Ordering::Relaxed) == MAGAZINE_CAPACITY
+    }
+
+    fn push(&self, ppn: PhysPageNum) {
+        let len = self.len.load(Ordering::Relaxed);
+        self.frames[len].store(ppn.0 + 1, Ordering::Release);
+        self.len.store(len + 1, Ordering::Relaxed);
+    }
+
+    fn steal(&self) -> Option<PhysPageNum> {
+        // Leave the owner's stack index alone. The atomic slot transfer permits
+        // stealing even when the owner is idle with interrupts disabled.
+        self.frames
+            .iter()
+            .rev()
+            .filter(|slot| slot.load(Ordering::Relaxed) != 0)
+            .find_map(Self::take)
+    }
+}
+
 struct BitmapFrameAllocator {
     start: usize,
     end: usize,
-    allocated: Vec<usize>,
-    free: Vec<PhysPageNum>,
+    allocated: Vec<AtomicUsize>,
+    free: IrqSpinLock<Vec<PhysPageNum>>,
 }
 
 impl BitmapFrameAllocator {
-    fn init(&mut self, start: PhysPageNum, end: PhysPageNum) {
-        self.start = start.0;
-        self.end = end.0;
-        let count = self.end - self.start;
-        self.allocated = vec![0; (count + BITS_PER_WORD - 1) / BITS_PER_WORD];
-        // Start with space for all frames so deallocation never grows the stack.
-        self.free = (self.start..self.end).rev().map(PhysPageNum).collect();
-        TOTAL_FRAMES.store(count, Ordering::Relaxed);
-        FREE_FRAMES.store(count, Ordering::Relaxed);
-        println!("last {} Physical Frames.", count);
+    fn new(start: PhysPageNum, end: PhysPageNum) -> Self {
+        let words = (end.0 - start.0 + BITS_PER_WORD - 1) / BITS_PER_WORD;
+        Self {
+            start: start.0,
+            end: end.0,
+            allocated: (0..words).map(|_| AtomicUsize::new(0)).collect(),
+            // Reserve all entries up front so magazine spills never allocate memory.
+            free: IrqSpinLock::new_leveled((start.0..end.0).rev().map(PhysPageNum).collect(), 7, "FrameAllocator free list"),
+        }
     }
 
-    fn allocation_bit(&mut self, ppn: PhysPageNum) -> (&mut usize, usize) {
+    fn allocation_bit(&self, ppn: PhysPageNum) -> (&AtomicUsize, usize) {
         let offset = ppn.0 - self.start;
         let mask = 1 << (offset % BITS_PER_WORD);
-        (&mut self.allocated[offset / BITS_PER_WORD], mask)
+        (&self.allocated[offset / BITS_PER_WORD], mask)
     }
 
-    fn alloc(&mut self) -> Option<PhysPageNum> {
-        let ppn = self.free.pop()?;
-        let (word, mask) = self.allocation_bit(ppn);
-        *word |= mask;
-        FREE_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        Some(ppn)
+    fn alloc(&self, refill: bool) -> Option<PhysPageNum> {
+        MAGAZINES.with_current(|local| {
+            let ppn = local.pop().or_else(|| self.refill(local, refill))?;
+            let (word, mask) = self.allocation_bit(ppn);
+            let previous = word.fetch_or(mask, Ordering::Relaxed);
+            assert_eq!(previous & mask, 0, "Frame ppn={:#x} is already allocated!", ppn.0);
+            FREE_FRAMES.fetch_sub(1, Ordering::Release);
+            Some(ppn)
+        })
     }
 
-    fn dealloc(&mut self, ppn: PhysPageNum) {
+    fn refill(&self, local: &FrameMagazine, refill: bool) -> Option<PhysPageNum> {
+        {
+            let mut free = self.free.lock();
+            if let Some(ppn) = free.pop() {
+                if refill {
+                    for _ in 1..MAGAZINE_BATCH {
+                        let Some(spare) = free.pop() else { break };
+                        local.push(spare);
+                    }
+                }
+                return Some(ppn);
+            }
+        }
+        let owner = crate::arch::hart_id();
+        loop {
+            for cpu in 0..hx_sync::MAX_CPUS {
+                if cpu != owner {
+                    if let Some(ppn) = MAGAZINES.get(cpu).steal() {
+                        return Some(ppn);
+                    }
+                }
+            }
+            if let Some(ppn) = self.free.lock().pop() {
+                return Some(ppn);
+            }
+            // A fast-path push publishes its slot after counting the frame; a
+            // concurrent pop accounts for the frame before re-enabling IRQs.
+            // Neither operation needs this lock to finish.
+            if FREE_FRAMES.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn dealloc(&self, ppn: PhysPageNum) {
         assert!(
             (self.start..self.end).contains(&ppn.0),
             "Frame ppn={:#x} is outside the managed range!",
             ppn.0
         );
         let (word, mask) = self.allocation_bit(ppn);
-        assert_ne!(
-            *word & mask,
-            0,
-            "Frame ppn={:#x} has not been allocated!",
-            ppn.0
-        );
-        *word &= !mask;
-        self.free.push(ppn);
-        FREE_FRAMES.fetch_add(1, Ordering::Relaxed);
+        let previous = word.fetch_and(!mask, Ordering::Relaxed);
+        assert_ne!(previous & mask, 0, "Frame ppn={:#x} has not been allocated!", ppn.0);
+        MAGAZINES.with_current(|local| {
+            if local.is_full() {
+                let mut free = self.free.lock();
+                for _ in 0..MAGAZINE_BATCH {
+                    let Some(spare) = local.pop() else { break };
+                    free.push(spare);
+                }
+            }
+            // Refills, spills and steals move already free frames. Only a frame
+            // returned by a caller changes the total used by the watermarks.
+            FREE_FRAMES.fetch_add(1, Ordering::Release);
+            local.push(ppn);
+        });
     }
 }
 
+static MAGAZINES: PerCpu<FrameMagazine> = hx_sync::per_cpu_const!(FrameMagazine::new());
+
 lazy_static! {
-    static ref FRAME_ALLOCATOR: IrqSpinLock<BitmapFrameAllocator> =
-        IrqSpinLock::new(BitmapFrameAllocator::default());
+    static ref FRAME_ALLOCATOR: BitmapFrameAllocator = {
+        extern "C" {
+            fn ekernel();
+        }
+        // The heap occupies the physical range between ekernel and heap_end.
+        let heap_end = super::heap_allocator::heap_end();
+        let ekernel_pa = crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0;
+        let start = PhysAddr::from(heap_end.max(ekernel_pa)).ceil();
+        let end = PhysAddr::from(ram_end()).floor();
+        BitmapFrameAllocator::new(start, end)
+    };
+
     static ref RECLAIMING: PerCpu<AtomicBool> = PerCpu::new_default();
 }
 
@@ -146,32 +256,29 @@ fn try_direct_reclaim(target: usize) -> usize {
 }
 
 pub fn init_frame_allocator() {
-    extern "C" {
-        fn ekernel();
-    }
-    // 内核堆是动态划出来的（在 ekernel 之后），帧分配器必须从堆末尾开始，
-    // 否则会把内核堆的物理页当空闲帧发出去。
-    let heap_end = super::heap_allocator::heap_end();
-    let ekernel_pa = crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0;
-    let start = PhysAddr::from(heap_end.max(ekernel_pa)).ceil();
-    let end = PhysAddr::from(ram_end()).floor();
-    FRAME_ALLOCATOR.lock().init(start, end);
+    let start = FRAME_ALLOCATOR.start;
+    let end = FRAME_ALLOCATOR.end;
+    let count = end - start;
+    TOTAL_FRAMES.store(count, Ordering::Relaxed);
+    FREE_FRAMES.store(count, Ordering::Relaxed);
     println!(
         "[mm] frame allocator: {:#x}..{:#x} = {} pages",
-        usize::from(PhysAddr::from(start)),
-        usize::from(PhysAddr::from(end)),
-        end.0 - start.0
+        usize::from(PhysAddr::from(PhysPageNum(start))),
+        usize::from(PhysAddr::from(PhysPageNum(end))),
+        count
     );
 }
 
 pub fn frame_alloc() -> Option<FrameTracker> {
     let wmark = watermarks();
-    if wmark.low > 0 && FREE_FRAMES.load(Ordering::Relaxed) < wmark.low {
+    let below_low = free_frame_count() < wmark.low;
+    if below_low {
         let _ = try_direct_reclaim(8);
     }
-    let mut ppn = FRAME_ALLOCATOR.lock().alloc();
-    if ppn.is_none() && try_direct_reclaim(16) > 0 {
-        ppn = FRAME_ALLOCATOR.lock().alloc();
+    let mut ppn = FRAME_ALLOCATOR.alloc(!below_low);
+    if ppn.is_none() {
+        let _ = try_direct_reclaim(16);
+        ppn = FRAME_ALLOCATOR.alloc(false);
     }
     if ppn.is_none() {
         println!("[mm] OUT OF FRAMES");
@@ -203,7 +310,7 @@ pub(crate) fn frame_alloc_charged(used: &'static AtomicUsize, limit: usize) -> O
 }
 
 pub fn frame_dealloc(ppn: PhysPageNum) {
-    FRAME_ALLOCATOR.lock().dealloc(ppn);
+    FRAME_ALLOCATOR.dealloc(ppn);
     #[cfg(feature = "elf_startup_stats")]
     crate::fork_stats::on_frame_free();
 }

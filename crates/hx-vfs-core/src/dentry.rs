@@ -3,9 +3,9 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
-use hx_sync::{IrqSpinLock, RwSpinLock};
+use hx_sync::{IrqSpinLock, RwSpinLock, SleepMutex};
 
-use crate::{CreateSpec, FileSystem, FileType, Inode, NAME_MAX, RENAME_NOREPLACE};
+use crate::{CreateSpec, FileSystem, FileType, Inode, NAME_MAX, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
 struct Location {
     name: String,
@@ -21,6 +21,7 @@ struct Location {
 /// - Mountpoint attachment (`mounted_fs`) and reverse mount parent (`mount_parent`) so
 ///   path lookups cross into mounted filesystems and `..` crosses cleanly back out.
 pub struct Dentry {
+    namespace_write: Arc<SleepMutex<()>>,
     location: RwSpinLock<Location>,
     pub fs: Weak<dyn FileSystem>,
     /// `None` represents a negative dcache entry (name known not to exist).
@@ -42,6 +43,7 @@ impl Dentry {
                 connected: true,
             }),
             fs,
+            namespace_write: Arc::new(SleepMutex::new(())),
             inode: IrqSpinLock::new(Some(inode)),
             children: RwSpinLock::new(BTreeMap::new()),
             mounted_fs: RwSpinLock::new(None),
@@ -62,6 +64,7 @@ impl Dentry {
                 connected: inode.is_some(),
             }),
             fs: parent.fs.clone(),
+            namespace_write: parent.namespace_write.clone(),
             inode: IrqSpinLock::new(inode),
             children: RwSpinLock::new(BTreeMap::new()),
             mounted_fs: RwSpinLock::new(None),
@@ -315,6 +318,7 @@ impl Dentry {
     ) -> SysResult<Arc<Self>> {
         validate_child_name(name)?;
         let dir = self.effective_dentry();
+        let _namespace = dir.namespace_write.lock();
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
         if dir_inode.metadata()?.kind != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -338,6 +342,7 @@ impl Dentry {
             return Err(Errno::ENOENT);
         }
         let dir = self.effective_dentry();
+        let _namespace = dir.namespace_write.lock();
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
         if dir_inode.metadata()?.kind != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -354,6 +359,7 @@ impl Dentry {
     pub fn link_child(self: &Arc<Self>, name: &str, target: &Arc<Self>) -> SysResult<Arc<Self>> {
         validate_child_name(name)?;
         let dir = self.effective_dentry();
+        let _namespace = dir.namespace_write.lock();
         let target = target.effective_dentry();
         if !same_filesystem(&dir, &target) {
             return Err(Errno::EXDEV);
@@ -375,6 +381,7 @@ impl Dentry {
     pub fn unlink_child(self: &Arc<Self>, name: &str, is_dir: bool) -> SysResult<()> {
         validate_child_name(name)?;
         let dir = self.effective_dentry();
+        let _namespace = dir.namespace_write.lock();
         if let Some(existing) = dir.children.read().get(name).cloned() {
             if existing.is_mountpoint() {
                 return Err(if is_dir { Errno::EBUSY } else { Errno::EISDIR });
@@ -402,16 +409,17 @@ impl Dentry {
     ) -> SysResult<()> {
         validate_child_name(old_name)?;
         validate_child_name(new_name)?;
-        if flags & !RENAME_NOREPLACE != 0 {
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(Errno::EINVAL);
         }
-
+        let exchange = flags == RENAME_EXCHANGE;
         let old_dir = self.effective_dentry();
         let new_dir = new_dir.effective_dentry();
 
         if !same_filesystem(&old_dir, &new_dir) {
             return Err(Errno::EXDEV);
         }
+        let _namespace = old_dir.namespace_write.lock();
         let source = old_dir.lookup_child(old_name)?;
         if source.mountpoint_dentry().is_some() {
             return Err(Errno::EBUSY);
@@ -419,47 +427,46 @@ impl Dentry {
         if is_ancestor(&source, &new_dir) {
             return Err(Errno::EINVAL);
         }
-        match new_dir.lookup_child(new_name) {
-            Ok(target) if target.mountpoint_dentry().is_some() => {
-                return Err(Errno::EBUSY);
-            }
-            Ok(_) if flags & RENAME_NOREPLACE != 0 => return Err(Errno::EEXIST),
+        let target = match new_dir.lookup_child(new_name) {
+            Ok(target) if target.mountpoint_dentry().is_some() => return Err(Errno::EBUSY),
+            Ok(_) if flags == RENAME_NOREPLACE => return Err(Errno::EEXIST),
             Ok(target) => {
                 let source_ino = source.inode().ok_or(Errno::ENOENT)?.ino();
                 if target.inode().ok_or(Errno::ENOENT)?.ino() == source_ino {
                     return Ok(());
                 }
+                if exchange && is_ancestor(&target, &old_dir) {
+                    return Err(Errno::EINVAL);
+                }
+                Some(target)
             }
-            Err(Errno::ENOENT) => {}
+            Err(Errno::ENOENT) if !exchange => None,
             Err(err) => return Err(err),
-        }
+        };
 
         let old_dir_inode = old_dir.inode().ok_or(Errno::ENOENT)?;
         let new_dir_inode = new_dir.inode().ok_or(Errno::ENOENT)?;
-
-        // Perform backing filesystem rename outside any Dentry spinlocks.
         old_dir_inode.rename(old_name, &new_dir_inode, new_name, flags)?;
 
-        // Update dcache maps in strict ascending Arc pointer order (Redline 3).
-        let install = |map: &mut BTreeMap<String, Arc<Dentry>>| {
-            let mut location = source.location.write();
-            location.name = String::from(new_name);
-            location.parent = Some(Arc::downgrade(&new_dir));
+        let install = |map: &mut BTreeMap<String, Arc<Dentry>>, dir: &Arc<Self>,
+                       name: &str, entry: &Arc<Self>| {
+            let mut location = entry.location.write();
+            location.name = String::from(name);
+            location.parent = Some(Arc::downgrade(dir));
             drop(location);
-            let replaced = map.insert(String::from(new_name), source.clone());
-            if let Some(target) = &replaced {
-                target.disconnect();
-            }
-            replaced
+            map.insert(String::from(name), entry.clone())
         };
-        let replaced = if Arc::ptr_eq(&old_dir, &new_dir) {
+        let swapped = target.as_ref().filter(|_| exchange);
+        let (replaced_old, replaced_new) = if Arc::ptr_eq(&old_dir, &new_dir) {
             let mut map = old_dir.children.write();
-            map.remove(old_name);
-            install(&mut map)
+            let old = if let Some(target) = swapped {
+                install(&mut map, &old_dir, old_name, target)
+            } else {
+                map.remove(old_name)
+            };
+            (old, install(&mut map, &new_dir, new_name, &source))
         } else {
-            let old_ptr = Arc::as_ptr(&old_dir) as usize;
-            let new_ptr = Arc::as_ptr(&new_dir) as usize;
-            let (mut old_map, mut new_map) = if old_ptr < new_ptr {
+            let (mut old_map, mut new_map) = if Arc::as_ptr(&old_dir) < Arc::as_ptr(&new_dir) {
                 let first = old_dir.children.write();
                 let second = new_dir.children.write();
                 (first, second)
@@ -468,12 +475,18 @@ impl Dentry {
                 let first = old_dir.children.write();
                 (first, second)
             };
-
-            old_map.remove(old_name);
-            install(&mut new_map)
+            let old = if let Some(target) = swapped {
+                install(&mut old_map, &old_dir, old_name, target)
+            } else {
+                old_map.remove(old_name)
+            };
+            (old, install(&mut new_map, &new_dir, new_name, &source))
         };
-        drop(replaced);
-
+        for entry in [replaced_old, replaced_new].into_iter().flatten() {
+            if !Arc::ptr_eq(&entry, &source) && !swapped.map_or(false, |node| Arc::ptr_eq(&entry, node)) {
+                entry.disconnect();
+            }
+        }
         Ok(())
     }
 
