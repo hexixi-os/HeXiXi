@@ -84,7 +84,7 @@ pub fn resolve_lookup(
         let should_follow = !is_final || follow_final || must_be_dir;
 
         if let Some(inode) = next.inode() {
-            let kind = inode.metadata()?.kind;
+            let kind = inode.kind()?;
             if kind == FileType::Symlink && should_follow {
                 followed += 1;
                 if followed > MAX_SYMLINK_DEPTH {
@@ -116,7 +116,7 @@ pub fn resolve_lookup(
 
     if must_be_dir {
         let inode = current.inode().ok_or(Errno::ENOENT)?;
-        if inode.metadata()?.kind != FileType::Directory {
+        if inode.kind()? != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
     }
@@ -159,7 +159,7 @@ pub fn resolve_parent(
 
     let parent = resolve_path(root, cwd, parent_path, true)?;
     let inode = parent.inode().ok_or(Errno::ENOENT)?;
-    if inode.metadata()?.kind != FileType::Directory {
+    if inode.kind()? != FileType::Directory {
         return Err(Errno::ENOTDIR);
     }
     Ok((parent, String::from(leaf)))

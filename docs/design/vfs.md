@@ -86,6 +86,11 @@ flowchart LR
    - `EasyFsBlockAdapter` 将 `easy_fs::BlockDevice` 依赖严格隔离在 `os/src/drivers/block/mod.rs`（仅服务于传统 `easy-fs` 根盘与辅助持久化盘）。
    - `VfsOpenFile` 遵循红线 2：在调用底层 `OpenFile::read/write` 前后于锁外完成 `UserBuffer` ↔ 内核缓冲区拷贝。
    - `MemFs` 将 `mount_prefix` 升级为 `Arc<IrqSpinLock<String>>`，使 `FileSystemType::mount` 与 `bind_mount_target` 分离后所有已打开目录的 `full_path()` 仍与挂载点实时一致。
+4. **已知限制：`dcache` 无容量上限**：
+   - `Dentry::children` 为无上限的 `BTreeMap<String, Arc<Dentry>>`。父节点以**强引用**持有子节点，因此子目录被 `unlink` 后，其自身条目会正常释放，但其下整棵子树仍被该子目录的 `children` 持有而**无法及时回收**（`Drop` 不触发）。`invalidate_children()` 只清空 `children`，不递归释放子树。
+   - 对比：`Ext4Inode` 侧的 `lookup_cache`（512 上限）与 `directory_cache` 均有上限，唯独 VFS 层 `dcache` 没有。
+   - **实测影响（2026-12-09，官方 2025 原盘）**：`ltp-musl`（1394 用例）结束后 `dcache` 存活 6,930 个 `Dentry`，约 1.2 MB，占内核堆（509 MB）**0.24%**；`busybox-musl` 为 3,256 个 / 0.12%；`basic-musl` 为 77 个。`entries` 随 `unlink`/`rename` 正常震荡回落，仅 `nodes` 单调增长。
+   - **当前结论**：oscomp 评测为「跑完 24 组即关机」的有限生命周期，量级在 1 MB 内，**暂不修复**。若后续面向长期运行场景，需将 `children` 改为 `Weak<Dentry>` + LRU 淘汰，并同步改造 `logical_parent()` / `full_path()` 的父链遍历；该改动涉及 `rename_child` 的 `Arc::as_ptr` 升序锁序红线，须作为独立 PR 并跑满 24 组矩阵回归。
 
 ---
 

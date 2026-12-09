@@ -163,7 +163,7 @@ impl OpenFile for RegularOpenFile {
 
     fn seek(&self, pos: SeekFrom) -> SysResult<usize> {
         let mut state = self.state.lock();
-        let size = self.inode.metadata()?.size;
+        let size = self.inode.size()?;
         state.offset = seek_position(pos, state.offset, size)?;
         Ok(state.offset)
     }
@@ -172,7 +172,7 @@ impl OpenFile for RegularOpenFile {
 impl RegularOpenFile {
     fn write_offset(&self, offset: usize) -> SysResult<usize> {
         if self.flags().contains(OpenFlags::APPEND) {
-            usize::try_from(self.inode.metadata()?.size).map_err(|_| Errno::EFBIG)
+            usize::try_from(self.inode.size()?).map_err(|_| Errno::EFBIG)
         } else {
             Ok(offset)
         }
@@ -250,7 +250,7 @@ impl OpenFile for DirectoryOpenFile {
     }
 
     fn seek(&self, pos: SeekFrom) -> SysResult<usize> {
-        let offset = seek_position(pos, self.position(), self.inode.metadata()?.size)?;
+        let offset = seek_position(pos, self.position(), self.inode.size()?)?;
         self.set_position(offset);
         Ok(offset)
     }

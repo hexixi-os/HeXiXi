@@ -4,7 +4,10 @@ use alloc::vec::Vec;
 use core::any::Any;
 use hx_abi::{Errno, OpenFlags, SysResult};
 
-use crate::{CacheAccess, CreateSpec, Dentry, DirEntry, InodeMeta, MetaPatch, OpenFile, PageCacheView};
+use crate::{
+    CacheAccess, CreateSpec, Dentry, DirEntry, FileType, InodeMeta, MetaPatch, OpenFile,
+    PageCacheView,
+};
 
 /// Layer 4 of the five-layer VFS: index node representing an underlying filesystem object
 /// (regular file, directory, symlink, FIFO, device node, or socket inode).
@@ -14,6 +17,24 @@ pub trait Inode: Send + Sync + Any {
 
     /// Returns full POSIX metadata for this inode.
     fn metadata(&self) -> SysResult<InodeMeta>;
+
+    /// Returns only the inode kind, equivalent to `self.metadata()?.kind`.
+    ///
+    /// This is the cheap entry point for kind-only hot paths (`lookup_child`,
+    /// path resolution, directory checks). Implementations should override it
+    /// with an O(1) read of the mode field so that a single kind test does not
+    /// pay for constructing a full [`InodeMeta`].
+    fn kind(&self) -> SysResult<FileType> {
+        Ok(self.metadata()?.kind)
+    }
+
+    /// Returns only the file size in bytes, equivalent to `self.metadata()?.size`.
+    ///
+    /// Implementations should override it with a cheap read of the cached size
+    /// (used by `lseek`/`O_APPEND` write paths).
+    fn size(&self) -> SysResult<u64> {
+        Ok(self.metadata()?.size)
+    }
 
     /// Applies partial metadata updates (`chmod`/`chown`/`utimensat`/`truncate`).
     fn set_metadata(&self, _patch: MetaPatch) -> SysResult<()> {

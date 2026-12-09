@@ -651,6 +651,44 @@ impl Inode for OverlayInode {
         Ok(meta)
     }
 
+    /// Cheap kind test: avoids building a full `InodeMeta` (and the per-entry
+    /// time/uid/gid reads in `entry_meta`) for a kind-only caller.
+    fn kind(&self) -> SysResult<FileType> {
+        let kind = match &self.backing {
+            Backing::Root(dir) => {
+                if dir.is_live() {
+                    FileType::Directory
+                } else {
+                    return Err(Errno::ENOENT);
+                }
+            }
+            Backing::Upper(entry) => match entry {
+                OverlayEntry::File(_) => FileType::Regular,
+                OverlayEntry::Directory(dir) => {
+                    if dir.is_live() {
+                        FileType::Directory
+                    } else {
+                        return Err(Errno::ENOENT);
+                    }
+                }
+                OverlayEntry::Symlink(_) => FileType::Symlink,
+                OverlayEntry::Fifo(_) => FileType::Fifo,
+                OverlayEntry::Special(node) => {
+                    FileType::from_mode(node.mode.load(Ordering::Relaxed))
+                        .unwrap_or(FileType::Regular)
+                }
+                OverlayEntry::Whiteout => return Err(Errno::ENOENT),
+            },
+            Backing::Lower {
+                link: Some(_), ..
+            } => FileType::Symlink,
+            Backing::Lower { raw, .. } => {
+                FileType::from_mode(raw.mode).unwrap_or(FileType::Regular)
+            }
+        };
+        Ok(kind)
+    }
+
     fn set_metadata(&self, patch: MetaPatch) -> SysResult<()> {
         if let Ok(fs) = self.fs() {
             fs.check_writable()?;

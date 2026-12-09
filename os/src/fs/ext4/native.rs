@@ -230,6 +230,20 @@ impl Inode for Ext4Inode {
         Ok(self.snapshot().metadata(self.storage.id as u64))
     }
 
+    /// Cheap kind test: reads only `mode` instead of cloning the whole `DiskInode`
+    /// (whose `blocks: [u8; 60]` extent area is irrelevant to the file kind).
+    #[inline]
+    fn kind(&self) -> SysResult<FileType> {
+        let mode = self.inode.lock().mode;
+        Ok(FileType::from_mode(mode).unwrap_or(FileType::Regular))
+    }
+
+    /// Cheap size test: `live_size` already mirrors the authoritative size.
+    #[inline]
+    fn size(&self) -> SysResult<u64> {
+        Ok(self.live_size.load(Ordering::Acquire))
+    }
+
     fn set_metadata(&self, patch: MetaPatch) -> SysResult<()> {
         if let Some(new_size) = patch.size {
             self.truncate(new_size as usize)?;

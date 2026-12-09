@@ -234,7 +234,7 @@ impl Dentry {
         }
         let dir = self.effective_dentry();
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
-        if dir_inode.metadata()?.kind != FileType::Directory {
+        if dir_inode.kind()? != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
         if name == "." {
@@ -316,7 +316,7 @@ impl Dentry {
         validate_child_name(name)?;
         let dir = self.effective_dentry();
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
-        if dir_inode.metadata()?.kind != FileType::Directory {
+        if dir_inode.kind()? != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
         let inode = dir_inode.create(name, spec)?;
@@ -339,7 +339,7 @@ impl Dentry {
         }
         let dir = self.effective_dentry();
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
-        if dir_inode.metadata()?.kind != FileType::Directory {
+        if dir_inode.kind()? != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
         let inode = dir_inode.symlink_bytes(name, target)?;
@@ -360,7 +360,7 @@ impl Dentry {
         }
         let dir_inode = dir.inode().ok_or(Errno::ENOENT)?;
         let target_inode = target.inode().ok_or(Errno::ENOENT)?;
-        if target_inode.metadata()?.kind == FileType::Directory {
+        if target_inode.kind()? == FileType::Directory {
             return Err(Errno::EPERM);
         }
         dir_inode.link(name, &target_inode)?;
