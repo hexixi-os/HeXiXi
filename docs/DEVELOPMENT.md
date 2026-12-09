@@ -13,22 +13,20 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 模块 | 职责 |
 |---|---|
-| `arch/` | RISC-V64（启动、SBI、SMP、上下文/陷阱汇编）与 LoongArch64 架构抽象 |
 | `boards/` | QEMU `virt` 板级常量与退出句柄（`qemu.rs`、`loongarch_virt.rs`） |
-| `fdt.rs` | 设备树解析（RAM 上界、启动参数 `oscomp.group=` / `oscomp.legacy=`、SMP hart） |
-| `mm/` | 物理帧分配、内核堆、页表、VMA、按需 ELF 装载、CoW 与安全用户态拷贝 |
-| `trap/` | 用户态陷阱分发（系统调用、缺页、时钟中断）与 `TrapContext` |
-| `task/` | 进程/线程控制块、fork/exec、调度器、信号状态与跨核 TLB 失效 |
-| `syscall/` | Linux 系统调用实现（`fs`、`process`、`signal`、`thread`、`futex`、`sync`、`net`、`epoll`） |
-| `fs/` | VFS 挂载表、只读 EXT4、内存 Overlay 与 `tmpfs`、EasyFS 持久化后端（`persistent/`）、页缓存、符号链接、管道、设备与 `/proc` |
-| `net/` | smoltcp IPv4 TCP/UDP 协议栈、回环与 socket 状态机 |
-| `drivers/` | VirtIO MMIO/PCI 块设备（含第二块数据盘）与网卡驱动 |
-| `sync/` | `hx-sync` 架构/任务钩子注入、全局内核票号锁（SMP）、`UPSafeCell`、互斥锁、信号量、条件变量 |
+| `mm/` | Per-CPU 帧缓存与物理帧分配、内核堆、页表、VMA、定向 TLB Shootdown、按需 ELF 装载、CoW 与安全用户态拷贝 |
+| `trap/` | 用户态陷阱分发（系统调用、缺页、时钟/外部中断路由 `irq.rs`）与 `TrapContext` |
+| `task/` | 进程/线程控制块、fork/exec、Per-CPU RunQueue + Work Stealing 调度、`PostSwitch` 交接与信号状态 |
+| `syscall/` | 200+ Linux 系统调用实现（`fs`、`process`、`signal`、`thread`、`futex`、`sync`、`net`、`epoll`、`sysvipc`、`eventfd`） |
+| `fs/` | 五层 VFS 挂载表、可写/只读 EXT4、内存 Overlay 与 `tmpfs`、EasyFS 持久化后端（`persistent/`）、16 分片动态页缓存、管道、设备与 `/proc` |
+| `net/` | smoltcp IPv4 TCP/UDP 协议栈、回环、`AF_UNIX` 域套接字与中断驱动轮询 |
+| `drivers/` | 统一 `virtio-drivers 0.7.0`（RV64 MMIO / LA64 PCI）、零拷贝直映 DMA、异步 VirtIO-Blk 与网卡驱动 |
+| `sync/` | `hx-sync` 架构/任务钩子注入及用户态互斥锁、信号量、条件变量 |
 
 ### 运行环境要点
 
 - **挂载与文件系统**：支持 `ext4`、`tmpfs`、`proc`、`devtmpfs`、`easyfs` 挂载与 `mount`/`umount2`（含 `MNT_DETACH`、`EBUSY`、`EXDEV`、`statfs`/`fstatfs`）。EXT4 启动自动挂载 `/dev/shm`、`/tmp`、`/var/tmp`（保留已有非空内容）并补齐 `/lib`↔`/lib64` 兼容链接。
-- **设备与 `/proc`**：`/dev/{null,zero,random,urandom,tty,console}`；`/proc/self` 与 `/proc/<pid>` 提供 `cwd`、`exe`、`cmdline`、`stat`、`status`，及 `meminfo`、`cpuinfo`、`mounts`、`page_cache`。
+- **设备与 `/proc`**：`/dev/{null,zero,random,urandom,tty,console,rtc}`；`/proc/self` 与 `/proc/<pid>` 提供 `cwd`、`exe`、`cmdline`、`stat`、`status`、`maps`、`mounts`、`fd`、`task`，及 `meminfo`、`cpuinfo`、`mounts`、`page_cache`、`schedstat`。
 - **同步与栈**：`MAP_SHARED` 匿名/文件映射上的跨进程共享 `futex` 与 `clear_child_tid` 按物理页帧唤醒；双架构任务内核栈统一 16 KiB（含保护页）。
 
 ## 2. 调试
@@ -50,8 +48,12 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 回归项 | 命令 |
 |---|---|
-| 基座与 EasyFS 宿主单元测试 | `cargo test -p hx-abi -p hx-sync -p easy-fs` |
-| EXT4 区间读取与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
+| 基座与 EasyFS 宿主单元测试（55 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
+| `hx-sync` Lockdep 宿主单元测试（22 项） | `cargo test -p hx-sync --features lockdep` |
+| EXT4 区间读取、可写持久化与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
+| 双架构 2/4/8 核并发压测 | `bash tools/oscomp/test_smp_scale.sh all "$HOME/oscomp-work/smp-scale"` |
+| 核亲和性与 `/proc/schedstat`（双架构） | `bash tools/oscomp/test_sched_affinity.sh` |
+| 低内存动态页缓存直接回收 | `bash tools/oscomp/test_page_cache_reclaim.sh` |
 | ELF 入口契约与组选择（双架构） | `bash tools/oscomp/test_exec_entry.sh <riscv64\|loongarch64> /tmp/hexixi-exec.log` |
 | VFS、挂载、设备与共享 `futex`（双架构） | `bash tools/oscomp/test_vfs_abi.sh <riscv64\|loongarch64> /tmp/hexixi-vfs.log` |
 | IPv4 TCP/UDP、epoll 与 VirtIO 网络（双架构） | `bash tools/oscomp/test_net_abi.sh [--virtio] <riscv64\|loongarch64\|all>` |
@@ -62,24 +64,6 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 | Pipe 等待队列 | `tools/oscomp/test_pipe_wait.sh`（默认 RV64 双核，单核用 `QEMU_SMP=1`，LoongArch64 用 `ARCH=loongarch64`） |
 | LoongArch64 启动与 `clone` | `make kernel-la && bash tools/oscomp/test_loongarch_boot.sh /tmp/hexixi-la.log` |
 | 动态 ELF / pthread（需先准备 fixture） | `bash tools/oscomp/test_{elf_dynamic,pthread_abi}.sh <fixture-root> <log>` |
-
-### Pipe 调度开销对照
-
-Pipe 的读写等待分别登记到各自的 WaitQueue。全局内核锁覆盖条件检查、登记与 `Blocking` 状态转换，任务上下文保存后其他核才能获取该锁。空转为可读、满转为可写或最后一个对端关闭时，管道唤醒对应方向的等待者。信号可中断等待，线程组退出时会摘除等待登记并释放挂起的 I/O。
-
-基准让生产者每隔 15 ms 写入一个字节，共写入 12 次。消费者在空管道上调用阻塞读。`task_dispatches` 统计内核从调度器切入任务的次数，`ready_yields` 统计任务让出 CPU 并重新进入 Ready 队列的次数。两项都是从启动到关机的计数，覆盖场景中的时钟抢占。内核空闲循环和锁等待耗时另需测量。
-
-`df8b46f8` 在 `31aa0ce7` 上只添加计数器，可用于构造对照内核。
-
-```bash
-baseline=$(mktemp -d)
-git archive df8b46f8 | tar -x -C "$baseline"
-make -C "$baseline" all SMP=1 SCHED_SWITCH_STATS=1 KERNEL_OUT="$baseline/kernel-rv"
-PIPE_BENCH=1 KERNEL="$baseline/kernel-rv" tools/oscomp/test_pipe_wait.sh /tmp/pipe-base.log
-PIPE_BENCH=1 tools/oscomp/test_pipe_wait.sh /tmp/pipe-wait-queue.log
-```
-
-复测单核时将基线构建设为 `SMP=0`，并在两次运行中都设 `QEMU_SMP=1`。统计开发用例的实测结果见[测试状态](TEST_STATUS.md#pipe-waitqueue-调度开销)。
 
 ### 构建动态 ELF / pthread 测试 fixture
 

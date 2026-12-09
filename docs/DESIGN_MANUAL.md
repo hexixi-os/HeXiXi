@@ -131,11 +131,11 @@ Workspace 目录组织如下：
 | 子模块 | 核心实现情况 |
 |---|---|
 | **架构抽象层 (`hx-arch`)** | 统一 RV64 / LA64 六大 HAL Trait；支持双架构 2/4/8 核 SMP 启动与远程 TLB Shootdown（含 OpenSBI RFENCE 串行化与 LA64 安全同步）；支持 PLIC 与 EIOINTC+PCH-PIC 外部中断 |
-| **并发与事件基座 (`hx-sync`)** | 无 BKL 并发架构；8 级全局锁序；`IrqSpinLock` / `RwSpinLock` / `SleepMutex` / `PerCpu`；回调式 `WaitQueue` 与 `Pollable`；多核控制台双层串行化 |
-| **进程管理与 SMP 调度 (`hx-sched`)** | `ProcessControlBlock` + `TaskControlBlock`；完整 `fork` / `clone` / `execve` / `wait4` / `pthread` 线程组；64B 对齐 Per-CPU RunQueue + 非阻塞 `try_lock` Work Stealing + 真实 `sched_setaffinity` 迁移 + 空闲核唤醒 IPI + `/proc/schedstat`；`PostSwitch` 无竞态切栈交接与 `wfi`/`idle 0` 低功耗等待 |
-| **内存管理与压力感知** | 动态内核堆 + 位图物理页帧分配器（含 `TOTAL_FRAMES`/`FREE_FRAMES` 原子统计与三级水位线 `WMARK_MIN/LOW/HIGH` + 防递归直接回收）；三层通用页表；两阶段无持锁阻塞缺页（`prepare_fault`/`finish_fault`）；按需 ELF 加载、CoW、VMA 拆分与 `mremap` |
-| **设备驱动** | 统一 `virtio-drivers 0.7.0`（RV64 MMIO + LA64 PCI）；4 KiB 多扇区块设备 DMA 与 `FLUSH` 刷盘；VirtIO 网卡外部中断接入 |
-| **文件系统与动态分片页缓存** | 五层 VFS + 动态 `FileSystemRegistry`；可写 EXT4、只读 EXT4 + 内存 Overlay、`tmpfs`、EasyFS `/persist`、`/proc`、`/dev`；16 分片条带化动态容量 `PageCache`（Active/Inactive + `Adaptive` 抗扫描 + 非阻塞 `reclaim_batch` 直接回收 + 脏页回写） |
+| **并发与事件基座 (`hx-sync`)** | 无 BKL 并发架构；8 级全局锁序与零分配运行时 Debug Lockdep（`LOCKDEP=1`）；`IrqSpinLock` / `RwSpinLock` / `SleepMutex` / `PerCpu`；回调式 `WaitQueue` 与 `Pollable`；多核控制台双层串行化 |
+| **进程管理与 SMP 调度 (`hx-sched`)** | `ProcessControlBlock` + `TaskControlBlock`；完整 `fork` / `clone` / `clone3` / `execve` / `wait4` / `waitid` / `pthread` 线程组与 `sched_setattr/getattr`；64B 对齐 Per-CPU RunQueue + 非阻塞 `try_lock` Work Stealing + 真实 `sched_setaffinity` 迁移 + 空闲核唤醒 IPI + `/proc/schedstat`；`PostSwitch` 无竞态切栈交接与 `wfi`/`idle 0` 低功耗等待 |
+| **内存管理与压力感知** | 动态内核堆 + 位图物理页帧分配器（Per-CPU 64 帧 Frame Magazine、原子空闲统计、三级水位线 `WMARK_MIN/LOW/HIGH` 与防递归直接回收）；三层通用页表；基于活跃 CPU 位图的定向/批量 TLB Shootdown；两阶段无持锁阻塞缺页（`prepare_fault`/`finish_fault`）；按需 ELF 加载、CoW、VMA 拆分与 `mremap` |
+| **设备驱动** | 统一 `virtio-drivers 0.7.0`（RV64 MMIO + LA64 PCI）；`VirtioHal` 线性直映射零拷贝 DMA；4 KiB 多扇区块设备非阻塞提交与异步完成（RV64 PLIC IRQ + `WaitQueue` / LA64 释锁让权）及 `FLUSH` 刷盘；VirtIO 网卡外部中断接入 |
+| **文件系统与动态分片页缓存** | 五层 VFS + 动态 `FileSystemRegistry` + 文件系统级 `namespace_write` 锁（支持 `renameat2(RENAME_EXCHANGE/NOREPLACE)`）；可写 EXT4、只读 EXT4 + 内存 Overlay、`tmpfs`、EasyFS `/persist`、`/proc`、`/dev`；16 分片条带化动态容量 `PageCache`（Active/Inactive + `Adaptive` 抗扫描 + 并发缺页 Single-flight + 脏页版本校验回写 + 非阻塞 `reclaim_batch` 直接回收） |
 | **信号与 IPC** | 完整 `rt_sigaction` / `rt_sigreturn` / `rt_sigsuspend` 与可中断系统调用重启；进程内/跨进程 `futex` + `robust_list`；管道与命名 FIFO；SysV SHM/SEM/MSG；`eventfd`/`timerfd`/`signalfd` |
 | **网络模块** | `smoltcp` IPv4 TCP/UDP（回环 + VirtIO 网卡）；`AF_UNIX`（流式/数据报/顺序包、抽象命名空间）；中断驱动 `poll_from_irq()`；`ppoll` 与水平/边沿触发 `epoll` |
 
@@ -272,7 +272,9 @@ HeXiXi 已彻底移除早期教学内核遗留的大内核锁，所有多核并�
 | **Level 6** | `IrqSpinLock` | `WaitQueue`、`TaskControlBlockInner`、定时器队列 |
 | **Level 7** | `IrqSpinLock`（叶子锁） | `TASK_MANAGER` 就绪队列、`FRAME_ALLOCATOR`、`HEAP_ALLOCATOR`、`CONSOLE_LOCK` |
 
-同时在代码审查中强制执行四条并发红线：**禁止持自旋锁睡眠**、**禁止持锁访问用户态地址**、**同级双锁按 `Arc::as_ptr` 地址升序加锁**、**中断上下文仅允许获取 Level 5~7 关中断自旋锁**。
+同时在代码审查与运行时双重强制四条并发红线：**禁止持自旋锁睡眠**、**禁止持锁访问用户态地址**、**同级双锁按 `Arc::as_ptr` 地址升序加锁**、**中断上下文仅允许获取 Level 5~7 关中断自旋锁**。
+
+- **零分配运行时 Debug Lockdep（`crates/hx-sync/src/lockdep.rs`，`LOCKDEP=1`）**：默认构建下完全零开销；启用 `LOCKDEP=1` 后，为每核维护 16 层固定深度持锁栈，自动检测并拦截已标级锁的逆序加锁、同锁递归获取、持自旋锁进入阻塞/调度点，以及硬中断上下文获取不允许的锁；线程切出时自动将仍持有的睡眠锁记录暂存至内核栈（`SavedLocks`），切回（即使跨核迁移）时完整恢复，在宿主机单测（22/22）与双架构多核回归中实现零锁序违规。
 
 ### 3.4 双核控制台双层串行化
 
@@ -353,7 +355,7 @@ HeXiXi 采用内核与用户独立的页表根（由 `MemorySet` 维护），在
 ### 5.2 堆分配器与物理页帧管理
 
 - **动态内核堆（`os/src/mm/heap_allocator.rs`）**：基于 `buddy_system_allocator::LockedHeap`。启动时依据 DTB / `fw_cfg` 探测到的实际物理内存大小，从 `ekernel` 之后动态划出**可用 RAM 的一半（夹在 `64 MiB ~ 512 MiB` 区间）**作为内核堆，避免大文件或多进程场景下的堆溢出。
-- **物理页帧分配器与内存压力水位线（`os/src/mm/frame_allocator.rs`）**：将内核堆末尾至 `ram_end` 的全部物理内存以 4 KiB 粒度交由 `BitmapFrameAllocator` 管理。分配器同时维护空闲页栈（`O(1)` 分配/释放）、分配位图（实时拦截重复释放与非法页号）、无锁原子统计（`TOTAL_FRAMES`/`FREE_FRAMES`）与三级水位线（`WMARK_MIN` 2% / `WMARK_LOW` 6% / `WMARK_HIGH` 12%），并借助 RAII 句柄 `FrameTracker` 杜绝内存泄漏。当 `FREE_FRAMES < WMARK_LOW` 或分配失败时，`frame_alloc()` 在锁外经由每核防递归守卫（`PerCpu<AtomicBool>`）触发 `page_cache::reclaim_batch()` 批量直接回收干净页。
+- **物理页帧分配器、Per-CPU 帧缓存与内存压力水位线（`os/src/mm/frame_allocator.rs`）**：将内核堆末尾至 `ram_end` 的全部物理内存以 4 KiB 粒度交由 `BitmapFrameAllocator` 管理。分配器在全局空闲栈与原子位图（实时拦截重复释放与非法页号）之上，为每个 CPU 配置 **64 帧本地 Frame Magazine**（快路径本地关中断无锁分配/释放，常规以 16 帧批量补充/归还；全局空闲表为空时立即释放 Level 7 锁并跨核无锁 `steal()` 窃取其他 CPU 缓存帧），同时维护全局无锁原子统计（`TOTAL_FRAMES`/`FREE_FRAMES`）与三级水位线（`WMARK_MIN` 2% / `WMARK_LOW` 6% / `WMARK_HIGH` 12%），并借助 RAII 句柄 `FrameTracker` 杜绝内存泄漏。当 `FREE_FRAMES < WMARK_LOW` 或分配失败时，`frame_alloc()` 在锁外经由每核防递归守卫（`PerCpu<AtomicBool>`）触发 `page_cache::reclaim_batch()` 批量直接回收干净页。
 
 ### 5.3 三层通用页表与 VMA 维护
 
@@ -386,7 +388,7 @@ pub enum VmaBacking {
 ### 5.4 按需加载、写时复制与安全用户访存
 
 1. **两阶段无持锁阻塞缺页与按需 ELF 加载**：`execve` 仅解析 ELF 头、程序头及 `PT_INTERP` 解释器，将代码/数据段登记为 `VmaBacking::Executable` 而不立即读盘拷贝；缺页处理（含 `handle_user_page_fault`、`resolve_user_page`、`futex` 固定页与 `mlock`）统一采用 `prepare_fault` → **释放进程 `IrqSpinLock` 后加载文件/Overlay/ELF 后备页** → `finish_fault` 复核安装的二阶段路径，既使冷启动延迟降低两个数量级，又杜绝了持自旋锁进入 `OverlayFS::SleepMutex` 的锁序风险。
-2. **写时复制（Copy-on-Write）**：`fork` 复制可写页面时，不复制物理帧内容，而是共享 `Arc<FrameTracker>` 并将父子双方的页表项降权为只读；发生写缺页时，若引用计数为 1 则直接恢复写权限，否则分配新帧拷贝并重映射，同时触发本地及 SMP 远程 TLB 刷新。
+2. **写时复制（Copy-on-Write）与定向/批量 TLB Shootdown**：`fork` 复制可写页面时，不复制物理帧内容，而是共享 `Arc<FrameTracker>` 并将父子双方的页表项降权为只读；发生写缺页时，若引用计数为 1 则直接恢复写权限，否则分配新帧拷贝并重映射。同时，每个用户地址空间维护 `AddressSpaceTlb`（`active_cpus: Arc<AtomicUsize>`，调度切入/切出无锁登记）与 `TlbBatch`：单核活跃进程免发跨核 IPI，跨核活跃时 ≤16 页按页定向失效、>16 页或拆除中间页表页时仅向活跃 CPU 集合执行全刷。
 3. **安全用户态访存**：内核通过 `hx-arch::ArchUserAccess` 统一封装用户态读写与清零操作；系统调用进入时先校验指针合法性并将数据拷入内核缓冲，遵循“禁止持锁访问用户态地址”并发红线，避免持锁缺页引发死锁。
 
 ---
@@ -409,8 +411,8 @@ pub enum VmaBacking {
 HeXiXi 在双架构上统一采用 **`virtio-drivers 0.7.0`**（`os/src/drivers/`）：
 
 - **传输层自动适配**：RISC-V64 探测 QEMU VirtIO MMIO 总线槽位（支持主块盘、第二块持久化数据盘与 VirtIO 网卡）；LoongArch64 通过 `os/src/drivers/pci.rs` 枚举 PCIe ECAM 配置空间，配置 BAR 地址与总线主控权限并初始化 `PciTransport`。
-- **统一 DMA HAL（`VirtioHal`）**：实现物理页分配、虚实转换与连续 DMA bounce buffer，保证 4 KiB 多扇区读写无需在有限的 16 KiB 任务内核栈上分配大缓冲区。
-- **块设备与网卡能力**：`VirtIOBlock` 与 `SecondaryDisk` 均受 Level 5 `IrqSpinLock` 保护，支持 `VIRTIO_BLK_F_FLUSH` 硬件刷盘屏障；`VirtioNetDevice` 在网卡初始化时自动注册 `NetIrqHandler` 至 PLIC / EIOINTC，实现中断驱动收包。
+- **零拷贝线性直映 DMA HAL（`VirtioHal`）**：通过 `direct_dma_address` 校验缓冲区是否完整落于内核线性直映射物理连续 RAM 区域（如页缓存 4 KiB 帧），满足时直接提交物理地址实现零堆分配、零拷贝 DMA；仅对内核栈等非直映射或跨页别名缓冲区回退到 bounce buffer。
+- **异步块设备与中断驱动网卡**：`VirtIOBlock` 改用非阻塞提交接口（`read_blocks_nb`/`write_blocks_nb`），短持 Level 5 `IrqSpinLock` 提交请求并登记在途槽位后立即释放锁——RV64 屏蔽 `virtio-drivers 0.7.0` 未更新 `used_event` 的 `EVENT_IDX` 特性并接入 PLIC 外部中断 + `WaitQueue` 唤醒，LA64 在轮询完成间让出 CPU，启动挂载早期自动使用短锁轮询；同时支持 `VIRTIO_BLK_F_FLUSH` 刷盘屏障。`VirtioNetDevice` 在网卡初始化时自动注册 `NetIrqHandler` 至外部中断控制器，实现中断驱动收包。
 
 ---
 
@@ -430,7 +432,7 @@ flowchart LR
     OF -->|pollable| P["hx_sync::Pollable"]
 ```
 
-- **路径解析与挂载穿越**：`Dentry` 维护正/负目录项缓存、挂载栈（`mounted_fs`）与父挂载指针（`mount_parent`）；`resolve_path` 完整支持 `.`、`..` 跨出挂载点、末尾 `/` 目录检查、最多 40 层符号链接展开（超限返回 `ELOOP`）以及 `NAME_MAX` / `PATH_MAX` 校验。
+- **路径解析、挂载穿越与原子命名空间锁**：`Dentry` 维护正/负目录项缓存、挂载栈（`mounted_fs`）、父挂载指针（`mount_parent`）以及文件系统级 `namespace_write: Arc<SleepMutex<()>>`（串行化目录创建/删除/跨目录 `renameat2(RENAME_EXCHANGE/NOREPLACE)`，消除跨目录 AB-BA 死锁）；`resolve_path` 完整支持 `.`、`..` 跨出挂载点、末尾 `/` 目录检查、最多 40 层符号链接展开（超限返回 `ELOOP`）以及 `NAME_MAX` / `PATH_MAX` 校验。
 - **零反向耦合**：`OpenFile` 仅提供通用 I/O、`as_any()` 向下转型与 `pollable()` 钩子，使 `os/src/fs/` 不再反向依赖 `net` 或 `epoll`。
 
 ### 7.2 统一分片动态页缓存与内存压力回收
@@ -439,7 +441,7 @@ flowchart LR
 
 - **水位驱动动态容量**：`dynamic_capacity()` 实时读取物理页帧 `FREE_FRAMES` 与 `WMARK_MIN/LOW/HIGH`，内存充裕时最高可扩展至可用物理页的一半（上限 16,384 页 / 64 MiB），内存紧张时自动收缩并在 `admit()` 与 `reclaim_batch()` 中归还物理帧。
 - **Active / Inactive 与 `adaptive` 抗扫描污染**：新页默认入 Inactive，二次命中或幽灵历史重入（refault）晋升 Active，淘汰与回收优先驱逐 Inactive 尾部未固定干净页；`adaptive` 模式结合 `ReadStream` 顺序流检测器（`SCAN_PAGES = 8`）在分片满载时旁路冷扫描流，防止大文件顺序读冲刷热工作集。
-- **无死锁直接回收与锁外脏页回写**：`reclaim_batch(target)` 全程仅对 16 个分片执行非阻塞 `try_lock()` 轮询驱逐干净页，零磁盘 I/O、零阻塞等锁；脏页达到动态脏页水位时在释放所有分片锁后通过 `writeback_some` / `flush_dirty_batch` 执行 Level 5 块设备写盘，保障可写 EXT4 与 `mmap` 共享映射一致性。
+- **并发 Single-flight 与无丢脏回写**：`get_or_load` 为正在加载中的 `FilePageKey` 登记 `LoadingPage`（内置 `WaitQueue`），同一文件页并发 miss 仅触发一次磁盘读取，加载完成后共享同一 `Arc<FrameTracker>`（失败时清理并唤醒重试）；`reclaim_batch(target)` 全程仅对 16 个分片执行非阻塞 `try_lock()` 轮询驱逐干净页，零磁盘 I/O、零阻塞等锁；脏页回写（`writeback_some` / `flush_dirty_batch` / `flush_range`）在释放分片锁后执行 Level 5 块设备写盘，并引入脏页版本号校验，确保回写窗口内并发新写入的脏页不会被错误标记为干净。
 
 ### 7.3 文件系统实例与虚拟文件
 
@@ -502,32 +504,32 @@ flowchart LR
 
 ### 10.1 双架构与多核评测结果
 
-所有回归均在零编译器告警（`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1`）前提下执行，全部 7 个核心基座 Crate（`hx-abi`、`hx-sync`、`hx-mm-types`、`hx-arch`、`hx-driver-core`、`hx-vfs-core`、`hx-sched`）、`easy-fs` 宿主机单元测试（**55/55**）以及评测脚本单测（9/9）均全绿通过（详细复测记录见 [TEST_STATUS.md](TEST_STATUS.md)）。
+所有回归均在零编译器告警（`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 及 `LOCKDEP=1`）前提下执行，全部 7 个核心基座 Crate（`hx-abi`、`hx-sync`、`hx-mm-types`、`hx-arch`、`hx-driver-core`、`hx-vfs-core`、`hx-sched`）、`easy-fs` 宿主机单元测试（**55/55**）、`hx-sync --features lockdep` 单测（**22/22**）以及评测脚本单测（9/9）均全绿通过（详细复测记录见 [TEST_STATUS.md](TEST_STATUS.md)）。
 
 **1. 官方 2025 初赛原盘 `basic` 组双架构单核/2 核/4 核验收（`--legacy-image --strict`，0 次 panic）**
 
 | 平台与模式 | `basic-musl` | `basic-glibc` | 备注 |
 |---|---:|---:|---|
-| RISC-V64 单核 | **102/102** | **102/102** | 正常退出，约 1.4 s |
-| RISC-V64 2 核 / 4 核（`SMP=1`，无 BKL） | **102/102** | **102/102** | 2 核与 4 核连续复测全满分，约 1.5~1.9 s |
-| LoongArch64 单核 | **102/102** | **102/102** | 正常退出，约 1.2 s |
-| LoongArch64 2 核 / 4 核（`SMP=1`，无 BKL） | **102/102** | **102/102** | 2 核与 4 核连续复测全满分，约 1.3 s |
+| RISC-V64 单核 | **102/102** | **102/102** | 正常退出，约 1.5 s |
+| RISC-V64 2 核 / 4 核（`SMP=1`，无 BKL） | **102/102** | **102/102** | 2 核、4 核及 `LOCKDEP=1` 均全满分 |
+| LoongArch64 单核 | **102/102** | **102/102** | 正常退出，约 1.3 s |
+| LoongArch64 2 核 / 4 核（`SMP=1`，无 BKL） | **102/102** | **102/102** | 2 核、4 核及 `LOCKDEP=1` 均全满分 |
 
-**2. 官方 24 项全量矩阵核心成果（QEMU 11.1.3，1 GiB，0 次内核 panic）**
+**2. 官方 2025 初赛全量矩阵核心成果（QEMU 11.1.3，1 GiB，0 次内核 panic）**
 
-| 测试组 | RISC-V64 (musl / glibc) | LoongArch64 (musl / glibc) |
-|---|---|---|
-| `basic` | **102/102** / **102/102** | **102/102** / **102/102** |
-| `busybox` | **54/55** / **54/55** | **54/55** / **54/55** |
-| `lua` | **9/9** / **9/9** | **9/9** / **9/9** |
-| `libctest` | **217/220** / **179/220** | **217/220** / **179/220** |
-| `libcbench` | **27/27 项** / **27/27 项** | **27/27 项** / **27/27 项** |
-| `lmbench` | 完成（67.5 s / 50.1 s） | 完成（62.7 s / 55.7 s） |
-| `iozone`（20 项总分） | **23.81** / **29.63** | **39.26** / **39.57** |
-| `iperf` / `netperf` | **6/6**（单测） / **5/5** | **6/6**（单测） / **5/5** |
-| `ltp`（1,394 项全跑完） | **719** (`3,714` pass) / **730** (`3,720` pass) | **727** (`3,732` pass) / **735** (`3,758` pass) |
+| 测试组 | RISC-V64 (musl / glibc) | LoongArch64 (musl / glibc) | 说明 |
+|---|---|---|---|
+| `basic` | **102/102** / **102/102** | **102/102** / **102/102** | UP / 2 核 / 4 核均满分 |
+| `busybox` | **54/55** / **54/55** | **54/55** / **54/55** | UP / 2 核 / 4 核一致 |
+| `lua` | **9/9** / **9/9** | **9/9** / **9/9** | UP / 2 核 / 4 核一致 |
+| `libctest` | **217/220** / **179/220** | **217/220** / **179/220** | 双核全通过 |
+| `libcbench` | **27/27 项** / **27/27 项** | **27/27 项** / **27/27 项** | 双核 5.95 s / 4.44 s（RV64）、3.11 s / 1.89 s（LA64） |
+| `lmbench` | 完成（53.96 s / 51.21 s） | 完成（51.20 s / 53.69 s） | 双核 `ENOUGH=5,000 µs` 完整通过 |
+| `iozone`（20 项总分） | **28.97** / **29.00**（四核 **32.33 / 32.91**） | **32.99** / **33.26**（四核 **35.09 / 35.54**） | 双核与四核均持续提升 |
+| `iperf` / `netperf` | **6/6** / **5/5** | **6/6** / **5/5** | UP 与双核 32/32 组全绿 |
+| `ltp`（1,394 项全跑完） | **732** (`3,744` pass) / **742** (`3,751` pass) | **737** (`3,751` pass) / **745** (`3,712` pass) | PR-38 定向补齐后四组净增 +9~+12 项 |
 
-此外，可写 EXT4 根盘在 QEMU 用户态写入并关机刷盘后，经宿主机 `e2fsck -fn` 校验 **5 Pass 零错误**。
+此外，可写 EXT4 根盘在 QEMU 用户态写入并关机刷盘后，经宿主机 `e2fsck -fn` 校验 **5 Pass 零错误**；开启 `LOCKDEP=1` 的双架构回归（双核 `basic`、2/4/8 核 `smp_scale` 18/18、`ext4`、页缓存回收）全程 **0 锁序违规、0 panic**。
 
 ### 10.2 关键性能基准
 
@@ -563,6 +565,14 @@ flowchart LR
 | BusyBox 启动 8 次 | 1,192 | **239** | **239** | **239** |
 
 在 4 核 128 MiB 低内存直接回收压测（`test_page_cache_reclaim.sh`）中，16 分片动态容量自动扩展至 `7,513` 页（驻留 `2,072` 页，Active `2,052` 页），匿名页分配压入低水位后自动收缩至 `259` 页并触发 `direct_reclaims=280`，全程 **0 OOM panic**。
+
+**5. 定向 TLB Shootdown 与 Per-CPU 帧缓存对照（双核 1 GiB，PR-39 → PR-40）**
+
+| 平台与 libc | `lmbench` `fork+exit`（µs） | `lmbench` `fork+execve`（µs） | UnixBench `SPAWN`（lps） |
+|---|---:|---:|---:|
+| RV64 glibc | 942.00 → **783.29**（-16.8%） | 3,440.00 → **3,436.50** | 7,908 → **10,564**（+33.6%） |
+| LA64 glibc | 959.00 → **921.17**（-3.9%） | 2,906.50 → **2,686.50**（-7.6%） | 19,197 → **19,482**（+1.5%） |
+| LA64 musl | 397.50 → **385.00**（-3.1%） | 994.75 → 1,031.83 | 20,043 → **25,528**（+27.4%） |
 
 ---
 

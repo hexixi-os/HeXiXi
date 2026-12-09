@@ -73,8 +73,7 @@ QEMU_SMP=2 bash tools/oscomp/test_persistent_fs.sh riscv64 /tmp/hexixi-persisten
 
 ## 5. 已知限制
 
-- EXT4 为只读，根盘写入保存在内存 Overlay（与 `tmpfs` 共享 RAM/4 预算，上限 128 MiB，关机丢失）；持久化数据盘采用 EasyFS（无日志与自动回写），暂不支持可写 EXT4。
-- 网络支持 IPv4 和本地 Unix 套接字。VirtIO 网络仍通过轮询驱动。
-- RISC-V64 SMP 使用全局内核锁串行化内核态，同一进程线程绑定在同一 hart；LoongArch64 仅支持单核。
-- 信号投递支持基础 `siginfo`，实时信号的完整排队语义仍待实现。
-- `mremap` 以现有 SysV 共享内存附件为源映射时返回 `EINVAL`。
+- 评测原盘启用 `--legacy-image` 或只读挂载时叠加内存 Overlay 保护宿主机镜像（关机丢失）；非只读 EXT4 镜像已支持原生可写持久化，但暂未实现 JBD2 崩溃日志事务。
+- 网络支持 IPv4 与 `AF_UNIX` 域套接字，暂未开启 IPv6；LoongArch64 PCI 外部中断路由暂未对块设备/网卡开启，当前走释锁让权完成路径。
+- `clone3` 复用现有 `clone` 主路径，独立进程的 `CLONE_FS` 共享、PID/Time Namespace、PID fd 与 cgroup v2 迁移暂未实现。
+- `mremap` 以现有 SysV 共享内存附件为源映射时返回 `EINVAL`；`MADV_REMOVE` 底层打洞暂返回 `EOPNOTSUPP`。
