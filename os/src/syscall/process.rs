@@ -740,8 +740,8 @@ pub fn sys_gettimeofday(tv: *mut u8, tz: *mut u8) -> SysResult {
 
 /// brk(214): grow or shrink the anonymous heap without overlapping another mapping.
 pub fn sys_brk(addr: usize) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let mm = crate::task::current_mm();
+    let mut inner = mm.lock();
     let old = inner.brk;
     if addr == 0 || addr < inner.brk_base || addr >= USER_END {
         return Ok(old as usize);
@@ -827,7 +827,8 @@ pub fn sys_mmap(
     if !backing.allows(permissions) {
         return Err(Errno::EACCES);
     }
-    let mut inner = process.inner_exclusive_access();
+    let mm = crate::task::current_mm();
+    let mut inner = mm.lock();
     let range = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         let range = match page_range(addr, size) {
             Some(range) if addr >= PAGE_SIZE => range,
@@ -876,7 +877,8 @@ pub fn sys_munmap(addr: usize, len: usize) -> SysResult {
         None => return Err(Errno::EINVAL),
     };
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let mm = crate::task::current_mm();
+    let mut inner = mm.lock();
     match inner.unmap(range.clone(), process.getpid()) {
         Ok(()) => {
             if inner.mmap_top == range.end.0 * PAGE_SIZE {
@@ -946,7 +948,8 @@ pub fn sys_mremap(
     };
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let mm = crate::task::current_mm();
+    let mut inner = mm.lock();
     let source = old_range.start..old_range.end.max(VirtPageNum(old_range.start.0 + 1));
     if inner.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
         return Err(Errno::EINVAL); // SysV attachments retain their shmat address for shmdt.
@@ -988,8 +991,8 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
         None => return Err(Errno::EINVAL),
     };
     let files = {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
+        let mm = crate::task::current_mm();
+        let inner = mm.lock();
         inner.memory_set.check_user_range(&range, MapPermission::empty())?;
         if flags & MS_SYNC != 0 && range.start < range.end {
             inner.memory_set.mapped_file_ranges(&range)
@@ -1541,8 +1544,7 @@ pub fn sys_mprotect(addr: usize, len: usize, prot: usize) -> SysResult {
         (Some(range), Some(permissions)) => (range, permissions),
         _ => return Err(Errno::EINVAL),
     };
-    let process = current_process();
-    let result = process.inner_exclusive_access().memory_set.mprotect(range, permissions);
+    let result = crate::task::current_mm().lock().memory_set.mprotect(range, permissions);
     result.map(|_| 0)
 }
 
@@ -1559,8 +1561,7 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     let size = round_mapping_size(len).ok_or(Errno::EINVAL)?;
     addr.checked_add(size).ok_or(Errno::EINVAL)?;
     let range = page_range(addr, size).ok_or(Errno::ENOMEM)?;
-    let process = current_process();
-    let result = process.inner_exclusive_access().memory_set.madvise(range, advice);
+    let result = crate::task::current_mm().lock().memory_set.madvise(range, advice);
     result.map(|_| 0)
 }
 
@@ -1949,8 +1950,8 @@ pub fn sys_mincore(addr: usize, len: usize, vec: *mut u8) -> SysResult {
     }
     let range = VirtPageNum(addr / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     let out = {
-        let proc = current_process();
-        let inner = proc.inner_exclusive_access();
+        let mm = crate::task::current_mm();
+        let inner = mm.lock();
         match inner.memory_set.mincore_vec(range) {
             Ok(v) => v,
             Err(e) => return Err(e),
@@ -1993,10 +1994,11 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
     }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     drop(inner);
+    let mm = crate::task::current_mm();
     if flags & 1 == 0 {
-        crate::mm::populate_process_range(&proc, range.clone())?;
+        crate::mm::populate_mm_range(&mm, range.clone())?;
     }
-    proc.inner_exclusive_access().memory_set.set_vma_lock(range, true)?;
+    mm.lock().memory_set.set_vma_lock(range, true)?;
     Ok(0)
 }
 
@@ -2015,8 +2017,8 @@ pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
         return Err(Errno::ENOMEM);
     }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
-    current_process()
-        .inner_exclusive_access()
+    crate::task::current_mm()
+        .lock()
         .memory_set
         .set_vma_lock(range, false)
         .map(|_| 0)

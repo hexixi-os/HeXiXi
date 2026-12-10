@@ -359,21 +359,23 @@ pub fn remove_from_pid2process(pid: usize) {
     }
 }
 
-/// Truncate holds the kernel lock and has released its file borrow.
+/// A shared address space only needs one invalidation even if several TGIDs
+/// point to it. Keep references so the pointer identity cannot be recycled.
+fn live_address_spaces() -> Vec<Arc<crate::mm::Mm>> {
+    let mut mms: Vec<_> = PID2PCB.read().values().filter_map(|p| p.mm()).collect();
+    mms.sort_unstable_by_key(|mm| Arc::as_ptr(mm) as usize);
+    mms.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    mms
+}
+
 pub(crate) fn invalidate_file_pages(identity: (u64, u64), first_invalid: usize) {
-    for process in PID2PCB.read().values() {
-        process.inner_exclusive_access().memory_set.invalidate_file_pages(identity, first_invalid);
+    for mm in live_address_spaces() {
+        mm.lock().memory_set.invalidate_file_pages(identity, first_invalid);
     }
 }
 
 pub(crate) fn has_shared_writable_mapping(identity: (u64, u64)) -> bool {
-    for process in PID2PCB.read().values() {
-        let inner = process.inner_exclusive_access();
-        if !inner.is_zombie && inner.memory_set.has_shared_writable_mapping(identity) {
-            return true;
-        }
-    }
-    false
+    live_address_spaces().iter().any(|mm| mm.lock().memory_set.has_shared_writable_mapping(identity))
 }
 
 pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -> bool {
@@ -386,7 +388,7 @@ pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -
         if inner.cwd.path_from(root).is_some() || inner.root.path_from(root).is_some() {
             return true;
         }
-        if dev.map_or(false, |device| inner.memory_set.has_device_mapping(device)) {
+        if dev.map_or(false, |device| inner.mm.as_ref().map_or(false, |mm| mm.lock().memory_set.has_device_mapping(device))) {
             return true;
         }
         let tables = inner.file_tables();

@@ -8,7 +8,6 @@ use super::{
 use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::PAGE_SIZE;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -193,13 +192,12 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
         // Kernel copyout may need the same COW fault as a user store.
     }
     if let Some(task) = crate::task::current_task() {
-        if let Some(process) = task.process.upgrade() {
-            if crate::mm::fault_process_page(&process, Some(table.token()), vpn, access, true)
-                == PageFault::Resolved
-            {
-                crate::arch::local_flush_tlb_page(va);
-                return table.translate(vpn).map(|(ppn, _)| ppn);
-            }
+        let mm = task.mm();
+        if mm.token() == table.token()
+            && crate::mm::fault_mm_page(&mm, vpn, access, true) == PageFault::Resolved
+        {
+            crate::arch::local_flush_tlb_page(va);
+            return table.translate(vpn).map(|(ppn, _)| ppn);
         }
     }
     None
@@ -322,11 +320,11 @@ fn tid_word_vpn(va: usize) -> Option<VirtPageNum> {
     (va < USER_END && va % core::mem::align_of::<i32>() == 0).then(|| VirtAddr::from(va).floor())
 }
 
-/// Fault in a writable TID word without a PCB guard. This step can sleep if a
+/// Fault in a writable TID word without an Mm guard. This step can sleep if a
 /// page must be loaded, so the mapping is checked again when storing the word.
-pub(crate) fn prepare_tid_word(process: &Arc<crate::task::ProcessControlBlock>, token: usize, va: usize) -> bool {
+pub(crate) fn prepare_tid_word(mm: &super::Mm, va: usize) -> bool {
     tid_word_vpn(va).map_or(false, |vpn| {
-        crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false) == PageFault::Resolved
+        crate::mm::fault_mm_page(mm, vpn, MapPermission::W, false) == PageFault::Resolved
     })
 }
 
@@ -353,12 +351,9 @@ pub(crate) fn store_tid_word(memory: &mut super::MemorySet, va: usize, tid: i32)
     true
 }
 
-pub(crate) fn write_tid_word(process: &Arc<crate::task::ProcessControlBlock>, token: usize, va: usize, tid: i32) -> bool {
-    let store = || {
-        let mut inner = process.inner_exclusive_access();
-        inner.memory_set.token() == token && store_tid_word(&mut inner.memory_set, va, tid)
-    };
-    store() || (prepare_tid_word(process, token, va) && store())
+pub(crate) fn write_tid_word(mm: &super::Mm, va: usize, tid: i32) -> bool {
+    let store = || store_tid_word(&mut mm.lock().memory_set, va, tid);
+    store() || (prepare_tid_word(mm, va) && store())
 }
 
 pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {
@@ -371,15 +366,9 @@ pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {
 // the TCB rather than on the kernel stack, which is not unwound on task exit.
 fn pin_user_page(token: usize, vpn: VirtPageNum) {
     if let Some(task) = crate::task::current_task() {
-        if let Some(process) = task.process.upgrade() {
-            let page = {
-                let inner = process.inner_exclusive_access();
-                if inner.memory_set.token() == token {
-                    inner.memory_set.pin_user_page(vpn)
-                } else {
-                    None
-                }
-            };
+        let mm = task.mm();
+        if mm.token() == token {
+            let page = mm.lock().memory_set.pin_user_page(vpn);
             if let Some(page) = page {
                 task.inner_exclusive_access().user_io_frames.push(page);
             }

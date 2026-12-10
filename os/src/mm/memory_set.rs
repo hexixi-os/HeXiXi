@@ -174,19 +174,11 @@ impl MemorySet {
         self.next_context = self.next_context.min(lease.slot);
     }
 
-    /// The address range must be vacant.
-    pub fn insert_framed_area(
-        &mut self,
-        start_va: VirtAddr,
-        end_va: VirtAddr,
-        permission: MapPermission,
-    ) {
-        assert!(
-            self.try_insert_framed_area(start_va, end_va, permission),
-            "out of frames for a framed area"
-        );
+    pub(super) fn has_user_contexts(&self) -> bool {
+        !self.contexts.is_empty()
     }
 
+    /// The address range must be vacant.
     pub(crate) fn try_insert_framed_area(
         &mut self,
         start_va: VirtAddr,
@@ -677,15 +669,6 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PhysPageNum> {
         self.page_table.translate(vpn).map(|(ppn, _)| ppn)
     }
-    pub fn recycle_data_pages(&mut self) {
-        debug_assert_eq!(self.tlb.active_cpus.load(Ordering::Acquire), 0);
-        debug_assert!(self.contexts.is_empty(), "live user context at address-space retirement");
-        let retired = (core::mem::take(&mut self.vmas), core::mem::take(&mut self.areas));
-        if CurrentArch::FLUSH_TLB_ON_DROP {
-            crate::arch::local_flush_tlb();
-        }
-        drop(retired);
-    }
 }
 
 impl Drop for MemorySet {
@@ -785,28 +768,14 @@ pub enum MapType {
     Framed,
 }
 
-/// 两阶段缺页处理：在进程自旋锁内完成 VMA 校验与快速路径；
-/// 若需加载文件或 ELF 后备页，先释放进程锁再执行可能进入 OverlayFS `SleepMutex` 或磁盘 I/O 的加载，
-/// 随后重新加锁复核并安装页表项，避免持自旋锁睡眠或逆序加锁。
-pub(crate) fn fault_process_page(
-    process: &Arc<crate::task::ProcessControlBlock>,
-    expected_token: Option<usize>,
-    vpn: VirtPageNum,
-    access: MapPermission,
-    try_lock: bool,
+/// Inspect this Mm first; if the fault requires backing I/O, drop its lock
+/// before loading and revalidate the mapping when installing the page.
+pub(crate) fn fault_mm_page(
+    mm: &super::Mm, vpn: VirtPageNum, access: MapPermission, try_lock: bool,
 ) -> PageFault {
+    let lock = || if try_lock { mm.try_lock() } else { Some(mm.lock()) };
     let prepared = {
-        let mut inner = if try_lock {
-            let Some(guard) = process.try_inner_exclusive_access() else {
-                return PageFault::Invalid;
-            };
-            guard
-        } else {
-            process.inner_exclusive_access()
-        };
-        if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
-            return PageFault::Invalid;
-        }
+        let Some(mut inner) = lock() else { return PageFault::Invalid };
         inner.memory_set.prepare_page_fault(vpn, access)
     };
     match prepared {
@@ -816,38 +785,19 @@ pub(crate) fn fault_process_page(
                 Ok(page) => page,
                 Err(fault) => return fault,
             };
-            let mut inner = if try_lock {
-                let Some(guard) = process.try_inner_exclusive_access() else {
-                    return PageFault::Invalid;
-                };
-                guard
-            } else {
-                process.inner_exclusive_access()
-            };
-            if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
-                return PageFault::Invalid;
-            }
+            let Some(mut inner) = lock() else { return PageFault::Invalid };
             inner.memory_set.finish_page_fault(vpn, access, page)
         }
     }
 }
 
-pub(crate) fn populate_process_range(
-    process: &Arc<crate::task::ProcessControlBlock>,
-    range: Range<VirtPageNum>,
-) -> SysResult<()> {
-    process
-        .inner_exclusive_access()
-        .memory_set
-        .check_user_range(&range, MapPermission::empty())?;
+pub(crate) fn populate_mm_range(mm: &super::Mm, range: Range<VirtPageNum>) -> SysResult<()> {
+    mm.lock().memory_set.check_user_range(&range, MapPermission::empty())?;
     for raw in range.start.0..range.end.0 {
         let vpn = VirtPageNum(raw);
-        let access = process
-            .inner_exclusive_access()
-            .memory_set
-            .vma_populate_access(vpn);
+        let access = mm.lock().memory_set.vma_populate_access(vpn);
         if let Some(access) = access {
-            if fault_process_page(process, None, vpn, access, false) != PageFault::Resolved {
+            if fault_mm_page(mm, vpn, access, false) != PageFault::Resolved {
                 return Err(Errno::ENOMEM);
             }
         }
@@ -855,14 +805,12 @@ pub(crate) fn populate_process_range(
     Ok(())
 }
 
-/// 用户态缺页入口：找到当前进程，交给它的 MemorySet 处理。
 pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault {
     if stval >= USER_END {
         return PageFault::Invalid;
     }
     let vpn = VirtPageNum(stval / PAGE_SIZE);
-    let process = crate::task::current_process();
-    fault_process_page(&process, None, vpn, access, false)
+    fault_mm_page(&crate::task::current_mm(), vpn, access, false)
 }
 
 pub fn remap_test() {

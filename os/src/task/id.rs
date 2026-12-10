@@ -1,6 +1,6 @@
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
-use crate::mm::{MapPermission, MemorySet, PhysPageNum, UserContextLease, VirtAddr, KERNEL_SPACE};
+use crate::mm::{MapPermission, MemorySet, Mm, PhysPageNum, UserContextLease, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
     collections::BTreeSet,
@@ -142,53 +142,74 @@ impl KernelStack {
     }
 }
 
+/// A task's trap mapping always retires against the Mm in which it was made.
+/// The process image stack belongs to the Mm; only teaching thread stacks are
+/// task-owned mappings. Linux clone always uses a user-owned stack.
+pub(super) struct UserMapping {
+    pub(super) mm: Arc<Mm>,
+    context: Option<UserContextLease>,
+    teaching_stack: Option<usize>,
+}
+
+impl Drop for UserMapping {
+    fn drop(&mut self) {
+        let mut inner = self.mm.lock();
+        if let Some(base) = self.teaching_stack {
+            inner.memory_set.remove_area_with_start_vpn(VirtAddr::from(base).into());
+        }
+        if let Some(context) = self.context.take() {
+            inner.memory_set.release_user_context(context);
+        }
+    }
+}
+
 pub struct TaskUserRes {
     pub tid: usize,
     pub ustack_base: usize,
     process: Weak<ProcessControlBlock>,
-    owns_stack: bool,
-    context: Option<UserContextLease>,
+    mapping: Option<UserMapping>,
 }
 
 impl TaskUserRes {
     pub(super) fn new(process: &Arc<ProcessControlBlock>, ustack_base: usize) -> Self {
-        let mut inner = process.inner_exclusive_access();
-        let context = Self::map_user_res(&mut inner.memory_set, ustack_base)
+        let mm = process.mm().unwrap();
+        let context = Self::map_user_res(&mut mm.lock().memory_set, ustack_base)
             .expect("out of frames for initial user context");
-        let tid = inner.alloc_tid();
-        Self { tid, ustack_base, process: Arc::downgrade(process), owns_stack: true, context: Some(context) }
+        Self::for_fork(process, mm, ustack_base, context)
     }
 
     pub(super) fn for_fork(
-        process: &Arc<ProcessControlBlock>, ustack_base: usize, owns_stack: bool, context: UserContextLease,
+        process: &Arc<ProcessControlBlock>, mm: Arc<Mm>, ustack_base: usize, context: UserContextLease,
     ) -> Self {
         let tid = process.inner_exclusive_access().alloc_tid();
-        Self { tid, ustack_base, process: Arc::downgrade(process), owns_stack, context: Some(context) }
+        Self {
+            tid, ustack_base, process: Arc::downgrade(process),
+            mapping: Some(UserMapping { mm, context: Some(context), teaching_stack: None }),
+        }
     }
 
     pub(super) fn try_for_thread(process: &Arc<ProcessControlBlock>, stack_hint: Option<usize>) -> Option<Self> {
+        let mm = process.mm()?;
         let mut res = Self {
             tid: process.inner_exclusive_access().alloc_tid(),
             ustack_base: 0,
             process: Arc::downgrade(process),
-            owns_stack: false,
-            context: None,
+            mapping: None,
         };
-        // On failure release the PCB guard before `res` returns its tid/slot.
-        let mut inner = process.inner_exclusive_access();
-        res.context = Some(inner.memory_set.try_user_context()?);
+        let mut inner = mm.lock();
+        let context = inner.memory_set.try_user_context()?;
+        res.mapping = Some(UserMapping { mm: mm.clone(), context: Some(context), teaching_stack: None });
         if let Some(hint) = stack_hint {
-            // Skip existing mappings and leave space for a guard page.
             let pages = USER_STACK_SIZE / PAGE_SIZE;
             let range = inner.memory_set.find_vacant((hint / PAGE_SIZE).into(), pages + 2)?;
             res.ustack_base = (range.start.0 + 1) * PAGE_SIZE;
-            res.owns_stack = inner.memory_set.try_insert_framed_area(
+            if !inner.memory_set.try_insert_framed_area(
                 res.ustack_base.into(), res.ustack_top().into(),
                 MapPermission::R | MapPermission::W | MapPermission::U,
-            );
-            if !res.owns_stack {
+            ) {
                 return None;
             }
+            res.mapping.as_mut().unwrap().teaching_stack = Some(res.ustack_base);
         }
         drop(inner);
         Some(res)
@@ -206,50 +227,27 @@ impl TaskUserRes {
         Some(context)
     }
 
-    pub(super) fn release_mappings(&mut self, memory: &mut MemorySet) {
-        if let Some(context) = self.context.take() {
-            // Never unmap based solely on a TID, or from a newer exec image.
-            if memory.owns_user_context(&context) {
-                if self.owns_stack {
-                    memory.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
-                }
-                memory.release_user_context(context);
-            }
-            self.owns_stack = false;
-        }
-    }
+    pub(super) fn take_mapping(&mut self) -> Option<UserMapping> { self.mapping.take() }
 
-    /// Replace the lease explicitly during exec. The entire previous image,
-    /// including its context mapping, is retired by the exec caller.
-    pub(super) fn replace_image(&mut self, stack: usize, context: UserContextLease) {
+    pub(super) fn replace_image(&mut self, mm: Arc<Mm>, stack: usize, context: UserContextLease) -> Option<UserMapping> {
         self.ustack_base = stack;
-        self.owns_stack = true;
-        self.context = Some(context);
+        self.mapping.replace(UserMapping { mm, context: Some(context), teaching_stack: None })
     }
 
-    pub fn trap_cx_user_va(&self) -> usize {
-        self.context.as_ref().unwrap().user_va()
-    }
+    pub(super) fn mm(&self) -> Option<&Arc<Mm>> { self.mapping.as_ref().map(|mapping| &mapping.mm) }
 
-    pub(super) fn trap_cx_ppn(&self) -> PhysPageNum {
-        self.context.as_ref().unwrap().ppn()
-    }
+    pub fn trap_cx_user_va(&self) -> usize { self.mapping.as_ref().unwrap().context.as_ref().unwrap().user_va() }
 
-    pub(super) fn stack_for_fork(&self) -> (usize, bool) {
-        (self.ustack_base, self.owns_stack)
-    }
+    pub(super) fn trap_cx_ppn(&self) -> PhysPageNum { self.mapping.as_ref().unwrap().context.as_ref().unwrap().ppn() }
 
-    pub fn ustack_top(&self) -> usize {
-        self.ustack_base + USER_STACK_SIZE
-    }
+    pub fn ustack_top(&self) -> usize { self.ustack_base + USER_STACK_SIZE }
 }
 
 impl Drop for TaskUserRes {
     fn drop(&mut self) {
+        drop(self.mapping.take());
         if let Some(process) = self.process.upgrade() {
-            let mut inner = process.inner_exclusive_access();
-            self.release_mappings(&mut inner.memory_set);
-            inner.dealloc_tid(self.tid);
+            process.inner_exclusive_access().dealloc_tid(self.tid);
         }
     }
 }

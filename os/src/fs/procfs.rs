@@ -575,7 +575,9 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         return Some(inner.cmdline.as_deref().unwrap_or_default().to_vec());
     }
     if entry == "maps" {
-        return Some(inner.memory_set.maps_snapshot().into_bytes());
+        let mm = inner.mm.clone();
+        drop(inner);
+        return Some(mm.map_or_else(Vec::new, |mm| mm.lock().memory_set.maps_snapshot().into_bytes()));
     }
     let name = inner
         .executable

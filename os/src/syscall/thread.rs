@@ -179,9 +179,8 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         crate::mm::prepare_user_write(token, args.pidfd as *mut i32).ok_or(Errno::EFAULT)?;
         return Err(Errno::EOPNOTSUPP);
     }
-    // Process clone uses a CoW address space. Report unsupported VM sharing
-    // with EINVAL so libc can select its existing clone compatibility path.
-    if flags & CLONE_VM != 0 && flags & CLONE_THREAD == 0 {
+    // Preserve the libc fallback for the still unsupported clone3 vfork path.
+    if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM | CLONE_VFORK && flags & CLONE_THREAD == 0 {
         return Err(Errno::EINVAL);
     }
     if flags & (CLONE_INTO_CGROUP | CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID) != 0
@@ -199,8 +198,14 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
         return Err(Errno::EINVAL);
     }
-    // Preserve the legacy clone entry point's waitable-child convention.
-    clone_task(flags & !0xff, stack, ptid, tls, ctid, 17, None)
+    // The newly supported shared-Mm process clone honors its requested signal.
+    // Keep the historic waitable-child convention for the CoW fallback paths.
+    let exit_signal = if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM {
+        exit_signal
+    } else {
+        17
+    };
+    clone_task(flags & !0xff, stack, ptid, tls, ctid, exit_signal, None)
 }
 
 fn clone_task(
@@ -225,7 +230,7 @@ fn clone_task(
         | CLONE_CHILD_CLEARTID
         | CLONE_DETACHED
         | CLONE_CHILD_SETTID;
-    if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
+    if flags & CLONE_THREAD == 0 {
         const FORK_ALLOWED: usize = CLONE_VM
             | CLONE_FILES
             | CLONE_CLEAR_SIGHAND
@@ -241,6 +246,10 @@ fn clone_task(
         if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
+        let share_mm = flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0;
+        if share_mm && (stack == 0 || stack >= crate::mm::USER_END) {
+            return Err(Errno::EINVAL);
+        }
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
         let child_pid = crate::task::current_process().fork(ForkOptions {
             stack,
@@ -248,6 +257,7 @@ fn clone_task(
             exit_signal,
             clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0,
             share_files: flags & CLONE_FILES != 0,
+            share_mm,
             vfork_fallback: flags & CLONE_VFORK != 0,
             set_parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(ptid),
             set_child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
@@ -268,9 +278,9 @@ fn clone_task(
     }
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
-    let token = task.get_user_token();
+    let mm = task.mm();
     let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(ptid);
-    if parent_tid.map_or(false, |va| !crate::mm::prepare_tid_word(&process, token, va)) {
+    if parent_tid.map_or(false, |va| !crate::mm::prepare_tid_word(&mm, va)) {
         return Err(Errno::EFAULT);
     }
     // 复制父线程的用户上下文
@@ -313,9 +323,7 @@ fn clone_task(
             return Err(Errno::EAGAIN);
         }
         if let Some(va) = parent_tid {
-            if process_inner.memory_set.token() != token
-                || !crate::mm::store_tid_word(&mut process_inner.memory_set, va, linux_tid as i32)
-            {
+            if !crate::mm::store_tid_word(&mut mm.lock().memory_set, va, linux_tid as i32) {
                 return Err(Errno::EFAULT);
             }
         }

@@ -42,6 +42,10 @@ lazy_static! {
     static ref POLL_WAITERS: HxWaitQueue = HxWaitQueue::new();
 }
 
+pub(crate) fn current_mm() -> Arc<crate::mm::Mm> {
+    current_task().unwrap().mm()
+}
+
 pub(crate) fn current_files() -> Arc<files::Files> {
     current_task().unwrap().files().expect("running task without Files")
 }
@@ -126,12 +130,13 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         (inner.res.as_ref().unwrap().tid, inner.clear_child_tid, inner.robust_list != 0)
     };
     if has_robust || clear_child_tid != 0 {
-        let token = process.inner_exclusive_access().memory_set.token();
+        let mm = task.mm();
+        let token = mm.token();
         if has_robust {
             crate::syscall::futex::exit_robust_list(&task, token);
         }
         // A shared mapping or multi-threaded exit may have a waiter on clear_child_tid.
-        if clear_child_tid != 0 && crate::mm::write_tid_word(&process, token, clear_child_tid, 0) {
+        if clear_child_tid != 0 && crate::mm::write_tid_word(&mm, clear_child_tid, 0) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
@@ -141,6 +146,10 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     // Close outside task/PCB locks and before removing the CPU's current task.
     drop(files);
     drop(take_current_task());
+    // No return to userspace is possible now. Retire this task's trap mapping
+    // through its original Mm before marking it exited, without the TCB lock.
+    let mapping = task.inner_exclusive_access().res.as_mut().and_then(TaskUserRes::take_mapping);
+    drop(mapping);
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
         let notify = (group || tid == 0 && process_inner.legacy_thread_exit)
@@ -152,9 +161,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         task_inner.exit_code = Some(exit_code);
         task_inner.pending_signals = 0;
         task_inner.signal_info.clear();
-        if let Some(res) = task_inner.res.as_mut() {
-            res.release_mappings(&mut process_inner.memory_set);
-        }
         task_inner.buffered_io = None;
         task_inner.user_io_frames.clear();
         let file = task_inner.user_io_file.take();
@@ -251,9 +257,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             waiters.wake_all(PollEvents::all());
         }
 
-        // deallocate user res (including tid/trap_cx/ustack) of all threads
-        // it has to be done before we dealloc the whole memory_set
-        // otherwise they will be deallocated twice
+        // Retire the collected thread resources before releasing the group Mm.
         let mut recycle_res = Vec::<TaskUserRes>::new();
         let mut pinned_files = Vec::new();
         let mut reservations = Vec::new();
@@ -273,9 +277,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             drop(task_inner);
             file_bindings.extend(task.take_files_binding());
         }
-        // dealloc_tid and dealloc_user_res require access to PCB inner, so we
-        // need to collect those user res first, then release process_inner
-        // for now to avoid deadlock/double borrow problem.
+        // Releasing TaskUserRes can re-enter the PCB to release its local TID.
         drop(process_inner);
         recycle_res.clear();
         drop(reservations);
@@ -285,16 +287,17 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
         process_inner.cmdline = None;
-        // deallocate other data in user space i.e. program code/data section
-        process_inner.memory_set.recycle_data_pages();
-        let old_shm = core::mem::take(&mut process_inner.shm_attachments);
+        let old_mm = process_inner.mm.take();
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);
+        if let Some(mm) = old_mm {
+            mm.group_leaving(pid);
+        }
         for (child, sig) in pdeath_targets {
             crate::syscall::signal::send_process_signal(&child, sig, pid, exit_uid);
         }
-        crate::syscall::sysvipc::on_process_exit(pid, &old_shm);
+        crate::syscall::sysvipc::on_process_exit(pid);
     }
     drop(process);
     // Retain the current stack even if another hart removes the task from the PCB.

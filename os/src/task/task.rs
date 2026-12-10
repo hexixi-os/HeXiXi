@@ -97,11 +97,12 @@ impl TaskControlBlock {
         self.files.lock().take()
     }
 
-    pub fn get_user_token(&self) -> usize {
-        let process = self.process.upgrade().unwrap();
-        let inner = process.inner_exclusive_access();
-        inner.memory_set.token()
+    pub(crate) fn mm(&self) -> Arc<crate::mm::Mm> {
+        self.inner_exclusive_access().res.as_ref().and_then(TaskUserRes::mm)
+            .expect("running task without an address space").clone()
     }
+
+    pub fn get_user_token(&self) -> usize { self.mm().token() }
 }
 
 /// Linux scheduling attributes associated with one thread.

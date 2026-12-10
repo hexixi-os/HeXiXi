@@ -1,4 +1,6 @@
 mod address;
+mod address_space;
+pub(crate) use address_space::Mm;
 mod elf;
 mod frame_allocator;
 mod heap_allocator;
@@ -19,7 +21,7 @@ pub(crate) use frame_allocator::{
 #[allow(unused_imports)]
 pub use frame_allocator::frame_dealloc;
 pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
-pub(crate) use memory_set::{fault_process_page, populate_process_range, UserContextLease};
+pub(crate) use memory_set::{fault_mm_page, populate_mm_range, UserContextLease};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};
 pub use hx_mm_types::MapPermission;
 pub use vma::{PageFault, VmaBacking, USER_END};

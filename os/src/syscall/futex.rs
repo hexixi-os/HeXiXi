@@ -56,29 +56,21 @@ impl FutexWord {
 
 fn resolve_futex_word(token: usize, address: usize, private: bool) -> Option<FutexWord> {
     let vpn = VirtAddr::from(address).floor();
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.memory_set.token() != token {
+    let mm = crate::task::current_mm();
+    if mm.token() != token {
         return None;
     }
+    let mut inner = mm.lock();
     let frame = match inner.memory_set.pin_present_readable_user_page(address) {
         Some(frame) => frame,
         None => {
             drop(inner);
-            if crate::mm::fault_process_page(
-                &process,
-                Some(token),
-                vpn,
-                crate::mm::MapPermission::R,
-                false,
-            ) != crate::mm::PageFault::Resolved
+            if crate::mm::fault_mm_page(&mm, vpn, crate::mm::MapPermission::R, false)
+                != crate::mm::PageFault::Resolved
             {
                 return None;
             }
-            inner = process.inner_exclusive_access();
-            if inner.memory_set.token() != token {
-                return None;
-            }
+            inner = mm.lock();
             inner.memory_set.pin_present_readable_user_page(address)?
         }
     };

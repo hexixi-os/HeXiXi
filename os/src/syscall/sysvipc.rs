@@ -315,7 +315,8 @@ pub fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: usize) -> SysResult {
     let pages = aligned_size / PAGE_SIZE;
     let proc = current_process();
     let pid = proc.getpid();
-    let mut inner = proc.inner_exclusive_access();
+    let mm = crate::task::current_mm();
+    let mut inner = mm.lock();
     let range = if addr != 0 {
         let r = VirtPageNum(addr / PAGE_SIZE)..VirtPageNum((addr + aligned_size) / PAGE_SIZE);
         if shmflg & SHM_REMAP != 0 {
@@ -370,8 +371,9 @@ pub fn sys_shmdt(shmaddr: usize) -> SysResult {
     }
     let proc = current_process();
     let pid = proc.getpid();
+    let mm = crate::task::current_mm();
     let found = {
-        let mut inner = proc.inner_exclusive_access();
+        let mut inner = mm.lock();
         let Some(pos) = inner.shm_attachments.iter().rposition(|attachment| attachment.base == shmaddr) else {
             return Err(Errno::EINVAL);
         };
@@ -1394,10 +1396,7 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
     }
 }
 
-pub(crate) fn on_process_exit(pid: usize, shm: &[ShmAttachment]) {
-    for attachment in shm {
-        shm_detach_id(attachment.id, pid);
-    }
+pub(crate) fn on_process_exit(pid: usize) {
     let mut to_wake = Vec::new();
     {
         let mut table = SEM_TABLE.lock();

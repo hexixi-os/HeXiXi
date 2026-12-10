@@ -8,10 +8,9 @@ use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::Executable;
 use hx_vfs_core::Dentry;
-use crate::mm::{write_user, MemorySet, VirtPageNum, KERNEL_SPACE};
+use crate::mm::{write_user, MemorySet, Mm, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use crate::syscall::sync::{Condvar, Mutex, Semaphore};
-use crate::syscall::sysvipc::{shm_detach_id, ShmAttachment};
 use crate::arch::TrapFrameOps;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::collections::BTreeSet;
@@ -19,7 +18,6 @@ use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use hx_sync::IrqSpinGuard;
-use core::ops::Range;
 
 pub(crate) const RLIMIT_NOFILE: usize = 7;
 pub(crate) const MAX_OPEN_FILES: usize = 1_048_576;
@@ -37,6 +35,7 @@ pub(crate) struct ForkOptions {
     pub(crate) exit_signal: usize,
     pub(crate) clear_sighand: bool,
     pub(crate) share_files: bool,
+    pub(crate) share_mm: bool,
     pub(crate) vfork_fallback: bool,
     pub(crate) set_parent_tid: Option<usize>,
     pub(crate) set_child_tid: Option<usize>,
@@ -55,7 +54,7 @@ pub struct ProcessControlBlockInner {
     pub is_zombie: bool,
     /// The first group exit selects the exit code and the parent-visible wait status.
     pub(crate) group_exit: Option<(i32, i32)>,
-    pub memory_set: MemorySet,
+    pub(crate) mm: Option<Arc<Mm>>,
     pub parent: Option<Weak<ProcessControlBlock>>,
     pub children: Vec<Arc<ProcessControlBlock>>,
     pub(crate) child_waiters: HxWaitQueue,
@@ -96,13 +95,6 @@ pub struct ProcessControlBlockInner {
     pub(crate) timerslack_ns: u64,
     pub(crate) caps: [[u32; 3]; 2],
     pub(crate) cap_bounding: [u32; 2],
-    pub(crate) shm_attachments: Vec<ShmAttachment>,
-    /// 堆起始（可增长下界）
-    pub brk_base: usize,
-    /// 当前 program break
-    pub brk: usize,
-    /// mmap 分配起点（向上增长）
-    pub mmap_top: usize,
     /// Interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF): [interval_us, deadline_us]
     pub(crate) itimers: [[u64; 2]; 3],
     /// RLIMIT_CPU soft/hard deadlines in us (0 = unarmed)
@@ -121,24 +113,6 @@ pub struct ProcessControlBlockInner {
 }
 
 impl ProcessControlBlockInner {
-    pub(crate) fn unmap(&mut self, range: Range<VirtPageNum>, pid: usize) -> SysResult<()> {
-        self.memory_set.munmap(range.clone())?;
-        self.forget_shm_range(&range, pid);
-        Ok(())
-    }
-
-    pub(crate) fn forget_shm_range(&mut self, range: &Range<VirtPageNum>, pid: usize) {
-        self.shm_attachments.retain_mut(|attachment| {
-            attachment.unmap(range);
-            if attachment.ranges.is_empty() {
-                shm_detach_id(attachment.id, pid);
-                false
-            } else {
-                true
-            }
-        });
-    }
-
     pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
         let lost_root = [self.uid, self.euid, self.suid].contains(&0)
             && ![uid, euid, suid].contains(&0);
@@ -159,7 +133,7 @@ impl ProcessControlBlockInner {
     }
 
     pub fn get_user_token(&self) -> usize {
-        self.memory_set.token()
+        self.mm.as_ref().expect("live process without Mm").token()
     }
 
     pub fn nofile_limit(&self) -> usize {
@@ -215,6 +189,10 @@ impl ProcessControlBlock {
         self.inner.try_lock()
     }
 
+    pub(crate) fn mm(&self) -> Option<Arc<Mm>> {
+        self.inner_exclusive_access().mm.clone()
+    }
+
     pub(crate) fn flush_tty(&self) {
         let bytes = match self.try_inner_exclusive_access() {
             Some(mut inner) if !inner.tty_line_buf.is_empty() => {
@@ -240,7 +218,7 @@ impl ProcessControlBlock {
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
-                    memory_set,
+                    mm: Some(Mm::new(memory_set, 0)),
                     parent: None,
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
@@ -278,10 +256,6 @@ impl ProcessControlBlock {
                     timerslack_ns: 50_000,
                     caps: [[u32::MAX, u32::MAX, 0], [0x1ff, 0x1ff, 0]],
                     cap_bounding: [u32::MAX, 0x1ff],
-                    shm_attachments: Vec::new(),
-                    brk_base: 0,
-                    brk: 0,
-                    mmap_top: 0x1000_0000,
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
@@ -293,7 +267,7 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                }, 2, "Process address space and resources"),
+                }, 2, "Process group state"),
         });
         // create a main thread, we should allocate ustack and trap_cx here
         let task = Arc::new(TaskControlBlock::new(
@@ -401,17 +375,17 @@ impl ProcessControlBlock {
         self.flush_tty();
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
-        let (old, old_attachments) = {
+        let mm = Mm::new(memory_set, heap_base);
+        let (old, old_mapping) = {
             let mut inner = self.inner_exclusive_access();
-            let old_attachments = core::mem::take(&mut inner.shm_attachments);
-            super::processor::replace_current_address_space(memory_set.active_cpus());
-            (core::mem::replace(&mut inner.memory_set, memory_set), old_attachments)
+            let mut task_inner = task.inner_exclusive_access();
+            super::processor::replace_current_address_space(mm.active_cpus());
+            let old_mapping = task_inner.res.as_mut().unwrap().replace_image(mm.clone(), elf.stack_base, context);
+            (inner.mm.replace(mm).unwrap(), old_mapping)
         };
+        old.group_leaving(self.getpid());
+        drop(old_mapping);
         drop(old);
-        for attachment in old_attachments {
-            shm_detach_id(attachment.id, self.getpid());
-        }
-        // The new address space already contains the main thread's stack and trap frame.
         let mut task_inner = task.inner_exclusive_access();
         task_inner.clear_child_tid = 0;
         task_inner.robust_list = 0;
@@ -423,13 +397,9 @@ impl ProcessControlBlock {
             comm[..n].copy_from_slice(&short[..n]);
             task_inner.comm = comm;
         }
-        task_inner.res.as_mut().unwrap().replace_image(elf.stack_base, context);
         drop(task_inner);
         let (uid, euid, gid, egid) = {
             let mut pinner = self.inner_exclusive_access();
-            pinner.brk_base = heap_base;
-            pinner.brk = heap_base;
-            pinner.mmap_top = 0x1000_0000;
             pinner.suid = pinner.euid;
             pinner.sgid = pinner.egid;
             pinner.fsuid = pinner.euid;
@@ -561,43 +531,45 @@ impl ProcessControlBlock {
         Ok(())
     }
 
-    /// Take a private CoW snapshot and create only the calling thread in it.
+    /// Create one task in a new thread group, with a private or shared Mm.
     pub(crate) fn fork(self: &Arc<Self>, options: ForkOptions) -> SysResult<usize> {
         let ForkOptions {
-            stack, tls, exit_signal, clear_sighand, share_files, vfork_fallback,
+            stack, tls, exit_signal, clear_sighand, share_files, share_mm, vfork_fallback,
             set_parent_tid, set_child_tid, clear_child_tid, pid,
         } = options;
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
         self.flush_tty();
         let caller = super::current_task().unwrap();
-        let mut parent = self.inner_exclusive_access();
+        let parent_mm = caller.mm();
+        let parent = self.inner_exclusive_access();
         if parent.group_exit.is_some()
             || vfork_fallback && (parent.tasks.iter().flatten().count() != 1 || caller.linux_tid() != self.getpid())
         {
             return Err(Errno::EAGAIN);
         }
-        let (ustack_base, owns_stack, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
+        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
             let thread = caller.inner_exclusive_access();
-            let (base, owned) = thread.res.as_ref().unwrap().stack_for_fork();
-            (base, owned, *thread.get_trap_cx(), thread.signal_mask, thread.alt_stack,
+            (thread.res.as_ref().unwrap().ustack_base, *thread.get_trap_cx(), thread.signal_mask,
+             if share_mm { Default::default() } else { thread.alt_stack },
              thread.cpu_affinity, thread.sched.for_fork())
         };
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
         let files = caller.inherit_files(share_files)?;
         // Avoid dropping cloned descriptions under the PCB lock on fork failure.
-        let (memory_set, context) = match parent.memory_set.fork() {
-            Ok(memory_set) => memory_set,
+        let address_space = if share_mm {
+            parent_mm.lock().memory_set.try_user_context().map(|context| (parent_mm.clone(), context)).ok_or(Errno::ENOMEM)
+        } else {
+            parent_mm.fork()
+        };
+        let (child_mm, context) = match address_space {
+            Ok(result) => result,
             Err(error) => {
                 drop(parent);
                 return Err(error);
             }
         };
         let pid = Arc::new(pid.unwrap_or_else(pid_alloc));
-        let shm_cloned = parent.shm_attachments.clone();
-        for attachment in &shm_cloned {
-            crate::syscall::sysvipc::shm_attach_id(attachment.id);
-        }
         let mut signal_actions = parent.signal_actions;
         if clear_sighand {
             for action in &mut signal_actions {
@@ -612,7 +584,7 @@ impl ProcessControlBlock {
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
-                    memory_set,
+                    mm: Some(child_mm.clone()),
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
@@ -650,10 +622,6 @@ impl ProcessControlBlock {
                     timerslack_ns: parent.timerslack_ns,
                     caps: parent.caps,
                     cap_bounding: parent.cap_bounding,
-                    shm_attachments: shm_cloned,
-                    brk_base: 0,
-                    brk: 0,
-                    mmap_top: 0x1000_0000,
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
@@ -665,21 +633,11 @@ impl ProcessControlBlock {
                     tty_line_buf: Vec::new(),
                     #[cfg(feature = "elf_startup_stats")]
                     pending_exec: None,
-                }, 2, "Process address space and resources"),
+                }, 2, "Process group state"),
         });
-        // 子进程继承父进程的工作目录与堆/mmap 指针
         let parent_cpu_limit = parent.resource_limits[0];
-        let parent_token = parent.memory_set.token();
-        let (brk_base, brk, mmap_top) = (parent.brk_base, parent.brk, parent.mmap_top);
         drop(parent);
-        {
-            let mut ci = child.inner_exclusive_access();
-            ci.brk_base = brk_base;
-            ci.brk = brk;
-            ci.mmap_top = mmap_top;
-        }
-        // create main thread of child process
-        let res = TaskUserRes::for_fork(&child, ustack_base, owns_stack, context);
+        let res = TaskUserRes::for_fork(&child, child_mm.clone(), ustack_base, context);
         let task = Arc::new(TaskControlBlock::for_fork(
             Arc::clone(&child),
             res,
@@ -709,9 +667,9 @@ impl ProcessControlBlock {
         trap_cx.set_return_value(0);
         drop(task_inner);
         let commit = (|| {
-            // The parent's TID write is after CoW, so it cannot leak into the child.
+            // For private CoW this write must not leak into the child's snapshot.
             if let Some(va) = set_parent_tid {
-                if !crate::mm::prepare_tid_word(self, parent_token, va) {
+                if !crate::mm::prepare_tid_word(&parent_mm, va) {
                     return Err(Errno::EFAULT);
                 }
             }
@@ -720,22 +678,17 @@ impl ProcessControlBlock {
                 return Err(Errno::EAGAIN);
             }
             if let Some(va) = set_parent_tid {
-                if parent.memory_set.token() != parent_token
-                    || !crate::mm::store_tid_word(&mut parent.memory_set, va, child.getpid() as i32)
-                {
+                if !crate::mm::store_tid_word(&mut parent_mm.lock().memory_set, va, child.getpid() as i32) {
                     return Err(Errno::EFAULT);
                 }
+            }
+            if !share_mm {
+                child_mm.publish_fork();
             }
             parent.children.push(Arc::clone(&child));
             Ok(())
         })();
-        if let Err(error) = commit {
-            let attachments = core::mem::take(&mut child.inner_exclusive_access().shm_attachments);
-            for attachment in attachments {
-                crate::syscall::sysvipc::shm_undo_fork_attach(attachment.id);
-            }
-            return Err(error);
-        }
+        commit?;
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         if parent_cpu_limit != [usize::MAX; 2] {
             crate::syscall::signal::arm_cpu_limit(&child, parent_cpu_limit[0], parent_cpu_limit[1]);

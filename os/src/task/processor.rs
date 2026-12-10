@@ -125,20 +125,20 @@ pub fn run_tasks() -> ! {
         finish_post_switch();
         super::drain_recycled_tasks();
         if let Some((task, next_task_cx_ptr)) = manager::fetch_task() {
-            let process = task.process.upgrade().unwrap();
-            // Serialize publication with PTE changes and exec. Both architectures
-            // invalidate old translations before the dispatched task enters user mode.
-            let address_space = process.inner_exclusive_access();
+            let mm = task.mm();
+            // Serialize active CPU publication with PTE changes on every sharer.
+            // Both architectures invalidate old translations on return to user.
+            let address_space = mm.lock();
             let idle_task_cx_ptr = {
                 let mut processor = local_processor().lock();
                 debug_assert!(processor.active_cpus.is_none());
-                processor.set_address_space(Some(address_space.memory_set.active_cpus()));
+                processor.set_address_space(Some(mm.active_cpus()));
                 processor.current = Some(task);
                 processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()
             };
             drop(address_space);
-            drop(process);
+            drop(mm);
             if !super::has_ready_task() && !crate::net::has_active_sockets() {
                 crate::timer::set_next_trigger();
             }

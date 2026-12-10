@@ -173,9 +173,7 @@ pub fn trap_return() -> ! {
         }
         if let Some(address) = inner.set_child_tid.take() {
             drop(inner);
-            if let Some(process) = task.process.upgrade() {
-                let _ = crate::mm::write_tid_word(&process, user_token, address, task.linux_tid() as i32);
-            }
+            let _ = crate::mm::write_tid_word(&task.mm(), address, task.linux_tid() as i32);
             // Faulting in the word may sleep. Recheck affinity and group exit.
             continue;
         }

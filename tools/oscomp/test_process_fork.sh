@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMP fork from the leader and a nonleader; CoW, TLS, TID writeback and rollback.
+# SMP CoW fork, CLONE_VM across TGIDs, exec/exit isolation and rollback.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -46,6 +46,9 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-45}" "${QEMU:-qemu-system-$arch}" \
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fork-leader-with-sibling-abi-ok' "$log" ||
    ! grep -aqF 'fork-nonleader-abi-ok' "$log" ||
+   ! grep -aqF 'shared-vm-exit-abi-ok' "$log" ||
+   ! grep -aqF 'shared-vm-new-image-abi-ok' "$log" ||
+   ! grep -aqF 'shared-vm-parent-survives-exec-abi-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi
