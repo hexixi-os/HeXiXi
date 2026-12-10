@@ -133,7 +133,7 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 
 ### PR-27 核心基座 S1 与双核串口串行化复测
 
-以 `9aeabdd3`（PR-26）为基线，建立根 Cargo Workspace，抽出 Layer 0 `crates/hx-abi`（`#![forbid(unsafe_code)]`）与 Layer 1 `crates/hx-sync`（`IrqGuard`、`IrqSpinLock`、`RwSpinLock`、`SleepMutex`、`PerCpu`、回调式 `WaitQueue` 与 `Pollable`），并通过“进程级 TTY 行缓冲 + Level 7 串口关中断叶子锁”双层机制串行化多核控制台输出，设计细节见 [并发与事件基座设计](design/sync.md)。
+以 `9aeabdd3`（PR-26）为基线，建立根 Cargo Workspace，抽出 Layer 0 `crates/hx-abi`（`#![forbid(unsafe_code)]`）与 Layer 1 `crates/hx-sync`（`IrqGuard`、`IrqSpinLock`、`RwSpinLock`、`SleepMutex`、`PerCpu`、回调式 `WaitQueue` 与 `Pollable`），并通过“进程级 TTY 行缓冲 + Level 7 串口关中断叶子锁”双层机制串行化多核控制台输出，设计细节见 [并发与事件基座设计](DESIGN_MANUAL.md#二并发基座与任务调度)。
 
 1. **零告警构建与宿主机单测**：
    - `make all`、`make all SMP=1`、`make kernel-la` 三套目标均 **0 条告警**通过，根目录评测产物 `./kernel-rv` 与 `./kernel-la` 契约不变。
@@ -151,7 +151,7 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 
 ### PR-28 核心基座 S2：`hx-mm-types` 与 `hx-arch` 双架构 HAL 收口复测
 
-以 `ff035c8a`（PR-27）为基线，抽出 Layer 0 `crates/hx-mm-types`（`#![forbid(unsafe_code)]`，含 `PhysAddr`/`VirtAddr`/`PhysPageNum`/`VirtPageNum`/`VPNRange`/`PteFlags`/`MapPermission` 与三层通用页表算法）及 Layer 1 `crates/hx-arch`（双架构 `ArchCpu`、`TrapFrameOps`、`ArchMmu`、`ArchUserAccess`、`ArchSignalFrame`、`ArchIrqController` 桩接口、统一 `TrapCause`、FDT/`fw_cfg` 启动解析与汇编入口），将 `os/src/` 的 `#[cfg(target_arch)]` 从 17 文件 77 处收口至 15 处（仅剩 `main.rs` 2 处板级模块选择与 `drivers/` 13 处待 PR-30 统一的 VirtIO 传输选择），设计细节见 [双架构 HAL 与内存类型基座设计](design/arch.md)。
+以 `ff035c8a`（PR-27）为基线，抽出 Layer 0 `crates/hx-mm-types`（`#![forbid(unsafe_code)]`，含 `PhysAddr`/`VirtAddr`/`PhysPageNum`/`VirtPageNum`/`VPNRange`/`PteFlags`/`MapPermission` 与三层通用页表算法）及 Layer 1 `crates/hx-arch`（双架构 `ArchCpu`、`TrapFrameOps`、`ArchMmu`、`ArchUserAccess`、`ArchSignalFrame`、`ArchIrqController` 桩接口、统一 `TrapCause`、FDT/`fw_cfg` 启动解析与汇编入口），将 `os/src/` 的 `#[cfg(target_arch)]` 从 17 文件 77 处收口至 15 处（仅剩 `main.rs` 2 处板级模块选择与 `drivers/` 13 处待 PR-30 统一的 VirtIO 传输选择），设计细节见 [双架构 HAL 与内存类型基座设计](DESIGN_MANUAL.md#五指令集架构抽象层)。
 
 1. **零告警构建与宿主机单测**：
    - `make all`、`make all SMP=1`、`make kernel-la` 三套目标均 **0 条告警**通过，根目录评测产物 `./kernel-rv` 与 `./kernel-la` 契约不变。
@@ -171,7 +171,7 @@ RISC-V64 和 LoongArch64 均以单核、1 GiB 和每组 120 s 运行原盘。两
 
 ### PR-29 核心基座 S3：`hx-driver-core` 与 `hx-vfs-core` 五层 VFS 基座复测
 
-以 `e04bc861`（PR-28）为基线，抽出 Layer 0 `crates/hx-driver-core`（`#![forbid(unsafe_code)]`，含 4 KiB 多扇区 `BlockDevice`/`flush`、`NetDevice`、`CharDevice`、`IrqHandler`）与 Layer 0 `crates/hx-vfs-core`（`#![forbid(unsafe_code)]`，含 `FileSystemType`/`FileSystemRegistry`、`FileSystem`、`Dentry`、`Inode`、`OpenFile`、`PageCacheView` 与路径解析器），解除主内核对 `easy_fs::BlockDevice` 的直接耦合（仅留极薄 `EasyFsBlockAdapter`），移除 `File` Trait 上 6 个反向耦合方法改由 `as_any()` + `hx_sync::Pollable` 接入，用动态 `FS_REGISTRY` + `KernelFs` 替代封闭 `enum MountBackend`，并将 `os/src/fs/mod.rs` 从 2,270 行瘦身至 503 行，设计细节见 [多扇区设备与五层 VFS 基座设计](design/vfs.md)。
+以 `e04bc861`（PR-28）为基线，抽出 Layer 0 `crates/hx-driver-core`（`#![forbid(unsafe_code)]`，含 4 KiB 多扇区 `BlockDevice`/`flush`、`NetDevice`、`CharDevice`、`IrqHandler`）与 Layer 0 `crates/hx-vfs-core`（`#![forbid(unsafe_code)]`，含 `FileSystemType`/`FileSystemRegistry`、`FileSystem`、`Dentry`、`Inode`、`OpenFile`、`PageCacheView` 与路径解析器），解除主内核对 `easy_fs::BlockDevice` 的直接耦合（仅留极薄 `EasyFsBlockAdapter`），移除 `File` Trait 上 6 个反向耦合方法改由 `as_any()` + `hx_sync::Pollable` 接入，用动态 `FS_REGISTRY` + `KernelFs` 替代封闭 `enum MountBackend`，并将 `os/src/fs/mod.rs` 从 2,270 行瘦身至 503 行，设计细节见 [多扇区设备与五层 VFS 基座设计](DESIGN_MANUAL.md#七文件系统与页缓存)。
 
 1. **零告警构建与宿主机单测**：
    - `make all`、`make all SMP=1`、`make kernel-la`（`--locked`）三套目标均 **0 条告警**通过，根目录评测产物 `./kernel-rv` 与 `./kernel-la` 契约不变。
@@ -284,7 +284,7 @@ Linux 语义对照见 [信号实现](https://github.com/torvalds/linux/blob/v6.1
 
 ### PR-35 可扩展 SMP 调度器（`hx-sched` + Per-CPU RunQueue + Affinity + Work Stealing）
 
-新建 Layer 0 纯算法 crate `crates/hx-sched`（`#![forbid(unsafe_code)]`，含预分配侵入式节点 `FifoRunQueue`、`RoundRobin` 时间片调度器与局部性优先选核算法），将主内核全局单一 `TASK_MANAGER` 演进为 64B 对齐的 `PerCpu<IrqSpinLock<LocalRunQueue>>` + 无锁负载计数 + 非阻塞 `try_lock` 队尾 Work Stealing + 空闲核精准唤醒 IPI，打通真实 `sched_setaffinity` / `sched_getaffinity`（含跨核迁移）并新增 `/proc/schedstat` 观测接口，完整保留 `PostSwitch` 安全切栈交接不变量；同时修复 `os/src/fs/stdio.rs` 中 `buffer_line_output` 误用 `try_inner_exclusive_access()` 导致多核下 TTY 行缓冲被单字节绕过乱序的竞态。设计细节见 [SMP 调度器设计](design/sched.md)。
+新建 Layer 0 纯算法 crate `crates/hx-sched`（`#![forbid(unsafe_code)]`，含预分配侵入式节点 `FifoRunQueue`、`RoundRobin` 时间片调度器与局部性优先选核算法），将主内核全局单一 `TASK_MANAGER` 演进为 64B 对齐的 `PerCpu<IrqSpinLock<LocalRunQueue>>` + 无锁负载计数 + 非阻塞 `try_lock` 队尾 Work Stealing + 空闲核精准唤醒 IPI，打通真实 `sched_setaffinity` / `sched_getaffinity`（含跨核迁移）并新增 `/proc/schedstat` 观测接口，完整保留 `PostSwitch` 安全切栈交接不变量；同时修复 `os/src/fs/stdio.rs` 中 `buffer_line_output` 误用 `try_inner_exclusive_access()` 导致多核下 TTY 行缓冲被单字节绕过乱序的竞态。设计细节见 [SMP 调度器设计](DESIGN_MANUAL.md#24-模块化-smp-调度器与核亲和性)。
 
 #### 2/4/8 核压测对照（PR-34 全局 FIFO → PR-35 Per-CPU RunQueue + Work Stealing）
 
@@ -308,7 +308,7 @@ Linux 语义对照见 [信号实现](https://github.com/torvalds/linux/blob/v6.1
 
 ### PR-36 统一内存压力感知与动态分片 Adaptive 页缓存
 
-在 `os/src/mm/frame_allocator.rs` 中引入 `TOTAL_FRAMES`/`FREE_FRAMES` 无锁原子统计、三级物理内存水位线（`WMARK_MIN` / `WMARK_LOW` / `WMARK_HIGH`）与每核防递归直接回收触发；将 `os/src/fs/page_cache.rs` 从单一全局固定 256 页升级为 **16 分片条带化 `IrqSpinLock<Option<CacheShard>>` + 水位驱动动态容量（支持 `PAGE_CACHE_FIXED_256=1` 基线对照）+ Active/Inactive 与 Adaptive 抗扫描污染淘汰 + 全路径非阻塞 `try_lock` 批量直接回收 `reclaim_batch()`**；同步扩展 `/proc/page_cache` 与 `/proc/meminfo`（含 `Cached` 与可回收 `MemAvailable`）。设计细节见 [统一内存压力感知与动态分片页缓存设计](design/page_cache_reclaim.md)。
+在 `os/src/mm/frame_allocator.rs` 中引入 `TOTAL_FRAMES`/`FREE_FRAMES` 无锁原子统计、三级物理内存水位线（`WMARK_MIN` / `WMARK_LOW` / `WMARK_HIGH`）与每核防递归直接回收触发；将 `os/src/fs/page_cache.rs` 从单一全局固定 256 页升级为 **16 分片条带化 `IrqSpinLock<Option<CacheShard>>` + 水位驱动动态容量（支持 `PAGE_CACHE_FIXED_256=1` 基线对照）+ Active/Inactive 与 Adaptive 抗扫描污染淘汰 + 全路径非阻塞 `try_lock` 批量直接回收 `reclaim_batch()`**；同步扩展 `/proc/page_cache` 与 `/proc/meminfo`（含 `Cached` 与可回收 `MemAvailable`）。设计细节见 [统一内存压力感知与动态分片页缓存设计](DESIGN_MANUAL.md#72-16-分片动态自适应页缓存)。
 
 #### 页缓存策略对照（128 MiB 单核，`mixed128` 128 页热点 + 1,024 页顺序扫描）
 
@@ -552,6 +552,46 @@ RV64 四核 `libctest-glibc` 的动态 `strtod_simple` 报告 NaN 往返检查�
 两处首轮失败在一次定向复测中均未复现，发生条件尚未确认。
 
 原始记录位于 `~/oscomp-work/pr41.lnPhUW`。`acceptance-status` 记录各命令退出码，`run.meta.json` 记录原盘与内核 SHA-256，`matrix.json` 和各组串口日志保留组状态、子项得分及耗时。
+
+### PR-42 四核偶发故障与 LTP ABI
+
+#### 四核故障定位
+
+- **RV64 `strtod_simple`**。PR-41 的用户态 trap 只保存通用寄存器。计时器抢占或主动让权后，另一个线程能改写同一套硬件 FP 寄存器。相邻两次进入用户态还可能在不同 CPU 上执行。`test_exec_entry.sh` 的定向探针在 PR-41 内核上报告父线程让权后 FP 寄存器或 `fcsr` 改变。修订后，每次用户态 trap 都保存和恢复 32 个 FP 寄存器及 `fcsr`，信号帧也携带这部分状态。带 FP 干扰任务的原盘定向试验中，基线完成 98 次 `strtod_simple`，其中 27 次测例明确报告失败。修订内核在同一宿主限时内完成 123 次，未报告该测例的失败。两轮整组均触发 180 s 宿主限时。
+- **LA64 `iperf-glibc` 守护进程**。四核冷启动探针在 PR-41 归档内核复现 `EBADF`。系统调用追踪记录 `openat(AT_FDCWD, …)` 先返回 `EFAULT`，随后 `close(-1)` 返回 `EBADF`。缺页追踪复现了在安装文件后备页时进程锁忙，旧的 try-lock 路径把临时竞争当成无效地址。路径字符串复制现在在子系统加锁前完成，并等待进程锁后重新校验地址空间。冷启动探针在归档内核上失败 1/80 次，在带缺页追踪的旧路径上失败 3/350 次，在修订内核上失败 0/350 次。三组使用同一份本地派生测试盘。
+
+#### LTP 失败归类与改动
+
+| 模块 | 基线测例与行为 | PR-42 改动或剩余边界 |
+|---|---|---|
+| 进程启动 | `execveat01/02` 的 `AT_EMPTY_PATH` 统一失败 | 从已打开的 inode 执行 ELF，检查执行权限、无效 fd 和符号链接规则，并保留成功 `exec` 写入的入口寄存器。按 fd 启动的脚本依赖可见路径。`execveat03` 仍受原盘设备检测限制。 |
+| 内存映射 | `madvise01` 的共享 tmpfs 映射收到 `EOPNOTSUPP` | `MADV_REMOVE` 复用打洞接口，释放可回收整页，并就地清零仍有共享别名的页。EXT4 原生打洞仍由它的现有能力决定。 |
+| futex 与线程状态 | `futex_wait03` 和 `futex_wake02` 轮询 `/proc` 中的睡眠状态，原先取整个线程组的聚合状态 | `/proc/<pid>/stat` 和 `task/<tid>/stat` 报告所选线程状态。`futex_cmp_requeue01` 的非法超时边界见 PR-38。 |
+| 描述符与权限 | `dup204` 比较复制前后的 inode，`fcntl37` 检查放弃 `CAP_SYS_RESOURCE` 后扩容上限 | 每条匿名管道分配独立 inode 并由两端共享，`F_SETPIPE_SZ` 按有效能力判定。文件锁、目录通知与 `CLONE_FILES` 的剩余失败另有对应测例。 |
+| 调度与信号 | `sched_setscheduler01` 的坏参数指针被不存在的 PID 掩盖 | 设置调度参数时先读取用户参数。RV64 信号帧增加 FP 状态编解码，剩余信号测例依原盘日志追踪。 |
+
+网络 ABI 的 lockdep 验证还覆盖了 `accept`。描述符容量检查移至监听套接字与网络锁之外，消除进入进程锁时的反向加锁。
+
+在原盘副本上将清单缩至 21 项做单核定向对照，单例限时和判分口径沿用原配置。RV64 musl、RV64 glibc、LA64 musl、LA64 glibc 的退出码 0 数分别为 **10→19、9→19、11→19、11→19**。四组的 `execveat01/02`、`madvise01`、`futex_wait03`、`futex_wake02`、`fcntl37`、`fcntl37_64`、`sched_setscheduler01` 均转为通过，已通过用例没有转为失败。`futex_wait05` 仍受测试时间边界影响，`execve05` 的定向复测仍未通过。
+
+#### 2025 官方原盘 LTP 全量验收
+
+QEMU 11.1.3，1 核、1 GiB。使用本地 PR-41 归档内核的同原盘复测作基线，镜像、QEMU、测试顺序及判分器版本一致。PR-42 串行运行 `run_official_matrix.py … ltp --legacy-image --timeout 240 --strict`。四组各执行 1,394 项，全部正常结束，内核 panic 为 0。逐例对比，PR-41 已通过的测例全部仍通过。
+
+| 平台 | 退出码 0（净增） | `Summary.passed`（净增） | PR-42 耗时 |
+|---|---:|---:|---:|
+| RV64 musl | 730 → **741（+11）** | 3,747 → **3,767（+20）** | 90.31 s |
+| RV64 glibc | 742 → **751（+9）** | 3,751 → **3,774（+23）** | 99.33 s |
+| LA64 musl | 736 → **746（+10）** | 3,748 → **3,759（+11）** | 64.68 s |
+| LA64 glibc | 744 → **755（+11）** | 3,782 → **3,804（+22）** | 70.07 s |
+
+#### 构建与专项回归
+
+- 双架构单核、`SMP=1` 以及 `SMP=1 LOCKDEP=1` 共六套内核构建成功，均为 0 条告警。宿主机八个 crate 单测 **55/55**，`hx-sync --features lockdep` **22/22**。
+- 双架构四核 lockdep 内核通过 `test_exec_entry.sh`、`test_vfs_abi.sh`、`test_pipe_wait.sh`，双架构单核通过 `test_net_abi.sh --virtio`。RV64 另外通过 `test_mmap_vma.sh`、`test_fork_cow.sh`、`test_overlay_fs.sh`。11 项专项的串口中没有内核 panic 或 lockdep 违规。
+- 四核正式内核串行完成双架构双库的 `basic`、`busybox`、`libctest`、`iperf`、`netperf`，共 **20/20** 组正常结束。`basic` 各 **102/102**，`busybox` 各 **54/55**，`libctest` musl 各 **217/220**、glibc 各 **179/220**，`iperf` 各 **6/6**，`netperf` 各 **5/5**。PR-41 首轮的 RV64 `libctest-glibc` 与 LA64 `iperf-glibc` 两组分别恢复至 **179/220** 与 **6/6**。早期并行运行的 `iozone` 分数低于 PR-41，最终串行验收用于比较 ABI 功能得分。
+
+四核故障的原始对照、FP 干扰与冷启动探针在 `~/oscomp-work/pr42.QvGqUD`。最终源码的构建、专项和原盘记录在 `~/oscomp-work/pr42-serial.EGpTT1`，其中 `status` 记录退出码，`kernels.sha256` 记录内核摘要，`case-summary.txt` 保留逐例差异。
 
 ## 3. 关键性能基准（RISC-V64 单核）
 

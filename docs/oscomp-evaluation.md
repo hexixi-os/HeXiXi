@@ -76,4 +76,4 @@ QEMU_SMP=2 bash tools/oscomp/test_persistent_fs.sh riscv64 /tmp/hexixi-persisten
 - 评测原盘启用 `--legacy-image` 或只读挂载时叠加内存 Overlay 保护宿主机镜像（关机丢失）；非只读 EXT4 镜像已支持原生可写持久化，但暂未实现 JBD2 崩溃日志事务。
 - 网络支持 IPv4 与 `AF_UNIX` 域套接字，暂未开启 IPv6；LoongArch64 PCI 外部中断路由暂未对块设备/网卡开启，当前走释锁让权完成路径。
 - `clone3` 复用现有 `clone` 主路径，独立进程的 `CLONE_FS` 共享、PID/Time Namespace、PID fd 与 cgroup v2 迁移暂未实现。
-- `mremap` 以现有 SysV 共享内存附件为源映射时返回 `EINVAL`；`MADV_REMOVE` 底层打洞暂返回 `EOPNOTSUPP`。
+- `mremap` 以现有 SysV 共享内存附件为源映射时返回 `EINVAL`；`MADV_REMOVE` 已支持共享 `tmpfs` 映射打洞与就地清零，EXT4 原生打洞受底层现有能力约束。
