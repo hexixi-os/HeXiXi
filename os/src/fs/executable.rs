@@ -93,7 +93,10 @@ pub fn open_executable(name: &str) -> SysResult<Executable> {
 }
 
 pub fn open_dentry_executable(dentry: &Dentry) -> SysResult<Executable> {
-    let inode = super::inode_at(dentry)?;
+    open_inode_executable(super::inode_at(dentry)?)
+}
+
+pub(crate) fn open_inode_executable(inode: Arc<dyn Inode>) -> SysResult<Executable> {
     let meta = inode.metadata()?;
     if meta.kind != FileType::Regular {
         return Err(Errno::EACCES);

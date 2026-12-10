@@ -176,7 +176,12 @@ fn checked_phys_addr(token: usize, va: usize, pa: PhysAddr) -> Option<PhysAddr> 
     }
 }
 
-fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Option<PhysPageNum> {
+fn resolve_user_page(
+    table: &PageTable,
+    va: usize,
+    access: MapPermission,
+    try_lock: bool,
+) -> Option<PhysPageNum> {
     if va >= USER_END {
         return None;
     }
@@ -193,7 +198,7 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
     }
     if let Some(task) = crate::task::current_task() {
         if let Some(process) = task.process.upgrade() {
-            if crate::mm::fault_process_page(&process, Some(table.token()), vpn, access, true)
+            if crate::mm::fault_process_page(&process, Some(table.token()), vpn, access, try_lock)
                 == PageFault::Resolved
             {
                 crate::arch::local_flush_tlb_page(va);
@@ -226,7 +231,7 @@ pub(crate) fn translated_byte_prefix(
     let mut buffers = Vec::new();
     let Some(end) = start.checked_add(len) else { return (buffers, 0) };
     while start < end {
-        let Some(ppn) = resolve_user_page(&page_table, start, access) else { break };
+        let Some(ppn) = resolve_user_page(&page_table, start, access, true) else { break };
         let va = VirtAddr::from(start);
         let Some(pa) = checked_phys_addr(token, start, ppn.into()) else { break };
         let first = va.page_offset();
@@ -246,6 +251,8 @@ pub fn translated_path(token: usize, ptr: *const u8) -> SysResult<String> {
     String::from_utf8(translated_c_bytes(token, ptr)?).map_err(|_| Errno::EILSEQ)
 }
 
+/// Copy a syscall string before taking subsystem locks. A demand fault may
+/// perform I/O and must wait for transient contention on the process lock.
 pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> SysResult<Vec<u8>> {
     const PATH_MAX: usize = 4096;
     let page_table = PageTable::from_token(token);
@@ -255,7 +262,7 @@ pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> SysResult<Vec<
     for _ in 0..PATH_MAX {
         let offset = va % PAGE_SIZE;
         if page_base == 0 || offset == 0 {
-            let Some(ppn) = resolve_user_page(&page_table, va, MapPermission::R) else {
+            let Some(ppn) = resolve_user_page(&page_table, va, MapPermission::R, false) else {
                 return Err(Errno::EFAULT); // EFAULT
             };
             page_base = match checked_phys_addr(token, va, ppn.into()) {
@@ -280,7 +287,7 @@ fn typed_user_addr<T>(token: usize, va: usize, access: MapPermission) -> Option<
         return None;
     }
     let page_table = PageTable::from_token(token);
-    let ppn = resolve_user_page(&page_table, va, access)?;
+    let ppn = resolve_user_page(&page_table, va, access, true)?;
     let pa = PhysAddr(usize::from(PhysAddr::from(ppn)) + va % PAGE_SIZE);
     checked_phys_addr(token, va, pa)
 }

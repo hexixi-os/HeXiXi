@@ -1,6 +1,6 @@
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
-use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::mm::{MapPermission, VirtPageNum, VmaBacking, USER_END};
 use core::ops::Range;
@@ -173,27 +173,54 @@ pub fn sys_execveat(
         Err(e) => return Err(e),
     };
     let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
-    if raw_path.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
-        return Err(Errno::EACCES);
-    }
-    let dentry = super::fs::resolve_at_with(dirfd, &raw_path, follow)?;
-    if !follow && crate::fs::metadata(&dentry)?.kind == hx_vfs_core::FileType::Symlink {
-        return Err(Errno::ELOOP);
-    }
-    let resolved = alloc::string::String::from(dentry.full_path().trim_start_matches('/'));
-    let source = open_dentry_executable(&dentry)?;
+    let (source, resolved, exec_name, fd_script) = if raw_path.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
+        if dirfd == AT_FDCWD {
+            return Err(Errno::EACCES);
+        }
+        let (file, close_on_exec, root) = {
+            let process = current_process();
+            let inner = process.inner_exclusive_access();
+            let file = inner.fd_table.get(dirfd as usize)
+                .and_then(Option::as_ref).cloned().ok_or(Errno::EBADF)?;
+            (file, inner.close_on_exec.contains(&(dirfd as usize)), inner.root.clone())
+        };
+        let inode = file.inode().ok_or(Errno::EACCES)?;
+        let meta = inode.metadata()?;
+        if !follow && meta.kind == hx_vfs_core::FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        super::fs::check_dentry_access(meta, 1)?;
+        let exec_name = alloc::format!("/dev/fd/{}", dirfd);
+        let dentry = file.dentry();
+        let resolved = dentry.as_ref().map_or_else(|| exec_name.clone(), |entry| entry.full_path());
+        (crate::fs::open_inode_executable(inode)?, resolved, exec_name, Some((dentry, close_on_exec, root)))
+    } else {
+        let dentry = super::fs::resolve_at_with(dirfd, &raw_path, follow)?;
+        if !follow && crate::fs::metadata(&dentry)?.kind == hx_vfs_core::FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        let resolved = alloc::string::String::from(dentry.full_path().trim_start_matches('/'));
+        (open_dentry_executable(&dentry)?, resolved, raw_path, None)
+    };
     let mut prefix = [0; 256];
     let prefix_len = source.read_at(0, &mut prefix);
     let prefix = &prefix[..prefix_len];
     let (source, args, final_path) = if prefix.starts_with(b"#!") {
-        match script_interpreter(prefix, prefix_len < source.len(), &raw_path, args) {
+        let script_path = match fd_script {
+            Some((_, true, _)) => return Err(Errno::ENOENT),
+            Some((dentry, false, root)) => {
+                dentry.and_then(|entry| entry.path_from(&root)).ok_or(Errno::ENOENT)?
+            }
+            None => exec_name.clone(),
+        };
+        match script_interpreter(prefix, prefix_len < source.len(), &script_path, args) {
             Ok(interp) => interp,
             Err(e) => return Err(e),
         }
     } else {
         (source, args, resolved)
     };
-    match current_process().exec(source, &final_path, &raw_path, args, envs) {
+    match current_process().exec(source, final_path.trim_start_matches('/'), &exec_name, args, envs) {
         Ok(()) => Ok(0),
         Err(e) => Err(e),
     }
@@ -1182,8 +1209,8 @@ pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const u8) -> SysRes
     if pid < 0 || param.is_null() || !matches!(base, 0 | 1 | 2 | 3 | 5) {
         return Err(Errno::EINVAL);
     }
-    let target = sched_task(pid)?;
     let priority = try_read_user(current_user_token(), param.cast::<u32>()).ok_or(Errno::EFAULT)?;
+    let target = sched_task(pid)?;
     let nice = target.inner_exclusive_access().sched.nice;
     set_sched(&target, crate::task::SchedAttr {
         policy: base as u32,
@@ -1198,8 +1225,8 @@ pub fn sys_sched_setparam(pid: i32, param: *const u8) -> SysResult {
     if pid < 0 || param.is_null() {
         return Err(Errno::EINVAL);
     }
-    let target = sched_task(pid)?;
     let priority = try_read_user(current_user_token(), param.cast::<u32>()).ok_or(Errno::EFAULT)?;
+    let target = sched_task(pid)?;
     set_sched(&target, crate::task::SchedAttr { priority, ..Default::default() }, true)
 }
 
@@ -1558,6 +1585,7 @@ pub fn sys_mprotect(addr: usize, len: usize, prot: usize) -> SysResult {
 }
 
 pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
+    const MADV_REMOVE: i32 = 9;
     if addr % PAGE_SIZE != 0 {
         return Err(Errno::EINVAL);
     }
@@ -1571,6 +1599,19 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     addr.checked_add(size).ok_or(Errno::EINVAL)?;
     let range = page_range(addr, size).ok_or(Errno::ENOMEM)?;
     let process = current_process();
+    if advice == MADV_REMOVE {
+        let (files, covered) = {
+            let inner = process.inner_exclusive_access();
+            inner.memory_set.check_remove_mappings(&range)?;
+            let covered = inner.memory_set.check_user_range(&range, MapPermission::U);
+            (inner.memory_set.mapped_file_ranges(&range), covered)
+        };
+        // The filesystem may block or take its own locks. Pin the files, then release the VMA lock.
+        for (file, offset, length) in files {
+            super::fs::punch_file_hole(file.as_ref(), offset, length)?;
+        }
+        return covered.map(|()| 0);
+    }
     let result = process.inner_exclusive_access().memory_set.madvise(range, advice);
     result.map(|_| 0)
 }

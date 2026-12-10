@@ -70,10 +70,12 @@ pub fn trap_handler() -> ! {
             drop(pinned_file);
             let replaced_context = matches!(
                 id,
-                crate::syscall::SYSCALL_RT_SIGRETURN | crate::syscall::SYSCALL_EXEC
+                crate::syscall::SYSCALL_RT_SIGRETURN
+                    | crate::syscall::SYSCALL_EXEC
+                    | crate::syscall::SYSCALL_EXECVEAT
             );
             if !replaced_context || result < 0 {
-                // Successful execve and rt_sigreturn have installed the full context.
+                // Successful exec and rt_sigreturn have installed the full context.
                 cx.set_return_value(result as usize);
             }
             if result == -4 && crate::syscall::restartable_syscall(id, args) {

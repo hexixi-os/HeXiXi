@@ -567,7 +567,7 @@ fn check_sticky_delete(parent: &InodeMeta, target: &Dentry) -> SysResult<()> {
     Ok(())
 }
 
-fn check_dentry_access(meta: InodeMeta, want: u16) -> SysResult<()> {
+pub(super) fn check_dentry_access(meta: InodeMeta, want: u16) -> SysResult<()> {
     let (uid, gid, groups) = current_fs_cred();
     check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)
 }
@@ -1167,7 +1167,9 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_SETPIPE_SZ => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
             Ok(file) => {
-                let privileged = current_process().inner_exclusive_access().euid == 0;
+                const CAP_SYS_RESOURCE: u32 = 1 << 24;
+                let privileged = current_process().inner_exclusive_access().caps[0][0]
+                    & CAP_SYS_RESOURCE != 0;
                 let pipe = fs::as_pipe(file.as_ref()).ok_or(Errno::EINVAL)?;
                 pipe.set_pipe_size(arg, privileged)
             }
@@ -1709,20 +1711,28 @@ pub fn sys_fallocate(fd: usize, mode: u32, offset: isize, len: isize) -> SysResu
     let Some(end) = offset.checked_add(len) else {
         return Err(Errno::EFBIG); // EFBIG
     };
+    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
+        punch_file_hole(file.as_ref(), offset as usize, len as usize)?;
+        return Ok(0);
+    }
     if file.filesystem().map_or(false, |fs| fs.is_read_only()) {
         return Err(Errno::EROFS); // EROFS
     }
     let inode = file.inode().ok_or(Errno::EOPNOTSUPP)?;
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        inode.fallocate(mode, offset as usize, len as usize)?;
-        return Ok(0);
-    }
     if mode & FALLOC_FL_KEEP_SIZE == 0 && (end as u64) > inode.metadata()?.size {
         inode.truncate(end as usize)?;
     }
     Ok(0)
 }
 
+pub(super) fn punch_file_hole(file: &dyn fs::OpenFile, offset: usize, length: usize) -> SysResult<()> {
+    const FALLOC_FL_PUNCH_HOLE_KEEP_SIZE: u32 = 0x03;
+    if file.filesystem().map_or(false, |fs| fs.is_read_only()) {
+        return Err(Errno::EROFS);
+    }
+    file.inode().ok_or(Errno::EOPNOTSUPP)?
+        .fallocate(FALLOC_FL_PUNCH_HOLE_KEEP_SIZE, offset, length)
+}
 fn sanitize_chmod(caller_euid: u32, caller_egid: u32, groups: &[u32], file_uid: u32, file_gid: u32, mode: u32) -> SysResult<u16> {
     if caller_euid != 0 && caller_euid != file_uid {
         return Err(Errno::EPERM); // EPERM

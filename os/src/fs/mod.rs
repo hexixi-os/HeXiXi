@@ -19,6 +19,7 @@ pub(crate) use devfs::{is_zero_device, DEV_DEVICE};
 pub(crate) use opened::DirectoryOpenFile;
 pub(crate) use stdio::is_terminal;
 pub use executable::{open_executable, open_dentry_executable, Executable};
+pub(crate) use executable::open_inode_executable;
 pub use inode::list_apps;
 pub use hx_abi::OpenFlags;
 pub use hx_vfs_core::OpenFile;

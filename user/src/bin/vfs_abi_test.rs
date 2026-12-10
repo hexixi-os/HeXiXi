@@ -85,6 +85,20 @@ fn test_splice_backpressure() {
     }
     let [source_read, source_write] = source.map(|fd| fd as usize);
     let [dest_read, dest_write] = dest.map(|fd| fd as usize);
+    let stat = |fd| {
+        let mut stat = [0u64; 16];
+        assert_eq!(syscall(80, [fd, stat.as_mut_ptr() as usize, 0, 0]), 0);
+        (stat[0], stat[1])
+    };
+    let duplicate = syscall(23, [source_read, 0, 0, 0]);
+    assert!(duplicate >= 0);
+    assert_eq!(stat(source_read), stat(duplicate as usize), "dup pipe identity");
+    assert_eq!(stat(source_write), stat(source_read), "pipe endpoint identity");
+    let (source_dev, source_ino) = stat(source_read);
+    let (dest_dev, dest_ino) = stat(dest_read);
+    assert_eq!(source_dev, dest_dev, "anonymous pipes share a device");
+    assert_ne!(source_ino, dest_ino, "anonymous pipes have distinct inodes");
+    assert_eq!(close(duplicate as usize), 0);
     let padding = [0u8; 4096];
     let capacity = syscall(25, [dest_write, 1032, 0, 0]) as usize;
     assert!(capacity > 0 && capacity <= 4 * 1024 * 1024);
@@ -508,8 +522,45 @@ fn test_shared_futex() {
     assert_eq!(unlink(CWD, "/dev/shm/futex.bin\0"), 0);
 }
 
+fn test_madvise_remove() {
+    let path = "/dev/shm/remove.bin\0";
+    let fd = open_at(CWD, path, O_CREAT | O_EXCL | O_RDWR);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(syscall(46, [fd, 3 * PAGE, 0, 0]), 0);
+    let map = |prot, flags, len, offset| {
+        let addr = syscall6(222, [0, len, prot, flags, fd, offset]);
+        assert!(addr > 0);
+        addr as usize
+    };
+    let writeable = map(PROT_READ | PROT_WRITE, MAP_SHARED, 3 * PAGE, 0);
+    let alias = map(PROT_READ, MAP_SHARED, PAGE, PAGE);
+    let private = map(PROT_READ | PROT_WRITE, 2, PAGE, PAGE);
+    let byte = |addr| unsafe { &*(addr as *const AtomicU32) };
+    for (index, &value) in [11, 22, 33].iter().enumerate() {
+        byte(writeable + index * PAGE).store(value, Ordering::Relaxed);
+    }
+    assert_eq!(byte(alias).load(Ordering::Relaxed), 22);
+    assert_eq!(syscall(233, [private, PAGE, 9, 0]), -13); // MADV_REMOVE
+    assert_eq!(syscall(233, [writeable + PAGE, PAGE, 9, 0]), 0);
+    assert_eq!(byte(alias).load(Ordering::Relaxed), 0);
+    assert_eq!(byte(writeable).load(Ordering::Relaxed), 11);
+    assert_eq!(byte(writeable + 2 * PAGE).load(Ordering::Relaxed), 33);
+    let mut data = [0xff; 4];
+    assert_eq!(syscall(62, [fd, PAGE, 0, 0]), PAGE as isize);
+    assert_eq!(read(fd, &mut data), 4);
+    assert_eq!(data, [0; 4]);
+    assert_eq!(syscall(62, [fd, 0, 2, 0]), (3 * PAGE) as isize);
+    for (addr, len) in [(writeable, 3 * PAGE), (alias, PAGE), (private, PAGE)] {
+        assert_eq!(syscall(215, [addr, len, 0, 0]), 0);
+    }
+    assert_eq!(close(fd), 0);
+    assert_eq!(unlink(CWD, path), 0);
+}
+
 #[no_mangle]
 fn main() -> i32 {
+    test_madvise_remove();
     let dir = open_at(CWD, "/fixture\0", O_DIRECTORY);
     assert!(dir >= 0);
     let dir = dir as usize;

@@ -176,6 +176,10 @@ impl MemorySet {
         self.vmas.mapped_file_ranges(range)
     }
 
+    pub(crate) fn check_remove_mappings(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
+        self.vmas.check_remove_mappings(range)
+    }
+
     pub fn insert_vma(&mut self, range: Range<VirtPageNum>, permissions: MapPermission, backing: VmaBacking) {
         self.vmas.insert(range, permissions, backing);
     }
@@ -374,7 +378,7 @@ impl MemorySet {
     pub fn madvise(&mut self, range: Range<VirtPageNum>, advice: i32) -> SysResult<()> {
         // Linux can apply advice to mapped portions before reporting gaps.
         let covered = self.check_user_range(&range, MapPermission::U);
-        if matches!(advice, 4 | 8 | 9 | 18 | 19) {
+        if matches!(advice, 4 | 8 | 18 | 19) {
             self.vmas.madvise(&mut self.page_table, range, advice, &self.tlb)?;
         }
         covered

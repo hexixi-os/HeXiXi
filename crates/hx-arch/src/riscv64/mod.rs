@@ -289,11 +289,11 @@ impl ArchSignalFrame for CurrentArch {
     const SIGRETURN_TRAMPOLINE: &'static [u8] = &RV64_SIGRETURN_TRAMPOLINE;
 
     fn encode_mcontext(tf: &Self::Context, dst: &mut [u8]) {
-        rv64_encode_mcontext(tf.sepc, &tf.x, dst);
+        rv64_encode_mcontext(tf.sepc, &tf.x, &tf.f, tf.fcsr, dst);
     }
 
     fn decode_mcontext(src: &[u8], tf: &mut Self::Context) -> SysResult<()> {
-        rv64_decode_mcontext(src, &mut tf.sepc, &mut tf.x)
+        rv64_decode_mcontext(src, &mut tf.sepc, &mut tf.x, &mut tf.f, &mut tf.fcsr)
     }
 }
 
@@ -388,8 +388,10 @@ pub fn enable_timer_interrupt() {
 }
 
 fn user_status() -> usize {
-    // Clear SPP to return to U mode.
-    sstatus::read().bits() & !(1 << 8)
+    // Return to U mode with FS enabled for eager FP context save and restore.
+    const SPP: usize = 1 << 8;
+    const FS_DIRTY: usize = 3 << 13;
+    (sstatus::read().bits() & !SPP) | FS_DIRTY
 }
 
 pub fn install_kernel_trap(handler: usize) {

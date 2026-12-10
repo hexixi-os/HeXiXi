@@ -962,15 +962,37 @@ fn punch_hole(data: &OverlayData, offset: usize, len: usize) -> SysResult<()> {
         return Ok(());
     }
     let end = offset.saturating_add(len).min(file_len);
-    let zeros = [0u8; 256];
     let mut pos = offset;
     while pos < end {
-        let chunk = (end - pos).min(zeros.len());
-        let n = copy_in(data, pos, &zeros[..chunk]);
-        if n == 0 {
-            return Err(Errno::ENOSPC);
+        let mut inode = data.lock();
+        let contents = &mut inode.contents;
+        let live_end = end.min(contents.len);
+        if pos >= live_end {
+            break;
         }
-        pos += n;
+        let index = pos / PAGE_SIZE;
+        let start = pos % PAGE_SIZE;
+        let count = (live_end - pos).min(PAGE_SIZE - start);
+        let needs_lower = index * PAGE_SIZE < contents.lower_len;
+        let retired = match contents.pages.get(&index) {
+            Some(page) if count == PAGE_SIZE && !needs_lower && Arc::strong_count(page) == 1 => {
+                contents.pages.remove(&index)
+            }
+            Some(page) => {
+                // Resident aliases must continue to see changes through the same frame.
+                unsafe { zero_live_bytes(page.ppn.bytes_ptr().add(start), count) };
+                None
+            }
+            None if needs_lower => {
+                drop(inode);
+                load_page(data, index * PAGE_SIZE, true).ok_or(Errno::ENOSPC)?;
+                continue;
+            }
+            None => None,
+        };
+        drop(inode);
+        drop(retired);
+        pos += count;
     }
     let ts = now_ts();
     let mut inode = data.lock();

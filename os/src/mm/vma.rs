@@ -253,6 +253,22 @@ impl VmaSpace {
         }).collect()
     }
 
+    pub(super) fn check_remove_mappings(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
+        for (_, area) in self.areas.range(..range.end).filter(|(_, area)| area.end > range.start) {
+            if area.locked {
+                return Err(Errno::EINVAL);
+            }
+            match &area.backing {
+                VmaBacking::File { file, shared: true, .. }
+                    if area.permissions.contains(MapPermission::W) && file.writable() => {}
+                VmaBacking::File { .. } => return Err(Errno::EACCES),
+                VmaBacking::SharedAnonymous { .. } => return Err(Errno::EOPNOTSUPP),
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn is_shared_at(&self, vpn: VirtPageNum) -> bool {
         Self::covering(&self.areas, vpn).map_or(false, |(_, area)| area.backing.is_shared())
     }
@@ -629,8 +645,6 @@ impl VmaSpace {
                 8 if area.locked || !matches!(area.backing, VmaBacking::Anonymous) => {
                     return Err(Errno::EINVAL);
                 }
-                9 if area.locked || !area.backing.is_shared()
-                    || !area.permissions.contains(MapPermission::W) => return Err(Errno::EINVAL),
                 18 if !matches!(area.backing, VmaBacking::Anonymous) => return Err(Errno::EINVAL),
                 _ => {}
             }
@@ -649,7 +663,6 @@ impl VmaSpace {
                 flush.flush(tlb, !tables.is_empty());
                 drop((retired, tables));
             }
-            9 => return Err(Errno::EOPNOTSUPP),
             18 | 19 => {
                 self.split(range.start);
                 self.split(range.end);

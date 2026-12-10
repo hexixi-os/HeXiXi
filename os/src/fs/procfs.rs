@@ -561,18 +561,19 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         .and_then(|parent| parent.upgrade())
         .map_or(0, |parent| parent.getpid());
     let threads = inner.thread_count();
-    let state = if inner.is_zombie {
+    // Both the process entry and task entries report the selected thread's state.
+    let state = if inner.is_zombie && tid == pid {
         'Z'
     } else if inner.job_stopped {
         'T'
-    } else if inner.tasks.iter().flatten().any(|task| {
-        let task = task.inner_exclusive_access();
-        task.exit_code.is_none()
-            && matches!(task.task_status, TaskStatus::Running | TaskStatus::Ready)
-    }) {
-        'R'
     } else {
-        'S'
+        let task = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?;
+        let task = task.inner_exclusive_access();
+        match (task.exit_code, task.task_status) {
+            (Some(_), _) => 'Z',
+            (_, TaskStatus::Running | TaskStatus::Ready) => 'R',
+            (_, TaskStatus::Blocking) => 'S',
+        }
     };
     let text = if entry == "status" {
         let groups = inner
