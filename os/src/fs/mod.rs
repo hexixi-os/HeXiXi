@@ -22,7 +22,7 @@ pub use executable::{open_executable, open_dentry_executable, Executable};
 pub use inode::list_apps;
 pub use hx_abi::OpenFlags;
 pub use hx_vfs_core::OpenFile;
-use opened::PathOpenFile;
+pub(crate) use opened::PathOpenFile;
 use opened::open_directory_dentry;
 use opened::open_regular;
 pub use pipe::{as_pipe, make_pipe_with_flags};

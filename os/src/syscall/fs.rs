@@ -5,7 +5,8 @@ use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
     translated_byte_buffer, translated_path, MapPermission, PhysPageNumExt, UserBuffer,
 };
-use crate::task::{current_process, current_user_token};
+use crate::task::files::Description;
+use crate::task::{current_process, current_task, current_user_token, ProcessControlBlock};
 use alloc::{string::String, sync::Arc, vec::Vec};
 use hx_abi::{AtFlags, Errno, IoVec, PollFd, SeekFrom, Stat, Statx, StatxTimestamp, Timespec, AT_FDCWD, UTIME_NOW, UTIME_OMIT};
 use super::user_abi::{read_abi, read_timeout_ns, write_abi, write_user_bytes};
@@ -142,80 +143,81 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> SysResult {
     with_io_file(file, |file| read_user_buffer(file, user, None))
 }
 
+/// Notify explicit closes after releasing table/binding locks. The current
+/// PID-based record-lock policy is transitional; this is its one fd hook.
+pub(crate) fn notify_file_closes(
+    process: &ProcessControlBlock,
+    files: impl IntoIterator<Item = Description>,
+    mut flush_tty: bool,
+) {
+    for file in files {
+        if flush_tty && fs::is_terminal(file.as_ref()) {
+            process.flush_tty();
+            flush_tty = false;
+        }
+        super::lock::on_file_closed(process.getpid(), &file);
+    }
+}
+
 pub fn sys_close(fd: usize) -> SysResult {
     let process = current_process();
-    let pid = process.getpid();
-    let mut inner = process.inner_exclusive_access();
-    if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
-        return Err(Errno::EBADF);
-    }
-    let closed = inner.fd_table[fd].take().unwrap();
-    inner.set_close_on_exec(fd, false);
-    drop(inner);
-    if fs::is_terminal(closed.as_ref()) {
-        process.flush_tty();
-    }
-    super::lock::on_file_closed(pid, &closed);
-    drop(closed);
+    let closed = process.files().detach(fd)?;
+    notify_file_closes(&process, core::iter::once(closed), true);
     Ok(0)
 }
 
+/// Reserve before an operation that may block or have irreversible side effects.
+/// The TCB owns the reservation across the operation because a killed task's
+/// parked syscall stack may be discarded without running its Rust destructors.
+pub(super) fn with_reserved_fd(cloexec: bool, produce: impl FnOnce() -> SysResult<Description>) -> SysResult {
+    {
+        let (files, limit) = current_process().files_and_limit();
+        let reservation = files.reserve(limit, cloexec)?;
+        let task = current_task().unwrap();
+        let mut inner = task.inner_exclusive_access();
+        assert!(inner.fd_reservation.is_none());
+        inner.fd_reservation = Some(reservation);
+    }
+    let result = produce();
+    let reservation = current_task().unwrap().inner_exclusive_access().fd_reservation.take().unwrap();
+    let [fd] = reservation.install([result?])?;
+    Ok(fd)
+}
+
 const O_CLOEXEC: u32 = 0o2000000;
+
+/// Pin the two i32 results before allocating either descriptor. Copy through
+/// UserBuffer so unaligned or cross-page arrays use the same validation path.
+pub(super) fn fd_pair_output(ptr: usize) -> SysResult<UserBuffer> {
+    if ptr == 0 { return Err(Errno::EFAULT); }
+    translated_byte_buffer(current_user_token(), ptr as *const u8, 8, MapPermission::W)
+        .map(UserBuffer::new).ok_or(Errno::EFAULT)
+}
+
+pub(super) fn write_fd_pair(output: UserBuffer, [first, second]: [usize; 2]) {
+    let descriptors = (first as i32).to_ne_bytes().into_iter().chain((second as i32).to_ne_bytes());
+    for (dst, byte) in output.into_iter().zip(descriptors) {
+        dst.write(byte);
+    }
+}
 
 pub fn sys_pipe(pipe: *mut usize, flags: u32) -> SysResult {
     const PIPE2_VALID: u32 = O_CLOEXEC | 0o4000 | 0o40000; // O_CLOEXEC | O_NONBLOCK | O_DIRECT
     if flags & !PIPE2_VALID != 0 {
         return Err(Errno::EINVAL);
     }
-    let process = current_process();
-    let token = current_user_token();
-    // Resolve writable pages before borrowing the process to install descriptors.
-    let output = match translated_byte_buffer(token, pipe.cast(), 8, MapPermission::W) {
-        Some(buffers) => UserBuffer::new(buffers),
-        None => return Err(Errno::EFAULT), // EFAULT
-    };
-    let mut inner = process.inner_exclusive_access();
+    let output = fd_pair_output(pipe as usize)?;
+    let (files, limit) = current_process().files_and_limit();
+    let pair = files.reserve_pair(limit, flags & O_CLOEXEC != 0)?;
     let (pipe_read, pipe_write) = make_pipe_with_flags(flags);
-    let read_fd = match inner.alloc_fd() {
-        Some(fd) => fd,
-        None => return Err(Errno::EMFILE), // EMFILE
-    };
-    inner.fd_table[read_fd] = Some(pipe_read);
-    let write_fd = match inner.alloc_fd() {
-        Some(fd) => fd,
-        None => {
-            inner.fd_table[read_fd] = None;
-            return Err(Errno::EMFILE); // EMFILE
-        }
-    };
-    inner.fd_table[write_fd] = Some(pipe_write);
-    if flags & O_CLOEXEC != 0 {
-        inner.set_close_on_exec(read_fd, true);
-        inner.set_close_on_exec(write_fd, true);
-    }
-    // Linux 的 pipe(int fd[2]) 使用两个 4 字节整数。
-    let descriptors = (read_fd as i32)
-        .to_ne_bytes()
-        .into_iter()
-        .chain((write_fd as i32).to_ne_bytes());
-    for (dst, byte) in output.into_iter().zip(descriptors) {
-        dst.write(byte);
-    }
+    write_fd_pair(output, pair.install([pipe_read, pipe_write])?);
     Ok(0)
 }
 
 pub fn sys_dup(fd: usize) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
-        return Err(Errno::EBADF);
-    }
-    let new_fd = match inner.alloc_fd() {
-        Some(fd) => fd,
-        None => return Err(Errno::EMFILE), // EMFILE
-    };
-    inner.fd_table[new_fd] = Some(Arc::clone(inner.fd_table[fd].as_ref().unwrap()));
-    Ok(new_fd as usize)
+    let (files, limit) = current_process().files_and_limit();
+    // dup reports EMFILE even when the soft limit is zero (unlike F_DUPFD).
+    files.duplicate_min(fd, None, limit, false)
 }
 
 /// writev(2)：把多个 iovec 拼成一个 UserBuffer 后写出
@@ -338,15 +340,15 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
     const FIONBIO: usize = 0x5421;
     const FIONCLEX: usize = 0x5450;
     const FIOCLEX: usize = 0x5451;
+    if matches!(request, FIOCLEX | FIONCLEX) {
+        current_process().files().fd_flags(fd, Some(request == FIOCLEX), true)?;
+        return Ok(0);
+    }
     let file = file_by_fd(fd)?;
     if file.path_only() {
         return Err(Errno::EBADF);
     }
     match request {
-        FIOCLEX | FIONCLEX => {
-            current_process().inner_exclusive_access().set_close_on_exec(fd, request == FIOCLEX);
-            Ok(0)
-        }
         FIONBIO => {
             let value = i32::from_ne_bytes(ioctl_input::<4>(arg)?);
             let mut flags = file.flags();
@@ -591,45 +593,41 @@ pub fn sys_openat(dirfd: isize, path: *const u8, flags: u32, mode: u32) -> SysRe
     }
     let (cwd, root) = path_base(dirfd, &raw)?;
     let lookup = hx_vfs_core::resolve_lookup(&root, &cwd, &raw, follow_final)?;
-    let process = current_process();
-    let fd = process.inner_exclusive_access().alloc_fd().ok_or(Errno::EMFILE)?;
-    let permissions = creation_permissions(mode);
-    let dentry = match lookup {
-        PathLookup::Existing(dentry) => {
-            check_path_search(&dentry)?;
-            if exclusive {
-                return Err(Errno::EEXIST);
-            }
-            let meta = fs::metadata(&dentry)?;
-            if flags.contains(OpenFlags::TMPFILE) {
-                fs::require_directory(&dentry)?;
-                check_dentry_access(meta, 3)?;
-            } else if !path_only {
-                let (uid, gid, groups) = current_fs_cred();
-                if flags.contains(OpenFlags::NOATIME) && uid != 0 && uid != meta.uid {
-                    return Err(Errno::EPERM);
+    with_reserved_fd(flags.contains(OpenFlags::CLOEXEC), || {
+        let permissions = creation_permissions(mode);
+        let dentry = match lookup {
+            PathLookup::Existing(dentry) => {
+                check_path_search(&dentry)?;
+                if exclusive {
+                    return Err(Errno::EEXIST);
                 }
-                let want = u16::from(readable) * 4
-                    | u16::from(writable || flags.contains(OpenFlags::TRUNC)) * 2;
-                if meta.kind != FileType::Directory || want & 2 == 0 {
-                    check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)?;
+                let meta = fs::metadata(&dentry)?;
+                if flags.contains(OpenFlags::TMPFILE) {
+                    fs::require_directory(&dentry)?;
+                    check_dentry_access(meta, 3)?;
+                } else if !path_only {
+                    let (uid, gid, groups) = current_fs_cred();
+                    if flags.contains(OpenFlags::NOATIME) && uid != 0 && uid != meta.uid {
+                        return Err(Errno::EPERM);
+                    }
+                    let want = u16::from(readable) * 4
+                        | u16::from(writable || flags.contains(OpenFlags::TRUNC)) * 2;
+                    if meta.kind != FileType::Directory || want & 2 == 0 {
+                        check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)?;
+                    }
                 }
+                dentry
             }
-            dentry
-        }
-        PathLookup::Missing { parent, name }
-            if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
-            check_parent_write(&parent)?;
-            let spec = fs::create_spec(&parent, FileType::Regular, permissions, (0, 0))?;
-            parent.create_child(&name, spec)?
-        }
-        PathLookup::Missing { .. } => return Err(Errno::ENOENT),
-    };
-    let file = fs::open_dentry(dentry, flags, permissions)?;
-    let mut inner = process.inner_exclusive_access();
-    inner.fd_table[fd] = Some(file);
-    inner.set_close_on_exec(fd, flags.contains(OpenFlags::CLOEXEC));
-    Ok(fd)
+            PathLookup::Missing { parent, name }
+                if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
+                check_parent_write(&parent)?;
+                let spec = fs::create_spec(&parent, FileType::Regular, permissions, (0, 0))?;
+                parent.create_child(&name, spec)?
+            }
+            PathLookup::Missing { .. } => return Err(Errno::ENOENT),
+        };
+        fs::open_dentry(dentry, flags, permissions)
+    })
 }
 
 pub fn sys_readlinkat(dirfd: isize, path: *const u8, buffer: *mut u8, len: usize) -> SysResult {
@@ -668,28 +666,10 @@ pub fn sys_symlinkat(target: *const u8, dirfd: isize, link: *const u8) -> SysRes
 /// dup3(24)：把 oldfd 复制到指定的 newfd
 pub fn sys_dup3(oldfd: usize, newfd: usize, flags: u32) -> SysResult {
     let process = current_process();
-    let pid = process.getpid();
-    let mut inner = process.inner_exclusive_access();
-    if flags & !O_CLOEXEC != 0 || oldfd == newfd {
-        return Err(Errno::EINVAL);
-    }
-    if newfd >= inner.nofile_limit() || oldfd >= inner.fd_table.len() {
-        return Err(Errno::EBADF);
-    }
-    let file = match &inner.fd_table[oldfd] {
-        Some(f) => f.clone(),
-        None => return Err(Errno::EBADF),
-    };
-    if let Err(error) = inner.ensure_fd_slot(newfd) {
-        return Err(error);
-    }
-    let replaced = inner.fd_table[newfd].replace(file);
-    inner.set_close_on_exec(newfd, flags & O_CLOEXEC != 0);
-    drop(inner);
-    if let Some(old_file) = replaced {
-        super::lock::on_file_closed(pid, &old_file);
-    }
-    Ok(newfd as usize)
+    let (files, limit) = process.files_and_limit();
+    let replaced = files.replace_at(oldfd, newfd, limit, flags & O_CLOEXEC != 0)?;
+    notify_file_closes(&process, replaced, false);
+    Ok(newfd)
 }
 
 /// chdir(49) changes the process's working directory.
@@ -786,8 +766,7 @@ pub fn sys_unlinkat(dirfd: isize, path: *const u8, flags: usize) -> SysResult {
 }
 
 pub(super) fn file_by_fd(fd: usize) -> SysResult<Arc<dyn fs::OpenFile>> {
-    current_process().inner_exclusive_access().fd_table.get(fd)
-        .and_then(Option::as_ref).cloned().ok_or(Errno::EBADF)
+    current_process().files().lookup(fd).ok_or(Errno::EBADF)
 }
 
 pub fn sys_fsync(fd: usize, filesystem: bool) -> SysResult {
@@ -848,14 +827,7 @@ pub fn sys_umount2(target: *const u8, flags: usize) -> SysResult {
 
 /// getdents64(61)：按打开的目录描述读取目录项。
 pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> SysResult {
-    let file = {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        match inner.fd_table.get(fd).and_then(Option::as_ref) {
-            Some(file) => file.clone(),
-            None => return Err(Errno::EBADF),
-        }
-    };
+    let file = file_by_fd(fd)?;
     if file.path_only() { return Err(Errno::EBADF); }
     let directory = match file.as_any().downcast_ref::<fs::DirectoryOpenFile>() {
         Some(directory) => directory,
@@ -1099,33 +1071,11 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
 
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let process = current_process();
-            let mut inner = process.inner_exclusive_access();
-            let file = match inner.fd_table.get(fd).and_then(Option::as_ref) {
-                Some(file) => file.clone(),
-                None => return Err(Errno::EBADF),
-            };
-            if arg >= inner.nofile_limit() {
-                return Err(Errno::EINVAL);
-            }
-            let Some(new_fd) = inner.alloc_fd_from(arg) else { return Err(Errno::EMFILE) };
-            inner.fd_table[new_fd] = Some(file);
-            inner.set_close_on_exec(new_fd, cmd == F_DUPFD_CLOEXEC);
-            Ok(new_fd as usize)
+            let (files, limit) = current_process().files_and_limit();
+            files.duplicate_min(fd, Some(arg), limit, cmd == F_DUPFD_CLOEXEC)
         }
-        F_GETFD | F_SETFD => {
-            let process = current_process();
-            let mut inner = process.inner_exclusive_access();
-            if inner.fd_table.get(fd).and_then(Option::as_ref).is_none() {
-                return Err(Errno::EBADF);
-            }
-            if cmd == F_GETFD {
-                Ok(inner.close_on_exec.contains(&fd) as usize)
-            } else {
-                inner.set_close_on_exec(fd, arg & 1 != 0);
-                Ok(0)
-            }
-        }
+        F_GETFD => current_process().files().fd_flags(fd, None, false),
+        F_SETFD => current_process().files().fd_flags(fd, Some(arg & 1 != 0), false).map(|_| 0),
         F_GETFL => match file_by_fd(fd) {
             Ok(file) => Ok(file.flags().bits() as usize),
             Err(e) => Err(e),
@@ -1972,34 +1922,21 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> SysResult {
     if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
         return Err(Errno::EINVAL);
     }
-    let proc = current_process();
-    let pid = proc.getpid();
-    let mut inner = proc.inner_exclusive_access();
-    let len = inner.fd_table.len();
-    let start = (first as usize).min(len);
-    let end = (last as usize).saturating_add(1).min(len);
-    if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        for fd in start..end {
-            if inner.fd_table[fd].is_some() {
-                inner.set_close_on_exec(fd, true);
-            }
+    let process = current_process();
+    let cloexec = flags & CLOSE_RANGE_CLOEXEC != 0;
+    let closed = if flags & CLOSE_RANGE_UNSHARE != 0 {
+        // A sole member already owns this table privately. Once sharing
+        // across groups or per-task bindings lands, replace this shortcut.
+        // Do not silently change another thread's descriptors in the meantime.
+        let inner = process.inner_exclusive_access();
+        if inner.thread_count() != 1 {
+            return Err(Errno::EOPNOTSUPP);
         }
-        return Ok(0);
-    }
-    let mut closed = Vec::new();
-    for fd in start..end {
-        if let Some(f) = inner.fd_table[fd].take() {
-            inner.set_close_on_exec(fd, false);
-            closed.push(f);
-        }
-    }
-    drop(inner);
-    if closed.iter().any(|file| fs::is_terminal(file.as_ref())) {
-        proc.flush_tty();
-    }
-    for file in closed {
-        super::lock::on_file_closed(pid, &file);
-    }
+        inner.files.close_range(first as usize, last as usize, cloexec)?
+    } else {
+        process.files().close_range(first as usize, last as usize, cloexec)?
+    };
+    notify_file_closes(&process, closed, true);
     Ok(0)
 }
 

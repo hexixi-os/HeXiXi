@@ -275,11 +275,9 @@ impl Inode for ProcInode {
             }
             if self.path.ends_with("/fd") {
                 let fd = parse_decimal(name).ok_or(Errno::ENOENT)?;
-                let inner = process.inner_exclusive_access();
-                if inner.fd_table.get(fd).and_then(Option::as_ref).is_none() {
+                if !process.files().contains(fd) {
                     return Err(Errno::ENOENT);
                 }
-                drop(inner);
                 return Ok(Arc::new(self.child(
                     name,
                     2000 + fd as u32,
@@ -483,8 +481,9 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
     let inner = process.inner_exclusive_access();
     if let Some(fd_str) = entry.strip_prefix("fd/") {
         let fd = parse_decimal(fd_str)?;
-        let file = inner.fd_table.get(fd)?.as_ref()?.clone();
+        let files = inner.files.clone();
         drop(inner);
+        let file = files.lookup(fd)?;
         if let Some(dentry) = file.dentry() {
             let mut path = dentry.full_path();
             if !dentry.is_connected() {
@@ -712,10 +711,8 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
             (String::from("."), 1400, 2),
             (String::from(".."), 1000 + pid as u32, 2),
         ];
-        for (fd, slot) in inner.fd_table.iter().enumerate() {
-            if slot.is_some() {
-                list.push((format!("{}", fd), 2000 + fd as u32, 7));
-            }
+        for fd in inner.files.open_fds() {
+            list.push((format!("{}", fd), 2000 + fd as u32, 7));
         }
         return Some(list);
     }

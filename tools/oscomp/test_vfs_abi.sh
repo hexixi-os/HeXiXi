@@ -61,6 +61,10 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-45}" "${QEMU:-qemu-system-$arch}" \
     < /dev/null > "$log" 2>&1 || die "QEMU 未正常退出，见 $log"
 
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
+   ! grep -aqF 'fd-table-abi-ok' "$log" ||
+   ! grep -aqF 'fd-reservation-abi-ok' "$log" ||
+   ! grep -aqF 'fd-exec-abi-ok' "$log" ||
+   ! grep -aqF 'fd-concurrent-open-ok' "$log" ||
    ! grep -aqF 'vfs-abi-test-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "VFS ABI 回归失败，见 $log"

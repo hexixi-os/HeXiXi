@@ -484,7 +484,6 @@ impl UnixSocket {
     pub(crate) fn accept(
         &self,
         nonblock: bool,
-        has_fd_slot: impl Fn() -> bool,
     ) -> SysResult<(Arc<UnixSocket>, UnixAddress)> {
         if self.kind == UnixKind::Dgram {
             return Err(Errno::EOPNOTSUPP);
@@ -501,9 +500,6 @@ impl UnixSocket {
             let acceptors = {
                 let mut l = listener.lock();
                 if !l.queue.is_empty() {
-                    if !has_fd_slot() {
-                        return Err(Errno::EMFILE); // EMFILE
-                    }
                     let (sock, peer) = l.queue.pop_front().unwrap();
                     sock.state.lock().nonblock = nonblock;
                     l.connectors.wake_all(PollEvents::all());

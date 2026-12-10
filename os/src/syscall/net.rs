@@ -1,6 +1,6 @@
 use hx_abi::Errno;
 use hx_abi::SysResult;
-use super::fs::{file_by_fd, with_io_file};
+use super::fs::{fd_pair_output, file_by_fd, with_io_file, with_reserved_fd, write_fd_pair};
 use crate::fs::OpenFile;
 use crate::mm::{
     prepare_user_write, translated_byte_buffer, try_read_user, try_write_user, MapPermission,
@@ -152,11 +152,8 @@ pub(super) fn install(
     file: Arc<dyn OpenFile>,
     close_on_exec: bool,
 ) -> SysResult<usize> {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let fd = inner.alloc_fd().ok_or(Errno::EMFILE)?;
-    inner.fd_table[fd] = Some(file);
-    inner.set_close_on_exec(fd, close_on_exec);
+    let (files, limit) = current_process().files_and_limit();
+    let [fd] = files.reserve(limit, close_on_exec)?.install([file])?;
     Ok(fd)
 }
 
@@ -184,11 +181,11 @@ pub(super) fn socket([family, flags, protocol, ..]: [usize; 6]) -> SysResult {
                     (1 | 2, _) => return Err(Errno::EPROTONOSUPPORT),
                     _ => return Err(Errno::EINVAL),
                 };
-                install(SocketFile::new(kind, nonblock)?, cloexec)
+                with_reserved_fd(cloexec, || Ok(SocketFile::new(kind, nonblock)?))
             }
             AF_UNIX => {
                 let kind = parse_unix_kind(flags, protocol)?;
-                install(UnixSocket::new(kind, nonblock), cloexec)
+                with_reserved_fd(cloexec, || Ok(UnixSocket::new(kind, nonblock)))
             }
             _ => Err(Errno::EAFNOSUPPORT), // EAFNOSUPPORT
         }
@@ -202,31 +199,11 @@ pub(super) fn socketpair([family, flags, protocol, sv_ptr, ..]: [usize; 6]) -> S
             return Err(Errno::EOPNOTSUPP); // EOPNOTSUPP / EAFNOSUPPORT
         }
         let kind = parse_unix_kind(flags, protocol)?;
-        let token = current_user_token();
-        if sv_ptr == 0 || sv_ptr.checked_add(8).is_none() {
-            return Err(Errno::EFAULT);
-        }
-        let sv0 = prepare_user_write(token, sv_ptr as *mut i32).ok_or(Errno::EFAULT)?;
-        let sv1 = prepare_user_write(token, (sv_ptr + 4) as *mut i32).ok_or(Errno::EFAULT)?;
-        let nonblock = flags & SOCK_NONBLOCK != 0;
-        let cloexec = flags & SOCK_CLOEXEC != 0;
-        let (a, b) = UnixSocket::pair(kind, nonblock);
-
-        let process = current_process();
-        let mut inner = process.inner_exclusive_access();
-        let fd0 = inner.alloc_fd().ok_or(Errno::EMFILE)?;
-        inner.fd_table[fd0] = Some(a);
-        let Some(fd1) = inner.alloc_fd() else {
-            inner.fd_table[fd0] = None;
-            return Err(Errno::EMFILE);
-        };
-        inner.fd_table[fd1] = Some(b);
-        inner.set_close_on_exec(fd0, cloexec);
-        inner.set_close_on_exec(fd1, cloexec);
-        drop(inner);
-
-        sv0.write(fd0 as i32);
-        sv1.write(fd1 as i32);
+        let output = fd_pair_output(sv_ptr)?;
+        let (files, limit) = current_process().files_and_limit();
+        let pair = files.reserve_pair(limit, flags & SOCK_CLOEXEC != 0)?;
+        let (a, b) = UnixSocket::pair(kind, flags & SOCK_NONBLOCK != 0);
+        write_fd_pair(output, pair.install([a, b])?);
         Ok(())
     })();
     result.map(|_| 0)
@@ -252,28 +229,27 @@ pub(super) fn accept([fd, address, len, flags, ..]: [usize; 6]) -> SysResult {
     if flags & !SOCK_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
-    let has_slot = || {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        inner.available_fd_from(0).is_some()
-    };
-    let result = on_any_socket(fd, |socket| match socket {
-        AnySocket::Inet(s) => {
-            let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0, has_slot)?;
-            if address != 0 {
-                write_address(address, len, peer)?;
+    on_any_socket(fd, |socket| {
+        with_reserved_fd(flags & SOCK_CLOEXEC != 0, || {
+            let nonblock = flags & SOCK_NONBLOCK != 0;
+            match socket {
+                AnySocket::Inet(s) => {
+                    let (accepted, peer) = s.accept(nonblock)?;
+                    if address != 0 {
+                        write_address(address, len, peer)?;
+                    }
+                    Ok(accepted)
+                }
+                AnySocket::Unix(s) => {
+                    let (accepted, peer) = s.accept(nonblock)?;
+                    if address != 0 {
+                        write_unix_address(address, len, &peer)?;
+                    }
+                    Ok(accepted)
+                }
             }
-            install(accepted, flags & SOCK_CLOEXEC != 0)
-        }
-        AnySocket::Unix(s) => {
-            let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0, has_slot)?;
-            if address != 0 {
-                write_unix_address(address, len, &peer)?;
-            }
-            install(accepted, flags & SOCK_CLOEXEC != 0)
-        }
-    });
-    result
+        })
+    })
 }
 
 pub(super) fn connect([fd, address, len, ..]: [usize; 6]) -> SysResult {

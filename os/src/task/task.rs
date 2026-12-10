@@ -113,6 +113,8 @@ pub struct TaskControlBlockInner {
     pub(crate) alt_stack: crate::syscall::signal::AltStack,
     pub(crate) job_parked: bool,
     pub(crate) user_io_frames: Vec<Arc<FrameTracker>>,
+    /// Owned by the task so group exit can cancel a parked producer.
+    pub(crate) fd_reservation: Option<super::files::FdReservation>,
     pub(crate) user_io_file: Option<Arc<dyn crate::fs::OpenFile>>,
     pub(crate) buffered_io: Option<alloc::boxed::Box<BufferedIo>>,
     pub(crate) comm: [u8; 16],
@@ -209,6 +211,7 @@ impl TaskControlBlock {
                     alt_stack: Default::default(),
                     job_parked: false,
                     user_io_frames: Vec::new(),
+                    fd_reservation: None,
                     user_io_file: None,
                     buffered_io: None,
                     comm: [0; 16],

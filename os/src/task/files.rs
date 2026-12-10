@@ -1,0 +1,446 @@
+//! Descriptor numbers and their flags belong to a Files table; offsets and
+//! status flags belong to the shared OpenFile. No close callback runs here.
+use crate::fs::OpenFile;
+use crate::sync::IrqSpinLock;
+use alloc::{sync::Arc, vec::Vec};
+use core::ops::Range;
+use hx_abi::{Errno, SysResult};
+
+pub(crate) type Description = Arc<dyn OpenFile>;
+
+enum Slot {
+    Free,
+    Reserved { generation: u64, cloexec: bool },
+    Open { file: Description, cloexec: bool },
+}
+
+#[derive(Clone, Copy)]
+struct Key {
+    fd: usize,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Table {
+    slots: Vec<Slot>,
+    // A lower bound on the first free slot. No free slot precedes this index.
+    hint: usize,
+    used: usize,
+    generation: u64,
+    retired: bool,
+}
+
+impl Table {
+    fn next_fd(&self, minimum: usize, limit: usize) -> SysResult<usize> {
+        if self.retired {
+            return Err(Errno::EBADF);
+        }
+        let start = minimum.max(self.hint);
+        let end = self.slots.len().min(limit);
+        if self.used < self.slots.len() {
+            if let Some(fd) = (start..end).find(|&fd| matches!(self.slots[fd], Slot::Free)) {
+                return Ok(fd);
+            }
+        }
+        let fd = start.max(end);
+        if fd >= limit {
+            Err(Errno::EMFILE)
+        } else {
+            Ok(fd)
+        }
+    }
+
+    fn grow(&mut self, fd: usize) -> SysResult<()> {
+        if fd >= self.slots.len() {
+            self.slots
+                .try_reserve(fd + 1 - self.slots.len())
+                .map_err(|_| Errno::ENOMEM)?;
+            self.slots.resize_with(fd + 1, || Slot::Free);
+        }
+        Ok(())
+    }
+
+    fn opened(&self, fd: usize) -> Option<&Description> {
+        match self.slots.get(fd) {
+            Some(Slot::Open { file, .. }) => Some(file),
+            _ => None,
+        }
+    }
+
+    fn occupy(&mut self, fd: usize, slot: Slot) {
+        debug_assert!(matches!(self.slots[fd], Slot::Free));
+        self.slots[fd] = slot;
+        self.used += 1;
+        if fd == self.hint {
+            self.hint += 1;
+        }
+    }
+
+    fn free(&mut self, fd: usize) -> Slot {
+        debug_assert!(!matches!(self.slots[fd], Slot::Free));
+        self.used -= 1;
+        self.hint = self.hint.min(fd);
+        core::mem::replace(&mut self.slots[fd], Slot::Free)
+    }
+
+    fn reserve(&mut self, limit: usize, cloexec: bool) -> SysResult<Key> {
+        let fd = self.next_fd(0, limit)?;
+        let generation = self.generation.checked_add(1).ok_or(Errno::EOVERFLOW)?;
+        self.grow(fd)?;
+        self.generation = generation;
+        self.occupy(
+            fd,
+            Slot::Reserved {
+                generation,
+                cloexec,
+            },
+        );
+        self.hint = fd + 1;
+        Ok(Key { fd, generation })
+    }
+
+    fn reserved_flags(&self, key: Key) -> Option<bool> {
+        match self.slots.get(key.fd) {
+            Some(Slot::Reserved {
+                generation,
+                cloexec,
+            }) if *generation == key.generation => Some(*cloexec),
+            _ => None,
+        }
+    }
+
+    fn cancel(&mut self, key: Key) {
+        if self.reserved_flags(key).is_some() {
+            let reserved = self.free(key.fd);
+            debug_assert!(matches!(reserved, Slot::Reserved { .. }));
+        }
+    }
+
+    fn range(&self, first: usize, last: usize) -> Range<usize> {
+        let len = self.slots.len();
+        first.min(len)..last.saturating_add(1).min(len)
+    }
+
+    fn detach_matching(
+        &mut self,
+        range: Range<usize>,
+        cloexec_only: bool,
+    ) -> SysResult<Vec<Description>> {
+        let matches = |slot: &Slot| match slot {
+            Slot::Open { cloexec, .. } => *cloexec || !cloexec_only,
+            _ => false,
+        };
+        let count = self.slots[range.clone()]
+            .iter()
+            .filter(|slot| matches(slot))
+            .count();
+        let mut detached = Vec::new();
+        detached
+            .try_reserve_exact(count)
+            .map_err(|_| Errno::ENOMEM)?;
+        for fd in range {
+            if matches(&self.slots[fd]) {
+                if let Slot::Open { file, .. } = self.free(fd) {
+                    detached.push(file);
+                }
+            }
+        }
+        Ok(detached)
+    }
+}
+
+/// Lockdep level 4: PCB (2) -> Files (4), never the reverse. Only inspect or
+/// mutate slot metadata beneath this lock; return references for callbacks.
+pub(crate) struct Files(IrqSpinLock<Table>);
+
+impl Files {
+    fn new(table: Table) -> Self {
+        Self(IrqSpinLock::new_leveled(table, 4, "File descriptor table"))
+    }
+
+    pub(crate) fn stdio() -> Arc<Self> {
+        let mut table = Table::default();
+        for file in [
+            Arc::new(crate::fs::Stdin) as Description,
+            Arc::new(crate::fs::Stdout),
+            Arc::new(crate::fs::Stdout),
+        ] {
+            let fd = table.slots.len();
+            table.slots.push(Slot::Free);
+            table.occupy(
+                fd,
+                Slot::Open {
+                    file,
+                    cloexec: false,
+                },
+            );
+        }
+        Arc::new(Self::new(table))
+    }
+
+    pub(crate) fn contains(&self, fd: usize) -> bool {
+        self.0.lock().opened(fd).is_some()
+    }
+
+    pub(crate) fn lookup(&self, fd: usize) -> Option<Description> {
+        self.0.lock().opened(fd).cloned()
+    }
+
+    pub(crate) fn open_fds(&self) -> Vec<usize> {
+        self.0
+            .lock()
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(fd, slot)| matches!(slot, Slot::Open { .. }).then_some(fd))
+            .collect()
+    }
+
+    /// The filter is only a metadata/type check; it must not acquire other locks.
+    pub(crate) fn open_files(&self, filter: impl Fn(&dyn OpenFile) -> bool) -> Vec<Description> {
+        self.0
+            .lock()
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Open { file, .. } if filter(file.as_ref()) => Some(file.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn select_files(
+        &self,
+        count: usize,
+        want: impl Fn(usize) -> bool,
+    ) -> Vec<Option<Description>> {
+        let table = self.0.lock();
+        (0..count)
+            .map(|fd| {
+                if want(fd) {
+                    table.opened(fd).cloned()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        limit: usize,
+        cloexec: bool,
+    ) -> SysResult<FdReservation> {
+        Ok(Reservation {
+            files: self.clone(),
+            keys: Some([self.0.lock().reserve(limit, cloexec)?]),
+        })
+    }
+
+    pub(crate) fn reserve_pair(
+        self: &Arc<Self>,
+        limit: usize,
+        cloexec: bool,
+    ) -> SysResult<Reservation<2>> {
+        let mut table = self.0.lock();
+        let first = table.reserve(limit, cloexec)?;
+        let second = match table.reserve(limit, cloexec) {
+            Ok(key) => key,
+            Err(error) => {
+                table.cancel(first);
+                return Err(error);
+            }
+        };
+        Ok(Reservation {
+            files: self.clone(),
+            keys: Some([first, second]),
+        })
+    }
+
+    pub(crate) fn duplicate_min(
+        &self,
+        old: usize,
+        minimum: Option<usize>,
+        limit: usize,
+        cloexec: bool,
+    ) -> SysResult<usize> {
+        let mut table = self.0.lock();
+        if table.opened(old).is_none() {
+            return Err(Errno::EBADF);
+        }
+        if minimum.map_or(false, |min| min >= limit) {
+            return Err(Errno::EINVAL);
+        }
+        let minimum = minimum.unwrap_or(0);
+        let advance_hint = minimum <= table.hint;
+        let fd = table.next_fd(minimum, limit)?;
+        table.grow(fd)?;
+        let file = table.opened(old).unwrap().clone();
+        table.occupy(fd, Slot::Open { file, cloexec });
+        if advance_hint {
+            table.hint = fd + 1;
+        }
+        Ok(fd)
+    }
+
+    pub(crate) fn replace_at(
+        &self,
+        old: usize,
+        new: usize,
+        limit: usize,
+        cloexec: bool,
+    ) -> SysResult<Option<Description>> {
+        let mut table = self.0.lock();
+        if new >= limit || table.opened(old).is_none() {
+            return Err(Errno::EBADF);
+        }
+        if matches!(table.slots.get(new), Some(Slot::Reserved { .. })) {
+            return Err(Errno::EBUSY);
+        }
+        table.grow(new)?;
+        let file = table.opened(old).unwrap().clone();
+        let slot = Slot::Open { file, cloexec };
+        if matches!(table.slots[new], Slot::Free) {
+            table.occupy(new, slot);
+            Ok(None)
+        } else {
+            match core::mem::replace(&mut table.slots[new], slot) {
+                Slot::Open { file, .. } => Ok(Some(file)),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Read or update flags in one lock acquisition. ioctl additionally rejects O_PATH.
+    pub(crate) fn fd_flags(&self, fd: usize, set: Option<bool>, ioctl: bool) -> SysResult<usize> {
+        let mut table = self.0.lock();
+        match table.slots.get_mut(fd) {
+            Some(Slot::Open { file, cloexec }) => {
+                if ioctl && file.as_any().is::<crate::fs::PathOpenFile>() {
+                    return Err(Errno::EBADF);
+                }
+                if let Some(set) = set {
+                    *cloexec = set;
+                }
+                Ok(*cloexec as usize)
+            }
+            _ => Err(Errno::EBADF),
+        }
+    }
+
+    pub(crate) fn detach(&self, fd: usize) -> SysResult<Description> {
+        let mut table = self.0.lock();
+        if table.opened(fd).is_none() {
+            return Err(Errno::EBADF);
+        }
+        match table.free(fd) {
+            Slot::Open { file, .. } => Ok(file),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn close_range(
+        &self,
+        first: usize,
+        last: usize,
+        cloexec: bool,
+    ) -> SysResult<Vec<Description>> {
+        let mut table = self.0.lock();
+        let range = table.range(first, last);
+        if !cloexec {
+            return table.detach_matching(range, false);
+        }
+        for slot in &mut table.slots[range] {
+            match slot {
+                Slot::Reserved { cloexec, .. } | Slot::Open { cloexec, .. } => *cloexec = true,
+                Slot::Free => (),
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn detach_cloexec(&self) -> SysResult<Vec<Description>> {
+        let mut table = self.0.lock();
+        let len = table.slots.len();
+        table.detach_matching(0..len, true)
+    }
+
+    pub(crate) fn snapshot(&self) -> SysResult<Arc<Self>> {
+        let table = self.0.lock();
+        let len = table
+            .slots
+            .iter()
+            .rposition(|slot| matches!(slot, Slot::Open { .. }))
+            .map_or(0, |fd| fd + 1);
+        let mut copy = Table::default();
+        copy.slots
+            .try_reserve_exact(len)
+            .map_err(|_| Errno::ENOMEM)?;
+        for (fd, slot) in table.slots[..len].iter().enumerate() {
+            copy.slots.push(Slot::Free);
+            if let Slot::Open { file, cloexec } = slot {
+                copy.occupy(
+                    fd,
+                    Slot::Open {
+                        file: file.clone(),
+                        cloexec: *cloexec,
+                    },
+                );
+            }
+        }
+        Ok(Arc::new(Self::new(copy)))
+    }
+
+    /// Current callers still have one Files per PCB. Retire only when that
+    /// group is done; with independent Files bindings this must follow ownership.
+    pub(crate) fn retire(&self) -> impl Iterator<Item = Description> {
+        let slots = {
+            let mut table = self.0.lock();
+            table.retired = true;
+            table.hint = 0;
+            table.used = 0;
+            core::mem::take(&mut table.slots)
+        };
+        slots.into_iter().filter_map(|slot| match slot {
+            Slot::Open { file, .. } => Some(file),
+            _ => None,
+        })
+    }
+}
+
+pub(crate) type FdReservation = Reservation<1>;
+
+/// Not clonable. Only these keys can install or cancel their reserved slots.
+#[must_use]
+pub(crate) struct Reservation<const N: usize> {
+    files: Arc<Files>,
+    keys: Option<[Key; N]>,
+}
+
+impl<const N: usize> Reservation<N> {
+    pub(crate) fn install(mut self, files: [Description; N]) -> SysResult<[usize; N]> {
+        let mut table = self.files.0.lock();
+        let keys = self.keys.unwrap();
+        let mut flags = [false; N];
+        for (key, flag) in keys.iter().zip(flags.iter_mut()) {
+            *flag = table.reserved_flags(*key).ok_or(Errno::EBADF)?;
+        }
+        for ((key, cloexec), file) in keys.iter().zip(flags).zip(files) {
+            table.slots[key.fd] = Slot::Open { file, cloexec };
+        }
+        drop(table);
+        self.keys = None;
+        Ok(keys.map(|key| key.fd))
+    }
+}
+
+impl<const N: usize> Drop for Reservation<N> {
+    fn drop(&mut self) {
+        if let Some(keys) = self.keys {
+            let mut table = self.files.0.lock();
+            for key in keys {
+                table.cancel(key);
+            }
+        }
+    }
+}

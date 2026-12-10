@@ -331,7 +331,6 @@ impl SocketFile {
     pub(crate) fn accept(
         &self,
         nonblock: bool,
-        have_fd: impl Fn() -> bool,
     ) -> SysResult<(Arc<Self>, IpEndpoint)> {
         self.wait(0, true, |net, state| {
             if self.kind != Kind::Tcp {
@@ -341,9 +340,6 @@ impl SocketFile {
                 return Err(Errno::EINVAL);
             }
             let handle = state.ready_listener(net).ok_or(Errno::EAGAIN)?;
-            if !have_fd() {
-                return Err(Errno::EMFILE);
-            }
             let replacement = net.allocate(Kind::Tcp, state.receive_limit, state.send_limit)?;
             net.listen(replacement, state.bound.unwrap()).unwrap();
             net.tcp_listeners.remove(&handle);

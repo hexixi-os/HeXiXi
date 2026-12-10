@@ -1,4 +1,5 @@
 mod context;
+pub(crate) mod files;
 mod id;
 mod manager;
 mod process;
@@ -125,7 +126,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     }
     let linux_thread = task.linux_thread;
     drop(take_current_task());
-    let (notify_group, last_thread, status, file) = {
+    let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
         let notify = (group || tid == 0 && process_inner.legacy_thread_exit)
             && process_inner.group_exit.is_none();
@@ -142,14 +143,16 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         task_inner.buffered_io = None;
         task_inner.user_io_frames.clear();
         let file = task_inner.user_io_file.take();
+        let reservation = task_inner.fd_reservation.take();
         drop(task_inner);
         // Mark the exit and count surviving threads in the same PCB critical section.
         let last_thread = process_inner.thread_count() == 0;
         if !last_thread && linux_thread {
             drop(process_inner.tasks[tid].take());
         }
-        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file)
+        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation)
     };
+    drop(reservation);
     drop(file);
     if notify_group && !last_thread {
         crate::syscall::signal::terminate_thread_group(&process);
@@ -238,6 +241,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         // otherwise they will be deallocated twice
         let mut recycle_res = Vec::<TaskUserRes>::new();
         let mut pinned_files = Vec::new();
+        let mut reservations = Vec::new();
         for task in process_inner.tasks.iter().filter(|t| t.is_some()) {
             let task = task.as_ref().unwrap();
             // Unlink waits before dropping an in-flight file, which can wake its peer.
@@ -246,6 +250,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             task_inner.buffered_io = None;
             task_inner.user_io_frames.clear();
             pinned_files.extend(task_inner.user_io_file.take());
+            reservations.extend(task_inner.fd_reservation.take());
             if let Some(res) = task_inner.res.take() {
                 recycle_res.push(res);
             }
@@ -255,6 +260,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         // for now to avoid deadlock/double borrow problem.
         drop(process_inner);
         recycle_res.clear();
+        drop(reservations);
         drop(pinned_files);
 
         let mut process_inner = process.inner_exclusive_access();
@@ -262,7 +268,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.cmdline = None;
         // deallocate other data in user space i.e. program code/data section
         process_inner.memory_set.recycle_data_pages();
-        let old_fds = core::mem::take(&mut process_inner.fd_table);
+        let old_fds = process_inner.files.retire();
         let old_shm = core::mem::take(&mut process_inner.shm_attachments);
         // remove all tasks
         process_inner.tasks.clear();
@@ -272,9 +278,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         }
         crate::syscall::lock::release_process_locks(pid);
         crate::syscall::sysvipc::on_process_exit(pid, &old_shm);
-        for file in old_fds.into_iter().flatten() {
-            crate::syscall::lock::on_file_closed(pid, &file);
-        }
+        crate::syscall::fs::notify_file_closes(&process, old_fds, false);
     }
     drop(process);
     // Retain the current stack even if another hart removes the task from the PCB.

@@ -377,7 +377,8 @@ pub(crate) fn has_shared_writable_mapping(identity: (u64, u64)) -> bool {
 }
 
 pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -> bool {
-    for process in PID2PCB.read().values() {
+    let processes: Vec<_> = PID2PCB.read().values().cloned().collect();
+    for process in processes {
         let inner = process.inner_exclusive_access();
         if inner.is_zombie {
             continue;
@@ -388,7 +389,9 @@ pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -
         if dev.map_or(false, |device| inner.memory_set.has_device_mapping(device)) {
             return true;
         }
-        for file in inner.fd_table.iter().flatten() {
+        let files = inner.files.clone();
+        drop(inner);
+        for file in files.open_files(|_| true) {
             if file.dentry().map_or(false, |dentry| dentry.path_from(root).is_some()) {
                 return true;
             }

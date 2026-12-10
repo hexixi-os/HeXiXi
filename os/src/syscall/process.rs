@@ -807,14 +807,10 @@ pub fn sys_mmap(
     }
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
     let backing = if flags & MAP_ANONYMOUS != 0 {
         VmaBacking::anonymous(shared)
     } else {
-        let file = match inner.fd_table.get(fd).and_then(|file| file.as_ref()) {
-            Some(file) => file.clone(),
-            None => return Err(Errno::EBADF),
-        };
+        let file = process.files().lookup(fd).ok_or(Errno::EBADF)?;
         if !file.readable() {
             return Err(Errno::EACCES);
         }
@@ -830,6 +826,7 @@ pub fn sys_mmap(
     if !backing.allows(permissions) {
         return Err(Errno::EACCES);
     }
+    let mut inner = process.inner_exclusive_access();
     let range = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         let range = match page_range(addr, size) {
             Some(range) if addr >= PAGE_SIZE => range,
@@ -1386,20 +1383,11 @@ pub fn sys_pselect6(
             final_w.fill(0);
             final_e.fill(0);
             let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::OpenFile>>> = {
-                let process = current_process();
-                let inner = process.inner_exclusive_access();
-                (0..nfds)
-                    .map(|fd| {
-                        let want = req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
-                            || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
-                            || req_e.as_ref().map_or(false, |e| fdset_get(e, fd));
-                        if want {
-                            inner.fd_table.get(fd).and_then(|f| f.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+                current_process().files().select_files(nfds, |fd| {
+                    req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
+                        || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
+                        || req_e.as_ref().map_or(false, |e| fdset_get(e, fd))
+                })
             };
             let mut nready = 0usize;
             for fd in 0..nfds {

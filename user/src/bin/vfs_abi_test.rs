@@ -6,7 +6,7 @@ extern crate user_lib;
 
 use core::arch::asm;
 use core::convert::TryInto;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, read, sleep, waitpid, write};
 
 const CWD: usize = (-100isize) as usize;
@@ -508,8 +508,215 @@ fn test_shared_futex() {
     assert_eq!(unlink(CWD, "/dev/shm/futex.bin\0"), 0);
 }
 
+const O_CLOEXEC: usize = 0o2000000;
+
+fn fd_flags(fd: usize) -> isize {
+    syscall(25, [fd, 1, 0, 0]) // F_GETFD
+}
+
+fn first_free(source: usize) -> usize {
+    let fd = syscall(23, [source, 0, 0, 0]);
+    assert!(fd >= 0);
+    assert_eq!(close(fd as usize), 0);
+    fd as usize
+}
+
+fn test_fd_table() {
+    let path = "/tmp/fd-table-test\0";
+    let fd = open_at(CWD, path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(write(fd, b"abc"), 3);
+    let dup = syscall(23, [fd, 0, 0, 0]);
+    assert!(dup >= 0);
+    let dup = dup as usize;
+    assert_eq!(fd_flags(fd), 1);
+    assert_eq!(fd_flags(dup), 0);
+    assert_eq!(syscall(24, [usize::MAX, dup, O_CLOEXEC, 0]), -9);
+    assert_eq!(fd_flags(dup), 0, "invalid dup3 source changed its target");
+    assert_eq!(syscall(62, [fd, 0, 0, 0]), 0);
+    let mut byte = [0u8; 1];
+    assert_eq!(read(dup, &mut byte), 1);
+    assert_eq!(&byte, b"a");
+    assert_eq!(read(fd, &mut byte), 1);
+    assert_eq!(&byte, b"b", "dup must share the open offset");
+    assert_eq!(syscall(29, [dup, 0x5451, 0, 0]), 0); // FIOCLEX
+    assert_eq!(fd_flags(dup), 1);
+    assert_eq!(syscall(29, [dup, 0x5450, 0, 0]), 0); // FIONCLEX
+    assert_eq!(fd_flags(dup), 0);
+
+    let first = first_free(fd);
+    let mut old_limits = [0usize; 2];
+    assert_eq!(syscall(261, [0, 7, 0, old_limits.as_mut_ptr() as usize]), 0);
+    let limit = [first, old_limits[1]];
+    assert_eq!(syscall(261, [0, 7, limit.as_ptr() as usize, 0]), 0);
+    assert_eq!(open_at(CWD, path, O_RDWR | 0o1000), -24); // O_TRUNC, EMFILE
+    assert_eq!(open_at(CWD, "/tmp/fd-should-not-exist\0", O_CREAT | O_RDWR), -24);
+    assert_eq!(syscall(62, [fd, 0, 0, 0]), 0);
+    let mut data = [0u8; 3];
+    assert_eq!(read(fd, &mut data), 3);
+    assert_eq!(&data, b"abc", "EMFILE must not truncate an existing file");
+
+    let limit = [first + 1, old_limits[1]];
+    assert_eq!(syscall(261, [0, 7, limit.as_ptr() as usize, 0]), 0);
+    let mut pair = [-1i32; 2];
+    let out = pair.as_mut_ptr() as usize;
+    assert_eq!(syscall(59, [out, O_CLOEXEC, 0, 0]), -24);
+    assert_eq!(syscall(199, [1, 1 | O_CLOEXEC, 0, out]), -24);
+    assert_eq!(pair, [-1, -1]);
+    assert_eq!(first_free(fd), first, "pair failure leaked a descriptor");
+    assert_eq!(syscall(261, [0, 7, old_limits.as_ptr() as usize, 0]), 0);
+    assert_eq!(open_at(CWD, "/tmp/fd-should-not-exist\0", 0), -2);
+    assert_eq!(open_at(CWD, path, O_DIRECTORY), -20);
+    assert_eq!(syscall(59, [1, 0, 0, 0]), -14);
+    assert_eq!(syscall(199, [1, 1, 0, 1]), -14);
+    assert_eq!(first_free(fd), first, "fd leaked on validation or VFS failure");
+    for (number, args) in [(59, [out, O_CLOEXEC, 0, 0]), (199, [1, 1 | O_CLOEXEC, 0, out])] {
+        assert_eq!(syscall(number, args), 0);
+        assert_eq!(pair[0], first as i32);
+        assert!(pair[1] > pair[0]);
+        for endpoint in pair {
+            assert_eq!(fd_flags(endpoint as usize), 1);
+            assert_eq!(close(endpoint as usize), 0);
+        }
+    }
+
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(close(dup), 0);
+        assert_eq!(syscall(25, [fd, 2, 0, 0]), 0); // F_SETFD
+        assert_eq!(fd_flags(fd), 0);
+        assert_eq!(syscall(24, [fd, 73, O_CLOEXEC, 0]), 73);
+        assert_eq!(syscall(24, [fd, 74, 0, 0]), 74);
+        let argv = [b"/vfs_abi_test\0".as_ptr(), b"fd-exec\0".as_ptr(), core::ptr::null()];
+        assert_eq!(user_lib::exec("/tmp/nonexistent-exec\0", &argv), -2);
+        assert_eq!(fd_flags(73), 1, "failed exec changed CLOEXEC state");
+        let error = user_lib::exec("/vfs_abi_test\0", &argv);
+        panic!("fd exec test returned {}", error);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(fd_flags(fd), 1);
+    assert_eq!(fd_flags(dup), 0);
+    assert_eq!(syscall(436, [dup, dup, 2 | 4, 0]), 0); // private UNSHARE | CLOEXEC
+    assert_eq!(fd_flags(dup), 1);
+    assert_eq!(close(dup), 0);
+    assert_eq!(close(fd), 0);
+    assert_eq!(unlink(CWD, path), 0);
+    println!("fd-table-abi-ok");
+}
+
+extern "C" fn accept_worker(listener: usize) -> ! {
+    exit(syscall(242, [listener, 0, 0, 0]) as i32);
+}
+
+fn test_fd_reservation() {
+    let addr = [1u8, 0, 0, b'f', b'd', b'-', b't', b'e', b's', b't'];
+    let listener = syscall(198, [1, 1, 0, 0]);
+    let client = syscall(198, [1, 1, 0, 0]);
+    assert!(listener >= 0 && client >= 0);
+    let (listener, client) = (listener as usize, client as usize);
+    assert_eq!(syscall(200, [listener, addr.as_ptr() as usize, addr.len(), 0]), 0);
+    assert_eq!(syscall(201, [listener, 1, 0, 0]), 0);
+    let first = first_free(listener);
+    // accept cannot finish until connect below. Probe the first two free slots:
+    // the parent temporarily occupies at most one, so the worker must choose
+    // one of these two (the second may be a sparse target).
+    let second = syscall(25, [listener, 0, first + 1, 0]); // F_DUPFD
+    assert!(second > first as isize);
+    assert_eq!(close(second as usize), 0);
+    let second = second as usize;
+    let thread = user_lib::thread_create(accept_worker as *const () as usize, listener);
+    assert!(thread > 0);
+    let deadline = get_monotonic_ms() + 2000;
+    let reserved = 'probe: loop {
+        for target in [first, second] {
+            match syscall(24, [listener, target, 0, 0]) {
+                -16 => break 'probe target, // EBUSY: reserved, not yet open
+                fd if fd == target as isize => assert_eq!(close(target), 0),
+                other => panic!("dup3 during accept: {}", other),
+            }
+        }
+        assert!(get_monotonic_ms() < deadline, "accept did not reserve a descriptor");
+        user_lib::yield_();
+    };
+    assert_eq!(fd_flags(reserved), -9);
+    assert_eq!(close(reserved), -9);
+    assert_eq!(syscall(436, [reserved, reserved, 0, 0]), 0);
+    assert_eq!(syscall(24, [listener, reserved, 0, 0]), -16);
+    assert_eq!(syscall(436, [listener, listener, 2 | 4, 0]), -95);
+    assert_eq!(fd_flags(listener), 0, "unsupported unshare must not affect shared slots");
+    assert_eq!(syscall(436, [reserved, reserved, 4, 0]), 0);
+    let next = syscall(25, [listener, 0, reserved, 0]);
+    assert!(next > reserved as isize);
+    assert_eq!(close(next as usize), 0);
+    assert_eq!(syscall(203, [client, addr.as_ptr() as usize, addr.len(), 0]), 0);
+    assert_eq!(user_lib::waittid(thread as usize), reserved as isize);
+    assert_eq!(fd_flags(reserved), 1, "install lost CLOEXEC set during reservation");
+    assert_eq!(close(reserved), 0);
+    assert_eq!(syscall(25, [listener, 4, 0o4000, 0]), 0); // F_SETFL / O_NONBLOCK
+    assert_eq!(syscall(242, [listener, 0, 0, 0]), -11);
+    assert_eq!(first_free(listener), first, "failed accept leaked its reservation");
+    assert_eq!(close(client), 0);
+    assert_eq!(close(listener), 0);
+    println!("fd-reservation-abi-ok");
+}
+
+const OPEN_WORKERS: usize = 4;
+const OPEN_ROUNDS: usize = 48;
+const OPEN_FILE: &str = "/tmp/fd-concurrent-open\0";
+static OPENED: AtomicUsize = AtomicUsize::new(0);
+static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+fn open_barrier(count: &AtomicUsize, total: usize) {
+    count.fetch_add(1, Ordering::AcqRel);
+    while count.load(Ordering::Acquire) < total {
+        user_lib::yield_();
+    }
+}
+
+extern "C" fn open_worker(_: usize) -> ! {
+    for round in 1..=OPEN_ROUNDS {
+        let fd = open_at(CWD, OPEN_FILE, 0);
+        assert!(fd >= 0);
+        let fd = fd as usize;
+        open_barrier(&OPENED, round * OPEN_WORKERS);
+        let mut byte = [0u8; 1];
+        assert_eq!(read(fd, &mut byte), 1, "concurrent opens reused a live descriptor");
+        assert_eq!(&byte, b"x");
+        assert_eq!(close(fd), 0);
+        open_barrier(&CLOSED, round * OPEN_WORKERS);
+    }
+    exit(0);
+}
+
+fn test_concurrent_open() {
+    let fd = open_at(CWD, OPEN_FILE, O_CREAT | O_EXCL | O_RDWR);
+    assert!(fd >= 0);
+    assert_eq!(write(fd as usize, b"x"), 1);
+    assert_eq!(close(fd as usize), 0);
+    let mut tids = [0; OPEN_WORKERS];
+    for tid in &mut tids {
+        *tid = user_lib::thread_create(open_worker as *const () as usize, 0);
+        assert!(*tid > 0);
+    }
+    for tid in tids {
+        assert_eq!(user_lib::waittid(tid as usize), 0);
+    }
+    assert_eq!(unlink(CWD, OPEN_FILE), 0);
+    println!("fd-concurrent-open-ok");
+}
+
 #[no_mangle]
-fn main() -> i32 {
+fn main(_argc: usize, args: &[&str]) -> i32 {
+    if args.get(1) == Some(&"fd-exec") {
+        assert_eq!(fd_flags(73), -9);
+        assert_eq!(fd_flags(74), 0);
+        println!("fd-exec-abi-ok");
+        return 0;
+    }
     let dir = open_at(CWD, "/fixture\0", O_DIRECTORY);
     assert!(dir >= 0);
     let dir = dir as usize;
@@ -652,6 +859,9 @@ fn main() -> i32 {
     test_signalfd_poll();
     test_shm_replacement();
     test_flock_release();
+    test_fd_table();
+    test_concurrent_open();
+    test_fd_reservation();
 
     println!("vfs-abi-test-ok");
     0
