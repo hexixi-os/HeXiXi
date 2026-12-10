@@ -36,7 +36,7 @@ pub(crate) struct ForkOptions {
     pub(crate) clear_sighand: bool,
     pub(crate) share_files: bool,
     pub(crate) share_mm: bool,
-    pub(crate) vfork_fallback: bool,
+    pub(crate) vfork_completion: Option<Arc<super::VforkCompletion>>,
     pub(crate) set_parent_tid: Option<usize>,
     pub(crate) set_child_tid: Option<usize>,
     pub(crate) clear_child_tid: Option<usize>,
@@ -528,13 +528,14 @@ impl ProcessControlBlock {
             trap_handler as *const () as usize,
         );
         *task.inner_exclusive_access().get_trap_cx() = trap_cx;
+        task.complete_vfork();
         Ok(())
     }
 
     /// Create one task in a new thread group, with a private or shared Mm.
     pub(crate) fn fork(self: &Arc<Self>, options: ForkOptions) -> SysResult<usize> {
         let ForkOptions {
-            stack, tls, exit_signal, clear_sighand, share_files, share_mm, vfork_fallback,
+            stack, tls, exit_signal, clear_sighand, share_files, share_mm, vfork_completion,
             set_parent_tid, set_child_tid, clear_child_tid, pid,
         } = options;
         #[cfg(feature = "elf_startup_stats")]
@@ -543,9 +544,7 @@ impl ProcessControlBlock {
         let caller = super::current_task().unwrap();
         let parent_mm = caller.mm();
         let parent = self.inner_exclusive_access();
-        if parent.group_exit.is_some()
-            || vfork_fallback && (parent.tasks.iter().flatten().count() != 1 || caller.linux_tid() != self.getpid())
-        {
+        if parent.group_exit.is_some() {
             return Err(Errno::EAGAIN);
         }
         let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
@@ -654,6 +653,7 @@ impl ProcessControlBlock {
         task_inner.alt_stack = alt_stack;
         task_inner.sched = sched;
         task_inner.set_child_tid = set_child_tid;
+        task_inner.vfork_completion = vfork_completion;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
         *trap_cx = parent_cx;

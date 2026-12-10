@@ -6,6 +6,8 @@ mod process;
 mod processor;
 mod signal;
 mod switch;
+mod vfork;
+pub(crate) use vfork::VforkCompletion;
 #[allow(clippy::module_inception)]
 mod task;
 pub(crate) use task::BufferedIo;
@@ -150,6 +152,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     // through its original Mm before marking it exited, without the TCB lock.
     let mapping = task.inner_exclusive_access().res.as_mut().and_then(TaskUserRes::take_mapping);
     drop(mapping);
+    task.complete_vfork();
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
         let notify = (group || tid == 0 && process_inner.legacy_thread_exit)

@@ -179,10 +179,6 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         crate::mm::prepare_user_write(token, args.pidfd as *mut i32).ok_or(Errno::EFAULT)?;
         return Err(Errno::EOPNOTSUPP);
     }
-    // Preserve the libc fallback for the still unsupported clone3 vfork path.
-    if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM | CLONE_VFORK && flags & CLONE_THREAD == 0 {
-        return Err(Errno::EINVAL);
-    }
     if flags & (CLONE_INTO_CGROUP | CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID) != 0
     {
         return Err(Errno::EOPNOTSUPP);
@@ -198,9 +194,9 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
         return Err(Errno::EINVAL);
     }
-    // The newly supported shared-Mm process clone honors its requested signal.
-    // Keep the historic waitable-child convention for the CoW fallback paths.
-    let exit_signal = if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM {
+    // Honor the signal on the new sharing and vfork paths. Keep the historic
+    // waitable-child convention for the legacy plain CoW path.
+    let exit_signal = if flags & (CLONE_VM | CLONE_VFORK) != 0 {
         exit_signal
     } else {
         17
@@ -242,15 +238,18 @@ fn clone_task(
         if flags & !FORK_ALLOWED != 0 {
             return Err(Errno::EINVAL);
         }
-        // Do not extend the legacy vfork fallback to new sharing combinations.
-        if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let share_mm = flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0;
-        if share_mm && (stack == 0 || stack >= crate::mm::USER_END) {
+        let vfork = flags & CLONE_VFORK != 0;
+        let share_mm = flags & CLONE_VM != 0;
+        if share_mm && (stack >= crate::mm::USER_END || stack == 0 && !vfork) {
             return Err(Errno::EINVAL);
         }
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
+        let (vfork_completion, vfork_wait) = if vfork {
+            let (completion, wait) = crate::task::VforkCompletion::register();
+            (Some(completion), Some(wait))
+        } else {
+            (None, None)
+        };
         let child_pid = crate::task::current_process().fork(ForkOptions {
             stack,
             tls: (flags & CLONE_SETTLS != 0).then_some(tls),
@@ -258,14 +257,19 @@ fn clone_task(
             clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0,
             share_files: flags & CLONE_FILES != 0,
             share_mm,
-            vfork_fallback: flags & CLONE_VFORK != 0,
+            vfork_completion,
             set_parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(ptid),
             set_child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             clear_child_tid: (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,
         })?;
-        if flags & CLONE_VFORK != 0 {
-            crate::task::suspend_current_and_run_next();
+        if let Some(wait) = vfork_wait {
+            if wait.wait().is_err() {
+                // Only SIGKILL/group exit can cancel after publication. Do
+                // not return EINTR to user code with a live child it cannot identify.
+                crate::task::exit_current_by_signal(9);
+                return Err(Errno::EINTR);
+            }
         }
         return Ok(child_pid);
     }

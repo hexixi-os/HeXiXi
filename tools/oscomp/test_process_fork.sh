@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMP CoW fork, CLONE_VM across TGIDs, exec/exit isolation and rollback.
+# SMP CoW fork, CLONE_VM across TGIDs, exec/exit isolation, vfork and rollback.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -49,6 +49,11 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'shared-vm-exit-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-new-image-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-parent-survives-exec-abi-ok' "$log" ||
+   ! grep -aqF 'vfork-exit-caller-abi-ok' "$log" ||
+   ! grep -aqF 'vfork-new-image-abi-ok' "$log" ||
+   ! grep -aqF 'vfork-exec-caller-abi-ok' "$log" ||
+   ! grep -aqF 'vfork-fast-exit-abi-ok' "$log" ||
+   ! grep -aqF 'vfork-kill-caller-abi-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi

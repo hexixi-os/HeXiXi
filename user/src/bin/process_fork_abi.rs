@@ -7,6 +7,9 @@ extern crate user_lib;
 #[path = "process_fork_abi/shared_vm.rs"]
 mod shared_vm;
 
+#[path = "process_fork_abi/vfork.rs"]
+mod vfork;
+
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, yield_};
@@ -144,6 +147,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         shared_vm::check_new_image();
         return 0;
     }
+    if args.get(1) == Some(&"vfork-exec") {
+        vfork::check_new_image();
+        return 0;
+    }
     let fd = open("/dev/null\0", 0);
     assert!(fd >= 0);
     let tid = thread_create(worker as *const () as usize, fd as usize);
@@ -165,5 +172,6 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     assert_eq!(fd_flags(PRIVATE_FD), -9);
     assert_eq!(close(fd as usize), 0);
     shared_vm::run();
+    vfork::run();
     0
 }

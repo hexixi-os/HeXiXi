@@ -704,6 +704,16 @@ pub(crate) fn current_wait_interrupted() -> bool {
     interrupts_wait(&current_task().unwrap(), crate::timer::get_time_ms())
 }
 
+/// A published vfork cannot report an ordinary EINTR: its child is alive and
+/// may still be using the caller's stack. Abort only when the caller must die.
+pub(crate) fn vfork_wait_cancelled() -> bool {
+    let process = current_process();
+    let task = current_task().unwrap();
+    let group = process.inner_exclusive_access();
+    group.group_exit.is_some()
+        || (group.signal_pending | task.inner_exclusive_access().pending_signals) & signal_bit(9) != 0
+}
+
 fn queue_thread(info: SignalInfo) {
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();

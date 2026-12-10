@@ -97,6 +97,13 @@ impl TaskControlBlock {
         self.files.lock().take()
     }
 
+    pub(super) fn complete_vfork(&self) {
+        let completion = self.inner_exclusive_access().vfork_completion.take();
+        if let Some(completion) = completion {
+            completion.complete();
+        }
+    }
+
     pub(crate) fn mm(&self) -> Arc<crate::mm::Mm> {
         self.inner_exclusive_access().res.as_ref().and_then(TaskUserRes::mm)
             .expect("running task without an address space").clone()
@@ -146,6 +153,7 @@ pub struct TaskControlBlockInner {
     pub(crate) pending_wakeup: bool,
     pub(crate) wait_interruptible: bool,
     pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
+    pub(super) vfork_completion: Option<Arc<super::VforkCompletion>>,
     pub exit_code: Option<i32>,
     /// CLONE_CHILD_CLEARTID 的地址：线程退出时把它清零
     pub clear_child_tid: usize,
@@ -246,6 +254,7 @@ impl TaskControlBlock {
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
+                    vfork_completion: None,
                     exit_code: None,
                     clear_child_tid: 0,
                     set_child_tid: None,
