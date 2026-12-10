@@ -184,6 +184,16 @@ extern "C" fn contender(mode: usize) -> ! {
     leader_exec(b"exec-contended\0", tid, 0);
 }
 
+extern "C" fn files_peer(gate: usize) -> ! {
+    let mut buf = [0; 1];
+    assert_eq!(read(gate, &mut buf), 1);
+    assert_eq!(buf, *b"g");
+    assert_eq!(fd_flags(CLOEXEC), 1, "exec changed another group's table");
+    assert_eq!(fd_flags(SURVIVES), 0);
+    assert_eq!(close(SURVIVES), 0);
+    exit(0);
+}
+
 pub(super) fn run() {
     for mode in 0..2 {
         let pid = fork();
@@ -234,6 +244,28 @@ pub(super) fn run() {
         assert!(tid > 0);
         wait_until(|| READY.load(Ordering::Acquire));
         leader_exec(b"exec-vfork-sibling\0", tid as usize, fds[1] as usize);
+    }
+    check_child(pid);
+
+    let pid = fork();
+    if pid == 0 {
+        let null = open("/dev/null\0", 0);
+        assert!(null >= 0);
+        assert_eq!(
+            syscall(24, [null as usize, SURVIVES, 0, 0]),
+            SURVIVES as isize
+        );
+        assert_eq!(
+            syscall(24, [null as usize, CLOEXEC, 0x80000, 0]),
+            CLOEXEC as isize
+        );
+        let mut gate = [-1; 2];
+        assert_eq!(pipe(&mut gate), 0);
+        const CLONE_FILES: usize = 0x400;
+        assert!(spawn(CLONE_FILES | 17, 1, files_peer, gate[0] as usize) > 0);
+        let tid = spawn(THREAD | CLONE_FILES, 0, quick_thread, 0);
+        assert!(tid > 0);
+        leader_exec(b"exec-shared-files\0", tid as usize, gate[1] as usize);
     }
     check_child(pid);
 
@@ -307,6 +339,20 @@ pub(super) fn check_convergence(args: &[&str]) {
             assert!(waitpid(usize::MAX, &mut status) > 0);
             assert_eq!(status, 0);
             println!("exec-vfork-sibling-abi-ok");
+        }
+        "exec-shared-files" => {
+            assert_eq!(fd_flags(CLOEXEC), -9);
+            assert_eq!(fd_flags(SURVIVES), 0);
+            assert_eq!(write(extra, b"g"), 1);
+            let mut status = -1;
+            assert!(waitpid(usize::MAX, &mut status) > 0);
+            assert_eq!(status, 0);
+            assert_eq!(
+                fd_flags(SURVIVES),
+                0,
+                "new image kept sharing the old binding"
+            );
+            println!("exec-shared-files-abi-ok");
         }
         "exec-contended" => println!("exec-one-winner-abi-ok"),
         "exec-kill" => loop {

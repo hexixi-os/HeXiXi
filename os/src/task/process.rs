@@ -399,15 +399,17 @@ impl ProcessControlBlock {
         let n = short.len().min(15);
         comm[..n].copy_from_slice(&short[..n]);
         let members = alloc::vec![Some(task.clone())];
-        self.flush_tty();
-
+        let mut exec_files = task.prepare_exec_files()?;
+        let mm = Mm::new(memory, heap_base);
         let owner = task.linux_tid();
+        let exec_owner = ExecOwner { tid: owner, waiters: HxWaitQueue::new() };
+        self.flush_tty();
         let retired_live_siblings = {
             let mut group = self.inner_exclusive_access();
             if !group.accepts_new_tasks() {
                 return Err(Errno::EBUSY);
             }
-            group.exec_owner = Some(ExecOwner { tid: owner, waiters: HxWaitQueue::new() });
+            group.exec_owner = Some(exec_owner);
             let mut requested = false;
             for sibling in group.tasks.iter().flatten().filter(|sibling| !Arc::ptr_eq(sibling, &task)) {
                 if sibling.inner_exclusive_access().exit_code.is_none() {
@@ -437,34 +439,35 @@ impl ProcessControlBlock {
         // to the new image, just like descriptor changes before convergence.
         for (i, value) in ids.into_iter().enumerate() {
             let addr = identity_auxv + i * 2 * core::mem::size_of::<usize>();
-            write_user(memory.token(), addr as *mut usize, value as usize);
+            write_user(mm.token(), addr as *mut usize, value as usize);
         }
 
-        // Snapshot after siblings stop changing the caller's shared table.
-        // A cross-group sharer may still grow it, so this can fail even now.
-        let (files_id, close_fds) = match task.apply_files(true, Files::detach_cloexec) {
-            Ok(files) => files,
-            Err(error) => {
-                if retired_live_siblings {
-                    // The old image is no longer viable. Unwind the syscall,
-                    // but force a group exit before it can return to userspace.
-                    crate::syscall::signal::terminate_thread_group(self);
-                } else {
-                    self.inner_exclusive_access().exec_owner = None;
-                }
-                return Err(error);
-            }
-        };
-        let mm = Mm::new(memory, heap_base);
-        let (old_mm, old_mapping, old_tid, retired, vfork) = {
+        let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files) = loop {
             let mut group = self.inner_exclusive_access();
             if group.group_exit.is_some() {
-                drop(group);
-                crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
                 return Err(Errno::EINTR);
             }
             debug_assert_eq!(group.exec_owner.as_ref().map(|entry| entry.tid), Some(owner));
             debug_assert!(group.siblings_quiescent(&task));
+            let (files_id, old_files) = match task.install_exec_files(&mut exec_files) {
+                Ok(installed) => installed,
+                Err(capacity) => {
+                    // A sharer can open more fds or change flags after planning.
+                    // Do not freeze their table or allocate under the PCB lock.
+                    drop(group);
+                    if let Err(error) = exec_files.reserve(capacity) {
+                        if retired_live_siblings {
+                            // The old image is no longer viable. Unwind the
+                            // syscall, but force a group exit before user mode.
+                            crate::syscall::signal::terminate_thread_group(self);
+                        } else {
+                            self.inner_exclusive_access().exec_owner = None;
+                        }
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
             let slot = task.inner_exclusive_access().res.as_ref().unwrap().tid;
             let mut retired = core::mem::replace(&mut group.tasks, members);
             let survivor = retired[slot].take().unwrap();
@@ -509,7 +512,7 @@ impl ProcessControlBlock {
                 }
             }
             group.exec_owner = None;
-            (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take())
+            break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(), files_id, old_files);
         };
         // Release leases, TID reservations and stack owners only after publication.
         drop(retired);
@@ -517,7 +520,8 @@ impl ProcessControlBlock {
         old_mm.group_leaving(self.getpid());
         drop(old_mapping);
         drop(old_mm);
-        crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
+        drop(old_files);
+        crate::syscall::fs::notify_file_closes(self, files_id, exec_files.into_closed(), false);
         if let Some(completion) = vfork {
             completion.complete();
         }

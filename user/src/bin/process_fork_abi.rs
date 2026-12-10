@@ -158,7 +158,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         exec_handoff::check_new_image(args);
         return 0;
     }
-    if matches!(args.get(1).copied(), Some("exec-blocked" | "exec-vfork-sibling" | "exec-contended" | "exec-race" | "exec-kill")) {
+    if matches!(args.get(1).copied(), Some("exec-blocked" | "exec-vfork-sibling" | "exec-shared-files" | "exec-contended" | "exec-race" | "exec-kill")) {
         exec_handoff::check_convergence(args);
         return 0;
     }

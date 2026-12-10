@@ -18,20 +18,42 @@ static NEXT_FILES_ID: AtomicUsize = AtomicUsize::new(1);
 /// One Arc per task binding (or child under construction). Transient accesses
 /// hold Arc<Files>, not this owner: they cannot keep a dead task's slots alive.
 /// Move the binding out before dropping it; final close can call into the VFS.
-pub(crate) struct FileBinding(Arc<Files>);
+pub(crate) struct FileBinding {
+    files: Arc<Files>,
+    installed: bool,
+}
 
 impl FileBinding {
     pub(super) fn new(files: Arc<Files>) -> Arc<Self> {
-        Arc::new(Self(files))
+        Arc::new(Self {
+            files,
+            installed: true,
+        })
     }
 
     pub(crate) fn table(&self) -> &Arc<Files> {
-        &self.0
+        &self.files
+    }
+
+    fn exec_draft(table: Table) -> Arc<Self> {
+        Arc::new(Self {
+            files: Files::new(table),
+            installed: false,
+        })
+    }
+
+    // Neither the future binding nor its table has been published or cloned.
+    fn uninstalled(&mut self) -> &mut Table {
+        debug_assert!(!self.installed);
+        Arc::get_mut(&mut self.files).unwrap().0.get_mut()
     }
 }
 
 impl Drop for FileBinding {
     fn drop(&mut self) {
+        if !self.installed {
+            return;
+        }
         let files = self.table();
         let closed = files.retire();
         crate::syscall::lock::release_files_locks(files.id());
@@ -170,32 +192,165 @@ impl Table {
         first.min(len)..last.saturating_add(1).min(len)
     }
 
-    fn detach_matching(
+    fn is_close_candidate(slot: &Slot, cloexec_only: bool) -> bool {
+        matches!(slot, Slot::Open { cloexec, .. } if *cloexec || !cloexec_only)
+    }
+
+    fn close_count(&self, range: Range<usize>, cloexec_only: bool) -> usize {
+        self.slots[range]
+            .iter()
+            .filter(|slot| Self::is_close_candidate(slot, cloexec_only))
+            .count()
+    }
+
+    fn detach_into(
         &mut self,
         range: Range<usize>,
         cloexec_only: bool,
-    ) -> SysResult<Vec<Description>> {
-        let matches = |slot: &Slot| match slot {
-            Slot::Open { cloexec, .. } => *cloexec || !cloexec_only,
-            _ => false,
-        };
-        let count = self.slots[range.clone()]
-            .iter()
-            .filter(|slot| matches(slot))
-            .count();
-        let mut detached = Vec::new();
-        detached
-            .try_reserve_exact(count)
-            .map_err(|_| Errno::ENOMEM)?;
+        detached: &mut Vec<Description>,
+    ) {
         for fd in range {
-            if matches(&self.slots[fd]) {
+            if Self::is_close_candidate(&self.slots[fd], cloexec_only) {
                 if let Slot::Open { file, .. } = self.free(fd) {
                     detached.push(file);
                 }
             }
         }
+    }
+
+    fn detach_matching(
+        &mut self,
+        range: Range<usize>,
+        cloexec_only: bool,
+    ) -> SysResult<Vec<Description>> {
+        let count = self.close_count(range.clone(), cloexec_only);
+        let mut detached = Vec::new();
+        detached
+            .try_reserve_exact(count)
+            .map_err(|_| Errno::ENOMEM)?;
+        self.detach_into(range, cloexec_only, &mut detached);
         Ok(detached)
     }
+
+    fn open_span(&self) -> usize {
+        self.slots
+            .iter()
+            .rposition(|slot| matches!(slot, Slot::Open { .. }))
+            .map_or(0, |fd| fd + 1)
+    }
+
+    fn copy_open_prefix(&self, len: usize, copy: &mut Self) {
+        debug_assert!(copy.slots.is_empty() && copy.slots.capacity() >= len);
+        for (fd, slot) in self.slots[..len].iter().enumerate() {
+            copy.slots.push(Slot::Free);
+            if let Slot::Open { file, cloexec } = slot {
+                copy.occupy(
+                    fd,
+                    Slot::Open {
+                        file: file.clone(),
+                        cloexec: *cloexec,
+                    },
+                );
+            }
+        }
+    }
+
+    fn exec_capacity(&self, shared: bool) -> ExecFdCapacity {
+        let span = self.open_span();
+        ExecFdCapacity {
+            slots: if shared { span } else { 0 },
+            closes: self.close_count(0..span, true),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ExecFdCapacity {
+    slots: usize,
+    closes: usize,
+}
+
+/// Capacity only: no open descriptions are copied until convergence. The
+/// optional binding shell keeps Arc allocation out of the commit path too.
+pub(super) struct ExecFiles {
+    draft: Option<Arc<FileBinding>>,
+    closed: Vec<Description>,
+}
+
+impl ExecFiles {
+    pub(super) fn prepare(files: &Files, shared: bool) -> SysResult<Self> {
+        let capacity = files.0.lock().exec_capacity(shared);
+        let mut closed = Vec::new();
+        reserve_empty(&mut closed, capacity.closes)?;
+        let draft = if shared {
+            let mut table = Table::default();
+            reserve_empty(&mut table.slots, capacity.slots)?;
+            Some(FileBinding::exec_draft(table))
+        } else {
+            None
+        };
+        Ok(Self { draft, closed })
+    }
+
+    fn draft_table(&mut self) -> &mut Table {
+        Arc::get_mut(self.draft.as_mut().expect("new owner during exec"))
+            .unwrap()
+            .uninstalled()
+    }
+
+    /// The caller drops all spinlocks before allocating or retrying.
+    pub(super) fn reserve(&mut self, capacity: ExecFdCapacity) -> SysResult<()> {
+        if capacity.slots != 0 {
+            reserve_empty(&mut self.draft_table().slots, capacity.slots)?;
+        }
+        reserve_empty(&mut self.closed, capacity.closes)
+    }
+
+    /// Check capacity and take the snapshot under the same table lock. A miss
+    /// leaves both the live binding and the draft contents untouched. Only the
+    /// exec caller can duplicate its binding, so private cannot become shared.
+    pub(super) fn finish(
+        &mut self,
+        files: &Files,
+        shared: bool,
+    ) -> Result<Option<Arc<FileBinding>>, ExecFdCapacity> {
+        let mut source = files.0.lock();
+        let capacity = source.exec_capacity(shared);
+        if self.closed.capacity() < capacity.closes
+            || shared && self.draft_table().slots.capacity() < capacity.slots
+        {
+            return Err(capacity);
+        }
+        if !shared {
+            if capacity.closes != 0 {
+                let span = source.slots.len();
+                source.detach_into(0..span, true, &mut self.closed);
+            }
+            return Ok(None);
+        }
+        let span = capacity.slots;
+        source.copy_open_prefix(span, self.draft_table());
+        drop(source);
+        let mut draft = self.draft.take().unwrap();
+        let binding = Arc::get_mut(&mut draft).unwrap();
+        if capacity.closes != 0 {
+            binding
+                .uninstalled()
+                .detach_into(0..span, true, &mut self.closed);
+        }
+        binding.installed = true;
+        Ok(Some(draft))
+    }
+
+    pub(super) fn into_closed(self) -> Vec<Description> {
+        self.closed
+    }
+}
+
+fn reserve_empty<T>(buffer: &mut Vec<T>, capacity: usize) -> SysResult<()> {
+    debug_assert!(buffer.is_empty());
+    // Geometric growth keeps retries bounded under concurrent slot growth.
+    buffer.try_reserve(capacity).map_err(|_| Errno::ENOMEM)
 }
 
 /// Lockdep level 4. Slot operations do not acquire PCB or binding locks;
@@ -425,35 +580,14 @@ impl Files {
         Ok(Vec::new())
     }
 
-    pub(crate) fn detach_cloexec(&self) -> SysResult<Vec<Description>> {
-        let mut table = self.0.lock();
-        let len = table.slots.len();
-        table.detach_matching(0..len, true)
-    }
-
     pub(super) fn snapshot(&self) -> SysResult<Arc<Self>> {
         let table = self.0.lock();
-        let len = table
-            .slots
-            .iter()
-            .rposition(|slot| matches!(slot, Slot::Open { .. }))
-            .map_or(0, |fd| fd + 1);
+        let len = table.open_span();
         let mut copy = Table::default();
         copy.slots
             .try_reserve_exact(len)
             .map_err(|_| Errno::ENOMEM)?;
-        for (fd, slot) in table.slots[..len].iter().enumerate() {
-            copy.slots.push(Slot::Free);
-            if let Slot::Open { file, cloexec } = slot {
-                copy.occupy(
-                    fd,
-                    Slot::Open {
-                        file: file.clone(),
-                        cloexec: *cloexec,
-                    },
-                );
-            }
-        }
+        table.copy_open_prefix(len, &mut copy);
         drop(table);
         Ok(Self::new(copy))
     }

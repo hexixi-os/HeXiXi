@@ -1,4 +1,4 @@
-use super::files::{Description, FileBinding, Files, FilesId, InheritedFiles};
+use super::files::{Description, ExecFdCapacity, ExecFiles, FileBinding, Files, FilesId, InheritedFiles};
 use super::id::{try_kstack_alloc, TaskUserRes};
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
 use crate::trap::TrapContext;
@@ -74,6 +74,32 @@ impl TaskControlBlock {
         self.files().ok_or(hx_abi::Errno::EBADF)?.snapshot().map(InheritedFiles::Copy)
     }
 
+    fn files_for_update(&self) -> hx_abi::SysResult<(Arc<Files>, bool)> {
+        let slot = self.files.lock();
+        let binding = slot.as_ref().ok_or(hx_abi::Errno::EBADF)?;
+        // Only task owners contribute to this count, not lookups/reservations.
+        Ok((binding.table().clone(), Arc::strong_count(binding) > 1))
+    }
+
+    pub(super) fn prepare_exec_files(&self) -> hx_abi::SysResult<ExecFiles> {
+        let (files, shared) = self.files_for_update()?;
+        ExecFiles::prepare(&files, shared)
+    }
+
+    /// Called at exec publication, with the PCB locked. Return the old owner
+    /// for retirement outside the lock; dropping it may call into the VFS.
+    pub(super) fn install_exec_files(
+        &self, plan: &mut ExecFiles,
+    ) -> Result<(FilesId, Option<Arc<FileBinding>>), ExecFdCapacity> {
+        let (files, shared) = self.files_for_update().expect("running exec without Files");
+        let Some(private) = plan.finish(&files, shared)? else {
+            return Ok((files.id(), None));
+        };
+        let id = private.table().id();
+        let retired = self.files.lock().replace(private);
+        Ok((id, retired))
+    }
+
     /// Operate on the active table or on a private snapshot before swapping it in.
     /// Called by the running task; only that task can replace its own binding.
     pub(crate) fn apply_files(
@@ -81,12 +107,7 @@ impl TaskControlBlock {
         unshare: bool,
         action: impl FnOnce(&Files) -> hx_abi::SysResult<Vec<Description>>,
     ) -> hx_abi::SysResult<(FilesId, Vec<Description>)> {
-        let (files, shared) = {
-            let slot = self.files.lock();
-            let binding = slot.as_ref().ok_or(hx_abi::Errno::EBADF)?;
-            // Only task owners contribute to this count, not lookups/reservations.
-            (binding.table().clone(), Arc::strong_count(binding) > 1)
-        };
+        let (files, shared) = self.files_for_update()?;
         if !unshare || !shared {
             return Ok((files.id(), action(&files)?));
         }
