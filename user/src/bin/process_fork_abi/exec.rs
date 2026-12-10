@@ -79,7 +79,6 @@ extern "C" fn worker(mode: usize) -> ! {
     assert_eq!(syscall(178, [0; 4]), old_tid as isize);
     assert_eq!(syscall(131, [pid, old_tid, 0, 0]), 0);
     assert_eq!(fd_flags(CLOEXEC), 1, "failed exec closed the caller's fd");
-    println!("exec-prepare-rollback-abi-ok");
     READY.store(true, Ordering::Release);
     if mode == 0 {
         wait_until(|| syscall(131, [pid, pid, 0, 0]) == -3);
@@ -196,6 +195,11 @@ pub(super) fn run() {
             }
         }
         check_child(pid);
+        // Both modes had to pass the rollback checks to release the handshake
+        // and reach the successful exec. Report from the joined parent so a
+        // discarded sibling's print cannot silently lose this marker.
+        let marker = b"exec-prepare-rollback-abi-ok\n";
+        assert_eq!(write(1, marker), marker.len() as isize);
     }
     println!("exec-tgid-handoff-abi-ok");
 
@@ -280,12 +284,18 @@ pub(super) fn run() {
     assert_eq!(pipe(&mut fds), 0);
     let pid = fork();
     if pid == 0 {
+        // Pre-fault the one-byte pipe report before another CLONE_VM task
+        // is allowed to fault in the same Mm. This is an exec/exit test, not
+        // a test of fault handling on cold I/O buffers.
+        let mut report = [0u8; 1];
+        unsafe { ptr::write_volatile(report.as_mut_ptr(), b'r'); }
         let tid = spawn(THREAD, 0, quick_thread, 0);
         assert!(tid > 0);
-        assert_eq!(write(fds[1] as usize, b"r"), 1);
+        assert_eq!(write(fds[1] as usize, &report), 1);
         leader_exec(b"exec-kill\0", tid as usize, 0);
     }
     assert!(pid > 0);
+    assert_eq!(close(fds[1] as usize), 0);
     let mut buf = [0; 1];
     assert_eq!(read(fds[0] as usize, &mut buf), 1);
     assert_eq!(syscall(129, [pid as usize, 9, 0, 0]), 0);
@@ -295,9 +305,7 @@ pub(super) fn run() {
         pid
     );
     assert_eq!(status, 9);
-    for fd in fds {
-        assert_eq!(close(fd as usize), 0);
-    }
+    assert_eq!(close(fds[0] as usize), 0);
     println!("exec-convergence-races-abi-ok");
 }
 

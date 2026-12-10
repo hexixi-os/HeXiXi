@@ -41,8 +41,10 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
+    let entered = arch::read_ticks() as u64;
     arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
+    crate::task::current_task().unwrap().inner_exclusive_access().cpu_usage.trap(entered);
     // 在别人的内核栈上析构已退出线程（不能在自己的栈上析构）
     crate::task::drain_recycled_tasks();
     let (cause, address, pc) = arch::trap_info();
@@ -183,6 +185,7 @@ pub fn trap_return() -> ! {
             // Faulting in the word may sleep. Recheck affinity and group exit.
             continue;
         }
+        inner.cpu_usage.return_to_user(arch::read_ticks() as u64);
         break (user_token, inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
     };
     unsafe {

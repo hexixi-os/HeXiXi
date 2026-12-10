@@ -1,3 +1,4 @@
+use super::cpu_usage::TaskCpuUsage;
 use super::files::{Description, ExecFdCapacity, ExecFiles, FileBinding, Files, FilesId, InheritedFiles};
 use super::fs_context::FsContext;
 use super::id::{try_kstack_alloc, TaskUserRes};
@@ -183,6 +184,7 @@ pub struct TaskControlBlockInner {
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
     pub(crate) on_cpu: bool,
+    pub(crate) cpu_usage: TaskCpuUsage,
     pub(crate) cpu_affinity: usize,
     pub(super) last_cpu: usize,
     pub(super) queued_cpu: Option<usize>,
@@ -289,6 +291,7 @@ impl TaskControlBlock {
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     on_cpu: false,
+                    cpu_usage: TaskCpuUsage::default(),
                     cpu_affinity,
                     last_cpu: usize::MAX,
                     queued_cpu: None,

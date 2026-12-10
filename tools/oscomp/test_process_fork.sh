@@ -81,6 +81,9 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'wait-job-events-ok' "$log" ||
    ! grep -aqF 'wait-selector-abi-ok' "$log" ||
    ! grep -aqF 'wait-orphan-adoption-ok' "$log" ||
+   ! grep -aqF 'usage-sleep-not-charged-ok' "$log" ||
+   ! grep -aqF 'usage-exit-snapshot-once-ok' "$log" ||
+   ! grep -aqF 'usage-stop-not-reaped-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi

@@ -1,4 +1,5 @@
 mod context;
+pub(crate) mod cpu_usage;
 mod exec;
 pub(crate) mod family;
 pub(crate) mod files;
@@ -95,6 +96,7 @@ pub fn suspend_current_and_run_next() {
 
     // ---- access current TCB exclusively
     let mut task_inner = task.inner_exclusive_access();
+    task_inner.cpu_usage.deschedule(crate::arch::read_ticks() as u64);
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     // Defer status change & enqueue until this hart has switched onto its idle stack.
     drop(task_inner);
@@ -112,6 +114,7 @@ pub(crate) fn park_current_unless_permitted() -> bool {
     if task.wake_permit.swap(false, core::sync::atomic::Ordering::SeqCst) {
         return false;
     }
+    task_inner.cpu_usage.deschedule(crate::arch::read_ticks() as u64);
     let _ = take_current_task();
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     task_inner.task_status = TaskStatus::Blocking;
@@ -177,6 +180,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
     // Close outside task/PCB locks and before removing the CPU's current task.
     drop(files);
     drop(task.take_fs_context());
+    task.inner_exclusive_access().cpu_usage.deschedule(crate::arch::read_ticks() as u64);
     drop(take_current_task());
     // No return to userspace is possible now. Retire this task's trap mapping
     // through its original Mm before marking it exited, without the TCB lock.
@@ -185,6 +189,9 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
     let (last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
         let mut task_inner = task.inner_exclusive_access();
+        // Account this thread before marking it dead. A concurrent group
+        // snapshot sees either the live TCB or its contribution here, not both.
+        process_inner.retired_cpu += task_inner.cpu_usage.off_cpu_total();
         task_inner.exit_code = Some(exit_code);
         task_inner.pending_signals = 0;
         task_inner.signal_info.clear();
@@ -224,7 +231,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         process_inner.signal_info.clear();
         let sighand = process_inner.sighand.take();
         let uid = process_inner.uid;
-        process_inner.child_events.publish_exit(wait_status, uid);
+        let usage = process_inner.retired_cpu + process_inner.waited_children_cpu;
+        process_inner.child_events.publish_exit(wait_status, uid, usage);
         // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
         let exit_signal = process_inner.exit_signal;
         let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());

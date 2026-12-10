@@ -23,6 +23,9 @@ mod sighand;
 #[path = "process_fork_abi/wait_events.rs"]
 mod wait_events;
 
+#[path = "process_fork_abi/wait_usage.rs"]
+mod wait_usage;
+
 use core::{arch::asm, ptr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
@@ -191,6 +194,9 @@ extern "C" fn worker(fd: usize) -> ! {
 
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
+    if args.get(1) == Some(&"wait-usage-exec") {
+        wait_usage::check_new_image();
+    }
     if args.get(1) == Some(&"sighand-exec") {
         sighand::check_new_image();
         return 0;
@@ -245,5 +251,6 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     vfork::run();
     exec_handoff::run();
     wait_events::run();
+    wait_usage::run();
     0
 }

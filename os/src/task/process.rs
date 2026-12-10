@@ -1,3 +1,4 @@
+use super::cpu_usage::CpuUsage;
 use super::family::{ChildEvents, ChildRef};
 use crate::sync::{park_until_termination, register_event, HxWaitQueue};
 use hx_abi::Errno;
@@ -75,6 +76,10 @@ pub struct ProcessControlBlockInner {
     pub(crate) execed: bool,
     pub(crate) job_stopped: bool,
     pub(crate) child_events: ChildEvents,
+    /// Contributions of exited threads, including those retired during exec.
+    pub(super) retired_cpu: CpuUsage,
+    /// Frozen usage of children whose exit events this group consumed.
+    pub(crate) waited_children_cpu: CpuUsage,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -119,6 +124,19 @@ pub struct ProcessControlBlockInner {
 }
 
 impl ProcessControlBlockInner {
+    /// With the group lock held, each thread contributes either its live
+    /// snapshot or the already-folded counters, even while exec/reaping runs.
+    pub(crate) fn self_cpu_usage(&self) -> CpuUsage {
+        let mut usage = self.retired_cpu;
+        for task in self.tasks.iter().flatten() {
+            let inner = task.inner_exclusive_access();
+            if inner.exit_code.is_none() {
+                usage += inner.cpu_usage.snapshot(crate::arch::read_ticks() as u64);
+            }
+        }
+        usage
+    }
+
     pub(crate) fn sighand(&self) -> Option<&Sighand> {
         self.sighand.as_deref()
     }
@@ -274,6 +292,8 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     child_events: ChildEvents::default(),
+                    retired_cpu: CpuUsage::default(),
+                    waited_children_cpu: CpuUsage::default(),
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -590,6 +610,8 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     child_events: ChildEvents::default(),
+                    retired_cpu: CpuUsage::default(),
+                    waited_children_cpu: CpuUsage::default(),
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,

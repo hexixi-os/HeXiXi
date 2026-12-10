@@ -580,7 +580,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
             #[cfg(not(feature = "elf_startup_stats"))]
             load()
         }
-        SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32, args[2]),
+        SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32, args[2], args[3]),
         SYSCALL_THREAD_CREATE => sys_thread_create(args[0], args[1]),
         SYSCALL_GETTID => sys_gettid(),
         SYSCALL_WAITTID => Ok(sys_waittid(args[0]) as isize as usize),

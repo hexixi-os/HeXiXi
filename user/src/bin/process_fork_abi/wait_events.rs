@@ -18,7 +18,7 @@ fn wait4(pid: isize, status: usize, options: usize) -> isize {
     syscall(260, [pid as usize, status, options, 0])
 }
 
-fn waitid(kind: usize, id: usize, info: &mut [u8; 128], options: usize, usage: usize) -> isize {
+pub(super) fn waitid(kind: usize, id: usize, info: &mut [u8; 128], options: usize, usage: usize) -> isize {
     waitid_raw(kind, id, info.as_mut_ptr(), options, usage)
 }
 
@@ -39,7 +39,7 @@ fn syscall6(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     ret
 }
 
-fn check_info(info: &[u8; 128], pid: isize, code: i32, status: i32) {
+pub(super) fn check_info(info: &[u8; 128], pid: isize, code: i32, status: i32) {
     let field = |offset| i32::from_ne_bytes(info[offset..offset + 4].try_into().unwrap());
     assert_eq!(field(0), 17);
     assert_eq!(field(8), code);

@@ -155,7 +155,7 @@ pub fn run_tasks() -> ! {
                 let mut processor = local_processor().lock();
                 debug_assert!(processor.active_cpus.is_none());
                 processor.set_address_space(Some(mm.active_cpus()));
-                processor.current = Some(task);
+                processor.current = Some(Arc::clone(&task));
                 processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()
             };
@@ -164,6 +164,10 @@ pub fn run_tasks() -> ! {
             if !super::has_ready_task() && !crate::net::has_active_sockets() {
                 crate::timer::set_next_trigger();
             }
+            // Start the new kernel segment after idle-side setup, including
+            // for a task resuming a parked syscall rather than returning to user.
+            task.inner_exclusive_access().cpu_usage.dispatch(crate::arch::read_ticks() as u64);
+            drop(task);
             unsafe {
                 __switch(idle_task_cx_ptr, next_task_cx_ptr);
             }
