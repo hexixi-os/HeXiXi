@@ -1,11 +1,13 @@
-//! Narrow de-thread case: the nonleader is the only live member at exec.
+//! Exec preparation rollback, de-threading and PID/TID handoff.
 use super::{assert_one_thread, check_child, fd_flags, open, syscall};
 use core::{
     arch::asm,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
-use user_lib::{close, exec, exit, fork, get_monotonic_ms, getpid, yield_};
+use user_lib::{
+    close, exec, exit, fork, get_monotonic_ms, getpid, pipe, read, waitpid, write, yield_,
+};
 
 const ELF: &str = "/process_fork_abi\0";
 const LEADER_FD: usize = 55;
@@ -13,23 +15,26 @@ const SURVIVES: usize = 61;
 const CLOEXEC: usize = 62;
 const STACK_SIZE: usize = 4 * 4096;
 static READY: AtomicBool = AtomicBool::new(false);
+static GO: AtomicBool = AtomicBool::new(false);
+static COUNT: AtomicU32 = AtomicU32::new(0);
+static CLEAR_TID: AtomicU32 = AtomicU32::new(17);
+const THREAD: usize = 0x10000 | 0x100 | 0x200 | 0x800; // THREAD | VM | FS | SIGHAND
 #[repr(align(16))]
-struct Stack([u8; STACK_SIZE]);
-static mut STACK: Stack = Stack([0; STACK_SIZE]);
+struct Stacks([u8; 2 * STACK_SIZE]);
+static mut STACKS: Stacks = Stacks([0; 2 * STACK_SIZE]);
 
-fn spawn(mode: usize) -> isize {
-    const FLAGS: usize = 0x10000 | 0x100 | 0x200 | 0x800; // THREAD | VM | FS | SIGHAND
+fn spawn(flags: usize, stack: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
     let tid;
     unsafe {
-        let top = ptr::addr_of_mut!(STACK.0) as usize + STACK_SIZE;
+        let top = ptr::addr_of_mut!(STACKS.0) as usize + (stack + 1) * STACK_SIZE;
         #[cfg(target_arch = "riscv64")]
         asm!("ecall", "bnez a0, 2f", "mv a0, a5", "jalr a6", "2:", in("a7") 220usize,
-            inlateout("a0") FLAGS => tid, in("a1") top, in("a2") 0usize, in("a3") 0usize,
-            in("a4") 0usize, in("a5") mode, in("a6") worker as extern "C" fn(usize) -> !);
+            inlateout("a0") flags => tid, in("a1") top, in("a2") 0usize, in("a3") 0usize,
+            in("a4") 0usize, in("a5") arg, in("a6") entry);
         #[cfg(target_arch = "loongarch64")]
         asm!("syscall 0", "bnez $a0, 2f", "move $a0, $a5", "jirl $ra, $a6, 0", "2:", in("$a7") 220usize,
-            inlateout("$a0") FLAGS => tid, in("$a1") top, in("$a2") 0usize, in("$a3") 0usize,
-            in("$a4") 0usize, in("$a5") mode, in("$a6") worker as extern "C" fn(usize) -> !);
+            inlateout("$a0") flags => tid, in("$a1") top, in("$a2") 0usize, in("$a3") 0usize,
+            in("$a4") 0usize, in("$a5") arg, in("$a6") entry);
     }
     tid
 }
@@ -47,18 +52,10 @@ fn exec_at(argv: &[*const u8]) -> isize {
     result
 }
 
-fn until_ready(mut op: impl FnMut() -> isize) -> isize {
+fn wait_until(mut test: impl FnMut() -> bool) {
     let deadline = get_monotonic_ms() + 4000;
-    loop {
-        let result = op();
-        if result != -16 {
-            // The old leader can still be switching out.
-            return result;
-        }
-        assert!(
-            get_monotonic_ms() < deadline,
-            "retired leader still blocks exec"
-        );
+    while !test() {
+        assert!(get_monotonic_ms() < deadline, "exec handshake timed out");
         yield_();
     }
 }
@@ -95,15 +92,7 @@ extern "C" fn worker(mode: usize) -> ! {
         ptr::null(),
     ];
     assert_eq!(
-        exec(ELF, &argv),
-        -16,
-        "must not replace a sibling's live address space yet"
-    );
-    assert_eq!(fd_flags(CLOEXEC), 1);
-    READY.store(true, Ordering::Release);
-
-    assert_eq!(
-        until_ready(|| exec("/bad-exec-image\0", &argv)),
+        exec("/bad-exec-image\0", &argv),
         -8,
         "bad ELF is reversible"
     );
@@ -112,14 +101,87 @@ extern "C" fn worker(mode: usize) -> ! {
     assert_eq!(syscall(131, [pid, old_tid, 0, 0]), 0);
     assert_eq!(fd_flags(CLOEXEC), 1, "failed exec closed the caller's fd");
     println!("exec-prepare-rollback-abi-ok");
-    let ret = until_ready(|| {
-        if mode == 0 {
-            exec(ELF, &argv)
-        } else {
-            exec_at(&argv)
+    READY.store(true, Ordering::Release);
+    if mode == 0 {
+        wait_until(|| syscall(131, [pid, pid, 0, 0]) == -3);
+    } else {
+        wait_until(|| GO.load(Ordering::Acquire));
+    }
+    let ret = if mode == 0 {
+        exec(ELF, &argv)
+    } else {
+        exec_at(&argv)
+    };
+    panic!("nonleader exec returned {}", ret);
+}
+
+fn leader_exec(label: &[u8], first: usize, second: usize) -> ! {
+    let mut first_buf = [0; 21];
+    let mut second_buf = [0; 21];
+    let argv = [
+        ELF.as_ptr(),
+        label.as_ptr(),
+        decimal(first, &mut first_buf),
+        decimal(second, &mut second_buf),
+        ptr::null(),
+    ];
+    panic!("exec convergence returned {}", exec(ELF, &argv));
+}
+
+extern "C" fn blocked(arg: usize) -> ! {
+    COUNT.fetch_add(1, Ordering::Release);
+    if arg == usize::MAX {
+        // FUTEX_WAIT on an unchanged word, without a timeout.
+        syscall(98, [&CLEAR_TID as *const _ as usize, 128, 17, 0]);
+    } else {
+        // User-owned teaching semaphore without a producer.
+        syscall(1022, [arg, 0, 0, 0]);
+    }
+    panic!("retired waiter returned to userspace");
+}
+
+extern "C" fn vfork_child(gate: usize) -> ! {
+    READY.store(true, Ordering::Release);
+    let mut buf = [0; 1];
+    assert_eq!(read(gate, &mut buf), 1);
+    assert_eq!(buf[0], b'g');
+    assert_eq!(
+        CLEAR_TID.load(Ordering::Acquire),
+        0,
+        "sibling did not complete exit cleanup"
+    );
+    exit(0);
+}
+
+extern "C" fn vfork_sibling(gate: usize) -> ! {
+    syscall(96, [&CLEAR_TID as *const _ as usize, 0, 0, 0]); // set_tid_address
+    let pid = spawn(0x4000 | 0x100 | 17, 1, vfork_child, gate);
+    panic!("vfork sibling returned {}", pid);
+}
+
+extern "C" fn quick_thread(_: usize) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn contender(mode: usize) -> ! {
+    let tid = syscall(178, [0; 4]) as usize;
+    READY.store(true, Ordering::Release);
+    wait_until(|| GO.load(Ordering::Acquire));
+    if mode == 1 {
+        syscall(94, [27, 0, 0, 0]); // exit_group races exec acquisition/commit
+        unreachable!();
+    }
+    if mode == 2 {
+        // Clone may publish before exec acquires the membership lock. If it
+        // does, that thread must also retire before exec can publish.
+        assert!(spawn(THREAD, 1, quick_thread, 0) > 0);
+        loop {
+            core::hint::spin_loop();
         }
-    });
-    panic!("exec after leader exit returned {}", ret);
+    }
+    leader_exec(b"exec-contended\0", tid, 0);
 }
 
 pub(super) fn run() {
@@ -132,19 +194,126 @@ pub(super) fn run() {
                 syscall(24, [fd as usize, LEADER_FD, 0, 0]),
                 LEADER_FD as isize
             );
-            assert!(spawn(mode) > 0);
-            let deadline = get_monotonic_ms() + 4000;
-            while !READY.load(Ordering::Acquire) {
-                assert!(get_monotonic_ms() < deadline, "nonleader did not start");
-                yield_();
-            }
+            assert!(spawn(THREAD, 0, worker, mode) > 0);
+            wait_until(|| READY.load(Ordering::Acquire));
             assert_eq!(fd_flags(LEADER_FD), 0);
             assert_eq!(fd_flags(SURVIVES), -9);
-            exit(0); // Only the original leader exits; the parent must not observe a zombie yet.
+            if mode == 0 {
+                exit(0); // This case starts exec after the original leader exits.
+            }
+            GO.store(true, Ordering::Release);
+            loop {
+                core::hint::spin_loop();
+            }
         }
         check_child(pid);
     }
     println!("exec-tgid-handoff-abi-ok");
+
+    let pid = fork();
+    if pid == 0 {
+        let sem = syscall(1020, [0; 4]);
+        assert!(sem >= 0);
+        let futex_tid = spawn(THREAD, 0, blocked, usize::MAX);
+        let sem_tid = spawn(THREAD, 1, blocked, sem as usize);
+        assert!(futex_tid > 0 && sem_tid > 0);
+        wait_until(|| COUNT.load(Ordering::Acquire) == 2);
+        let end = get_monotonic_ms() + 20;
+        while get_monotonic_ms() < end {
+            yield_();
+        }
+        leader_exec(b"exec-blocked\0", futex_tid as usize, sem_tid as usize);
+    }
+    check_child(pid);
+
+    let pid = fork();
+    if pid == 0 {
+        let mut fds = [-1; 2];
+        assert_eq!(pipe(&mut fds), 0);
+        let tid = spawn(THREAD, 0, vfork_sibling, fds[0] as usize);
+        assert!(tid > 0);
+        wait_until(|| READY.load(Ordering::Acquire));
+        leader_exec(b"exec-vfork-sibling\0", tid as usize, fds[1] as usize);
+    }
+    check_child(pid);
+
+    for mode in [0, 1, 2] {
+        let pid = fork();
+        if pid == 0 {
+            let tid = spawn(THREAD, 0, contender, mode);
+            assert!(tid > 0);
+            wait_until(|| READY.load(Ordering::Acquire));
+            GO.store(true, Ordering::Release);
+            let label = if mode == 0 {
+                b"exec-contended\0" as &[u8]
+            } else {
+                b"exec-race\0"
+            };
+            leader_exec(label, tid as usize, 0);
+        }
+        assert!(pid > 0);
+        let mut status = -1;
+        assert_eq!(
+            syscall(260, [pid as usize, &mut status as *mut i32 as usize, 0, 0]),
+            pid
+        );
+        assert!(
+            status == 0 || (mode == 1 && status == (27 << 8)),
+            "unexpected race status {:#x}",
+            status
+        );
+    }
+    // SIGKILL may win before exec's commit or kill the replacement image.
+    // In neither case can a retired sibling win the group status with exit(0).
+    let mut fds = [-1; 2];
+    assert_eq!(pipe(&mut fds), 0);
+    let pid = fork();
+    if pid == 0 {
+        let tid = spawn(THREAD, 0, quick_thread, 0);
+        assert!(tid > 0);
+        assert_eq!(write(fds[1] as usize, b"r"), 1);
+        leader_exec(b"exec-kill\0", tid as usize, 0);
+    }
+    assert!(pid > 0);
+    let mut buf = [0; 1];
+    assert_eq!(read(fds[0] as usize, &mut buf), 1);
+    assert_eq!(syscall(129, [pid as usize, 9, 0, 0]), 0);
+    let mut status = -1;
+    assert_eq!(
+        syscall(260, [pid as usize, &mut status as *mut i32 as usize, 0, 0]),
+        pid
+    );
+    assert_eq!(status, 9);
+    for fd in fds {
+        assert_eq!(close(fd as usize), 0);
+    }
+    println!("exec-convergence-races-abi-ok");
+}
+
+pub(super) fn check_convergence(args: &[&str]) {
+    let tgid = getpid() as usize;
+    let old_tid = args[2].parse::<usize>().unwrap();
+    let extra = args[3].parse::<usize>().unwrap();
+    assert_one_thread();
+    assert_eq!(syscall(131, [tgid, old_tid, 0, 0]), -3);
+    match args[1] {
+        "exec-blocked" => {
+            assert_eq!(syscall(131, [tgid, extra, 0, 0]), -3);
+            println!("exec-blocked-siblings-abi-ok");
+        }
+        "exec-vfork-sibling" => {
+            assert_eq!(write(extra, b"g"), 1);
+            let mut status = -1;
+            assert!(waitpid(usize::MAX, &mut status) > 0);
+            assert_eq!(status, 0);
+            println!("exec-vfork-sibling-abi-ok");
+        }
+        "exec-contended" => println!("exec-one-winner-abi-ok"),
+        "exec-kill" => loop {
+            core::hint::spin_loop();
+        },
+        _ => {}
+    }
 }
 
 pub(super) fn check_new_image(args: &[&str]) {

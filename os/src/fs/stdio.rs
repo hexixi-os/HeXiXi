@@ -15,7 +15,7 @@ pub(crate) fn is_terminal(file: &dyn OpenFile) -> bool {
     file.as_any().is::<Stdin>() || file.as_any().is::<Stdout>() || super::devfs::is_terminal(file)
 }
 
-pub(super) fn read_console(buf: &mut [u8]) -> usize {
+pub(super) fn read_console(buf: &mut [u8]) -> SysResult<usize> {
     crate::console::flush_current_tty();
     let mut count = 0;
     for slot in buf {
@@ -25,14 +25,17 @@ pub(super) fn read_console(buf: &mut [u8]) -> usize {
                 break byte;
             }
             if count > 0 {
-                return count;
+                return Ok(count);
+            }
+            if crate::syscall::signal::current_termination_pending() {
+                return Err(Errno::EINTR);
             }
             suspend_current_and_run_next();
         };
         *slot = byte as u8;
         count += 1;
     }
-    count
+    Ok(count)
 }
 
 fn buffer_line_output(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -82,7 +85,7 @@ impl OpenFile for Stdin {
     }
 
     fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
-        Ok(read_console(buf))
+        read_console(buf)
     }
 
     fn write(&self, _buf: &[u8]) -> SysResult<usize> {

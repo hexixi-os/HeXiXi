@@ -55,12 +55,13 @@ pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>
     park_with_tokens(tokens, deadline_ns.map(|ns| ns as u64), WaitMode::Interruptible)
 }
 
-pub(crate) fn park_until_timer(deadline_ns: usize, interruptible: bool) -> SysResult<()> {
+pub(crate) fn park_until_timer(deadline_ns: usize, ordinary_signals: bool) -> SysResult<()> {
     crate::task::current_task()
         .unwrap()
         .wake_permit
         .store(false, Ordering::SeqCst);
-    park_with_tokens(Vec::new(), Some(deadline_ns as u64), WaitMode::from_interruptible(interruptible))
+    let mode = if ordinary_signals { WaitMode::Interruptible } else { WaitMode::Termination };
+    park_with_tokens(Vec::new(), Some(deadline_ns as u64), mode)
 }
 
 fn kernel_park_current(
@@ -72,15 +73,15 @@ fn kernel_park_current(
     park_with_tokens(alloc::vec![token], deadline, WaitMode::from_interruptible(interruptible))
 }
 
-pub(crate) fn park_vfork(token: WaitToken) -> SysResult<()> {
-    park_with_tokens(alloc::vec![token], None, WaitMode::Vfork)
+pub(crate) fn park_until_termination(token: WaitToken) -> SysResult<()> {
+    park_with_tokens(alloc::vec![token], None, WaitMode::Termination)
 }
 
 #[derive(Clone, Copy)]
 enum WaitMode {
     Uninterruptible,
     Interruptible,
-    Vfork,
+    Termination,
 }
 
 impl WaitMode {
@@ -92,7 +93,7 @@ impl WaitMode {
         match self {
             Self::Uninterruptible => false,
             Self::Interruptible => kernel_check_interrupted(),
-            Self::Vfork => crate::syscall::signal::vfork_wait_cancelled(),
+            Self::Termination => crate::syscall::signal::current_termination_pending(),
         }
     }
 }

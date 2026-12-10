@@ -109,29 +109,33 @@ fn finish_post_switch() {
             }
         }
         Some(PostSwitch::Recycle(task)) => {
-            {
+            // Serialize final switch-out and membership removal with exec's
+            // predicate/registration. Linux nonleaders can now be unlinked.
+            if let Some(process) = task.process.upgrade() {
+                let (retired, waiters) = {
+                    let mut group = process.inner_exclusive_access();
+                    let slot = {
+                        let mut inner = task.inner_exclusive_access();
+                        inner.on_cpu = false;
+                        inner.pending_wakeup = false;
+                        inner.res.as_ref().map(|res| res.tid)
+                    };
+                    let retired = slot.filter(|&slot| {
+                        task.linux_thread && slot != 0
+                            && group.tasks.get(slot).and_then(Option::as_ref)
+                                .map_or(false, |member| Arc::ptr_eq(member, &task))
+                    }).and_then(|slot| group.tasks[slot].take());
+                    (retired, group.exec_waiters())
+                };
+                drop(retired);
+                if let Some(waiters) = waiters {
+                    waiters.wake_all(crate::sync::PollEvents::all());
+                }
+            } else {
                 let mut inner = task.inner_exclusive_access();
                 inner.on_cpu = false;
                 inner.pending_wakeup = false;
             }
-            // A Linux nonleader is only unlinked after its final switch-out.
-            // Until then, exec must still see it while examining the group.
-            let retired = if task.linux_thread {
-                task.process.upgrade().and_then(|process| {
-                    let mut group = process.inner_exclusive_access();
-                    let slot = task.inner_exclusive_access().res.as_ref()?.tid;
-                    if slot != 0 && group.tasks.get(slot).and_then(Option::as_ref)
-                        .map_or(false, |member| Arc::ptr_eq(member, &task))
-                    {
-                        group.tasks[slot].take()
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            drop(retired);
             drop(task);
         }
         None => {}

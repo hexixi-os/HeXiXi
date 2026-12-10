@@ -1,4 +1,4 @@
-use crate::sync::HxWaitQueue;
+use crate::sync::{park_until_termination, register_event, HxWaitQueue};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::files::Files;
@@ -50,10 +50,18 @@ pub struct ProcessControlBlock {
     inner: IrqSpinLock<ProcessControlBlockInner>,
 }
 
+struct ExecOwner {
+    tid: usize,
+    waiters: HxWaitQueue,
+}
+
 pub struct ProcessControlBlockInner {
     pub is_zombie: bool,
     /// The first group exit selects the exit code and the parent-visible wait status.
     pub(crate) group_exit: Option<(i32, i32)>,
+    // Valid until the owner adopts the TGID, under the same membership lock.
+    exec_owner: Option<ExecOwner>,
+    pub(super) vfork_completion: Option<Arc<super::VforkCompletion>>,
     pub(crate) mm: Option<Arc<Mm>>,
     pub parent: Option<Weak<ProcessControlBlock>>,
     pub children: Vec<Arc<ProcessControlBlock>>,
@@ -156,8 +164,29 @@ impl ProcessControlBlockInner {
             .count()
     }
 
-    fn exec_ready(&self, caller: &Arc<TaskControlBlock>) -> bool {
-        !self.is_zombie && self.group_exit.is_none() && self.tasks.iter().flatten().all(|task| {
+    pub(crate) fn accepts_new_tasks(&self) -> bool {
+        !self.is_zombie && self.group_exit.is_none() && self.exec_owner.is_none()
+    }
+
+    pub(crate) fn exec_retires(&self, task: &TaskControlBlock) -> bool {
+        self.exec_owner.as_ref().map_or(false, |owner| owner.tid != task.linux_tid())
+    }
+
+    pub(crate) fn begin_group_exit(&mut self, status: (i32, i32)) -> bool {
+        if self.group_exit.is_some() {
+            return false;
+        }
+        self.group_exit = Some(status);
+        self.exec_owner = None;
+        true
+    }
+
+    pub(super) fn exec_waiters(&self) -> Option<HxWaitQueue> {
+        self.exec_owner.as_ref().map(|owner| owner.waiters.clone())
+    }
+
+    fn siblings_quiescent(&self, caller: &Arc<TaskControlBlock>) -> bool {
+        self.tasks.iter().flatten().all(|task| {
             if Arc::ptr_eq(task, caller) {
                 return true;
             }
@@ -228,6 +257,8 @@ impl ProcessControlBlock {
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
+                    exec_owner: None,
+                    vfork_completion: None,
                     mm: Some(Mm::new(memory_set, 0)),
                     parent: None,
                     children: Vec::new(),
@@ -355,15 +386,11 @@ impl ProcessControlBlock {
         envs: Vec<Vec<u8>>,
     ) -> SysResult<()> {
         let task = super::current_task().unwrap();
-        let ids = {
-            let inner = self.inner_exclusive_access();
-            if !inner.exec_ready(&task) {
-                return Err(Errno::EBUSY);
-            }
-            (inner.uid, inner.euid, inner.gid, inner.egid)
-        };
-        let super::exec::ExecImage { memory, context, stack_base, heap_base } =
-            super::exec::ExecImage::prepare(source, path, exec_name, &args, &envs, ids, task.kstack.get_top())?;
+        if !self.inner_exclusive_access().accepts_new_tasks() {
+            return Err(Errno::EBUSY);
+        }
+        let super::exec::ExecImage { memory, context, stack_base, heap_base, identity_auxv } =
+            super::exec::ExecImage::prepare(source, path, exec_name, &args, &envs, task.kstack.get_top())?;
         let executable = String::from(path);
         let cmdline = args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
             .take(PAGE_SIZE).collect::<Vec<_>>().into();
@@ -374,13 +401,70 @@ impl ProcessControlBlock {
         let members = alloc::vec![Some(task.clone())];
         self.flush_tty();
 
-        // The sole live member cannot race a sibling clone or group exit here.
-        // The last fallible step snapshots the caller's files, not the old leader's.
-        let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
-        let mm = Mm::new(memory, heap_base);
-        let (old_mm, old_mapping, old_tid, retired) = {
+        let owner = task.linux_tid();
+        let retired_live_siblings = {
             let mut group = self.inner_exclusive_access();
-            debug_assert!(group.exec_ready(&task));
+            if !group.accepts_new_tasks() {
+                return Err(Errno::EBUSY);
+            }
+            group.exec_owner = Some(ExecOwner { tid: owner, waiters: HxWaitQueue::new() });
+            let mut requested = false;
+            for sibling in group.tasks.iter().flatten().filter(|sibling| !Arc::ptr_eq(sibling, &task)) {
+                if sibling.inner_exclusive_access().exit_code.is_none() {
+                    requested = true;
+                    crate::syscall::signal::wake_terminating_task(sibling);
+                }
+            }
+            requested
+        };
+
+        // A TCB with an exit code can still be running on its kernel stack.
+        // Test and register under the lock used by PostSwitch::Recycle.
+        let ids = loop {
+            let token = {
+                let group = self.inner_exclusive_access();
+                if group.group_exit.is_some() {
+                    return Err(Errno::EINTR);
+                }
+                if group.siblings_quiescent(&task) {
+                    break [group.uid, group.euid, group.gid, group.egid];
+                }
+                register_event(&group.exec_owner.as_ref().unwrap().waiters)
+            };
+            park_until_termination(token)?;
+        };
+        // Credential changes by siblings during ELF preparation must be visible
+        // to the new image, just like descriptor changes before convergence.
+        for (i, value) in ids.into_iter().enumerate() {
+            let addr = identity_auxv + i * 2 * core::mem::size_of::<usize>();
+            write_user(memory.token(), addr as *mut usize, value as usize);
+        }
+
+        // Snapshot after siblings stop changing the caller's shared table.
+        // A cross-group sharer may still grow it, so this can fail even now.
+        let (files_id, close_fds) = match task.apply_files(true, Files::detach_cloexec) {
+            Ok(files) => files,
+            Err(error) => {
+                if retired_live_siblings {
+                    // The old image is no longer viable. Unwind the syscall,
+                    // but force a group exit before it can return to userspace.
+                    crate::syscall::signal::terminate_thread_group(self);
+                } else {
+                    self.inner_exclusive_access().exec_owner = None;
+                }
+                return Err(error);
+            }
+        };
+        let mm = Mm::new(memory, heap_base);
+        let (old_mm, old_mapping, old_tid, retired, vfork) = {
+            let mut group = self.inner_exclusive_access();
+            if group.group_exit.is_some() {
+                drop(group);
+                crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
+                return Err(Errno::EINTR);
+            }
+            debug_assert_eq!(group.exec_owner.as_ref().map(|entry| entry.tid), Some(owner));
+            debug_assert!(group.siblings_quiescent(&task));
             let slot = task.inner_exclusive_access().res.as_ref().unwrap().tid;
             let mut retired = core::mem::replace(&mut group.tasks, members);
             let survivor = retired[slot].take().unwrap();
@@ -424,7 +508,8 @@ impl ProcessControlBlock {
                     *action = Default::default();
                 }
             }
-            (old_mm, old_mapping, old_tid, retired)
+            group.exec_owner = None;
+            (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take())
         };
         // Release leases, TID reservations and stack owners only after publication.
         drop(retired);
@@ -433,7 +518,9 @@ impl ProcessControlBlock {
         drop(old_mapping);
         drop(old_mm);
         crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
-        task.complete_vfork();
+        if let Some(completion) = vfork {
+            completion.complete();
+        }
         Ok(())
     }
 
@@ -449,7 +536,7 @@ impl ProcessControlBlock {
         let caller = super::current_task().unwrap();
         let parent_mm = caller.mm();
         let parent = self.inner_exclusive_access();
-        if parent.group_exit.is_some() {
+        if !parent.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
         }
         let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
@@ -488,6 +575,8 @@ impl ProcessControlBlock {
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
+                    exec_owner: None,
+                    vfork_completion,
                     mm: Some(child_mm.clone()),
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
@@ -558,7 +647,6 @@ impl ProcessControlBlock {
         task_inner.alt_stack = alt_stack;
         task_inner.sched = sched;
         task_inner.set_child_tid = set_child_tid;
-        task_inner.vfork_completion = vfork_completion;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
         *trap_cx = parent_cx;
@@ -579,7 +667,7 @@ impl ProcessControlBlock {
                 }
             }
             let mut parent = self.inner_exclusive_access();
-            if parent.group_exit.is_some() {
+            if !parent.accepts_new_tasks() {
                 return Err(Errno::EAGAIN);
             }
             if let Some(va) = set_parent_tid {

@@ -15,7 +15,7 @@ mod exec_handoff;
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
-use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, yield_};
+use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
 
 const READY: u32 = 1;
 const PROCEED: u32 = 2;
@@ -158,6 +158,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         exec_handoff::check_new_image(args);
         return 0;
     }
+    if matches!(args.get(1).copied(), Some("exec-blocked" | "exec-vfork-sibling" | "exec-contended" | "exec-race" | "exec-kill")) {
+        exec_handoff::check_convergence(args);
+        return 0;
+    }
     let fd = open("/dev/null\0", 0);
     assert!(fd >= 0);
     let tid = thread_create(worker as *const () as usize, fd as usize);
@@ -173,9 +177,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     }
     check_child(child);
     assert_eq!(STATE.load(Ordering::Acquire), READY);
-    println!("fork-leader-with-sibling-abi-ok");
     STATE.store(PROCEED, Ordering::Release);
     assert_eq!(waittid(tid as usize), 0);
+    let marker = b"fork-leader-with-sibling-abi-ok\n";
+    assert_eq!(write(1, marker), marker.len() as isize);
     assert_eq!(fd_flags(PRIVATE_FD), -9);
     assert_eq!(close(fd as usize), 0);
     shared_vm::run();

@@ -13,6 +13,7 @@ pub(super) struct ExecImage {
     pub(super) context: UserContextLease,
     pub(super) stack_base: usize,
     pub(super) heap_base: usize,
+    pub(super) identity_auxv: usize,
 }
 
 impl ExecImage {
@@ -22,7 +23,6 @@ impl ExecImage {
         exec_name: &str,
         args: &[Vec<u8>],
         envs: &[Vec<u8>],
-        (uid, euid, gid, egid): (u32, u32, u32, u32),
         kernel_stack_top: usize,
     ) -> SysResult<Self> {
         const AUXV_ENTRIES: usize = 16;
@@ -128,10 +128,10 @@ impl ExecImage {
             (6, PAGE_SIZE),
             (7, elf.interpreter_base),
             (9, elf.entry),
-            (11, uid as usize),
-            (12, euid as usize),
-            (13, gid as usize),
-            (14, egid as usize),
+            (11, 0), // Filled after the sibling barrier, before publication.
+            (12, 0),
+            (13, 0),
+            (14, 0),
             (23, 0),
             (25, random_addr),
             (31, execfn_addr),
@@ -142,6 +142,7 @@ impl ExecImage {
         sp -= stack_words * core::mem::size_of::<usize>();
         sp -= sp % 16;
         let base = sp;
+        let mut identity_auxv = 0;
         let sz = core::mem::size_of::<usize>();
         write_user(new_token, base as *mut usize, argc);
         for i in 0..argc {
@@ -154,6 +155,9 @@ impl ExecImage {
         let envc = env_ptrs.len();
         write_user(new_token, (base + (2 + argc + envc) * sz) as *mut usize, 0);
         for (i, (t, v)) in auxv.iter().enumerate() {
+            if *t == 11 { // First of the four consecutive identity entries.
+                identity_auxv = base + (3 + argc + envc + i * 2 + 1) * sz;
+            }
             write_user(
                 new_token,
                 (base + (3 + argc + envc + i * 2) * sz) as *mut usize,
@@ -178,6 +182,7 @@ impl ExecImage {
             context,
             stack_base: elf.stack_base,
             heap_base,
+            identity_auxv,
         })
     }
 }

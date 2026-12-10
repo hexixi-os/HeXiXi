@@ -114,24 +114,46 @@ pub(crate) fn park_current_unless_permitted() -> bool {
 }
 
 pub fn exit_current_and_run_next(exit_code: i32) {
-    exit_current_with_status(exit_code, exit_code << 8, false);
+    exit_current_with_status(exit_code, exit_code << 8, ExitScope::Thread);
 }
 
 pub fn exit_current_group(exit_code: i32) {
-    exit_current_with_status(exit_code, exit_code << 8, true);
+    exit_current_with_status(exit_code, exit_code << 8, ExitScope::Group);
 }
 
 pub fn exit_current_by_signal(signal: i32) {
-    exit_current_with_status(-signal, signal, true);
+    exit_current_with_status(-signal, signal, ExitScope::Group);
 }
 
-fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
+pub(crate) fn retire_current_for_exec() {
+    exit_current_with_status(0, 0, ExitScope::ExecSibling);
+}
+
+enum ExitScope {
+    Thread,
+    Group,
+    ExecSibling,
+}
+
+fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
     let (tid, clear_child_tid, has_robust) = {
         let inner = task.inner_exclusive_access();
         (inner.res.as_ref().unwrap().tid, inner.clear_child_tid, inner.robust_list != 0)
     };
+    let notify = {
+        let mut group = process.inner_exclusive_access();
+        let exits_group = match scope {
+            ExitScope::Group => true,
+            ExitScope::Thread => tid == 0 && group.legacy_thread_exit && !group.exec_retires(&task),
+            ExitScope::ExecSibling => false,
+        };
+        exits_group && group.begin_group_exit((exit_code, wait_status))
+    };
+    if notify {
+        crate::syscall::signal::terminate_thread_group(&process);
+    }
     if has_robust || clear_child_tid != 0 {
         let mm = task.mm();
         let token = mm.token();
@@ -152,14 +174,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     // through its original Mm before marking it exited, without the TCB lock.
     let mapping = task.inner_exclusive_access().res.as_mut().and_then(TaskUserRes::take_mapping);
     drop(mapping);
-    task.complete_vfork();
-    let (notify_group, last_thread, status, file, reservation) = {
+    let (last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
-        let notify = (group || tid == 0 && process_inner.legacy_thread_exit)
-            && process_inner.group_exit.is_none();
-        if notify {
-            process_inner.group_exit = Some((exit_code, wait_status));
-        }
         let mut task_inner = task.inner_exclusive_access();
         task_inner.exit_code = Some(exit_code);
         task_inner.pending_signals = 0;
@@ -171,13 +187,13 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         drop(task_inner);
         // Mark the exit and count surviving threads in the same PCB critical section.
         let last_thread = process_inner.thread_count() == 0;
-        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation)
+        if last_thread {
+            process_inner.begin_group_exit((exit_code, wait_status));
+        }
+        (last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation)
     };
     drop(reservation);
     drop(file);
-    if notify_group && !last_thread {
-        crate::syscall::signal::terminate_thread_group(&process);
-    }
     if last_thread {
         let (exit_code, wait_status) = status;
         process.flush_tty();
@@ -288,11 +304,15 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.children.clear();
         process_inner.cmdline = None;
         let old_mm = process_inner.mm.take();
+        let vfork = process_inner.vfork_completion.take();
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);
         if let Some(mm) = old_mm {
             mm.group_leaving(pid);
+        }
+        if let Some(completion) = vfork {
+            completion.complete();
         }
         for (child, sig) in pdeath_targets {
             crate::syscall::signal::send_process_signal(&child, sig, pid, exit_uid);

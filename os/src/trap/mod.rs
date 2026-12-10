@@ -158,8 +158,14 @@ pub fn trap_handler() -> ! {
 #[no_mangle]
 pub fn trap_return() -> ! {
     let (user_token, trap_cx, trap_cx_user_va) = loop {
-        if crate::task::current_process().inner_exclusive_access().group_exit.is_some() {
-            crate::task::exit_current_by_signal(9);
+        let dying = {
+            let task = crate::task::current_task().unwrap();
+            let process = task.process.upgrade().unwrap();
+            let group = process.inner_exclusive_access();
+            group.group_exit.is_some() || group.exec_retires(&task)
+        };
+        if dying {
+            crate::syscall::signal::check_fatal_current();
             unreachable!("exited task resumed");
         }
         let task = crate::task::current_task().unwrap();

@@ -39,7 +39,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
     };
     {
         let mut process_inner = process.inner_exclusive_access();
-        if process_inner.group_exit.is_some() {
+        if !process_inner.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
         }
         let tasks = &mut process_inner.tasks;
@@ -269,9 +269,9 @@ fn clone_task(
         })?;
         if let Some(wait) = vfork_wait {
             if wait.wait().is_err() {
-                // Only SIGKILL/group exit can cancel after publication. Do
-                // not return EINTR to user code with a live child it cannot identify.
-                crate::task::exit_current_by_signal(9);
+                // Cancellation means this thread is already committed to exit.
+                // Unwind to the trap boundary, where group exit and exec sibling
+                // retirement are handled separately. Never return EINTR to user.
                 return Err(Errno::EINTR);
             }
         }
@@ -327,7 +327,7 @@ fn clone_task(
     drop(new_task_inner);
     {
         let mut process_inner = process.inner_exclusive_access();
-        if process_inner.group_exit.is_some() {
+        if !process_inner.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
         }
         if let Some(va) = parent_tid {

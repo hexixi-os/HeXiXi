@@ -15,7 +15,10 @@ pub fn sys_sleep(ms: usize) -> SysResult {
     let deadline = crate::timer::get_time_ns().saturating_add(ms.saturating_mul(1_000_000));
     while crate::timer::get_time_ns() < deadline {
         crate::task::check_kill_current();
-        let _ = crate::sync::park_until_timer(deadline, false);
+        match crate::sync::park_until_timer(deadline, false) {
+            Err(Errno::ETIMEDOUT) => break,
+            result => result?,
+        }
     }
     Ok(0)
 }
@@ -45,7 +48,7 @@ pub fn sys_mutex_lock(mutex_id: usize) -> SysResult {
     let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
     drop(process_inner);
     drop(process);
-    mutex.lock();
+    mutex.lock()?;
     Ok(0)
 }
 
@@ -94,7 +97,7 @@ pub fn sys_semaphore_down(sem_id: usize) -> SysResult {
     let process_inner = process.inner_exclusive_access();
     let sem = Arc::clone(process_inner.semaphore_list[sem_id].as_ref().unwrap());
     drop(process_inner);
-    sem.down();
+    sem.down()?;
     Ok(0)
 }
 
@@ -134,7 +137,7 @@ pub fn sys_condvar_wait(condvar_id: usize, mutex_id: usize) -> SysResult {
     let condvar = Arc::clone(process_inner.condvar_list[condvar_id].as_ref().unwrap());
     let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
     drop(process_inner);
-    condvar.wait(&mutex);
+    condvar.wait(&mutex)?;
     Ok(0)
 }
 

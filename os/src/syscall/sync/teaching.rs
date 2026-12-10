@@ -1,7 +1,20 @@
 //! Synchronization objects for the rCore teaching syscall ABI.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use hx_sync::{PollEvents, WaitQueue};
+use crate::sync::{park_until_termination, register_event, HxWaitQueue as WaitQueue, PollEvents};
+use hx_abi::{Errno, SysResult};
+
+// Only user-owned teaching objects are cancellable. A real kernel mutex or
+// device wait must finish its operation rather than discard a live guard.
+fn wait_until(queue: &WaitQueue, mut ready: impl FnMut() -> bool) -> SysResult<()> {
+    loop {
+        let token = register_event(queue);
+        if ready() {
+            return Ok(());
+        }
+        park_until_termination(token)?;
+    }
+}
 
 pub struct Mutex {
     locked: AtomicBool,
@@ -16,19 +29,23 @@ impl Mutex {
         }
     }
 
-    pub fn lock(&self) {
+    pub fn lock(&self) -> SysResult<()> {
         let acquire = || {
             self.locked
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         };
         if let Some(waiters) = &self.waiters {
-            waiters.wait_until_uninterruptible(acquire);
+            wait_until(waiters, acquire)?;
         } else {
             while !acquire() {
+                if crate::syscall::signal::current_termination_pending() {
+                    return Err(Errno::EINTR);
+                }
                 crate::task::suspend_current_and_run_next();
             }
         }
+        Ok(())
     }
 
     pub fn unlock(&self) {
@@ -58,13 +75,11 @@ impl Condvar {
         self.waiters.wake_one(PollEvents::IN);
     }
 
-    pub fn wait(&self, mutex: &Mutex) {
+    pub fn wait(&self, mutex: &Mutex) -> SysResult<()> {
         let sequence = self.sequence.load(Ordering::Acquire);
         mutex.unlock();
-        self.waiters.wait_until_uninterruptible(|| {
-            self.sequence.load(Ordering::Acquire) != sequence
-        });
-        mutex.lock();
+        wait_until(&self.waiters, || self.sequence.load(Ordering::Acquire) != sequence)?;
+        mutex.lock()
     }
 }
 
@@ -86,11 +101,11 @@ impl Semaphore {
         self.waiters.wake_one(PollEvents::IN);
     }
 
-    pub fn down(&self) {
-        self.waiters.wait_until_uninterruptible(|| {
+    pub fn down(&self) -> SysResult<()> {
+        wait_until(&self.waiters, || {
             self.available
                 .fetch_update(Ordering::Acquire, Ordering::Relaxed, |count| count.checked_sub(1))
                 .is_ok()
-        });
+        })
     }
 }

@@ -58,6 +58,10 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    [ "$(grep -acF 'exec-prepare-rollback-abi-ok' "$log")" -ne 2 ] ||
    [ "$(grep -acF 'exec-new-leader-abi-ok' "$log")" -ne 2 ] ||
    ! grep -aqF 'exec-tgid-handoff-abi-ok' "$log" ||
+   ! grep -aqF 'exec-blocked-siblings-abi-ok' "$log" ||
+   ! grep -aqF 'exec-vfork-sibling-abi-ok' "$log" ||
+   [ "$(grep -acF 'exec-one-winner-abi-ok' "$log")" -ne 1 ] ||
+   ! grep -aqF 'exec-convergence-races-abi-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi

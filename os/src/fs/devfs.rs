@@ -264,7 +264,7 @@ impl OpenFile for DeviceOpenFile {
                 buf.len()
             }
             DeviceKind::Random => random::fill_random_bytes(buf),
-            DeviceKind::Terminal => stdio::read_console(buf),
+            DeviceKind::Terminal => return stdio::read_console(buf),
         })
     }
 
