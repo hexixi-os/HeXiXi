@@ -555,7 +555,7 @@ fn change_job_state(inner: &mut ProcessControlBlockInner, stopped: bool, signo: 
             }
         }
     }
-    inner.job_wait_status = Some(if stopped { (signo as i32) << 8 | 0x7f } else { 0xffff });
+    inner.child_events.publish_job(if stopped { (signo as i32) << 8 | 0x7f } else { 0xffff });
     inner.parent.as_ref().and_then(Weak::upgrade)
 }
 

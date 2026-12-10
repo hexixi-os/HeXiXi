@@ -12,8 +12,12 @@ use crate::mm::{
 use crate::task::{
     current_files,
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
-    migrate_current_if_disallowed, process_ids, remove_from_pid2process, set_task_affinity,
+    migrate_current_if_disallowed, process_ids, set_task_affinity,
     suspend_current_and_run_next, task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
+};
+use crate::task::family::{
+    wait_for_child, wake_parent, ChildEventKind, ChildSelector, WALL, WCLONE, WCONTINUED,
+    WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSTOPPED,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -200,246 +204,82 @@ pub fn sys_execveat(
     }
 }
 
-pub fn sys_waitid(
-    idtype: usize,
-    id: usize,
-    infop: usize,
-    options: usize,
-    rusage: usize,
-) -> SysResult {
-    const P_ALL: usize = 0;
-    const P_PID: usize = 1;
-    const P_PGID: usize = 2;
-    const WNOHANG: usize = 1;
-    const WSTOPPED: usize = 2;
-    const WEXITED: usize = 4;
-    const WCONTINUED: usize = 8;
-    const WNOWAIT: usize = 0x0100_0000;
-    const WNOTHREAD: usize = 0x2000_0000;
-    const WALL: usize = 0x4000_0000;
-    const WCLONE: usize = 0x8000_0000;
-
-    if !matches!(idtype, P_ALL | P_PID | P_PGID) {
-        return Err(Errno::EINVAL);
-    }
-    if options & (WEXITED | WSTOPPED | WCONTINUED) == 0
-        || options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE) != 0
+pub fn sys_waitid(idtype: usize, id: usize, infop: usize, options: usize, rusage: usize) -> SysResult {
+    const EVENT_FLAGS: usize = WEXITED | WSTOPPED | WCONTINUED;
+    const SIGINFO_SIZE: usize = 128;
+    const RUSAGE_SIZE: usize = core::mem::size_of::<Rusage>();
+    if options & EVENT_FLAGS == 0
+        || options & !(EVENT_FLAGS | WNOHANG | WNOWAIT | WNOTHREAD | WALL | WCLONE) != 0
     {
         return Err(Errno::EINVAL);
     }
-    if matches!(idtype, P_PID | P_PGID) && (id as isize) <= 0 && !(idtype == P_PGID && id == 0) {
-        return Err(Errno::EINVAL);
-    }
-    crate::console::flush_current_tty();
-    let mut interrupted = false;
-    loop {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        let caller_pgid = inner.pgid.0;
-        let mut has_child = false;
-        let event = inner.children.iter().enumerate().find_map(|(idx, child)| {
-            let state = child.inner_exclusive_access();
-            match idtype {
-                P_ALL => {}
-                P_PID => {
-                    if child.getpid() != id {
-                        return None;
-                    }
-                }
-                P_PGID => {
-                    let want = if id == 0 { caller_pgid } else { id };
-                    if state.pgid.0 != want {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-            if options & WALL == 0 && (state.exit_signal != 17) != (options & WCLONE != 0) {
-                return None;
-            }
-            has_child = true;
-            if state.is_zombie {
-                if options & WEXITED == 0 {
-                    return None;
-                }
-                let ws = state.wait_status;
-                let (code, sig_or_exit) = if ws & 0x7f == 0 {
-                    (1i32, (ws >> 8) & 0xff) // CLD_EXITED
-                } else {
-                    (2i32, ws & 0x7f) // CLD_KILLED
-                };
-                return Some((idx, child.getpid(), state.uid, code, sig_or_exit, true));
-            }
-            let ws = state.job_wait_status?;
-            if ws == 0xffff {
-                (options & WCONTINUED != 0).then_some((idx, child.getpid(), state.uid, 6i32, 18i32, false))
-            } else {
-                (options & WSTOPPED != 0).then_some((
-                    idx,
-                    child.getpid(),
-                    state.uid,
-                    5i32,
-                    (ws >> 8) & 0xff,
-                    false,
-                ))
-            }
-        });
-        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 && !interrupted {
-            let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
-            Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
-        } else {
-            None
-        };
-        let token = inner.get_user_token();
-        drop(inner);
-        if let Some((idx, found_pid, cuid, code, status, exited)) = event {
-            if infop != 0 {
-                let mut si = [0u8; 128];
-                si[0..4].copy_from_slice(&17i32.to_ne_bytes()); // SIGCHLD
-                si[8..12].copy_from_slice(&code.to_ne_bytes());
-                si[16..20].copy_from_slice(&(found_pid as i32).to_ne_bytes());
-                si[20..24].copy_from_slice(&cuid.to_ne_bytes());
-                si[24..28].copy_from_slice(&status.to_ne_bytes());
-                let Some(b) = translated_byte_buffer(token, infop as *const u8, 128, MapPermission::W) else {
-                    return Err(Errno::EFAULT);
-                };
-                UserBuffer::new(b).copy_from(&si);
-            }
-            if rusage != 0 {
-                let Some(b) = translated_byte_buffer(token, rusage as *const u8, core::mem::size_of::<Rusage>(), MapPermission::W) else {
-                    return Err(Errno::EFAULT);
-                };
-                UserBuffer::new(b).fill_zero();
-            }
-            if options & WNOWAIT == 0 {
-                let mut inner = process.inner_exclusive_access();
-                if exited {
-                    let child = inner.children.remove(idx);
-                    drop(inner);
-                    remove_from_pid2process(found_pid);
-                    drop(child);
-                } else if let Some(ch) = inner.children.get(idx) {
-                    ch.inner_exclusive_access().job_wait_status = None;
-                }
-            }
-            return Ok(0);
+    let selector = match idtype {
+        0 => ChildSelector::Any, // P_ALL
+        1 if id as isize > 0 => ChildSelector::Pid(id), // P_PID
+        2 if id == 0 => ChildSelector::CurrentGroup, // P_PGID
+        2 if id as isize > 0 => ChildSelector::Group(id),
+        _ => return Err(Errno::EINVAL),
+    };
+    wait_for_child(selector, options, |_| {
+        if infop == 0 && rusage == 0 {
+            return Ok(());
         }
-        drop(process);
-        if !has_child {
-            return Err(Errno::ECHILD); // ECHILD
+        crate::mm::prepare_copyout(&crate::task::current_mm(), &[
+            (infop, if infop != 0 { SIGINFO_SIZE } else { 0 }),
+            (rusage, if rusage != 0 { RUSAGE_SIZE } else { 0 }),
+        ])
+    }, |event| {
+        if infop == 0 && rusage == 0 {
+            return Ok(());
         }
-        if options & WNOHANG != 0 {
-            if infop != 0 {
-                let Some(b) = translated_byte_buffer(token, infop as *const u8, 128, MapPermission::W) else {
-                    return Err(Errno::EFAULT);
-                };
-                UserBuffer::new(b).fill_zero();
-            }
-            if rusage != 0 {
-                let Some(b) = translated_byte_buffer(token, rusage as *const u8, core::mem::size_of::<Rusage>(), MapPermission::W) else {
-                    return Err(Errno::EFAULT);
-                };
-                UserBuffer::new(b).fill_zero();
-            }
-            return Ok(0);
+        let mut si = [0u8; SIGINFO_SIZE];
+        if let Some(event) = event {
+            let ws = event.status;
+            let (code, status): (i32, i32) = match event.kind {
+                ChildEventKind::Exit if ws & 0x7f == 0 => (1, (ws >> 8) & 0xff), // CLD_EXITED
+                ChildEventKind::Exit => (2, ws & 0x7f), // CLD_KILLED
+                ChildEventKind::Stop => (5, (ws >> 8) & 0xff), // CLD_STOPPED
+                ChildEventKind::Continue => (6, 18), // CLD_CONTINUED, SIGCONT
+            };
+            si[0..4].copy_from_slice(&17i32.to_ne_bytes()); // SIGCHLD
+            si[8..12].copy_from_slice(&code.to_ne_bytes());
+            si[16..20].copy_from_slice(&(event.pid as i32).to_ne_bytes());
+            si[20..24].copy_from_slice(&event.uid.to_ne_bytes());
+            si[24..28].copy_from_slice(&status.to_ne_bytes());
         }
-        if interrupted {
-            return Err(Errno::EINTR);
-        }
-        if let Some(wait_token) = wait_token {
-            // Child exit can both queue a signal and make a wait event ready.
-            // Recheck the child before reporting an interrupted wait.
-            match crate::sync::park_registered(alloc::vec![wait_token], None) {
-                Err(Errno::EINTR) => interrupted = true,
-                result => result?,
-            }
-        }
-    }
+        // Keep the existing waitid placeholder ABI until child accounting is wired up.
+        let usage = [0u8; RUSAGE_SIZE];
+        crate::mm::copyout_resident(&crate::task::current_mm(), &[
+            (infop, if infop != 0 { &si[..] } else { &[] }),
+            (rusage, if rusage != 0 { &usage[..] } else { &[] }),
+        ])
+    }).map(|_| 0)
 }
 
 pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysResult {
-    const WNOHANG: usize = 1;
-    const WUNTRACED: usize = 2;
-    const WCONTINUED: usize = 8;
-    const WALL: usize = 0x4000_0000;
-    const WCLONE: usize = 0x8000_0000;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL | WCLONE) != 0 {
+    if options & !(WNOHANG | WSTOPPED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
         return Err(Errno::EINVAL);
     }
-    let pid = pid as i32;
-    if pid == i32::MIN {
-        return Err(Errno::ESRCH);
-    }
-    let group = match pid {
-        0 => Some(current_process().inner_exclusive_access().pgid.0),
-        p if p < -1 => Some(p.unsigned_abs() as usize),
-        _ => None,
+    let selector = match pid as i32 {
+        i32::MIN => return Err(Errno::ESRCH),
+        -1 => ChildSelector::Any,
+        0 => ChildSelector::CurrentGroup,
+        p if p < -1 => ChildSelector::Group(p.unsigned_abs() as usize),
+        p => ChildSelector::Pid(p as usize),
     };
-    crate::console::flush_current_tty();
-    let mut interrupted = false;
-    loop {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        let mut has_child = false;
-        let event = inner.children.iter().enumerate().find_map(|(idx, child)| {
-            let state = child.inner_exclusive_access();
-            if (pid > 0 && child.getpid() != pid as usize)
-                || group.map_or(false, |group| state.pgid.0 != group) {
-                return None;
-            }
-            if options & WALL == 0 && (state.exit_signal != 17) != (options & WCLONE != 0) {
-                return None;
-            }
-            has_child = true;
-            if state.is_zombie {
-                return Some((idx, child.getpid(), state.wait_status, true));
-            }
-            let status = state.job_wait_status?;
-            let flag = if status == 0xffff { WCONTINUED } else { WUNTRACED };
-            (options & flag != 0).then_some((idx, child.getpid(), status, false))
-        });
-        let wait_token = if event.is_none() && has_child && options & WNOHANG == 0 && !interrupted {
-            let waker = crate::sync::kernel_current_waker().expect("waitid outside a task");
-            Some(inner.child_waiters.register_oneshot(crate::sync::PollEvents::all(), waker))
-        } else {
-            None
-        };
-        let token = inner.get_user_token();
-        drop(inner); // Copyout may fault in a page through the calling PCB.
-        if let Some((idx, found_pid, status, exited)) = event {
-            if !exit_code_ptr.is_null() && try_write_user(token, exit_code_ptr, status).is_none() {
-                return Err(Errno::EFAULT);
-            }
-            let mut inner = process.inner_exclusive_access();
-            if exited {
-                let child = inner.children.remove(idx);
-                drop(inner);
-                remove_from_pid2process(found_pid);
-                drop(child);
-            } else {
-                inner.children[idx].inner_exclusive_access().job_wait_status = None;
-            }
-            return Ok(found_pid as usize);
+    let addr = exit_code_ptr as usize;
+    wait_for_child(selector, options | WEXITED, |has_event| {
+        if !has_event || addr == 0 {
+            return Ok(());
         }
-        drop(process);
-        if !has_child {
-            return Err(Errno::ECHILD); // ECHILD
+        if addr % core::mem::align_of::<i32>() != 0 {
+            return Err(Errno::EFAULT);
         }
-        if options & WNOHANG != 0 {
-            return Ok(0);
-        }
-        if interrupted {
-            return Err(Errno::EINTR);
-        }
-        if let Some(wait_token) = wait_token {
-            // Child exit can both queue a signal and make a wait event ready.
-            // Recheck the child before reporting an interrupted wait.
-            match crate::sync::park_registered(alloc::vec![wait_token], None) {
-                Err(Errno::EINTR) => interrupted = true,
-                result => result?,
-            }
-        }
-    }
+        crate::mm::prepare_copyout(&crate::task::current_mm(), &[(addr, core::mem::size_of::<i32>())])
+    }, |event| match event {
+        Some(event) if addr != 0 => crate::mm::copyout_resident(&crate::task::current_mm(), &[(addr, &event.status.to_ne_bytes())]),
+        _ => Ok(()),
+    }).map(|event| event.map_or(0, |event| event.pid))
 }
 
 pub fn sys_getppid() -> SysResult {
@@ -499,7 +339,16 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> SysResult {
             Err(_) => return Err(Errno::EPERM),
         }
     };
-    target.inner_exclusive_access().pgid = group;
+    let (parent, waiters) = {
+        let mut inner = target.inner_exclusive_access();
+        if inner.pgid.0 == group.0 {
+            return Ok(0);
+        }
+        inner.pgid = group;
+        (inner.parent.as_ref().and_then(|parent| parent.upgrade()), inner.child_waiters.clone())
+    };
+    waiters.wake_all(crate::sync::PollEvents::all());
+    wake_parent(parent);
     Ok(0)
 }
 
@@ -518,6 +367,11 @@ pub fn sys_setsid() -> SysResult {
     let mut inner = caller.inner_exclusive_access();
     inner.sid = caller.pid.clone();
     inner.pgid = caller.pid.clone();
+    let parent = inner.parent.as_ref().and_then(|parent| parent.upgrade());
+    let waiters = inner.child_waiters.clone();
+    drop(inner);
+    waiters.wake_all(crate::sync::PollEvents::all());
+    wake_parent(parent);
     Ok(caller.getpid() as usize)
 }
 

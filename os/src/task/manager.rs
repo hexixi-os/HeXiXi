@@ -352,11 +352,19 @@ pub fn insert_into_pid2process(pid: usize, process: Arc<ProcessControlBlock>) {
     PID2PCB.write().insert(pid, process);
 }
 
-pub fn remove_from_pid2process(pid: usize) {
-    let mut map = PID2PCB.write();
-    if map.remove(&pid).is_none() {
-        panic!("cannot find pid {} in pid2task!", pid);
-    }
+/// Retire only this instance; a stale reference may not delete a different PCB.
+pub(super) fn retire_process(process: &Arc<ProcessControlBlock>) {
+    let pid = process.getpid();
+    let removed = {
+        let mut map = PID2PCB.write();
+        if map.get(&pid).map_or(false, |entry| Arc::ptr_eq(entry, process)) {
+            map.remove(&pid)
+        } else {
+            None
+        }
+    };
+    debug_assert!(removed.is_some(), "reaped child missing from PID registry");
+    drop(removed);
 }
 
 /// A shared address space only needs one invalidation even if several TGIDs

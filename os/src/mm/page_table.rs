@@ -356,6 +356,70 @@ pub(crate) fn write_tid_word(mm: &super::Mm, va: usize, tid: i32) -> bool {
     store() || (prepare_tid_word(mm, va) && store())
 }
 
+fn for_user_chunks(start: usize, len: usize, mut visit: impl FnMut(usize, usize) -> SysResult<()>) -> SysResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start.checked_add(len).filter(|end| *end <= USER_END).ok_or(Errno::EFAULT)?;
+    let mut va = start;
+    while va < end {
+        let n = (end - va).min(PAGE_SIZE - va % PAGE_SIZE);
+        visit(va, n)?;
+        va += n;
+    }
+    Ok(())
+}
+
+/// Fault in short copyout ranges before entering a non-scheduling transaction.
+pub(crate) fn prepare_copyout(mm: &super::Mm, ranges: &[(usize, usize)]) -> SysResult<()> {
+    for &(start, len) in ranges {
+        for_user_chunks(start, len, |va, _| {
+            let vpn = VirtAddr::from(va).floor();
+            (super::fault_mm_page(mm, vpn, MapPermission::W, false) == PageFault::Resolved)
+                .then_some(()).ok_or(Errno::EFAULT)
+        })?;
+    }
+    Ok(())
+}
+
+/// Revalidate all destinations and copy under the Mm lock. No user fault I/O,
+/// scheduling or partial writes on EFAULT. The records must be small and their
+/// bytes are written in argument order (the ranges can alias each other).
+pub(crate) fn copyout_resident(mm: &super::Mm, records: &[(usize, &[u8])]) -> SysResult<()> {
+    let mut inner = mm.lock();
+    let table = PageTable::from_token(mm.token());
+    let required = PTEFlags::U | MapPermission::W.to_pte_flags();
+    let writable = |va: usize| {
+        let (ppn, flags) = table.translate(VirtAddr::from(va).floor())?;
+        let pa = PhysAddr::from(ppn);
+        (flags.contains(required) && phys_addr_sane(pa.0)).then(|| pa.kernel_address() + va % PAGE_SIZE)
+    };
+    for &(start, bytes) in records {
+        for_user_chunks(start, bytes.len(), |va, _| {
+            if writable(va).is_none() {
+                // A concurrent fork may have re-protected the prepared page.
+                // Allow resident COW but do not load new backing here.
+                let vpn = VirtAddr::from(va).floor();
+                let present_user = table.translate(vpn).map_or(false, |(_, flags)| flags.contains(PTEFlags::U));
+                if !present_user || !matches!(inner.memory_set.prepare_page_fault(vpn, MapPermission::W),
+                    super::vma::PreparedFault::Done(PageFault::Resolved)) || writable(va).is_none()
+                {
+                    return Err(Errno::EFAULT);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    for &(start, bytes) in records {
+        for_user_chunks(start, bytes.len(), |va, n| {
+            let dst = writable(va).expect("copyout mapping checked under the Mm lock") as *mut u8;
+            unsafe { copy_live_bytes(bytes.as_ptr().add(va - start), dst, n) };
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {
     prepare_user_write(token, ptr)
         .unwrap_or_else(|| UserWrite(dummy_user_page().cast()))

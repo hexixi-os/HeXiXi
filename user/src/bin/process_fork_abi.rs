@@ -20,6 +20,9 @@ mod fs_context;
 #[path = "process_fork_abi/sighand.rs"]
 mod sighand;
 
+#[path = "process_fork_abi/wait_events.rs"]
+mod wait_events;
+
 use core::{arch::asm, ptr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
@@ -241,5 +244,6 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     shared_vm::run();
     vfork::run();
     exec_handoff::run();
+    wait_events::run();
     0
 }

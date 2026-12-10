@@ -1,5 +1,6 @@
 mod context;
 mod exec;
+pub(crate) mod family;
 pub(crate) mod files;
 mod fs_context;
 mod sighand;
@@ -29,7 +30,7 @@ pub(crate) use manager::{
     has_shared_writable_mapping, invalidate_file_pages, mount_is_busy, process_ids, schedstat,
     set_task_affinity, task_affinity,
 };
-pub use manager::{add_task, remove_task, pid2process, remove_from_pid2process, tid2task};
+pub use manager::{add_task, remove_task, pid2process, tid2task};
 #[allow(unused_imports)]
 pub use processor::{
     current_kstack_top, current_process, current_slice_elapsed, current_task, current_trap_cx,
@@ -222,8 +223,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         process_inner.signal_pending = 0;
         process_inner.signal_info.clear();
         let sighand = process_inner.sighand.take();
-        // record exit code of main process
-        process_inner.wait_status = wait_status;
+        let uid = process_inner.uid;
+        process_inner.child_events.publish_exit(wait_status, uid);
         // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
         let exit_signal = process_inner.exit_signal;
         let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
@@ -248,16 +249,17 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         }
 
         let mut process_inner = process.inner_exclusive_access();
-        let mut init_waiters = None;
         let mut pdeath_targets: Vec<(Arc<ProcessControlBlock>, usize)> = Vec::new();
         if !process_inner.children.is_empty() {
-            // Reparent surviving children under INITPROC. Release child's lock before locking INITPROC.
+            // No wait claim from this parent can survive its last thread.
             let children = core::mem::take(&mut process_inner.children);
-            let exit_uid_tmp = process_inner.uid;
-            let _ = exit_uid_tmp;
             drop(process_inner);
             let mut initproc_inner = INITPROC.inner_exclusive_access();
-            for child in children.iter() {
+            let reaper = initproc_inner.tasks.iter().flatten().find(|task| {
+                task.inner_exclusive_access().exit_code.is_none()
+            }).cloned();
+            for mut relation in children {
+                let child = &relation.process;
                 let sig = {
                     let mut ci = child.inner_exclusive_access();
                     ci.parent = Some(Arc::downgrade(&INITPROC));
@@ -271,16 +273,15 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
                 if let Some(sig) = sig {
                     pdeath_targets.push((Arc::clone(child), sig));
                 }
-                initproc_inner.children.push(child.clone());
+                relation.adopt(reaper.as_ref());
+                initproc_inner.children.push(relation);
             }
-            init_waiters = Some(initproc_inner.child_waiters.clone());
+            let init_waiters = initproc_inner.child_waiters.clone();
             drop(initproc_inner);
+            init_waiters.wake_all(PollEvents::all());
             process_inner = process.inner_exclusive_access();
         }
         let exit_uid = process_inner.uid;
-        if let Some(waiters) = init_waiters {
-            waiters.wake_all(PollEvents::all());
-        }
 
         // Retire the collected thread resources before releasing the group Mm.
         let mut recycle_res = Vec::<TaskUserRes>::new();
@@ -310,7 +311,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         drop(file_bindings);
 
         let mut process_inner = process.inner_exclusive_access();
-        process_inner.children.clear();
         process_inner.cmdline = None;
         let old_mm = process_inner.mm.take();
         let vfork = process_inner.vfork_completion.take();

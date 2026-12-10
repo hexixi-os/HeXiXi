@@ -1,3 +1,4 @@
+use super::family::{ChildEvents, ChildRef};
 use crate::sync::{park_until_termination, register_event, HxWaitQueue};
 use hx_abi::Errno;
 use hx_abi::SysResult;
@@ -66,15 +67,14 @@ pub struct ProcessControlBlockInner {
     pub(super) vfork_completion: Option<Arc<super::VforkCompletion>>,
     pub(crate) mm: Option<Arc<Mm>>,
     pub parent: Option<Weak<ProcessControlBlock>>,
-    pub children: Vec<Arc<ProcessControlBlock>>,
+    pub(super) children: Vec<ChildRef>,
     pub(crate) child_waiters: HxWaitQueue,
-    pub wait_status: i32,
     // Keep IDs reserved after the original group or session leader has exited.
     pub(crate) pgid: Arc<PidHandle>,
     pub(crate) sid: Arc<PidHandle>,
     pub(crate) execed: bool,
     pub(crate) job_stopped: bool,
-    pub(crate) job_wait_status: Option<i32>,
+    pub(crate) child_events: ChildEvents,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -269,12 +269,11 @@ impl ProcessControlBlock {
                     parent: None,
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
-                    wait_status: 0,
                     pgid: group_handle.clone(),
                     sid: group_handle,
                     execed: false,
                     job_stopped: false,
-                    job_wait_status: None,
+                    child_events: ChildEvents::default(),
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -586,12 +585,11 @@ impl ProcessControlBlock {
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
-                    wait_status: 0,
                     pgid: parent.pgid.clone(),
                     sid: parent.sid.clone(),
                     execed: false,
                     job_stopped: false,
-                    job_wait_status: None,
+                    child_events: ChildEvents::default(),
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,
@@ -681,7 +679,7 @@ impl ProcessControlBlock {
             if !share_mm {
                 child_mm.publish_fork();
             }
-            parent.children.push(Arc::clone(&child));
+            parent.children.push(ChildRef::new(Arc::clone(&child), &caller));
             Ok(())
         })();
         commit?;

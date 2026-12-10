@@ -76,6 +76,11 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'exec-shared-files-abi-ok' "$log" ||
    [ "$(grep -acF 'exec-one-winner-abi-ok' "$log")" -ne 1 ] ||
    ! grep -aqF 'exec-convergence-races-abi-ok' "$log" ||
+   ! grep -aqF 'wait-observe-and-retry-ok' "$log" ||
+   ! grep -aqF 'wait-mixed-consumers-ok' "$log" ||
+   ! grep -aqF 'wait-job-events-ok' "$log" ||
+   ! grep -aqF 'wait-selector-abi-ok' "$log" ||
+   ! grep -aqF 'wait-orphan-adoption-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi
