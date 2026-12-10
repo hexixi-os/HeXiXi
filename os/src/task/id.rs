@@ -1,6 +1,6 @@
 use super::ProcessControlBlock;
-use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
-use crate::mm::{MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
+use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
+use crate::mm::{MapPermission, MemorySet, PhysPageNum, UserContextLease, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
     collections::BTreeSet,
@@ -145,62 +145,45 @@ impl KernelStack {
 pub struct TaskUserRes {
     pub tid: usize,
     pub ustack_base: usize,
-    pub process: Weak<ProcessControlBlock>,
+    process: Weak<ProcessControlBlock>,
     owns_stack: bool,
-    owns_trap: bool,
-}
-
-fn trap_cx_bottom_from_tid(tid: usize) -> usize {
-    TRAP_CONTEXT_BASE - tid * PAGE_SIZE
+    context: Option<UserContextLease>,
 }
 
 impl TaskUserRes {
-    pub fn new(
-        process: Arc<ProcessControlBlock>,
-        ustack_base: usize,
-        alloc_user_res: bool,
+    pub(super) fn new(process: &Arc<ProcessControlBlock>, ustack_base: usize) -> Self {
+        let mut inner = process.inner_exclusive_access();
+        let context = Self::map_user_res(&mut inner.memory_set, ustack_base)
+            .expect("out of frames for initial user context");
+        let tid = inner.alloc_tid();
+        Self { tid, ustack_base, process: Arc::downgrade(process), owns_stack: true, context: Some(context) }
+    }
+
+    pub(super) fn for_fork(
+        process: &Arc<ProcessControlBlock>, ustack_base: usize, owns_stack: bool, context: UserContextLease,
     ) -> Self {
         let tid = process.inner_exclusive_access().alloc_tid();
-        let task_user_res = Self {
-            tid,
-            ustack_base,
-            process: Arc::downgrade(&process),
-            owns_stack: true,
-            owns_trap: true,
-        };
-        if alloc_user_res {
-            task_user_res.alloc_user_res();
-        }
-        task_user_res
+        Self { tid, ustack_base, process: Arc::downgrade(process), owns_stack, context: Some(context) }
     }
 
     pub(super) fn try_for_thread(process: &Arc<ProcessControlBlock>, stack_hint: Option<usize>) -> Option<Self> {
-        let tid = process.inner_exclusive_access().alloc_tid();
         let mut res = Self {
-            tid,
+            tid: process.inner_exclusive_access().alloc_tid(),
             ustack_base: 0,
             process: Arc::downgrade(process),
             owns_stack: false,
-            owns_trap: false,
+            context: None,
         };
+        // On failure release the PCB guard before `res` returns its tid/slot.
         let mut inner = process.inner_exclusive_access();
-        let trap = trap_cx_bottom_from_tid(tid);
-        res.owns_trap = inner.memory_set.try_insert_framed_area(
-            trap.into(),
-            (trap + PAGE_SIZE).into(),
-            MapPermission::R | MapPermission::W,
-        );
-        if !res.owns_trap {
-            return None;
-        }
+        res.context = Some(inner.memory_set.try_user_context()?);
         if let Some(hint) = stack_hint {
             // Skip existing mappings and leave space for a guard page.
             let pages = USER_STACK_SIZE / PAGE_SIZE;
             let range = inner.memory_set.find_vacant((hint / PAGE_SIZE).into(), pages + 2)?;
             res.ustack_base = (range.start.0 + 1) * PAGE_SIZE;
             res.owns_stack = inner.memory_set.try_insert_framed_area(
-                res.ustack_base.into(),
-                res.ustack_top().into(),
+                res.ustack_base.into(), res.ustack_top().into(),
                 MapPermission::R | MapPermission::W | MapPermission::U,
             );
             if !res.owns_stack {
@@ -211,61 +194,51 @@ impl TaskUserRes {
         Some(res)
     }
 
-    fn alloc_user_res(&self) {
-        let process = self.process.upgrade().unwrap();
-        let mut process_inner = process.inner_exclusive_access();
-        Self::map_user_res(&mut process_inner.memory_set, self.ustack_base, self.tid);
-    }
-
-    pub(super) fn map_user_res(
-        memory: &mut MemorySet,
-        ustack_bottom: usize,
-        tid: usize,
-    ) -> PhysPageNum {
-        let ustack_top = ustack_bottom + USER_STACK_SIZE;
-        memory.insert_framed_area(
-            ustack_bottom.into(),
-            ustack_top.into(),
+    pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize) -> Option<UserContextLease> {
+        let context = memory.try_user_context()?;
+        if !memory.try_insert_framed_area(
+            ustack_bottom.into(), (ustack_bottom + USER_STACK_SIZE).into(),
             MapPermission::R | MapPermission::W | MapPermission::U,
-        );
-        let trap_cx_bottom = trap_cx_bottom_from_tid(tid);
-        let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
-        memory.insert_framed_area(
-            trap_cx_bottom.into(),
-            trap_cx_top.into(),
-            MapPermission::R | MapPermission::W,
-        );
-        memory.translate(VirtAddr::from(trap_cx_bottom).into()).unwrap()
+        ) {
+            memory.release_user_context(context);
+            return None;
+        }
+        Some(context)
     }
 
     pub(super) fn release_mappings(&mut self, memory: &mut MemorySet) {
-        if self.owns_stack {
-            memory.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
+        if let Some(context) = self.context.take() {
+            // Never unmap based solely on a TID, or from a newer exec image.
+            if memory.owns_user_context(&context) {
+                if self.owns_stack {
+                    memory.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
+                }
+                memory.release_user_context(context);
+            }
             self.owns_stack = false;
         }
-        if self.owns_trap {
-            memory.remove_area_with_start_vpn(VirtAddr::from(self.trap_cx_user_va()).into());
-            self.owns_trap = false;
-        }
+    }
+
+    /// Replace the lease explicitly during exec. The entire previous image,
+    /// including its context mapping, is retired by the exec caller.
+    pub(super) fn replace_image(&mut self, stack: usize, context: UserContextLease) {
+        self.ustack_base = stack;
+        self.owns_stack = true;
+        self.context = Some(context);
     }
 
     pub fn trap_cx_user_va(&self) -> usize {
-        trap_cx_bottom_from_tid(self.tid)
+        self.context.as_ref().unwrap().user_va()
     }
 
-    pub fn trap_cx_ppn(&self) -> PhysPageNum {
-        let process = self.process.upgrade().unwrap();
-        let process_inner = process.inner_exclusive_access();
-        let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.tid).into();
-        process_inner
-            .memory_set
-            .translate(trap_cx_bottom_va.into())
-            .unwrap()
+    pub(super) fn trap_cx_ppn(&self) -> PhysPageNum {
+        self.context.as_ref().unwrap().ppn()
     }
 
-    pub fn ustack_base(&self) -> usize {
-        self.ustack_base
+    pub(super) fn stack_for_fork(&self) -> (usize, bool) {
+        (self.ustack_base, self.owns_stack)
     }
+
     pub fn ustack_top(&self) -> usize {
         self.ustack_base + USER_STACK_SIZE
     }
@@ -273,7 +246,6 @@ impl TaskUserRes {
 
 impl Drop for TaskUserRes {
     fn drop(&mut self) {
-        // 延迟回收 TCB 时进程可能已经析构（Weak 升级失败），此时直接跳过
         if let Some(process) = self.process.upgrade() {
             let mut inner = process.inner_exclusive_access();
             self.release_mappings(&mut inner.memory_set);

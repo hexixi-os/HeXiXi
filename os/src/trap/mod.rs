@@ -157,7 +157,7 @@ pub fn trap_handler() -> ! {
 
 #[no_mangle]
 pub fn trap_return() -> ! {
-    let (task, user_token, trap_cx, trap_cx_user_va, child_tid) = loop {
+    let (user_token, trap_cx, trap_cx_user_va) = loop {
         if crate::task::current_process().inner_exclusive_access().group_exit.is_some() {
             crate::task::exit_current_by_signal(9);
             unreachable!("exited task resumed");
@@ -171,16 +171,16 @@ pub fn trap_return() -> ! {
             crate::task::suspend_current_and_run_next();
             continue;
         }
-        let trap_cx = inner.get_trap_cx();
-        let trap_cx_user_va = inner.res.as_ref().unwrap().trap_cx_user_va();
-        let child_tid = inner.set_child_tid.take();
-        drop(inner);
-        break (task, user_token, trap_cx, trap_cx_user_va, child_tid);
+        if let Some(address) = inner.set_child_tid.take() {
+            drop(inner);
+            if let Some(process) = task.process.upgrade() {
+                let _ = crate::mm::write_tid_word(&process, user_token, address, task.linux_tid() as i32);
+            }
+            // Faulting in the word may sleep. Recheck affinity and group exit.
+            continue;
+        }
+        break (user_token, inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
     };
-    if let Some(address) = child_tid {
-        let _ = crate::mm::try_write_user(user_token, address as *mut i32, task.linux_tid() as i32);
-    }
-    drop(task);
     unsafe {
         arch::return_to_user(
             trap_cx,

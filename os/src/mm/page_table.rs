@@ -318,36 +318,47 @@ pub(crate) fn try_write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) 
     Some(())
 }
 
-/// Exit runs without a PCB guard: resolve a missing/COW word without treating
-/// another thread's temporary ownership of that lock as an invalid address.
-/// Recheck and store under the PCB lock so concurrent unmap cannot reclaim it.
-pub(crate) fn clear_child_tid(
-    process: &Arc<crate::task::ProcessControlBlock>,
-    token: usize,
-    va: usize,
-) -> bool {
-    if va >= USER_END || va % core::mem::align_of::<i32>() != 0 {
-        return false;
-    }
-    let table = PageTable::from_token(token);
-    let vpn = VirtAddr::from(va).floor();
-    let store = || {
-        let inner = process.inner_exclusive_access();
-        if inner.memory_set.token() != token {
-            return None;
-        }
+fn tid_word_vpn(va: usize) -> Option<VirtPageNum> {
+    (va < USER_END && va % core::mem::align_of::<i32>() == 0).then(|| VirtAddr::from(va).floor())
+}
+
+/// Fault in a writable TID word without a PCB guard. This step can sleep if a
+/// page must be loaded, so the mapping is checked again when storing the word.
+pub(crate) fn prepare_tid_word(process: &Arc<crate::task::ProcessControlBlock>, token: usize, va: usize) -> bool {
+    tid_word_vpn(va).map_or(false, |vpn| {
+        crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false) == PageFault::Resolved
+    })
+}
+
+/// The caller holds the address-space guard, preventing concurrent unmap or
+/// fork write protection between validating the PTE and storing to its frame.
+pub(crate) fn store_tid_word(memory: &mut super::MemorySet, va: usize, tid: i32) -> bool {
+    let Some(vpn) = tid_word_vpn(va) else { return false };
+    let table = PageTable::from_token(memory.token());
+    let writable = || {
         let (ppn, flags) = table.translate(vpn)?;
         let pa = PhysAddr(usize::from(PhysAddr::from(ppn)) + va % PAGE_SIZE);
-        if !flags.contains(PTEFlags::U | MapPermission::W.to_pte_flags()) || !phys_addr_sane(pa.0) {
-            return None;
-        }
-        unsafe { <i32 as UserValue>::store(pa.kernel_address() as *mut i32, 0) };
-        Some(())
+        (flags.contains(PTEFlags::U | MapPermission::W.to_pte_flags()) && phys_addr_sane(pa.0)).then_some(pa)
     };
-    store().is_some()
-        || (crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false)
-            == PageFault::Resolved
-            && store().is_some())
+    let Some(pa) = writable().or_else(|| {
+        // Another fork can re-protect the mapping after prepare_tid_word. A
+        // resident COW fault can be resolved here; leave any I/O to the caller.
+        if matches!(memory.prepare_page_fault(vpn, MapPermission::W), super::vma::PreparedFault::Done(PageFault::Resolved)) {
+            writable()
+        } else {
+            None
+        }
+    }) else { return false };
+    unsafe { <i32 as UserValue>::store(pa.kernel_address() as *mut i32, tid) };
+    true
+}
+
+pub(crate) fn write_tid_word(process: &Arc<crate::task::ProcessControlBlock>, token: usize, va: usize, tid: i32) -> bool {
+    let store = || {
+        let mut inner = process.inner_exclusive_access();
+        inner.memory_set.token() == token && store_tid_word(&mut inner.memory_set, va, tid)
+    };
+    store() || (prepare_tid_word(process, token, va) && store())
 }
 
 pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {

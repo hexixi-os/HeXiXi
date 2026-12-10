@@ -19,14 +19,15 @@ pub(crate) use frame_allocator::{
 #[allow(unused_imports)]
 pub use frame_allocator::frame_dealloc;
 pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
-pub(crate) use memory_set::{fault_process_page, populate_process_range};
+pub(crate) use memory_set::{fault_process_page, populate_process_range, UserContextLease};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};
 pub use hx_mm_types::MapPermission;
 pub use vma::{PageFault, VmaBacking, USER_END};
 use page_table::PTEFlags;
 pub(crate) use page_table::{
-    clear_child_tid, futex_phys_addr, prepare_user_write, read_user, translated_c_bytes, try_read_user,
-    try_write_user, write_user,
+    futex_phys_addr, prepare_tid_word, prepare_user_write, read_user, store_tid_word,
+    translated_c_bytes, try_read_user,
+    try_write_user, write_tid_word, write_user,
 };
 pub use page_table::{
     translated_byte_buffer, translated_path, PageTable, UserBuffer,

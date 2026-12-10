@@ -3,7 +3,7 @@ use super::id::{try_kstack_alloc, TaskUserRes};
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
 use crate::trap::TrapContext;
 use crate::{
-    mm::{FrameTracker, PhysPageNum, PhysPageNumExt},
+    mm::{FrameTracker, PhysPageNumExt},
     sync::IrqSpinLock,
 };
 use alloc::sync::{Arc, Weak};
@@ -135,7 +135,6 @@ impl SchedAttr {
 
 pub struct TaskControlBlockInner {
     pub res: Option<TaskUserRes>,
-    pub trap_cx_ppn: PhysPageNum,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
     pub(crate) on_cpu: bool,
@@ -169,10 +168,7 @@ pub struct TaskControlBlockInner {
 
 impl TaskControlBlockInner {
     pub fn get_trap_cx(&self) -> &'static mut TrapContext {
-        if self.trap_cx_ppn.0 == 0 {
-            println!("[tcb] get_trap_cx with ppn=0!");
-        }
-        self.trap_cx_ppn.get_mut()
+        self.res.as_ref().unwrap().trap_cx_ppn().get_mut()
     }
 }
 
@@ -180,9 +176,8 @@ impl TaskControlBlock {
     pub fn new(
         process: Arc<ProcessControlBlock>,
         ustack_base: usize,
-        alloc_user_res: bool,
     ) -> Self {
-        let res = TaskUserRes::new(Arc::clone(&process), ustack_base, alloc_user_res);
+        let res = TaskUserRes::new(&process, ustack_base);
         Self::with_resources(
             process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask(),
             FileBinding::new(Files::stdio()),
@@ -191,12 +186,11 @@ impl TaskControlBlock {
 
     pub(super) fn for_fork(
         process: Arc<ProcessControlBlock>,
-        ustack_base: usize,
+        res: TaskUserRes,
         kstack: KernelStack,
         cpu_affinity: usize,
         files: InheritedFiles,
     ) -> Self {
-        let res = TaskUserRes::new(Arc::clone(&process), ustack_base, false);
         Self::with_resources(process, res, kstack, None, false, cpu_affinity, files.bind())
     }
 
@@ -230,7 +224,6 @@ impl TaskControlBlock {
         cpu_affinity: usize,
         files: Arc<FileBinding>,
     ) -> Self {
-        let trap_cx_ppn = res.trap_cx_ppn();
         let kstack_top = kstack.get_top();
         Self {
             process: Arc::downgrade(&process),
@@ -242,7 +235,6 @@ impl TaskControlBlock {
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     res: Some(res),
-                    trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     on_cpu: false,

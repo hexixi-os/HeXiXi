@@ -13,7 +13,7 @@ pub(crate) use task::BufferedIo;
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};
 use lazy_static::*;
-pub(crate) use process::{ProcessControlBlock, ProcessControlBlockInner, MAX_OPEN_FILES, RLIMIT_NOFILE};
+pub(crate) use process::{ForkOptions, ProcessControlBlock, ProcessControlBlockInner, MAX_OPEN_FILES, RLIMIT_NOFILE};
 use switch::__switch;
 use crate::timer::remove_timer;
 
@@ -131,7 +131,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             crate::syscall::futex::exit_robust_list(&task, token);
         }
         // A shared mapping or multi-threaded exit may have a waiter on clear_child_tid.
-        if clear_child_tid != 0 && crate::mm::clear_child_tid(&process, token, clear_child_tid) {
+        if clear_child_tid != 0 && crate::mm::write_tid_word(&process, token, clear_child_tid, 0) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }

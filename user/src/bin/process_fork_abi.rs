@@ -1,0 +1,161 @@
+#![no_std]
+#![no_main]
+
+#[macro_use]
+extern crate user_lib;
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
+use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, yield_};
+
+const READY: u32 = 1;
+const PROCEED: u32 = 2;
+const STATE_TIMEOUT_MS: isize = 3000;
+const PRIVATE_FD: usize = 61;
+static STATE: AtomicU32 = AtomicU32::new(0);
+
+fn syscall(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
+    let ret;
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => ret, in("a1") b, in("a2") c, in("a3") d);
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => ret, in("$a1") b, in("$a2") c, in("$a3") d);
+    }
+    ret
+}
+
+fn thread_pointer() -> usize {
+    let pointer;
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("mv {}, tp", out(reg) pointer);
+        #[cfg(target_arch = "loongarch64")]
+        asm!("move {}, $tp", out(reg) pointer);
+    }
+    pointer
+}
+
+fn open(path: &str, flags: usize) -> isize {
+    syscall(56, [(-100isize) as usize, path.as_ptr() as usize, flags, 0])
+}
+
+fn fd_flags(fd: usize) -> isize {
+    syscall(25, [fd, 1, 0, 0])
+}
+
+fn assert_one_thread() {
+    assert_eq!(syscall(178, [0; 4]), getpid());
+    let dir = open("/proc/self/task\0", 0o200000);
+    assert!(dir >= 0);
+    let mut bytes = [0u8; 128];
+    let mut count = 0;
+    loop {
+        let n = syscall(61, [dir as usize, bytes.as_mut_ptr() as usize, bytes.len(), 0]);
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+        let mut offset = 0;
+        while offset < n as usize {
+            let len = u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]) as usize;
+            assert!(len >= 20 && offset + len <= n as usize);
+            if bytes[offset + 19] != b'.' {
+                count += 1;
+            }
+            offset += len;
+        }
+    }
+    assert_eq!(count, 1, "only the calling thread can survive in the child");
+    assert_eq!(close(dir as usize), 0);
+}
+
+fn wait_state(value: u32) {
+    let end = get_monotonic_ms() + STATE_TIMEOUT_MS;
+    while STATE.load(Ordering::Acquire) != value {
+        assert!(get_monotonic_ms() < end, "thread handshake timed out");
+        yield_();
+    }
+}
+
+fn check_child(pid: isize) {
+    assert!(pid > 0);
+    let mut status = -1;
+    assert_eq!(waitpid(pid as usize, &mut status), pid);
+    assert_eq!(status, 0);
+}
+
+fn clone3(args: &[u64; 11]) -> isize {
+    syscall(435, [args.as_ptr() as usize, core::mem::size_of_val(args), 0, 0])
+}
+
+extern "C" fn worker(fd: usize) -> ! {
+    assert_ne!(syscall(178, [0; 4]), getpid());
+    assert_eq!(syscall(436, [PRIVATE_FD, PRIVATE_FD, 2, 0]), 0); // UNSHARE
+    assert_eq!(syscall(24, [fd, PRIVATE_FD, 0, 0]), PRIVATE_FD as isize);
+    STATE.store(READY, Ordering::Release);
+    wait_state(PROCEED);
+
+    const PARENT_SENTINEL: i32 = -77;
+    const CHILD_SENTINEL: i32 = -88;
+    const TLS: usize = 0x4a11_5000;
+    let mut parent_tid = PARENT_SENTINEL;
+    let mut child_tid = CHILD_SENTINEL;
+    let exact_pid = 23456i32;
+    let mut args = [0u64; 11];
+    args[0] = 0x80000 | 0x100000 | 0x1000000; // SETTLS | PARENT_SETTID | CHILD_SETTID
+    args[2] = &mut child_tid as *mut i32 as u64;
+    args[3] = 1; // misaligned parent address, fault before child publication
+    args[4] = 17; // SIGCHLD
+    args[7] = TLS as u64;
+    args[8] = &exact_pid as *const i32 as u64;
+    args[9] = 1;
+    assert_eq!(clone3(&args), -14);
+    assert_eq!(syscall(260, [usize::MAX, 0, 1, 0]), -10); // wait4(-1, ..., WNOHANG): ECHILD
+
+    args[3] = &mut parent_tid as *mut i32 as u64;
+    let child = clone3(&args);
+    if child == 0 {
+        assert_eq!(thread_pointer(), TLS);
+        assert_eq!(getpid(), exact_pid as isize);
+        assert_eq!(parent_tid, PARENT_SENTINEL, "parent copyout broke CoW");
+        assert_eq!(child_tid, exact_pid);
+        assert_one_thread();
+        assert_eq!(fd_flags(PRIVATE_FD), 0, "child inherited leader's table instead of caller's");
+        assert_eq!(close(PRIVATE_FD), 0);
+        exit(0);
+    }
+    assert_eq!(child, exact_pid as isize, "rollback did not free the requested PID");
+    assert_eq!(parent_tid, exact_pid);
+    assert_eq!(child_tid, CHILD_SENTINEL, "child copyout broke CoW");
+    check_child(child);
+    assert_eq!(fd_flags(PRIVATE_FD), 0);
+    assert_eq!(close(PRIVATE_FD), 0);
+    println!("fork-nonleader-abi-ok");
+    exit(0);
+}
+
+#[no_mangle]
+fn main(_argc: usize, _args: &[&str]) -> i32 {
+    let fd = open("/dev/null\0", 0);
+    assert!(fd >= 0);
+    let tid = thread_create(worker as *const () as usize, fd as usize);
+    assert!(tid > 0);
+    wait_state(READY);
+    let child = fork();
+    if child == 0 {
+        assert_one_thread();
+        assert_eq!(fd_flags(fd as usize), 0);
+        assert_eq!(fd_flags(PRIVATE_FD), -9, "child inherited sibling's table");
+        STATE.store(0, Ordering::Release);
+        exit(0);
+    }
+    check_child(child);
+    assert_eq!(STATE.load(Ordering::Acquire), READY);
+    println!("fork-leader-with-sibling-abi-ok");
+    STATE.store(PROCEED, Ordering::Release);
+    assert_eq!(waittid(tid as usize), 0);
+    assert_eq!(fd_flags(PRIVATE_FD), -9);
+    assert_eq!(close(fd as usize), 0);
+    0
+}

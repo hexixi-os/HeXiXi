@@ -6,7 +6,7 @@ use super::vma::{PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
-use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
+use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 use crate::fs::{open_dentry_executable, open_executable, resolve_path, Executable};
 use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
@@ -30,6 +30,30 @@ pub struct MemorySet {
     areas: Vec<MapArea>,
     vmas: VmaSpace,
     tlb: AddressSpaceTlb,
+    // Supervisor-only, per-task mappings; never inherited as user memory.
+    contexts: BTreeMap<usize, (u64, MapArea)>,
+    next_context: usize,
+    context_generation: u64,
+}
+
+/// Unforgeable slot capability tied to one address-space instance. Keeping
+/// the TLB identity alive does not keep the page table or the mapping alive.
+pub(crate) struct UserContextLease {
+    address_space: Arc<AtomicUsize>,
+    slot: usize,
+    generation: u64,
+    va: usize,
+    ppn: PhysPageNum,
+}
+
+impl UserContextLease {
+    pub(crate) fn user_va(&self) -> usize {
+        self.va
+    }
+
+    pub(crate) fn ppn(&self) -> PhysPageNum {
+        self.ppn
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +127,9 @@ impl MemorySet {
             areas: Vec::new(),
             vmas: VmaSpace::default(),
             tlb: AddressSpaceTlb::default(),
+            contexts: BTreeMap::new(),
+            next_context: 0,
+            context_generation: 0,
         })
     }
     pub(crate) fn active_cpus(&self) -> Arc<AtomicUsize> {
@@ -112,6 +139,41 @@ impl MemorySet {
     pub fn token(&self) -> usize {
         self.page_table.token()
     }
+    pub(crate) fn try_user_context(&mut self) -> Option<UserContextLease> {
+        let slot = (self.next_context..).find(|slot| !self.contexts.contains_key(slot))?;
+        let va = TRAP_CONTEXT_BASE.checked_sub(slot.checked_mul(PAGE_SIZE)?)?;
+        // Keep the supervisor context within the upper canonical half on RV64.
+        if va < 0usize.wrapping_sub(USER_END) {
+            return None;
+        }
+        let generation = self.context_generation.checked_add(1)?;
+        let mut area = MapArea::new(
+            va.into(), (va + PAGE_SIZE).into(), MapType::Framed, MapPermission::R | MapPermission::W,
+        );
+        let vpn = VirtAddr::from(va).floor();
+        if !area.try_map_one(&mut self.page_table, vpn) {
+            self.unmap_framed_area(area);
+            return None;
+        }
+        let ppn = area.data_frames[&vpn].resident.frame.ppn;
+        self.contexts.insert(slot, (generation, area));
+        self.next_context = slot + 1;
+        self.context_generation = generation;
+        Some(UserContextLease { address_space: self.active_cpus(), slot, generation, va, ppn })
+    }
+
+    pub(crate) fn owns_user_context(&self, lease: &UserContextLease) -> bool {
+        Arc::ptr_eq(&self.tlb.active_cpus, &lease.address_space)
+            && self.contexts.get(&lease.slot).map(|(generation, _)| *generation) == Some(lease.generation)
+    }
+
+    pub(crate) fn release_user_context(&mut self, lease: UserContextLease) {
+        assert!(self.owns_user_context(&lease), "stale or foreign user context lease");
+        let (_, area) = self.contexts.remove(&lease.slot).unwrap();
+        self.unmap_framed_area(area);
+        self.next_context = self.next_context.min(lease.slot);
+    }
+
     /// The address range must be vacant.
     pub fn insert_framed_area(
         &mut self,
@@ -568,7 +630,7 @@ impl MemorySet {
             );
         }
     }
-    pub fn fork(&mut self) -> SysResult<Self> {
+    pub(crate) fn fork(&mut self) -> SysResult<(Self, UserContextLease)> {
         let mut child = Self::try_new_bare().ok_or(Errno::ENOMEM)?;
         if !child.try_map_trampoline() {
             return Err(Errno::ENOMEM);
@@ -581,7 +643,7 @@ impl MemorySet {
                 let resident = if page.permissions.contains(MapPermission::U) {
                     page.resident.share_private()
                 } else {
-                    // Trap contexts are written through direct kernel mappings.
+                    // Any other supervisor-only area is not eligible for user CoW.
                     page.resident.private_copy().map_err(|_| Errno::ENOMEM)?
                 };
                 if !child.page_table.try_map(vpn, resident.frame.ppn, resident.flags(page.permissions)) {
@@ -592,6 +654,7 @@ impl MemorySet {
             child.areas.push(new_area);
         }
         child.vmas = self.vmas.fork_child(&mut child.page_table).ok_or(Errno::ENOMEM)?;
+        let context = child.try_user_context().ok_or(Errno::ENOMEM)?;
 
         // Commit the parent's write protection only after the child's mappings succeeded.
         let mut flush = TlbBatch::new();
@@ -606,7 +669,7 @@ impl MemorySet {
         }
         self.vmas.write_protect_private(&mut self.page_table, &mut flush);
         flush.flush(&self.tlb, false);
-        Ok(child)
+        Ok((child, context))
     }
     pub fn activate(&self) {
         crate::arch::activate_kernel_table(self.page_table.token());
@@ -616,6 +679,7 @@ impl MemorySet {
     }
     pub fn recycle_data_pages(&mut self) {
         debug_assert_eq!(self.tlb.active_cpus.load(Ordering::Acquire), 0);
+        debug_assert!(self.contexts.is_empty(), "live user context at address-space retirement");
         let retired = (core::mem::take(&mut self.vmas), core::mem::take(&mut self.areas));
         if CurrentArch::FLUSH_TLB_ON_DROP {
             crate::arch::local_flush_tlb();

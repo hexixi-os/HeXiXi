@@ -546,6 +546,17 @@ pub fn shm_attach_id(shmid: usize) {
     }
 }
 
+/// Cancel a provisional fork attachment without recording a user detach.
+pub(crate) fn shm_undo_fork_attach(shmid: usize) {
+    let mut table = SHM_TABLE.lock();
+    if let Some(seg) = table.segments.get_mut(&shmid) {
+        seg.nattch -= 1;
+        if seg.nattch == 0 && seg.marked_rmid {
+            table.segments.remove(&shmid);
+        }
+    }
+}
+
 pub fn shm_detach_id(shmid: usize, pid: usize) {
     let mut table = SHM_TABLE.lock();
     if let Some(seg) = table.segments.get_mut(&shmid) {

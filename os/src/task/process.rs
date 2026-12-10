@@ -31,6 +31,19 @@ const DEFAULT_LIMITS: [[usize; 2]; 16] = {
     limits
 };
 
+pub(crate) struct ForkOptions {
+    pub(crate) stack: usize,
+    pub(crate) tls: Option<usize>,
+    pub(crate) exit_signal: usize,
+    pub(crate) clear_sighand: bool,
+    pub(crate) share_files: bool,
+    pub(crate) vfork_fallback: bool,
+    pub(crate) set_parent_tid: Option<usize>,
+    pub(crate) set_child_tid: Option<usize>,
+    pub(crate) clear_child_tid: Option<usize>,
+    pub(crate) pid: Option<PidHandle>,
+}
+
 pub struct ProcessControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
@@ -286,7 +299,6 @@ impl ProcessControlBlock {
         let task = Arc::new(TaskControlBlock::new(
             Arc::clone(&process),
             elf.stack_base,
-            true,
         ));
         // prepare trap_cx of main thread
         let (trap_cx, ustack_top) = {
@@ -385,8 +397,7 @@ impl ProcessControlBlock {
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
         let task = self.inner_exclusive_access().get_task(0);
-        let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
-        let trap_cx_ppn = TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid);
+        let context = TaskUserRes::map_user_res(&mut memory_set, elf.stack_base).ok_or(Errno::ENOMEM)?;
         self.flush_tty();
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
@@ -412,8 +423,7 @@ impl ProcessControlBlock {
             comm[..n].copy_from_slice(&short[..n]);
             task_inner.comm = comm;
         }
-        task_inner.res.as_mut().unwrap().ustack_base = elf.stack_base;
-        task_inner.trap_cx_ppn = trap_cx_ppn;
+        task_inner.res.as_mut().unwrap().replace_image(elf.stack_base, context);
         drop(task_inner);
         let (uid, euid, gid, egid) = {
             let mut pinner = self.inner_exclusive_access();
@@ -551,31 +561,32 @@ impl ProcessControlBlock {
         Ok(())
     }
 
-    /// Only support processes with a single thread.
-    pub fn fork(
-        self: &Arc<Self>,
-        stack: usize,
-        tls: Option<usize>,
-        exit_signal: usize,
-        clear_sighand: bool,
-        share_files: bool,
-        set_child_tid: Option<usize>,
-        clear_child_tid: Option<usize>,
-        pid: Option<PidHandle>,
-    ) -> SysResult<usize> {
+    /// Take a private CoW snapshot and create only the calling thread in it.
+    pub(crate) fn fork(self: &Arc<Self>, options: ForkOptions) -> SysResult<usize> {
+        let ForkOptions {
+            stack, tls, exit_signal, clear_sighand, share_files, vfork_fallback,
+            set_parent_tid, set_child_tid, clear_child_tid, pid,
+        } = options;
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
         self.flush_tty();
+        let caller = super::current_task().unwrap();
         let mut parent = self.inner_exclusive_access();
-        if parent.tasks.iter().flatten().count() != 1
-            || super::current_task().unwrap().linux_tid() != self.getpid()
+        if parent.group_exit.is_some()
+            || vfork_fallback && (parent.tasks.iter().flatten().count() != 1 || caller.linux_tid() != self.getpid())
         {
-            return Err(Errno::EAGAIN); // EAGAIN
+            return Err(Errno::EAGAIN);
         }
+        let (ustack_base, owns_stack, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
+            let thread = caller.inner_exclusive_access();
+            let (base, owned) = thread.res.as_ref().unwrap().stack_for_fork();
+            (base, owned, *thread.get_trap_cx(), thread.signal_mask, thread.alt_stack,
+             thread.cpu_affinity, thread.sched.for_fork())
+        };
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
-        let files = super::current_task().unwrap().inherit_files(share_files)?;
+        let files = caller.inherit_files(share_files)?;
         // Avoid dropping cloned descriptions under the PCB lock on fork failure.
-        let memory_set = match parent.memory_set.fork() {
+        let (memory_set, context) = match parent.memory_set.fork() {
             Ok(memory_set) => memory_set,
             Err(error) => {
                 drop(parent);
@@ -658,12 +669,7 @@ impl ProcessControlBlock {
         });
         // 子进程继承父进程的工作目录与堆/mmap 指针
         let parent_cpu_limit = parent.resource_limits[0];
-        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
-            let parent_task = parent.get_task(0);
-            let thread = parent_task.inner_exclusive_access();
-            (thread.res.as_ref().unwrap().ustack_base(), *thread.get_trap_cx(),
-             thread.signal_mask, thread.alt_stack, thread.cpu_affinity, thread.sched.for_fork())
-        };
+        let parent_token = parent.memory_set.token();
         let (brk_base, brk, mmap_top) = (parent.brk_base, parent.brk, parent.mmap_top);
         drop(parent);
         {
@@ -672,13 +678,11 @@ impl ProcessControlBlock {
             ci.brk = brk;
             ci.mmap_top = mmap_top;
         }
-        if parent_cpu_limit != [usize::MAX; 2] {
-            crate::syscall::signal::arm_cpu_limit(&child, parent_cpu_limit[0], parent_cpu_limit[1]);
-        }
         // create main thread of child process
+        let res = TaskUserRes::for_fork(&child, ustack_base, owns_stack, context);
         let task = Arc::new(TaskControlBlock::for_fork(
             Arc::clone(&child),
-            ustack_base,
+            res,
             kstack,
             cpu_affinity,
             files,
@@ -704,9 +708,39 @@ impl ProcessControlBlock {
         }
         trap_cx.set_return_value(0);
         drop(task_inner);
+        let commit = (|| {
+            // The parent's TID write is after CoW, so it cannot leak into the child.
+            if let Some(va) = set_parent_tid {
+                if !crate::mm::prepare_tid_word(self, parent_token, va) {
+                    return Err(Errno::EFAULT);
+                }
+            }
+            let mut parent = self.inner_exclusive_access();
+            if parent.group_exit.is_some() {
+                return Err(Errno::EAGAIN);
+            }
+            if let Some(va) = set_parent_tid {
+                if parent.memory_set.token() != parent_token
+                    || !crate::mm::store_tid_word(&mut parent.memory_set, va, child.getpid() as i32)
+                {
+                    return Err(Errno::EFAULT);
+                }
+            }
+            parent.children.push(Arc::clone(&child));
+            Ok(())
+        })();
+        if let Err(error) = commit {
+            let attachments = core::mem::take(&mut child.inner_exclusive_access().shm_attachments);
+            for attachment in attachments {
+                crate::syscall::sysvipc::shm_undo_fork_attach(attachment.id);
+            }
+            return Err(error);
+        }
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
-        self.inner_exclusive_access().children.push(Arc::clone(&child));
-        // add this thread to scheduler
+        if parent_cpu_limit != [usize::MAX; 2] {
+            crate::syscall::signal::arm_cpu_limit(&child, parent_cpu_limit[0], parent_cpu_limit[1]);
+        }
+        // Publish to the scheduler only after family and PID registry are linked.
         add_task(task);
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::prepared(child.getpid());

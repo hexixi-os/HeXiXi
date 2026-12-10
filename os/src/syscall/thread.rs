@@ -3,7 +3,7 @@ use hx_abi::SysResult;
 use crate::{
     arch::TrapFrameOps,
     mm::kernel_token,
-    task::{add_task, current_task, TaskControlBlock},
+    task::{add_task, current_task, ForkOptions, TaskControlBlock},
     trap::{trap_handler, TrapContext},
 };
 use alloc::sync::Arc;
@@ -39,6 +39,9 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
     };
     {
         let mut process_inner = process.inner_exclusive_access();
+        if process_inner.group_exit.is_some() {
+            return Err(Errno::EAGAIN);
+        }
         let tasks = &mut process_inner.tasks;
         while tasks.len() < new_task_tid + 1 {
             tasks.push(None);
@@ -238,33 +241,21 @@ fn clone_task(
         if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
-            let token = current_task().unwrap().get_user_token();
-            match crate::mm::prepare_user_write(token, ptid as *mut i32) {
-                Some(word) => Some(word),
-                None => return Err(Errno::EFAULT),
-            }
-        } else {
-            None
-        };
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
-        let child_pid = crate::task::current_process().fork(
+        let child_pid = crate::task::current_process().fork(ForkOptions {
             stack,
-            (flags & CLONE_SETTLS != 0).then_some(tls),
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
             exit_signal,
-            flags & CLONE_CLEAR_SIGHAND != 0,
-            flags & CLONE_FILES != 0,
-            (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
-            (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
+            clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0,
+            share_files: flags & CLONE_FILES != 0,
+            vfork_fallback: flags & CLONE_VFORK != 0,
+            set_parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(ptid),
+            set_child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
+            clear_child_tid: (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,
-        )?;
-        if child_pid > 0 {
-            if let Some(word) = parent_tid {
-                word.write(child_pid as i32);
-            }
-            if flags & CLONE_VFORK != 0 {
-                crate::task::suspend_current_and_run_next();
-            }
+        })?;
+        if flags & CLONE_VFORK != 0 {
+            crate::task::suspend_current_and_run_next();
         }
         return Ok(child_pid);
     }
@@ -278,14 +269,10 @@ fn clone_task(
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
     let token = task.get_user_token();
-    let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
-        match crate::mm::prepare_user_write(token, ptid as *mut i32) {
-            Some(word) => Some(word),
-            None => return Err(Errno::EFAULT),
-        }
-    } else {
-        None
-    };
+    let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(ptid);
+    if parent_tid.map_or(false, |va| !crate::mm::prepare_tid_word(&process, token, va)) {
+        return Err(Errno::EFAULT);
+    }
     // 复制父线程的用户上下文
     let (parent_cx, signal_mask, cpu_affinity, sched) = {
         let parent_inner = task.inner_exclusive_access();
@@ -298,9 +285,6 @@ fn clone_task(
         None => return Err(Errno::ENOMEM),
     };
     let linux_tid = new_task.linux_tid();
-    if let Some(word) = parent_tid {
-        word.write(linux_tid as i32);
-    }
     let mut new_task_inner = new_task.inner_exclusive_access();
     new_task_inner.signal_mask = signal_mask;
     new_task_inner.sched = sched;
@@ -325,6 +309,16 @@ fn clone_task(
     drop(new_task_inner);
     {
         let mut process_inner = process.inner_exclusive_access();
+        if process_inner.group_exit.is_some() {
+            return Err(Errno::EAGAIN);
+        }
+        if let Some(va) = parent_tid {
+            if process_inner.memory_set.token() != token
+                || !crate::mm::store_tid_word(&mut process_inner.memory_set, va, linux_tid as i32)
+            {
+                return Err(Errno::EFAULT);
+            }
+        }
         process_inner.legacy_thread_exit = false;
         let tasks = &mut process_inner.tasks;
         while tasks.len() < new_tid + 1 {
