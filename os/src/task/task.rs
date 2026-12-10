@@ -26,7 +26,9 @@ pub struct TaskControlBlock {
     // immutable
     pub process: Weak<ProcessControlBlock>,
     pub kstack: KernelStack,
-    linux_tid: Option<PidHandle>,
+    // The live Linux identity can change at exec. TID lookup holds the group
+    // lock; direct reads of a pinned task need not take a second TCB lock.
+    published_tid: AtomicUsize,
     pub(super) linux_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
@@ -40,9 +42,13 @@ pub struct TaskControlBlock {
 
 impl TaskControlBlock {
     pub fn linux_tid(&self) -> usize {
-        self.linux_tid
-            .as_ref()
-            .map_or_else(|| self.process.upgrade().unwrap().getpid(), |tid| tid.0)
+        self.published_tid.load(Ordering::Acquire)
+    }
+
+    /// Caller holds the group membership lock and this task's lock.
+    pub(super) fn adopt_group_id(&self, inner: &mut TaskControlBlockInner, tgid: usize) -> Option<PidHandle> {
+        self.published_tid.store(tgid, Ordering::Release);
+        inner.tid_handle.take()
     }
 
     #[cfg_attr(feature = "lockdep", track_caller)]
@@ -143,6 +149,7 @@ impl SchedAttr {
 
 pub struct TaskControlBlockInner {
     pub res: Option<TaskUserRes>,
+    tid_handle: Option<PidHandle>,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
     pub(crate) on_cpu: bool,
@@ -237,13 +244,14 @@ impl TaskControlBlock {
         Self {
             process: Arc::downgrade(&process),
             kstack,
-            linux_tid,
+            published_tid: AtomicUsize::new(linux_tid.as_ref().map_or_else(|| process.getpid(), |tid| tid.0)),
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     res: Some(res),
+                    tid_handle: linux_tid,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     on_cpu: false,

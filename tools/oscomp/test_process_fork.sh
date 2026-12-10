@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMP CoW fork, CLONE_VM across TGIDs, exec/exit isolation, vfork and rollback.
+# SMP creation, address-space isolation, vfork, exec handoff and rollback.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -35,6 +35,7 @@ if [ -z "${KERNEL:-}" ]; then
 fi
 cp "$USER_BIN_DIR/process_fork_abi" "$USER_BIN_DIR/oscomp_runner" "$tmp/root/"
 printf './process_fork_abi\n' > "$tmp/root/basic_testcode.sh"
+printf 'not an executable\n' > "$tmp/root/bad-exec-image"
 truncate -s 32M "$tmp/disk.img"
 mkfs.ext4 -q -F -b 4096 -d "$tmp/root" "$tmp/disk.img"
 
@@ -54,6 +55,9 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'vfork-exec-caller-abi-ok' "$log" ||
    ! grep -aqF 'vfork-fast-exit-abi-ok' "$log" ||
    ! grep -aqF 'vfork-kill-caller-abi-ok' "$log" ||
+   [ "$(grep -acF 'exec-prepare-rollback-abi-ok' "$log")" -ne 2 ] ||
+   [ "$(grep -acF 'exec-new-leader-abi-ok' "$log")" -ne 2 ] ||
+   ! grep -aqF 'exec-tgid-handoff-abi-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi

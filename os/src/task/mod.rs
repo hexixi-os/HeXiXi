@@ -1,4 +1,5 @@
 mod context;
+mod exec;
 pub(crate) mod files;
 mod id;
 mod manager;
@@ -142,7 +143,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
-    let linux_thread = task.linux_thread;
     let files = task.take_files_binding();
     crate::syscall::lock::clear_record_waiter(task.linux_tid());
     // Close outside task/PCB locks and before removing the CPU's current task.
@@ -171,9 +171,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         drop(task_inner);
         // Mark the exit and count surviving threads in the same PCB critical section.
         let last_thread = process_inner.thread_count() == 0;
-        if !last_thread && linux_thread {
-            drop(process_inner.tasks[tid].take());
-        }
         (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation)
     };
     drop(reservation);

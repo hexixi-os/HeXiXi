@@ -5,7 +5,7 @@ use super::files::Files;
 use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
-use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
+use crate::config::PAGE_SIZE;
 use crate::fs::Executable;
 use hx_vfs_core::Dentry;
 use crate::mm::{write_user, MemorySet, Mm, KERNEL_SPACE};
@@ -154,6 +154,16 @@ impl ProcessControlBlockInner {
             .flatten()
             .filter(|task| task.inner_exclusive_access().exit_code.is_none())
             .count()
+    }
+
+    fn exec_ready(&self, caller: &Arc<TaskControlBlock>) -> bool {
+        !self.is_zombie && self.group_exit.is_none() && self.tasks.iter().flatten().all(|task| {
+            if Arc::ptr_eq(task, caller) {
+                return true;
+            }
+            let thread = task.inner_exclusive_access();
+            thread.exit_code.is_some() && !thread.on_cpu
+        })
     }
 
     /// Group-wide observations (signals, mount references) visit each live table once.
@@ -334,7 +344,8 @@ impl ProcessControlBlock {
         sp
     }
 
-    /// Only support processes with a single thread.
+    /// Commit a prepared image once the caller is the sole runnable member.
+    /// Siblings can already have exited, but this path does not yet stop live ones.
     pub fn exec(
         self: &Arc<Self>,
         source: Executable,
@@ -343,191 +354,85 @@ impl ProcessControlBlock {
         args: Vec<Vec<u8>>,
         envs: Vec<Vec<u8>>,
     ) -> SysResult<()> {
-        const AUXV_ENTRIES: usize = 16;
-        if self.inner_exclusive_access().tasks.iter().flatten().count() != 1
-            || super::current_task().unwrap().linux_tid() != self.getpid()
-        {
-            return Err(Errno::EBUSY); // EBUSY
-        }
-        let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
-        let new_token = memory_set.token();
-        let heap_start = 0x2000_0000.max(elf.stack_base + USER_STACK_SIZE + PAGE_SIZE);
-        // A fixed-address interpreter can already occupy the usual heap start.
-        let heap_base = memory_set
-            .find_vacant((heap_start / PAGE_SIZE).into(), 1)
-            .ok_or(Errno::ENOMEM)?
-            .start.0 * PAGE_SIZE;
-        let string_bytes = args.iter().chain(&envs).try_fold(0usize, |total, s| {
-            total.checked_add(s.len() + 1)
-        }).ok_or(Errno::E2BIG)?;
-        let stack_words = 3 + args.len() + envs.len() + AUXV_ENTRIES * 2;
-        // Leave room for AT_RANDOM and the two alignment adjustments.
-        let phdr_copy_bytes = if elf.program_addr.is_some() { 0 } else { elf.programs.len() };
-        let fixed_bytes = phdr_copy_bytes + stack_words * core::mem::size_of::<usize>()
-            + exec_name.len() + 1 + 16 + 7 + 15;
-        if fixed_bytes > USER_STACK_SIZE || string_bytes > USER_STACK_SIZE - fixed_bytes {
-            return Err(Errno::E2BIG); // E2BIG
-        }
-        // 信号投递用的用户页：可执行 stub + 保存的 trap context
-        crate::syscall::signal::setup_signal_pages(&mut memory_set);
-        let task = self.inner_exclusive_access().get_task(0);
-        let context = TaskUserRes::map_user_res(&mut memory_set, elf.stack_base).ok_or(Errno::ENOMEM)?;
-        self.flush_tty();
-        // Fallible fd preparation is the last step before committing the image.
-        let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
-        let mm = Mm::new(memory_set, heap_base);
-        let (old, old_mapping) = {
-            let mut inner = self.inner_exclusive_access();
-            let mut task_inner = task.inner_exclusive_access();
-            super::processor::replace_current_address_space(mm.active_cpus());
-            let old_mapping = task_inner.res.as_mut().unwrap().replace_image(mm.clone(), elf.stack_base, context);
-            (inner.mm.replace(mm).unwrap(), old_mapping)
+        let task = super::current_task().unwrap();
+        let ids = {
+            let inner = self.inner_exclusive_access();
+            if !inner.exec_ready(&task) {
+                return Err(Errno::EBUSY);
+            }
+            (inner.uid, inner.euid, inner.gid, inner.egid)
         };
-        old.group_leaving(self.getpid());
-        drop(old_mapping);
-        drop(old);
-        let mut task_inner = task.inner_exclusive_access();
-        task_inner.clear_child_tid = 0;
-        task_inner.robust_list = 0;
-        task_inner.alt_stack = Default::default();
-        {
-            let short = path.rsplit('/').next().unwrap_or(path).as_bytes();
-            let mut comm = [0u8; 16];
-            let n = short.len().min(15);
-            comm[..n].copy_from_slice(&short[..n]);
-            task_inner.comm = comm;
-        }
-        drop(task_inner);
-        let (uid, euid, gid, egid) = {
-            let mut pinner = self.inner_exclusive_access();
-            pinner.suid = pinner.euid;
-            pinner.sgid = pinner.egid;
-            pinner.fsuid = pinner.euid;
-            pinner.fsgid = pinner.egid;
-            pinner.dumpable = 1;
-            pinner.keepcaps = false;
-            if pinner.uid != 0 && pinner.euid != 0 {
-                for [effective, permitted, _] in &mut pinner.caps {
+        let super::exec::ExecImage { memory, context, stack_base, heap_base } =
+            super::exec::ExecImage::prepare(source, path, exec_name, &args, &envs, ids, task.kstack.get_top())?;
+        let executable = String::from(path);
+        let cmdline = args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
+            .take(PAGE_SIZE).collect::<Vec<_>>().into();
+        let short = path.rsplit('/').next().unwrap_or(path).as_bytes();
+        let mut comm = [0; 16];
+        let n = short.len().min(15);
+        comm[..n].copy_from_slice(&short[..n]);
+        let members = alloc::vec![Some(task.clone())];
+        self.flush_tty();
+
+        // The sole live member cannot race a sibling clone or group exit here.
+        // The last fallible step snapshots the caller's files, not the old leader's.
+        let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
+        let mm = Mm::new(memory, heap_base);
+        let (old_mm, old_mapping, old_tid, retired) = {
+            let mut group = self.inner_exclusive_access();
+            debug_assert!(group.exec_ready(&task));
+            let slot = task.inner_exclusive_access().res.as_ref().unwrap().tid;
+            let mut retired = core::mem::replace(&mut group.tasks, members);
+            let survivor = retired[slot].take().unwrap();
+            debug_assert!(Arc::ptr_eq(&survivor, &task));
+            if slot != 0 {
+                let leader = retired[0].as_ref().expect("missing retired leader");
+                // Transfer ownership of the local slot consumed by the caller.
+                // The old leader releases that slot when its resources are dropped.
+                let mut leader = leader.inner_exclusive_access();
+                leader.res.as_mut().unwrap().tid = slot;
+            }
+            let mut thread = task.inner_exclusive_access();
+            let res = thread.res.as_mut().unwrap();
+            res.tid = 0;
+            super::processor::replace_current_address_space(mm.active_cpus());
+            let old_mapping = res.replace_image(mm.clone(), stack_base, context);
+            let old_tid = task.adopt_group_id(&mut thread, self.getpid());
+            thread.clear_child_tid = 0;
+            thread.robust_list = 0;
+            thread.alt_stack = Default::default();
+            thread.comm = comm;
+            let old_mm = group.mm.replace(mm).unwrap();
+            group.suid = group.euid;
+            group.sgid = group.egid;
+            group.fsuid = group.euid;
+            group.fsgid = group.egid;
+            group.dumpable = 1;
+            group.keepcaps = false;
+            if group.uid != 0 && group.euid != 0 {
+                for [effective, permitted, _] in &mut group.caps {
                     *effective = 0;
                     *permitted = 0;
                 }
             }
-            pinner.executable = Some(String::from(path));
-            pinner.cmdline = Some(args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
-                .take(PAGE_SIZE).collect::<Vec<_>>().into());
-            pinner.legacy_thread_exit = true;
-            pinner.execed = true;
-            for action in &mut pinner.signal_actions {
+            group.executable = Some(executable);
+            group.cmdline = Some(cmdline);
+            group.legacy_thread_exit = true;
+            group.execed = true;
+            for action in &mut group.signal_actions {
                 if action.handler != 1 {
                     *action = Default::default();
                 }
             }
-            (pinner.uid, pinner.euid, pinner.gid, pinner.egid)
+            (old_mm, old_mapping, old_tid, retired)
         };
+        // Release leases, TID reservations and stack owners only after publication.
+        drop(retired);
+        drop(old_tid);
+        old_mm.group_leaving(self.getpid());
+        drop(old_mapping);
+        drop(old_mm);
         crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
-        // ---- 构造 Linux 进程启动栈 ----
-        // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
-        let mut sp = elf.stack_base + USER_STACK_SIZE;
-        let argc = args.len();
-
-        // 环境变量字符串（和参数字符串一样放高地址）
-        let mut env_ptrs: Vec<usize> = Vec::with_capacity(envs.len());
-        for env in envs.iter().rev() {
-            sp -= env.len() + 1;
-            let mut ep = sp;
-            for c in env {
-                write_user(new_token, ep as *mut u8, *c);
-                ep += 1;
-            }
-            write_user(new_token, ep as *mut u8, 0);
-            env_ptrs.push(sp);
-        }
-        env_ptrs.reverse();
-
-        // 1. 参数字符串（先放到高地址区）
-        let mut arg_ptrs: Vec<usize> = Vec::with_capacity(argc);
-        for arg in args.iter().rev() {
-            sp -= arg.len() + 1;
-            let mut p = sp;
-            for c in arg {
-                write_user(new_token, p as *mut u8, *c);
-                p += 1;
-            }
-            write_user(new_token, p as *mut u8, 0);
-            arg_ptrs.push(sp);
-        }
-        arg_ptrs.reverse();
-
-        sp -= exec_name.len() + 1;
-        let execfn_addr = sp;
-        for (i, byte) in exec_name.bytes().chain(core::iter::once(0)).enumerate() {
-            write_user(new_token, (execfn_addr + i) as *mut u8, byte);
-        }
-        // ld.so derives the main executable's load bias from its mapped program table.
-        let phdr_addr = if let Some(address) = elf.program_addr {
-            address
-        } else {
-            sp -= elf.programs.len();
-            sp -= sp % 8;
-            for (i, &byte) in elf.programs.iter().enumerate() {
-                write_user(new_token, (sp + i) as *mut u8, byte);
-            }
-            sp
-        };
-
-        // 3. AT_RANDOM 的 16 字节
-        sp -= 16;
-        let random_addr = sp;
-        for i in 0..16usize {
-            let byte = (i as u8).wrapping_mul(37).wrapping_add(11);
-            write_user(new_token, (random_addr + i) as *mut u8, byte);
-        }
-
-        // 4. 数组区：argc / argv / envp / auxv 必须连续
-        let auxv: [(usize, usize); AUXV_ENTRIES] = [
-            (3, phdr_addr),
-            (4, elf.program_entry_size()),
-            (5, elf.program_count()),
-            (6, PAGE_SIZE),
-            (7, elf.interpreter_base),
-            (9, elf.entry),
-            (11, uid as usize),
-            (12, euid as usize),
-            (13, gid as usize),
-            (14, egid as usize),
-            (23, 0),
-            (25, random_addr),
-            (31, execfn_addr),
-            (17, 100),
-            (16, 0),
-            (0, 0),
-        ];
-        sp -= stack_words * core::mem::size_of::<usize>();
-        sp -= sp % 16;
-        let base = sp;
-        let sz = core::mem::size_of::<usize>();
-        write_user(new_token, base as *mut usize, argc);
-        for i in 0..argc {
-            write_user(new_token, (base + (1 + i) * sz) as *mut usize, arg_ptrs[i]);
-        }
-        write_user(new_token, (base + (1 + argc) * sz) as *mut usize, 0);
-        for (i, p) in env_ptrs.iter().enumerate() {
-            write_user(new_token, (base + (2 + argc + i) * sz) as *mut usize, *p);
-        }
-        let envc = env_ptrs.len();
-        write_user(new_token, (base + (2 + argc + envc) * sz) as *mut usize, 0);
-        for (i, (t, v)) in auxv.iter().enumerate() {
-            write_user(new_token, (base + (3 + argc + envc + i * 2) * sz) as *mut usize, *t);
-            write_user(new_token, (base + (4 + argc + envc + i * 2) * sz) as *mut usize, *v);
-        }
-        let trap_cx = TrapContext::new_user(
-            elf.start_entry,
-            base,
-            KERNEL_SPACE.lock().token(),
-            task.kstack.get_top(),
-            trap_handler as *const () as usize,
-        );
-        *task.inner_exclusive_access().get_trap_cx() = trap_cx;
         task.complete_vfork();
         Ok(())
     }

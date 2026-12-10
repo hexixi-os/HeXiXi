@@ -10,6 +10,9 @@ mod shared_vm;
 #[path = "process_fork_abi/vfork.rs"]
 mod vfork;
 
+#[path = "process_fork_abi/exec.rs"]
+mod exec_handoff;
+
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, yield_};
@@ -151,6 +154,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         vfork::check_new_image();
         return 0;
     }
+    if args.get(1) == Some(&"exec-adopt-tgid") {
+        exec_handoff::check_new_image(args);
+        return 0;
+    }
     let fd = open("/dev/null\0", 0);
     assert!(fd >= 0);
     let tid = thread_create(worker as *const () as usize, fd as usize);
@@ -173,5 +180,6 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     assert_eq!(close(fd as usize), 0);
     shared_vm::run();
     vfork::run();
+    exec_handoff::run();
     0
 }

@@ -69,13 +69,17 @@ pub fn sys_waittid(tid: usize) -> i32 {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
     let caller_tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
-    // a thread cannot wait for itself
-    if caller_tid == tid {
+    // Slot zero belongs to the thread group, not the teaching join API.
+    if tid == 0 || caller_tid == tid {
         return -1;
     }
     let mut process_inner = process.inner_exclusive_access();
     let exited = match process_inner.tasks.get(tid).and_then(Option::as_ref) {
-        Some(waited) => waited.inner_exclusive_access().exit_code,
+        Some(waited) => {
+            let thread = waited.inner_exclusive_access();
+            if thread.on_cpu { return -2; }
+            thread.exit_code
+        },
         None => return -1,
     };
     let code = match exited {

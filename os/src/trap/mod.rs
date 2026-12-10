@@ -70,7 +70,7 @@ pub fn trap_handler() -> ! {
             drop(pinned_file);
             let replaced_context = matches!(
                 id,
-                crate::syscall::SYSCALL_RT_SIGRETURN | crate::syscall::SYSCALL_EXEC
+                crate::syscall::SYSCALL_RT_SIGRETURN | crate::syscall::SYSCALL_EXEC | crate::syscall::SYSCALL_EXECVEAT
             );
             if !replaced_context || result < 0 {
                 // Successful execve and rt_sigreturn have installed the full context.

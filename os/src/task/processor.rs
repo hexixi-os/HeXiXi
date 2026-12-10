@@ -114,6 +114,24 @@ fn finish_post_switch() {
                 inner.on_cpu = false;
                 inner.pending_wakeup = false;
             }
+            // A Linux nonleader is only unlinked after its final switch-out.
+            // Until then, exec must still see it while examining the group.
+            let retired = if task.linux_thread {
+                task.process.upgrade().and_then(|process| {
+                    let mut group = process.inner_exclusive_access();
+                    let slot = task.inner_exclusive_access().res.as_ref()?.tid;
+                    if slot != 0 && group.tasks.get(slot).and_then(Option::as_ref)
+                        .map_or(false, |member| Arc::ptr_eq(member, &task))
+                    {
+                        group.tasks[slot].take()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            drop(retired);
             drop(task);
         }
         None => {}
