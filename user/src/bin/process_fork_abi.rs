@@ -17,12 +17,16 @@ mod exec_handoff;
 #[path = "process_fork_abi/fs_context.rs"]
 mod fs_context;
 
+#[path = "process_fork_abi/sighand.rs"]
+mod sighand;
+
 use core::{arch::asm, ptr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
 
 const READY: u32 = 1;
 const PROCEED: u32 = 2;
+const WORKER_DONE: u32 = 3;
 const STATE_TIMEOUT_MS: isize = 3000;
 const PRIVATE_FD: usize = 61;
 static STATE: AtomicU32 = AtomicU32::new(0);
@@ -43,17 +47,30 @@ const STACK_SIZE: usize = 4 * 4096;
 struct Stacks([u8; 2 * STACK_SIZE]);
 static mut STACKS: Stacks = Stacks([0; 2 * STACK_SIZE]);
 
+fn stack_base(slot: usize) -> usize {
+    unsafe { ptr::addr_of_mut!(STACKS.0) as usize + slot * STACK_SIZE }
+}
+
 fn spawn(flags: usize, stack: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
+    spawn_on_stack(220, flags, stack_base(stack) + STACK_SIZE, entry, arg)
+}
+
+fn spawn_clone3(args: &mut [u64; 11], stack: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
+    args[5] = stack_base(stack) as u64;
+    args[6] = STACK_SIZE as u64;
+    spawn_on_stack(435, args.as_ptr() as usize, core::mem::size_of_val(args), entry, arg)
+}
+
+fn spawn_on_stack(id: usize, first: usize, second: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
     let tid;
     unsafe {
-        let top = ptr::addr_of_mut!(STACKS.0) as usize + (stack + 1) * STACK_SIZE;
         #[cfg(target_arch = "riscv64")]
-        asm!("ecall", "bnez a0, 2f", "mv a0, a5", "jalr a6", "2:", in("a7") 220usize,
-            inlateout("a0") flags => tid, in("a1") top, in("a2") 0usize, in("a3") 0usize,
+        asm!("ecall", "bnez a0, 2f", "mv a0, a5", "jalr a6", "2:", in("a7") id,
+            inlateout("a0") first => tid, in("a1") second, in("a2") 0usize, in("a3") 0usize,
             in("a4") 0usize, in("a5") arg, in("a6") entry);
         #[cfg(target_arch = "loongarch64")]
-        asm!("syscall 0", "bnez $a0, 2f", "move $a0, $a5", "jirl $ra, $a6, 0", "2:", in("$a7") 220usize,
-            inlateout("$a0") flags => tid, in("$a1") top, in("$a2") 0usize, in("$a3") 0usize,
+        asm!("syscall 0", "bnez $a0, 2f", "move $a0, $a5", "jirl $ra, $a6, 0", "2:", in("$a7") id,
+            inlateout("$a0") first => tid, in("$a1") second, in("$a2") 0usize, in("$a3") 0usize,
             in("$a4") 0usize, in("$a5") arg, in("$a6") entry);
     }
     tid
@@ -165,12 +182,16 @@ extern "C" fn worker(fd: usize) -> ! {
     check_child(child);
     assert_eq!(fd_flags(PRIVATE_FD), 0);
     assert_eq!(close(PRIVATE_FD), 0);
-    println!("fork-nonleader-abi-ok");
+    STATE.store(WORKER_DONE, Ordering::Release);
     exit(0);
 }
 
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
+    if args.get(1) == Some(&"sighand-exec") {
+        sighand::check_new_image();
+        return 0;
+    }
     if args.get(1) == Some(&"fs-context-exec") {
         fs_context::check_new_image();
         return 0;
@@ -208,11 +229,15 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     assert_eq!(STATE.load(Ordering::Acquire), READY);
     STATE.store(PROCEED, Ordering::Release);
     assert_eq!(waittid(tid as usize), 0);
-    let marker = b"fork-leader-with-sibling-abi-ok\n";
+    assert_eq!(STATE.load(Ordering::Acquire), WORKER_DONE);
+    // Emit both results from the joined caller and check the write. Do not
+    // silently lose a worker println while still passing the join assertion.
+    let marker = b"fork-nonleader-abi-ok\nfork-leader-with-sibling-abi-ok\n";
     assert_eq!(write(1, marker), marker.len() as isize);
     assert_eq!(fd_flags(PRIVATE_FD), -9);
     assert_eq!(close(fd as usize), 0);
     fs_context::run();
+    sighand::run();
     shared_vm::run();
     vfork::run();
     exec_handoff::run();

@@ -54,6 +54,12 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fs-context-private-thread-proc-mount-ok' "$log" ||
    ! grep -aqF 'fs-context-teaching-thread-shared-ok' "$log" ||
    ! grep -aqF 'fs-context-shared-through-exec-ok' "$log" ||
+   ! grep -aqF 'sighand-invalid-flags-ok' "$log" ||
+   ! grep -aqF 'sighand-cross-group-clone-ok' "$log" ||
+   ! grep -aqF 'sighand-cross-group-clone3-ok' "$log" ||
+   ! grep -aqF 'sighand-private-copy-clear-ok' "$log" ||
+   ! grep -aqF 'sighand-exec-detaches-ok' "$log" ||
+   ! grep -aqF 'sighand-atomic-swaps-ok' "$log" ||
    ! grep -aqF 'shared-vm-exit-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-new-image-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-parent-survives-exec-abi-ok' "$log" ||

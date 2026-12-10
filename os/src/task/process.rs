@@ -2,6 +2,7 @@ use crate::sync::{park_until_termination, register_event, HxWaitQueue};
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::files::Files;
+use super::sighand::Sighand;
 use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
@@ -33,6 +34,7 @@ pub(crate) struct ForkOptions {
     pub(crate) tls: Option<usize>,
     pub(crate) exit_signal: usize,
     pub(crate) clear_sighand: bool,
+    pub(crate) share_sighand: bool,
     pub(crate) share_files: bool,
     pub(crate) share_fs: bool,
     pub(crate) share_mm: bool,
@@ -103,8 +105,9 @@ pub struct ProcessControlBlockInner {
     /// RLIMIT_CPU soft/hard deadlines in us (0 = unarmed)
     pub(crate) cpu_soft_deadline_us: u64,
     pub(crate) cpu_hard_deadline_us: u64,
-    /// 每个信号号的用户 handler（0 = SIG_DFL，1 = SIG_IGN）
-    pub signal_actions: [hx_abi::SignalAction; 64],
+    // Common binding for all members. Kept separate from this group's pending
+    // state, and dropped when the group becomes a zombie.
+    pub(super) sighand: Option<Arc<Sighand>>,
     /// 待投递信号位图（bit = signo）
     pub signal_pending: u64,
     pub(crate) signal_info: crate::syscall::signal::PendingInfo,
@@ -116,6 +119,14 @@ pub struct ProcessControlBlockInner {
 }
 
 impl ProcessControlBlockInner {
+    pub(crate) fn sighand(&self) -> Option<&Sighand> {
+        self.sighand.as_deref()
+    }
+
+    pub(crate) fn signal_action(&self, signo: usize) -> hx_abi::SignalAction {
+        self.sighand().map_or_else(Default::default, |table| table.action(signo))
+    }
+
     pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
         let lost_root = [self.uid, self.euid, self.suid].contains(&0)
             && ![uid, euid, suid].contains(&0);
@@ -292,7 +303,7 @@ impl ProcessControlBlock {
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
-                    signal_actions: [Default::default(); 64],
+                    sighand: Some(Sighand::empty()),
                     signal_pending: 0,
                     signal_info: Default::default(),
                     legacy_thread_exit: true,
@@ -392,6 +403,8 @@ impl ProcessControlBlock {
         comm[..n].copy_from_slice(&short[..n]);
         let members = alloc::vec![Some(task.clone())];
         let mut exec_files = task.prepare_exec_files()?;
+        // Allocate before requesting sibling retirement; sample only at commit.
+        let mut exec_sighand = Sighand::empty();
         let mm = Mm::new(memory, heap_base);
         let owner = task.linux_tid();
         let exec_owner = ExecOwner { tid: owner, waiters: HxWaitQueue::new() };
@@ -434,7 +447,7 @@ impl ProcessControlBlock {
             write_user(mm.token(), addr as *mut usize, value as usize);
         }
 
-        let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files) = loop {
+        let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files, old_sighand) = loop {
             let mut group = self.inner_exclusive_access();
             if group.group_exit.is_some() {
                 return Err(Errno::EINTR);
@@ -460,6 +473,8 @@ impl ProcessControlBlock {
                     continue;
                 }
             };
+            Arc::get_mut(&mut exec_sighand).unwrap().reset_from(group.sighand().unwrap());
+            let old_sighand = group.sighand.replace(exec_sighand);
             let slot = task.inner_exclusive_access().res.as_ref().unwrap().tid;
             let mut retired = core::mem::replace(&mut group.tasks, members);
             let survivor = retired[slot].take().unwrap();
@@ -498,13 +513,9 @@ impl ProcessControlBlock {
             group.cmdline = Some(cmdline);
             group.legacy_thread_exit = true;
             group.execed = true;
-            for action in &mut group.signal_actions {
-                if action.handler != 1 {
-                    *action = Default::default();
-                }
-            }
             group.exec_owner = None;
-            break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(), files_id, old_files);
+            break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(),
+                   files_id, old_files, old_sighand);
         };
         // Release leases, TID reservations and stack owners only after publication.
         drop(retired);
@@ -513,6 +524,7 @@ impl ProcessControlBlock {
         drop(old_mapping);
         drop(old_mm);
         drop(old_files);
+        drop(old_sighand);
         crate::syscall::fs::notify_file_closes(self, files_id, exec_files.into_closed(), false);
         if let Some(completion) = vfork {
             completion.complete();
@@ -523,7 +535,8 @@ impl ProcessControlBlock {
     /// Create one task in a new thread group, with a private or shared Mm.
     pub(crate) fn fork(self: &Arc<Self>, options: ForkOptions) -> SysResult<usize> {
         let ForkOptions {
-            stack, tls, exit_signal, clear_sighand, share_files, share_fs, share_mm, vfork_completion,
+            stack, tls, exit_signal, clear_sighand, share_sighand, share_files, share_fs, share_mm,
+            vfork_completion,
             set_parent_tid, set_child_tid, clear_child_tid, pid,
         } = options;
         #[cfg(feature = "elf_startup_stats")]
@@ -533,6 +546,8 @@ impl ProcessControlBlock {
         let parent_mm = caller.mm();
         // Take the caller's filesystem snapshot without holding the group lock.
         let fs_context = caller.inherit_fs_context(share_fs);
+        let source_sighand = self.inner_exclusive_access().sighand.clone().ok_or(Errno::EAGAIN)?;
+        let sighand = Sighand::inherit(&source_sighand, share_sighand, clear_sighand);
         let parent = self.inner_exclusive_access();
         if !parent.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
@@ -559,14 +574,6 @@ impl ProcessControlBlock {
             }
         };
         let pid = Arc::new(pid.unwrap_or_else(pid_alloc));
-        let mut signal_actions = parent.signal_actions;
-        if clear_sighand {
-            for action in &mut signal_actions {
-                if action.handler != 1 {
-                    *action = Default::default();
-                }
-            }
-        }
         // create child process pcb
         let child = Arc::new(Self {
             pid,
@@ -613,7 +620,7 @@ impl ProcessControlBlock {
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
-                    signal_actions,
+                    sighand: Some(sighand),
                     signal_pending: 0,
                     signal_info: Default::default(),
                     legacy_thread_exit: parent.legacy_thread_exit,

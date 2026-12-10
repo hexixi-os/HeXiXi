@@ -1,7 +1,7 @@
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use core::{mem::size_of, slice};
 use hx_abi::{
-    EpollEvent, Errno, Flock, ITimerSpec, ITimerVal, IoVec, Rusage, Stat, StatFs, Statx, SysInfo,
+    EpollEvent, Errno, Flock, ITimerSpec, ITimerVal, IoVec, Rusage, SignalAction, Stat, StatFs, Statx, SysInfo,
     SysResult, Timespec, Timeval, UtsName,
 };
 
@@ -17,7 +17,7 @@ macro_rules! abi_values {
 }
 
 abi_values!(
-    EpollEvent, Flock, IoVec, ITimerSpec, ITimerVal, Rusage, Stat, StatFs, Statx, SysInfo,
+    EpollEvent, Flock, IoVec, ITimerSpec, ITimerVal, Rusage, SignalAction, Stat, StatFs, Statx, SysInfo,
     Timespec, Timeval, UtsName,
 );
 
