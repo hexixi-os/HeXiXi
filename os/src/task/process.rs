@@ -20,6 +20,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use hx_sync::IrqSpinGuard;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const RLIMIT_NOFILE: usize = 7;
 pub(crate) const MAX_OPEN_FILES: usize = 1_048_576;
@@ -50,6 +51,9 @@ pub(crate) struct ForkOptions {
 pub struct ProcessControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
+    // Once the wait relation is removed, lookups must not find this process
+    // even before the registry entry can be unlinked outside the PCB locks.
+    reaped: AtomicBool,
     // mutable
     inner: IrqSpinLock<ProcessControlBlockInner>,
 }
@@ -242,6 +246,15 @@ impl ProcessControlBlock {
         Err(Errno::ESRCH)
     }
 
+    pub(super) fn mark_reaped(&self) {
+        debug_assert!(!self.is_reaped());
+        self.reaped.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_reaped(&self) -> bool {
+        self.reaped.load(Ordering::Acquire)
+    }
+
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessControlBlockInner> {
         self.inner.lock()
@@ -278,6 +291,7 @@ impl ProcessControlBlock {
         };
         let process = Arc::new(Self {
             pid: pid_handle,
+            reaped: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
@@ -596,6 +610,7 @@ impl ProcessControlBlock {
         // create child process pcb
         let child = Arc::new(Self {
             pid,
+            reaped: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,

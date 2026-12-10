@@ -223,72 +223,9 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
             );
             crate::arch::shutdown_with_status(exit_code == 0);
         }
+        let pdeath_targets = family::reparent_children(&process, &INITPROC);
         let mut process_inner = process.inner_exclusive_access();
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);
-        // mark this process as a zombie process
-        process_inner.is_zombie = true;
-        process_inner.signal_pending = 0;
-        process_inner.signal_info.clear();
-        let sighand = process_inner.sighand.take();
-        let uid = process_inner.uid;
-        let usage = process_inner.retired_cpu + process_inner.waited_children_cpu;
-        process_inner.child_events.publish_exit(wait_status, uid, usage);
-        // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
-        let exit_signal = process_inner.exit_signal;
-        let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
-        drop(process_inner);
-        drop(sighand);
-
-        if let Some(parent) = parent_proc {
-            let (code, status) = if wait_status & 0x7f == 0 {
-                (1, (wait_status >> 8) & 0xff) // CLD_EXITED
-            } else {
-                (2, wait_status & 0x7f) // CLD_KILLED
-            };
-            let parent_waiters = {
-                let mut parent_inner = parent.inner_exclusive_access();
-                if exit_signal != 0 {
-                    let info = crate::syscall::signal::SignalInfo::child_exit(exit_signal, pid, code, status);
-                    crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
-                }
-                parent_inner.child_waiters.clone()
-            };
-            parent_waiters.wake_all(PollEvents::all());
-        }
-
-        let mut process_inner = process.inner_exclusive_access();
-        let mut pdeath_targets: Vec<(Arc<ProcessControlBlock>, usize)> = Vec::new();
-        if !process_inner.children.is_empty() {
-            // No wait claim from this parent can survive its last thread.
-            let children = core::mem::take(&mut process_inner.children);
-            drop(process_inner);
-            let mut initproc_inner = INITPROC.inner_exclusive_access();
-            let reaper = initproc_inner.tasks.iter().flatten().find(|task| {
-                task.inner_exclusive_access().exit_code.is_none()
-            }).cloned();
-            for mut relation in children {
-                let child = &relation.process;
-                let sig = {
-                    let mut ci = child.inner_exclusive_access();
-                    ci.parent = Some(Arc::downgrade(&INITPROC));
-                    ci.exit_signal = 17;
-                    if !ci.is_zombie && ci.pdeathsig != 0 {
-                        Some(ci.pdeathsig as usize)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(sig) = sig {
-                    pdeath_targets.push((Arc::clone(child), sig));
-                }
-                relation.adopt(reaper.as_ref());
-                initproc_inner.children.push(relation);
-            }
-            let init_waiters = initproc_inner.child_waiters.clone();
-            drop(initproc_inner);
-            init_waiters.wake_all(PollEvents::all());
-            process_inner = process.inner_exclusive_access();
-        }
         let exit_uid = process_inner.uid;
 
         // Retire the collected thread resources before releasing the group Mm.
@@ -328,13 +265,16 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         if let Some(mm) = old_mm {
             mm.group_leaving(pid);
         }
-        if let Some(completion) = vfork {
-            completion.complete();
-        }
         for (child, sig) in pdeath_targets {
             crate::syscall::signal::send_process_signal(&child, sig, pid, exit_uid);
         }
         crate::syscall::sysvipc::on_process_exit(pid);
+        // Retire resources keyed by the old PID before another hart can reap
+        // or reuse the identity. The current stack is still released off-CPU.
+        family::publish_child_exit(&process, wait_status);
+        if let Some(completion) = vfork {
+            completion.complete();
+        }
     }
     drop(process);
     // Retain the current stack even if another hart removes the task from the PCB.

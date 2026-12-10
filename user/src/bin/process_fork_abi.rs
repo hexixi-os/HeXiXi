@@ -26,6 +26,9 @@ mod wait_events;
 #[path = "process_fork_abi/wait_usage.rs"]
 mod wait_usage;
 
+#[path = "process_fork_abi/wait_reap.rs"]
+mod wait_reap;
+
 use core::{arch::asm, ptr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
@@ -194,6 +197,10 @@ extern "C" fn worker(fd: usize) -> ! {
 
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
+    if getpid() == 0 {
+        wait_reap::run_as_init();
+        return 0;
+    }
     if args.get(1) == Some(&"wait-usage-exec") {
         wait_usage::check_new_image();
     }
@@ -252,5 +259,6 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     exec_handoff::run();
     wait_events::run();
     wait_usage::run();
+    wait_reap::run();
     0
 }

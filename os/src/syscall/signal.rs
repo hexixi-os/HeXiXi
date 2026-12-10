@@ -19,7 +19,10 @@ pub(crate) use frame::AltStack;
 pub use frame::{sys_rt_sigreturn, sys_sigaltstack};
 use crate::task::{TaskControlBlock, TaskControlBlockInner};
 
+pub(crate) const SIGCHLD: usize = 17;
+const SIG_IGN: usize = 1;
 const SA_NOCLDSTOP: usize = 1;
+const SA_NOCLDWAIT: usize = 2;
 const SA_SIGINFO: usize = 4;
 const SA_ONSTACK: usize = 0x08000000;
 const SA_RESTART: usize = 0x10000000;
@@ -515,8 +518,28 @@ pub(crate) fn queue_process_signal(inner: &mut ProcessControlBlockInner, info: S
     enqueue_process_signal(inner, info, action);
 }
 
+/// Return true for automatic reap and report the signal using the same
+/// disposition snapshot (Sighand can be shared with other groups).
+pub(crate) fn notify_child_exit(
+    parent: &mut ProcessControlBlockInner, signo: usize, pid: usize, wait_status: i32,
+) -> bool {
+    if signo == 0 {
+        return false;
+    }
+    let action = parent.signal_action(signo);
+    let (code, status) = if wait_status & 0x7f == 0 {
+        (1, (wait_status >> 8) & 0xff) // CLD_EXITED
+    } else {
+        (2, wait_status & 0x7f) // CLD_KILLED
+    };
+    // SIG_IGN suppresses the signal; SA_NOCLDWAIT alone doesn't. Clone
+    // children with a different exit signal remain waitable with __WCLONE.
+    enqueue_process_signal(parent, SignalInfo::child_exit(signo, pid, code, status), action);
+    signo == SIGCHLD && (action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0)
+}
+
 fn enqueue_process_signal(inner: &mut ProcessControlBlockInner, info: SignalInfo, action: SignalAction) {
-    if inner.is_zombie || action.handler == 1 {
+    if inner.is_zombie || action.handler == SIG_IGN {
         return;
     }
     if info.signo == 9 {

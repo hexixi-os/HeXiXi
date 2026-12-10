@@ -19,7 +19,7 @@ fn micros(usage: &Usage) -> [i64; 2] {
     [usage[0] * 1_000_000 + usage[1], usage[2] * 1_000_000 + usage[3]]
 }
 
-fn usage(who: isize) -> Usage {
+pub(super) fn usage(who: isize) -> Usage {
     let mut result = [-1i64; 18];
     assert_eq!(syscall(165, [who as usize, result.as_mut_ptr() as usize, 0, 0]), 0);
     result
@@ -51,7 +51,7 @@ fn wait4_usage(pid: isize, options: usize, status: i32) -> Usage {
     output
 }
 
-fn burn() {
+pub(super) fn burn() {
     let baseline = micros(&usage(THREAD));
     let deadline = get_monotonic_ms() + super::STATE_TIMEOUT_MS;
     let mut state = 42u64;

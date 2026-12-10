@@ -34,9 +34,13 @@ if [ -z "${KERNEL:-}" ]; then
     make -C "$REPO" "${kernel[@]}" SMP=1 LOCKDEP=1
     KERNEL="$tmp/kernel"
 fi
-cp "$USER_BIN_DIR/process_fork_abi" "$USER_BIN_DIR/oscomp_runner" "$tmp/root/"
-printf './process_fork_abi\n' > "$tmp/root/basic_testcode.sh"
-printf 'not an executable\n' > "$tmp/root/bad-exec-image"
+if [ "${REAP_INIT_ONLY:-0}" = 1 ]; then
+    cp "$USER_BIN_DIR/process_fork_abi" "$tmp/root/initproc"
+else
+    cp "$USER_BIN_DIR/process_fork_abi" "$USER_BIN_DIR/oscomp_runner" "$tmp/root/"
+    printf './process_fork_abi\n' > "$tmp/root/basic_testcode.sh"
+    printf 'not an executable\n' > "$tmp/root/bad-exec-image"
+fi
 truncate -s 32M "$tmp/disk.img"
 mkfs.ext4 -q -F -b 4096 -d "$tmp/root" "$tmp/disk.img"
 
@@ -44,6 +48,16 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-45}" "${QEMU:-qemu-system-$arch}" \
     -machine virt -smp "${QEMU_SMP:-2}" -nographic -kernel "$KERNEL" -no-reboot \
     -drive "file=$tmp/disk.img,if=none,format=raw,id=x0,readonly=on" "${platform[@]}" \
     < /dev/null > "$log" 2>&1 || die "QEMU did not exit successfully, see $log"
+
+if [ "${REAP_INIT_ONLY:-0}" = 1 ]; then
+    if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
+       ! grep -aqF 'wait-reap-init-adoption-ok' "$log" ||
+       ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
+        die "Process reaper adoption regression failed, see $log"
+    fi
+    printf 'Process reaper adoption passed (%s): %s\n' "$arch" "$log"
+    exit 0
+fi
 
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fork-leader-with-sibling-abi-ok' "$log" ||
@@ -84,6 +98,10 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'usage-sleep-not-charged-ok' "$log" ||
    ! grep -aqF 'usage-exit-snapshot-once-ok' "$log" ||
    ! grep -aqF 'usage-stop-not-reaped-ok' "$log" ||
+   ! grep -aqF 'wait-reap-ignore-and-clone-ok' "$log" ||
+   ! grep -aqF 'wait-reap-nocldwait-signal-usage-ok' "$log" ||
+   ! grep -aqF 'wait-reap-concurrent-waiters-ok' "$log" ||
+   ! grep -aqF 'wait-reap-stop-race-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "Process fork ABI regression failed, see $log"
 fi

@@ -333,11 +333,11 @@ pub(crate) fn wake_blocked_task(task: Arc<TaskControlBlock>) {
 
 pub fn pid2process(pid: usize) -> Option<Arc<ProcessControlBlock>> {
     let map = PID2PCB.read();
-    map.get(&pid).map(Arc::clone)
+    map.get(&pid).filter(|process| !process.is_reaped()).cloned()
 }
 
 pub(crate) fn process_ids() -> alloc::vec::Vec<usize> {
-    PID2PCB.read().keys().copied().collect()
+    PID2PCB.read().iter().filter_map(|(&pid, process)| (!process.is_reaped()).then_some(pid)).collect()
 }
 
 pub fn tid2task(tid: usize) -> Option<Arc<TaskControlBlock>> {
@@ -354,6 +354,7 @@ pub fn insert_into_pid2process(pid: usize, process: Arc<ProcessControlBlock>) {
 
 /// Retire only this instance; a stale reference may not delete a different PCB.
 pub(super) fn retire_process(process: &Arc<ProcessControlBlock>) {
+    debug_assert!(process.is_reaped());
     let pid = process.getpid();
     let removed = {
         let mut map = PID2PCB.write();
