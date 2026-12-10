@@ -8,6 +8,7 @@ use super::{
 use crate::arch::{ArchMmu, CurrentArch};
 use crate::config::PAGE_SIZE;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -315,6 +316,38 @@ pub(crate) fn prepare_user_write<T: UserValue>(token: usize, ptr: *mut T) -> Opt
 pub(crate) fn try_write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) -> Option<()> {
     prepare_user_write(token, ptr)?.write(value);
     Some(())
+}
+
+/// Exit runs without a PCB guard: resolve a missing/COW word without treating
+/// another thread's temporary ownership of that lock as an invalid address.
+/// Recheck and store under the PCB lock so concurrent unmap cannot reclaim it.
+pub(crate) fn clear_child_tid(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    token: usize,
+    va: usize,
+) -> bool {
+    if va >= USER_END || va % core::mem::align_of::<i32>() != 0 {
+        return false;
+    }
+    let table = PageTable::from_token(token);
+    let vpn = VirtAddr::from(va).floor();
+    let store = || {
+        let inner = process.inner_exclusive_access();
+        if inner.memory_set.token() != token {
+            return None;
+        }
+        let (ppn, flags) = table.translate(vpn)?;
+        let pa = PhysAddr(usize::from(PhysAddr::from(ppn)) + va % PAGE_SIZE);
+        if !flags.contains(PTEFlags::U | MapPermission::W.to_pte_flags()) || !phys_addr_sane(pa.0) {
+            return None;
+        }
+        unsafe { <i32 as UserValue>::store(pa.kernel_address() as *mut i32, 0) };
+        Some(())
+    };
+    store().is_some()
+        || (crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false)
+            == PageFault::Resolved
+            && store().is_some())
 }
 
 pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {

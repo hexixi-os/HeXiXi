@@ -10,6 +10,7 @@ use crate::mm::{
     try_write_user, write_user, UserBuffer,
 };
 use crate::task::{
+    current_files,
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
     migrate_current_if_disallowed, process_ids, remove_from_pid2process, set_task_affinity,
     suspend_current_and_run_next, task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
@@ -810,7 +811,7 @@ pub fn sys_mmap(
     let backing = if flags & MAP_ANONYMOUS != 0 {
         VmaBacking::anonymous(shared)
     } else {
-        let file = process.files().lookup(fd).ok_or(Errno::EBADF)?;
+        let file = current_files().lookup(fd).ok_or(Errno::EBADF)?;
         if !file.readable() {
             return Err(Errno::EACCES);
         }
@@ -1383,7 +1384,7 @@ pub fn sys_pselect6(
             final_w.fill(0);
             final_e.fill(0);
             let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::OpenFile>>> = {
-                current_process().files().select_files(nfds, |fd| {
+                current_files().select_files(nfds, |fd| {
                     req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
                         || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
                         || req_e.as_ref().map_or(false, |e| fdset_get(e, fd))

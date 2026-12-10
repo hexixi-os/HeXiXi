@@ -389,9 +389,9 @@ pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -
         if dev.map_or(false, |device| inner.memory_set.has_device_mapping(device)) {
             return true;
         }
-        let files = inner.files.clone();
+        let tables = inner.file_tables();
         drop(inner);
-        for file in files.open_files(|_| true) {
+        for file in tables.iter().flat_map(|table| table.open_files(|_| true)) {
             if file.dentry().map_or(false, |dentry| dentry.path_from(root).is_some()) {
                 return true;
             }

@@ -1,3 +1,4 @@
+use super::files::{Description, FileBinding, Files, FilesId, InheritedFiles};
 use super::id::{try_kstack_alloc, TaskUserRes};
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
 use crate::trap::TrapContext;
@@ -30,6 +31,9 @@ pub struct TaskControlBlock {
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
     pub(super) ready_affinity: AtomicUsize,
+    // Lockdep level 3: the task's replaceable binding, not its scheduler state.
+    // Take a table reference and release this lock before operating on Files.
+    files: IrqSpinLock<Option<Arc<FileBinding>>>,
     // mutable
     inner: IrqSpinLock<TaskControlBlockInner>,
 }
@@ -49,6 +53,48 @@ impl TaskControlBlock {
     pub(super) fn publish_affinity(&self, inner: &mut TaskControlBlockInner, mask: usize) {
         inner.cpu_affinity = mask;
         self.ready_affinity.store(mask, Ordering::Relaxed);
+    }
+
+    pub(crate) fn files(&self) -> Option<Arc<Files>> {
+        self.files.lock().as_ref().map(|binding| binding.table().clone())
+    }
+
+    /// Only the owning running task may create a new task from this binding.
+    pub(crate) fn inherit_files(&self, share: bool) -> hx_abi::SysResult<InheritedFiles> {
+        if share {
+            return self.files.lock().as_ref().cloned()
+                .map(InheritedFiles::Shared).ok_or(hx_abi::Errno::EBADF);
+        }
+        self.files().ok_or(hx_abi::Errno::EBADF)?.snapshot().map(InheritedFiles::Copy)
+    }
+
+    /// Operate on the active table or on a private snapshot before swapping it in.
+    /// Called by the running task; only that task can replace its own binding.
+    pub(crate) fn apply_files(
+        &self,
+        unshare: bool,
+        action: impl FnOnce(&Files) -> hx_abi::SysResult<Vec<Description>>,
+    ) -> hx_abi::SysResult<(FilesId, Vec<Description>)> {
+        let (files, shared) = {
+            let slot = self.files.lock();
+            let binding = slot.as_ref().ok_or(hx_abi::Errno::EBADF)?;
+            // Only task owners contribute to this count, not lookups/reservations.
+            (binding.table().clone(), Arc::strong_count(binding) > 1)
+        };
+        if !unshare || !shared {
+            return Ok((files.id(), action(&files)?));
+        }
+        let private = files.snapshot()?;
+        let closed = action(&private)?;
+        let id = private.id();
+        let binding = FileBinding::new(private);
+        let retired = self.files.lock().replace(binding);
+        drop(retired);
+        Ok((id, closed))
+    }
+
+    pub(super) fn take_files_binding(&self) -> Option<Arc<FileBinding>> {
+        self.files.lock().take()
     }
 
     pub fn get_user_token(&self) -> usize {
@@ -137,7 +183,10 @@ impl TaskControlBlock {
         alloc_user_res: bool,
     ) -> Self {
         let res = TaskUserRes::new(Arc::clone(&process), ustack_base, alloc_user_res);
-        Self::with_resources(process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask())
+        Self::with_resources(
+            process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask(),
+            FileBinding::new(Files::stdio()),
+        )
     }
 
     pub(super) fn for_fork(
@@ -145,17 +194,19 @@ impl TaskControlBlock {
         ustack_base: usize,
         kstack: KernelStack,
         cpu_affinity: usize,
+        files: InheritedFiles,
     ) -> Self {
         let res = TaskUserRes::new(Arc::clone(&process), ustack_base, false);
-        Self::with_resources(process, res, kstack, None, false, cpu_affinity)
+        Self::with_resources(process, res, kstack, None, false, cpu_affinity, files.bind())
     }
 
     /// Linux clone supplies its own stack. Teaching threads pass a stack hint.
-    pub fn try_thread(
+    pub(crate) fn try_thread(
         process: Arc<ProcessControlBlock>,
         stack_hint: Option<usize>,
         cpu_affinity: usize,
         tid: Option<PidHandle>,
+        files: InheritedFiles,
     ) -> Option<Self> {
         let kstack = try_kstack_alloc()?;
         let res = TaskUserRes::try_for_thread(&process, stack_hint)?;
@@ -166,6 +217,7 @@ impl TaskControlBlock {
             Some(tid.unwrap_or_else(pid_alloc)),
             stack_hint.is_none(),
             cpu_affinity,
+            files.bind(),
         ))
     }
 
@@ -176,6 +228,7 @@ impl TaskControlBlock {
         linux_tid: Option<PidHandle>,
         linux_thread: bool,
         cpu_affinity: usize,
+        files: Arc<FileBinding>,
     ) -> Self {
         let trap_cx_ppn = res.trap_cx_ppn();
         let kstack_top = kstack.get_top();
@@ -186,6 +239,7 @@ impl TaskControlBlock {
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
+            files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     res: Some(res),
                     trap_cx_ppn,

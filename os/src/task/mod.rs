@@ -42,6 +42,17 @@ lazy_static! {
     static ref POLL_WAITERS: HxWaitQueue = HxWaitQueue::new();
 }
 
+pub(crate) fn current_files() -> Arc<files::Files> {
+    current_task().unwrap().files().expect("running task without Files")
+}
+
+pub(crate) fn current_files_and_limit() -> (Arc<files::Files>, usize) {
+    let task = current_task().unwrap();
+    let process = task.process.upgrade().unwrap();
+    let limit = process.inner_exclusive_access().nofile_limit();
+    (task.files().expect("running task without Files"), limit)
+}
+
 pub(crate) fn poll_waiters() -> &'static HxWaitQueue {
     &POLL_WAITERS
 }
@@ -120,11 +131,15 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             crate::syscall::futex::exit_robust_list(&task, token);
         }
         // A shared mapping or multi-threaded exit may have a waiter on clear_child_tid.
-        if clear_child_tid != 0 && crate::mm::try_write_user(token, clear_child_tid as *mut i32, 0).is_some() {
+        if clear_child_tid != 0 && crate::mm::clear_child_tid(&process, token, clear_child_tid) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
     let linux_thread = task.linux_thread;
+    let files = task.take_files_binding();
+    crate::syscall::lock::clear_record_waiter(task.linux_tid());
+    // Close outside task/PCB locks and before removing the CPU's current task.
+    drop(files);
     drop(take_current_task());
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
@@ -242,6 +257,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let mut recycle_res = Vec::<TaskUserRes>::new();
         let mut pinned_files = Vec::new();
         let mut reservations = Vec::new();
+        let mut file_bindings = Vec::new();
         for task in process_inner.tasks.iter().filter(|t| t.is_some()) {
             let task = task.as_ref().unwrap();
             // Unlink waits before dropping an in-flight file, which can wake its peer.
@@ -254,6 +270,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             if let Some(res) = task_inner.res.take() {
                 recycle_res.push(res);
             }
+            drop(task_inner);
+            file_bindings.extend(task.take_files_binding());
         }
         // dealloc_tid and dealloc_user_res require access to PCB inner, so we
         // need to collect those user res first, then release process_inner
@@ -262,13 +280,13 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         recycle_res.clear();
         drop(reservations);
         drop(pinned_files);
+        drop(file_bindings);
 
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
         process_inner.cmdline = None;
         // deallocate other data in user space i.e. program code/data section
         process_inner.memory_set.recycle_data_pages();
-        let old_fds = process_inner.files.retire();
         let old_shm = core::mem::take(&mut process_inner.shm_attachments);
         // remove all tasks
         process_inner.tasks.clear();
@@ -276,9 +294,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         for (child, sig) in pdeath_targets {
             crate::syscall::signal::send_process_signal(&child, sig, pid, exit_uid);
         }
-        crate::syscall::lock::release_process_locks(pid);
         crate::syscall::sysvipc::on_process_exit(pid, &old_shm);
-        crate::syscall::fs::notify_file_closes(&process, old_fds, false);
     }
     drop(process);
     // Retain the current stack even if another hart removes the task from the PCB.

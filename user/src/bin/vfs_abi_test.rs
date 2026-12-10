@@ -3,6 +3,9 @@
 
 #[macro_use]
 extern crate user_lib;
+extern crate alloc;
+
+use alloc::format;
 
 use core::arch::asm;
 use core::convert::TryInto;
@@ -646,8 +649,6 @@ fn test_fd_reservation() {
     assert_eq!(close(reserved), -9);
     assert_eq!(syscall(436, [reserved, reserved, 0, 0]), 0);
     assert_eq!(syscall(24, [listener, reserved, 0, 0]), -16);
-    assert_eq!(syscall(436, [listener, listener, 2 | 4, 0]), -95);
-    assert_eq!(fd_flags(listener), 0, "unsupported unshare must not affect shared slots");
     assert_eq!(syscall(436, [reserved, reserved, 4, 0]), 0);
     let next = syscall(25, [listener, 0, reserved, 0]);
     assert!(next > reserved as isize);
@@ -707,6 +708,368 @@ fn test_concurrent_open() {
     }
     assert_eq!(unlink(CWD, OPEN_FILE), 0);
     println!("fd-concurrent-open-ok");
+}
+
+#[repr(C)]
+struct RecordLock {
+    kind: i16,
+    whence: i16,
+    pad: u32,
+    start: i64,
+    len: i64,
+    pid: i32,
+    pad_tail: u32,
+}
+
+fn record_lock(fd: usize, command: usize) -> (isize, RecordLock) {
+    let mut lock = RecordLock { kind: 1, whence: 0, pad: 0, start: 0, len: 1, pid: 0, pad_tail: 0 };
+    let rc = syscall(25, [fd, command, &mut lock as *mut RecordLock as usize, 0]);
+    (rc, lock)
+}
+
+fn get_lock(fd: usize) -> RecordLock {
+    let (rc, lock) = record_lock(fd, 5); // F_GETLK
+    assert_eq!(rc, 0);
+    lock
+}
+
+const FILES_UNSHARE_PATH: &str = "/tmp/fd-unshare-lock\0";
+
+fn listing_has_fd(dir: usize, fd: usize) -> bool {
+    let expected = format!("{}\0", fd);
+    let mut buf = [0; 512];
+    loop {
+        let bytes = syscall(61, [dir, buf.as_mut_ptr() as usize, buf.len(), 0]); // getdents64
+        assert!(bytes >= 0);
+        if bytes == 0 {
+            return false;
+        }
+        let mut offset = 0;
+        while offset < bytes as usize {
+            let length = u16::from_ne_bytes(buf[offset + 16..offset + 18].try_into().unwrap()) as usize;
+            assert!(length >= 20 && offset + length <= bytes as usize);
+            if buf[offset + 19..offset + length].starts_with(expected.as_bytes()) {
+                return true;
+            }
+            offset += length;
+        }
+    }
+}
+
+extern "C" fn unshare_worker(pair: usize) -> ! {
+    let (fd, alias) = (pair >> 32, pair as u32 as usize);
+    assert_eq!(get_lock(fd).kind, 2, "before unshare the POSIX lock is our table's");
+    assert_eq!(syscall(436, [fd, fd, 2 | 4, 0]), 0); // UNSHARE | CLOEXEC
+    assert_eq!(fd_flags(fd), 1);
+    // Open the proc dirs before closing alias, so neither dir fd reuses it.
+    let leader_dir = open_at(CWD, "/proc/self/fd\0", O_DIRECTORY);
+    let local_dir = open_at(CWD, "/proc/thread-self/fd\0", O_DIRECTORY);
+    assert!(leader_dir >= 0 && local_dir >= 0);
+    assert_eq!(close(alias), 0);
+    assert!(listing_has_fd(leader_dir as usize, alias));
+    assert!(!listing_has_fd(local_dir as usize, alias));
+    assert_eq!(close(leader_dir as usize), 0);
+    assert_eq!(close(local_dir as usize), 0);
+    let lock = get_lock(fd);
+    assert_eq!(lock.kind, 1, "the sibling table still owns its POSIX lock");
+    assert_eq!(lock.pid as isize, syscall(172, [0; 4]));
+    assert_eq!(record_lock(fd, 6).0, -11); // another Files owner conflicts
+
+    let mut target = [0u8; 96];
+    let leader = format!("/proc/self/fd/{}\0", alias);
+    let local = format!("/proc/thread-self/fd/{}\0", alias);
+    let n = read_link(CWD, &leader, &mut target);
+    assert!(n > 0);
+    assert_eq!(&target[..n as usize], &FILES_UNSHARE_PATH.as_bytes()[..FILES_UNSHARE_PATH.len() - 1]);
+    assert_eq!(read_link(CWD, &local, &mut target), -2);
+
+    let replacement = open_at(CWD, "/dev/null\0", O_RDWR);
+    assert!(replacement >= 0);
+    let replacement = replacement as usize;
+    if replacement != alias {
+        assert_eq!(syscall(24, [replacement, alias, 0, 0]), alias as isize);
+        assert_eq!(close(replacement), 0);
+    }
+    let n = read_link(CWD, &local, &mut target);
+    assert!(n > 0);
+    assert_eq!(&target[..n as usize], b"/dev/null");
+    // Leave this alias open: only the worker's private binding is retired.
+    exit(0);
+}
+
+fn test_files_unshare() {
+    let fd = open_at(CWD, FILES_UNSHARE_PATH, O_CREAT | O_EXCL | O_RDWR);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let alias = syscall(23, [fd, 0, 0, 0]);
+    assert!(alias >= 0);
+    let alias = alias as usize;
+    assert_eq!(record_lock(fd, 6).0, 0); // F_SETLK write lock
+    let tid = user_lib::thread_create(unshare_worker as *const () as usize, (fd << 32) | alias);
+    assert!(tid > 0);
+    assert_eq!(user_lib::waittid(tid as usize), 0);
+    assert_eq!(fd_flags(fd), 0);
+    assert_eq!(fd_flags(alias), 0);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(get_lock(fd).kind, 1, "worker exit released the leader's lock");
+        exit(0);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(close(alias), 0);
+    assert_eq!(close(fd), 0);
+    assert_eq!(unlink(CWD, FILES_UNSHARE_PATH), 0);
+    println!("fd-unshare-abi-ok");
+}
+
+fn clone_shared_files(use_clone3: bool) -> isize {
+    const CLONE_FILES: usize = 0x400;
+    if use_clone3 {
+        let mut args = [0u64; 11];
+        args[0] = CLONE_FILES as u64;
+        args[4] = 17; // SIGCHLD
+        syscall(435, [args.as_ptr() as usize, core::mem::size_of_val(&args), 0, 0])
+    } else {
+        syscall(220, [CLONE_FILES | 17, 0, 0, 0])
+    }
+}
+
+fn test_clone_files() {
+    let path = "/tmp/fd-clone-files\0";
+    let fd = open_at(CWD, path, O_CREAT | O_EXCL | O_RDWR);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(record_lock(fd, 6).0, 0);
+    for clone3 in [false, true] {
+        let ephemeral = open_at(CWD, "/dev/null\0", 0);
+        assert!(ephemeral >= 0);
+        let ephemeral = ephemeral as usize;
+        let child = clone_shared_files(clone3);
+        assert!(child >= 0);
+        if child == 0 {
+            assert_eq!(get_lock(fd).kind, 2, "CLONE_FILES must share the POSIX owner");
+            assert_eq!(close(ephemeral), 0);
+            assert_eq!(syscall(25, [fd, 2, 1, 0]), 0);
+            exit(0);
+        }
+        let mut status = -1;
+        assert_eq!(waitpid(child as usize, &mut status), child);
+        assert_eq!(status, 0);
+        assert_eq!(fd_flags(ephemeral), -9);
+        assert_eq!(fd_flags(fd), 1, "shared child's exit closed its table for the parent");
+        assert_eq!(syscall(25, [fd, 2, 0, 0]), 0);
+    }
+    // Even a single-thread group can share its table with another group.
+    let alias = syscall(23, [fd, 0, 0, 0]);
+    assert!(alias >= 0);
+    let alias = alias as usize;
+    let child = clone_shared_files(false);
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(syscall(436, [alias, alias, 2, 0]), 0); // CLOSE_RANGE_UNSHARE
+        assert_eq!(fd_flags(alias), -9);
+        exit(0);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(fd_flags(alias), 0);
+    assert_eq!(close(alias), 0);
+    assert_eq!(record_lock(fd, 6).0, 0); // closing any alias dropped the old lock
+    assert_eq!(syscall(24, [fd, 73, O_CLOEXEC, 0]), 73);
+    assert_eq!(syscall(24, [fd, 74, 0, 0]), 74);
+    let child = clone_shared_files(true);
+    assert!(child >= 0);
+    if child == 0 {
+        let argv = [b"/vfs_abi_test\0".as_ptr(), b"fd-exec\0".as_ptr(), core::ptr::null()];
+        assert_eq!(user_lib::exec("/tmp/nonexistent-exec\0", &argv), -2);
+        assert_eq!(fd_flags(73), 1);
+        let error = user_lib::exec("/vfs_abi_test\0", &argv);
+        panic!("CLONE_FILES exec returned {}", error);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(fd_flags(73), 1);
+    assert_eq!(fd_flags(74), 0);
+    let observer = fork();
+    assert!(observer >= 0);
+    if observer == 0 {
+        assert_eq!(get_lock(fd).kind, 1, "exec in a shared child released the parent's locks");
+        exit(0);
+    }
+    assert_eq!(waitpid(observer as usize, &mut status), observer);
+    assert_eq!(status, 0);
+    for descriptor in [73, 74, fd] {
+        assert_eq!(close(descriptor), 0);
+    }
+    assert_eq!(unlink(CWD, path), 0);
+    println!("fd-clone-files-abi-ok");
+}
+
+fn test_record_lock_handoff() {
+    let path = "/tmp/fd-record-lock-wait\0";
+    let fd = open_at(CWD, path, O_CREAT | O_EXCL | O_RDWR);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let alias = syscall(23, [fd, 0, 0, 0]);
+    assert!(alias >= 0);
+    assert_eq!(record_lock(fd, 6).0, 0);
+    let mut sync = [0i32; 2];
+    assert_eq!(syscall(59, [sync.as_mut_ptr() as usize, 0, 0, 0]), 0);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(write(sync[1] as usize, b"x"), 1);
+        assert_eq!(record_lock(fd, 7).0, 0); // F_SETLKW, waits for the parent's close
+        exit(0);
+    }
+    let mut byte = [0];
+    assert_eq!(read(sync[0] as usize, &mut byte), 1);
+    // Give the other table a chance to park in F_SETLKW on a one-core run too.
+    sleep(10);
+    assert_eq!(close(alias as usize), 0);
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(get_lock(fd).kind, 2, "last task exit must release its table's lock");
+    for descriptor in [fd, sync[0] as usize, sync[1] as usize] {
+        assert_eq!(close(descriptor), 0);
+    }
+    assert_eq!(unlink(CWD, path), 0);
+    println!("fd-posix-handoff-ok");
+}
+
+#[repr(align(16))]
+struct CloneStack([u8; 2 * PAGE]);
+static mut PRIVATE_FILES_STACK: CloneStack = CloneStack([0; 2 * PAGE]);
+static PRIVATE_FILES_TID: AtomicU32 = AtomicU32::new(u32::MAX);
+static PRIVATE_FILES_OK: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn private_files_thread(fd: usize) -> ! {
+    assert_eq!(fd_flags(fd), 0);
+    assert_eq!(close(fd), 0);
+    PRIVATE_FILES_OK.store(1, Ordering::Release);
+    exit(0);
+}
+
+// THREAD | VM | FS | SIGHAND. CLONE_FILES is optional for this group.
+const CLONE_THREAD_BASE: usize = 0x10000 | 0x100 | 0x200 | 0x800;
+
+fn clone_files_thread(fd: usize, entry: extern "C" fn(usize) -> !, flags: usize, ctid: usize) -> isize {
+    let tid: isize;
+    unsafe {
+        let stack_top = core::ptr::addr_of_mut!(PRIVATE_FILES_STACK.0).cast::<u8>().add(2 * PAGE);
+        // Without SETTLS, the extra copy of child_tid in the other ABI slot is ignored.
+        #[cfg(target_arch = "riscv64")]
+        asm!(
+            "ecall",
+            "bnez a0, 2f",
+            "mv a0, a5",
+            "jalr a6",
+            "2:",
+            inlateout("a0") flags => tid,
+            in("a1") stack_top,
+            in("a2") 0usize,
+            in("a3") ctid,
+            in("a4") ctid,
+            in("a5") fd,
+            in("a6") entry,
+            in("a7") 220usize,
+        );
+        #[cfg(target_arch = "loongarch64")]
+        asm!(
+            "syscall 0",
+            "bnez $a0, 2f",
+            "move $a0, $a5",
+            "jirl $ra, $a6, 0",
+            "2:",
+            inlateout("$a0") flags => tid,
+            in("$a1") stack_top,
+            in("$a2") 0usize,
+            in("$a3") ctid,
+            in("$a4") ctid,
+            in("$a5") fd,
+            in("$a6") entry,
+            in("$a7") 220usize,
+        );
+    }
+    tid
+}
+
+fn test_clone_thread_files(shared: bool) {
+    // Run the private case first, without pre-faulting its clear_child_tid word.
+    // The next case reuses this stack only after its first user thread left it.
+    if shared {
+        PRIVATE_FILES_TID.store(u32::MAX, Ordering::Relaxed);
+        PRIVATE_FILES_OK.store(0, Ordering::Relaxed);
+    }
+    let fd = open_at(CWD, "/dev/null\0", 0);
+    assert!(fd >= 0);
+    let flags = CLONE_THREAD_BASE | 0x200000 | if shared { 0x400 } else { 0 };
+    let tid = clone_files_thread(fd as usize, private_files_thread, flags, &PRIVATE_FILES_TID as *const _ as usize);
+    assert!(tid > 0);
+    let deadline = get_monotonic_ms() + 2000;
+    while PRIVATE_FILES_TID.load(Ordering::Acquire) != 0 {
+        if get_monotonic_ms() >= deadline {
+            let alive = syscall(131, [user_lib::getpid() as usize, tid as usize, 0, 0]);
+            panic!("Files thread exit timeout: shared={}, tid={}, work={}, ctid={}, tgkill(0)={}",
+                shared, tid, PRIVATE_FILES_OK.load(Ordering::Acquire),
+                PRIVATE_FILES_TID.load(Ordering::Acquire), alive);
+        }
+        user_lib::yield_();
+    }
+    assert_eq!(PRIVATE_FILES_OK.load(Ordering::Acquire), 1);
+    if shared {
+        assert_eq!(fd_flags(fd as usize), -9);
+    } else {
+        assert_eq!(fd_flags(fd as usize), 0);
+        assert_eq!(close(fd as usize), 0);
+    }
+    println!("fd-thread-{}-abi-ok", if shared { "shared" } else { "private" });
+}
+
+extern "C" fn surviving_files_thread(fd: usize) -> ! {
+    let pid = user_lib::getpid() as usize;
+    let deadline = get_monotonic_ms() + 2000;
+    loop {
+        let status = syscall(131, [pid, pid, 0, 0]); // tgkill(tgid, leader_tid, 0)
+        if status == -3 { // ESRCH: group leader has exited
+            break;
+        }
+        assert_eq!(status, 0);
+        assert!(get_monotonic_ms() < deadline, "group leader did not exit");
+        user_lib::yield_();
+    }
+    assert_eq!(fd_flags(fd), 0, "leader exit retired a survivor's Files");
+    let leader = format!("/proc/self/fd/{}\0", fd);
+    let local = format!("/proc/thread-self/fd/{}\0", fd);
+    let mut target = [0; 64];
+    assert_eq!(read_link(CWD, &leader, &mut target), -2);
+    let n = read_link(CWD, &local, &mut target);
+    assert_eq!(n, 9);
+    assert_eq!(&target[..n as usize], b"/dev/null");
+    let dir = open_at(CWD, "/proc/thread-self/fd\0", O_DIRECTORY);
+    assert!(dir >= 0 && listing_has_fd(dir as usize, fd));
+    println!("fd-leader-exit-abi-ok");
+    exit(0);
+}
+
+fn test_files_after_leader_exit() {
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        let fd = open_at(CWD, "/dev/null\0", 0);
+        assert!(fd >= 0);
+        assert!(clone_files_thread(fd as usize, surviving_files_thread, CLONE_THREAD_BASE, 0) > 0);
+        exit(0);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
 }
 
 #[no_mangle]
@@ -862,6 +1225,12 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_fd_table();
     test_concurrent_open();
     test_fd_reservation();
+    test_files_unshare();
+    test_clone_files();
+    test_record_lock_handoff();
+    test_files_after_leader_exit();
+    test_clone_thread_files(false);
+    test_clone_thread_files(true);
 
     println!("vfs-abi-test-ok");
     0

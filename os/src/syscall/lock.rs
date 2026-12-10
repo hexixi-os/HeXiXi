@@ -7,7 +7,8 @@ use hx_abi::{Errno, Flock, SeekFrom};
 use crate::fs::OpenFile;
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::IrqSpinLock;
-use crate::task::{current_process, current_user_token};
+use crate::task::files::FilesId;
+use crate::task::{current_files, current_process, current_task, current_user_token};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,9 +32,9 @@ const F_GETOWN_EX: usize = 16;
 const F_SETLEASE: usize = 1024;
 const F_GETLEASE: usize = 1025;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerKey {
-    PosixPid(usize),
+    Posix(FilesId),
     Ofd(usize),
 }
 
@@ -89,8 +90,9 @@ lazy_static! {
         IrqSpinLock::new(BTreeMap::new());
     static ref FILE_EXTRA: IrqSpinLock<BTreeMap<usize, FileExtraState>> =
         IrqSpinLock::new(BTreeMap::new());
-    // Waiting edge: pid -> set of pids blocking it (for EDEADLK detection)
-    static ref WAIT_FOR: IrqSpinLock<BTreeMap<usize, Vec<usize>>> =
+    // Track each waiting task separately: a table can have multiple waiters.
+    // The edges themselves are between Files owners, not ABI PIDs/TIDs.
+    static ref WAIT_FOR: IrqSpinLock<BTreeMap<usize, (FilesId, Vec<FilesId>)>> =
         IrqSpinLock::new(BTreeMap::new());
 }
 
@@ -223,8 +225,7 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, ofd: bool) 
         Ok(r) => r,
         Err(e) => return Err(e),
     };
-    let pid = current_process().getpid();
-    let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::PosixPid(pid) };
+    let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::Posix(current_files().id()) };
     let key = file_identity(file);
     let found = {
         let table = RECORD_LOCKS.lock();
@@ -239,7 +240,7 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, ofd: bool) 
     if let Some(r) = found {
         let len = if r.end == i64::MAX { 0 } else { r.end.saturating_sub(r.start).saturating_add(1) };
         let out_pid = match r.owner {
-            OwnerKey::PosixPid(_) => r.pid,
+            OwnerKey::Posix(_) => r.pid,
             OwnerKey::Ofd(_) => -1,
         };
         write_flock_struct(arg, r.kind, 0, r.start, len, out_pid).map(|()| 0)
@@ -248,9 +249,9 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, ofd: bool) 
     }
 }
 
-fn would_deadlock(me: usize, blockers: &[usize]) -> bool {
+fn would_deadlock(me: FilesId, blockers: &[FilesId]) -> bool {
     let wf = WAIT_FOR.lock();
-    let mut stack: Vec<usize> = blockers.to_vec();
+    let mut stack = blockers.to_vec();
     let mut visited = Vec::new();
     while let Some(cur) = stack.pop() {
         if cur == me {
@@ -260,7 +261,7 @@ fn would_deadlock(me: usize, blockers: &[usize]) -> bool {
             continue;
         }
         visited.push(cur);
-        if let Some(nexts) = wf.get(&cur) {
+        for (_, nexts) in wf.values().filter(|(owner, _)| *owner == cur) {
             stack.extend(nexts.iter().copied());
         }
     }
@@ -303,11 +304,12 @@ fn apply_record_change(records: &mut Vec<RecordLock>, owner: OwnerKey, pid: i32,
         });
     }
     // Sort and coalesce adjacent locks of the same owner and kind
-    updated.sort_by_key(|r| (match r.owner { OwnerKey::PosixPid(p) => (0, p), OwnerKey::Ofd(k) => (1, k) }, r.start));
+    updated.sort_by_key(|r| (r.owner, r.start));
     let mut merged: Vec<RecordLock> = Vec::with_capacity(updated.len());
     for rec in updated {
         if let Some(last) = merged.last_mut() {
             if last.owner == rec.owner
+                && last.pid == rec.pid
                 && last.kind == rec.kind
                 && last.end.saturating_add(1) >= rec.start
             {
@@ -320,7 +322,7 @@ fn apply_record_change(records: &mut Vec<RecordLock>, owner: OwnerKey, pid: i32,
     *records = merged;
 }
 
-pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, ofd: bool) -> SysResult {
+pub fn fcntl_setlk(fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, ofd: bool) -> SysResult {
     if file.path_only() {
         return Err(Errno::EBADF);
     }
@@ -343,11 +345,16 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool,
         Err(e) => return Err(e),
     };
     let pid = current_process().getpid();
-    let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::PosixPid(pid) };
+    let tid = current_task().unwrap().linux_tid();
+    let files_id = current_files().id();
+    let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::Posix(files_id) };
     let key = file_identity(file);
 
     if l_type == F_UNLCK {
         let mut table = RECORD_LOCKS.lock();
+        if !ofd && !current_files().contains_description(fd, file) {
+            return Err(Errno::EBADF);
+        }
         if let Some(state) = table.get_mut(&key) {
             apply_record_change(&mut state.records, owner, pid as i32, start, end, F_UNLCK);
             let wq = state.waiters.clone();
@@ -364,24 +371,28 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool,
 
     loop {
         let mut table = RECORD_LOCKS.lock();
+        // close detaches before acquiring RECORD_LOCKS. It either makes this
+        // check fail, or removes any lock granted before its notification.
+        if !ofd && !current_files().contains_description(fd, file) {
+            return Err(Errno::EBADF);
+        }
         let state = table.entry(key).or_default();
+        let mut blocked = false;
         let mut blockers = Vec::new();
         for r in &state.records {
             if conflicts(r, owner, start, end, l_type) {
-                if let OwnerKey::PosixPid(bpid) = r.owner {
-                    if !blockers.contains(&bpid) {
-                        blockers.push(bpid);
+                blocked = true;
+                if let OwnerKey::Posix(other) = r.owner {
+                    if !blockers.contains(&other) {
+                        blockers.push(other);
                     }
-                } else {
-                    blockers.push(usize::MAX);
                 }
             }
         }
-        if blockers.is_empty() {
+        if !blocked {
             apply_record_change(&mut state.records, owner, pid as i32, start, end, l_type);
             let wq = state.waiters.clone();
             drop(table);
-            WAIT_FOR.lock().remove(&pid);
             if l_type == F_RDLCK {
                 if let Some(wq) = wq {
                     wq.wake_all(PollEvents::all());
@@ -393,16 +404,17 @@ pub fn fcntl_setlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool,
             return Err(Errno::EAGAIN); // EAGAIN
         }
         if !ofd {
-            let real_blockers: Vec<usize> = blockers.into_iter().filter(|&b| b != usize::MAX).collect();
-            if would_deadlock(pid, &real_blockers) {
-                return Err(Errno::EDEADLK); // EDEADLK
+            if would_deadlock(files_id, &blockers) {
+                return Err(Errno::EDEADLK);
             }
-            WAIT_FOR.lock().insert(pid, real_blockers);
+            WAIT_FOR.lock().insert(tid, (files_id, blockers));
         }
-        let wq = state.wq();
+        // Register under the conflict predicate lock, then park after unlocking.
+        let callback = crate::sync::kernel_current_waker().unwrap();
+        let token = state.wq().register_oneshot(PollEvents::all(), callback);
         drop(table);
-        let result = wait_for_event(wq, None);
-        WAIT_FOR.lock().remove(&pid);
+        let result = crate::sync::park_registered(alloc::vec![token], None);
+        clear_record_waiter(tid);
         result?;
     }
 }
@@ -528,15 +540,15 @@ pub fn fcntl_owner_sig(file: &Arc<dyn OpenFile>, cmd: usize, arg: usize) -> SysR
     }
 }
 
-pub fn on_file_closed(pid: usize, file: &Arc<dyn OpenFile>) {
+pub(crate) fn on_file_closed(files_id: FilesId, file: &Arc<dyn OpenFile>) {
     let key = file_identity(file);
     let ofd = ofd_key(file);
-    // POSIX rule: closing ANY descriptor for an inode drops all POSIX record locks held by this pid on it.
+    // POSIX rule: closing any descriptor for an inode drops the closing Files owner's POSIX locks on it.
     {
         let mut table = RECORD_LOCKS.lock();
         if let Some(state) = table.get_mut(&key) {
             let before = state.records.len();
-            state.records.retain(|r| r.owner != OwnerKey::PosixPid(pid));
+            state.records.retain(|r| r.owner != OwnerKey::Posix(files_id));
             if Arc::strong_count(file) <= 1 {
                 state.records.retain(|r| r.owner != OwnerKey::Ofd(ofd));
             }
@@ -569,15 +581,19 @@ pub fn on_file_closed(pid: usize, file: &Arc<dyn OpenFile>) {
     }
 }
 
-pub fn release_process_locks(pid: usize) {
-    WAIT_FOR.lock().remove(&pid);
+pub(crate) fn clear_record_waiter(tid: usize) {
+    WAIT_FOR.lock().remove(&tid);
+}
+
+pub(crate) fn release_files_locks(files_id: FilesId) {
+    WAIT_FOR.lock().retain(|_, (owner, _)| *owner != files_id);
     let mut to_wake = Vec::new();
     {
         let mut table = RECORD_LOCKS.lock();
         let mut empty_keys = Vec::new();
         for (&k, state) in table.iter_mut() {
             let before = state.records.len();
-            state.records.retain(|r| r.owner != OwnerKey::PosixPid(pid));
+            state.records.retain(|r| r.owner != OwnerKey::Posix(files_id));
             if state.records.len() != before {
                 if let Some(wq) = &state.waiters {
                     to_wake.push(wq.clone());

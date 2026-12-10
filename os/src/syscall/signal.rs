@@ -473,8 +473,10 @@ fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
 
 fn wake_signal_fd_readers(inner: &ProcessControlBlockInner, signo: usize) {
     let bit = signal_bit(signo);
-    let files = inner.files.open_files(|file| file.as_any().is::<super::eventfd::SignalFdFile>());
-    for file in files {
+    let tables = inner.file_tables();
+    for file in tables.iter().flat_map(|table| {
+        table.open_files(|file| file.as_any().is::<super::eventfd::SignalFdFile>())
+    }) {
         if let Some(signalfd) = file.as_any().downcast_ref::<super::eventfd::SignalFdFile>() {
             signalfd.notify_signal(bit);
         }

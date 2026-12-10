@@ -25,7 +25,7 @@ pub use hx_mm_types::MapPermission;
 pub use vma::{PageFault, VmaBacking, USER_END};
 use page_table::PTEFlags;
 pub(crate) use page_table::{
-    futex_phys_addr, prepare_user_write, read_user, translated_c_bytes, try_read_user,
+    clear_child_tid, futex_phys_addr, prepare_user_write, read_user, translated_c_bytes, try_read_user,
     try_write_user, write_user,
 };
 pub use page_table::{

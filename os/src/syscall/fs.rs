@@ -5,8 +5,8 @@ use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
     translated_byte_buffer, translated_path, MapPermission, PhysPageNumExt, UserBuffer,
 };
-use crate::task::files::Description;
-use crate::task::{current_process, current_task, current_user_token, ProcessControlBlock};
+use crate::task::files::{Description, FilesId};
+use crate::task::{current_files, current_files_and_limit, current_process, current_task, current_user_token, ProcessControlBlock};
 use alloc::{string::String, sync::Arc, vec::Vec};
 use hx_abi::{AtFlags, Errno, IoVec, PollFd, SeekFrom, Stat, Statx, StatxTimestamp, Timespec, AT_FDCWD, UTIME_NOW, UTIME_OMIT};
 use super::user_abi::{read_abi, read_timeout_ns, write_abi, write_user_bytes};
@@ -143,10 +143,10 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> SysResult {
     with_io_file(file, |file| read_user_buffer(file, user, None))
 }
 
-/// Notify explicit closes after releasing table/binding locks. The current
-/// PID-based record-lock policy is transitional; this is its one fd hook.
+/// Notify explicit closes after releasing table/binding locks.
 pub(crate) fn notify_file_closes(
     process: &ProcessControlBlock,
+    owner: FilesId,
     files: impl IntoIterator<Item = Description>,
     mut flush_tty: bool,
 ) {
@@ -155,14 +155,15 @@ pub(crate) fn notify_file_closes(
             process.flush_tty();
             flush_tty = false;
         }
-        super::lock::on_file_closed(process.getpid(), &file);
+        super::lock::on_file_closed(owner, &file);
     }
 }
 
 pub fn sys_close(fd: usize) -> SysResult {
     let process = current_process();
-    let closed = process.files().detach(fd)?;
-    notify_file_closes(&process, core::iter::once(closed), true);
+    let files = current_files();
+    let closed = files.detach(fd)?;
+    notify_file_closes(&process, files.id(), core::iter::once(closed), true);
     Ok(0)
 }
 
@@ -171,7 +172,7 @@ pub fn sys_close(fd: usize) -> SysResult {
 /// parked syscall stack may be discarded without running its Rust destructors.
 pub(super) fn with_reserved_fd(cloexec: bool, produce: impl FnOnce() -> SysResult<Description>) -> SysResult {
     {
-        let (files, limit) = current_process().files_and_limit();
+        let (files, limit) = current_files_and_limit();
         let reservation = files.reserve(limit, cloexec)?;
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
@@ -207,7 +208,7 @@ pub fn sys_pipe(pipe: *mut usize, flags: u32) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let output = fd_pair_output(pipe as usize)?;
-    let (files, limit) = current_process().files_and_limit();
+    let (files, limit) = current_files_and_limit();
     let pair = files.reserve_pair(limit, flags & O_CLOEXEC != 0)?;
     let (pipe_read, pipe_write) = make_pipe_with_flags(flags);
     write_fd_pair(output, pair.install([pipe_read, pipe_write])?);
@@ -215,7 +216,7 @@ pub fn sys_pipe(pipe: *mut usize, flags: u32) -> SysResult {
 }
 
 pub fn sys_dup(fd: usize) -> SysResult {
-    let (files, limit) = current_process().files_and_limit();
+    let (files, limit) = current_files_and_limit();
     // dup reports EMFILE even when the soft limit is zero (unlike F_DUPFD).
     files.duplicate_min(fd, None, limit, false)
 }
@@ -341,7 +342,7 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> SysResult {
     const FIONCLEX: usize = 0x5450;
     const FIOCLEX: usize = 0x5451;
     if matches!(request, FIOCLEX | FIONCLEX) {
-        current_process().files().fd_flags(fd, Some(request == FIOCLEX), true)?;
+        current_files().fd_flags(fd, Some(request == FIOCLEX), true)?;
         return Ok(0);
     }
     let file = file_by_fd(fd)?;
@@ -666,9 +667,9 @@ pub fn sys_symlinkat(target: *const u8, dirfd: isize, link: *const u8) -> SysRes
 /// dup3(24)：把 oldfd 复制到指定的 newfd
 pub fn sys_dup3(oldfd: usize, newfd: usize, flags: u32) -> SysResult {
     let process = current_process();
-    let (files, limit) = process.files_and_limit();
+    let (files, limit) = current_files_and_limit();
     let replaced = files.replace_at(oldfd, newfd, limit, flags & O_CLOEXEC != 0)?;
-    notify_file_closes(&process, replaced, false);
+    notify_file_closes(&process, files.id(), replaced, false);
     Ok(newfd)
 }
 
@@ -766,7 +767,7 @@ pub fn sys_unlinkat(dirfd: isize, path: *const u8, flags: usize) -> SysResult {
 }
 
 pub(super) fn file_by_fd(fd: usize) -> SysResult<Arc<dyn fs::OpenFile>> {
-    current_process().files().lookup(fd).ok_or(Errno::EBADF)
+    current_files().lookup(fd).ok_or(Errno::EBADF)
 }
 
 pub fn sys_fsync(fd: usize, filesystem: bool) -> SysResult {
@@ -1071,11 +1072,11 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
 
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let (files, limit) = current_process().files_and_limit();
+            let (files, limit) = current_files_and_limit();
             files.duplicate_min(fd, Some(arg), limit, cmd == F_DUPFD_CLOEXEC)
         }
-        F_GETFD => current_process().files().fd_flags(fd, None, false),
-        F_SETFD => current_process().files().fd_flags(fd, Some(arg & 1 != 0), false).map(|_| 0),
+        F_GETFD => current_files().fd_flags(fd, None, false),
+        F_SETFD => current_files().fd_flags(fd, Some(arg & 1 != 0), false).map(|_| 0),
         F_GETFL => match file_by_fd(fd) {
             Ok(file) => Ok(file.flags().bits() as usize),
             Err(e) => Err(e),
@@ -1924,19 +1925,10 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> SysResult {
     }
     let process = current_process();
     let cloexec = flags & CLOSE_RANGE_CLOEXEC != 0;
-    let closed = if flags & CLOSE_RANGE_UNSHARE != 0 {
-        // A sole member already owns this table privately. Once sharing
-        // across groups or per-task bindings lands, replace this shortcut.
-        // Do not silently change another thread's descriptors in the meantime.
-        let inner = process.inner_exclusive_access();
-        if inner.thread_count() != 1 {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        inner.files.close_range(first as usize, last as usize, cloexec)?
-    } else {
-        process.files().close_range(first as usize, last as usize, cloexec)?
-    };
-    notify_file_closes(&process, closed, true);
+    let (owner, closed) = current_task().unwrap().apply_files(flags & CLOSE_RANGE_UNSHARE != 0, |files| {
+        files.close_range(first as usize, last as usize, cloexec)
+    })?;
+    notify_file_closes(&process, owner, closed, true);
     Ok(0)
 }
 

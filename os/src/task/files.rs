@@ -1,12 +1,61 @@
 //! Descriptor numbers and their flags belong to a Files table; offsets and
-//! status flags belong to the shared OpenFile. No close callback runs here.
+//! status flags belong to the shared OpenFile. Close callbacks run only after detach.
 use crate::fs::OpenFile;
 use crate::sync::IrqSpinLock;
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
 
 pub(crate) type Description = Arc<dyn OpenFile>;
+
+/// A record-lock owner, independent of all ABI PID/TID values and Arc addresses.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FilesId(usize);
+
+static NEXT_FILES_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// One Arc per task binding (or child under construction). Transient accesses
+/// hold Arc<Files>, not this owner: they cannot keep a dead task's slots alive.
+/// Move the binding out before dropping it; final close can call into the VFS.
+pub(crate) struct FileBinding(Arc<Files>);
+
+impl FileBinding {
+    pub(super) fn new(files: Arc<Files>) -> Arc<Self> {
+        Arc::new(Self(files))
+    }
+
+    pub(crate) fn table(&self) -> &Arc<Files> {
+        &self.0
+    }
+}
+
+impl Drop for FileBinding {
+    fn drop(&mut self) {
+        let files = self.table();
+        let closed = files.retire();
+        crate::syscall::lock::release_files_locks(files.id());
+        for file in closed {
+            crate::syscall::lock::on_file_closed(files.id(), &file);
+        }
+    }
+}
+
+/// Constructing a copied table is not binding it. If spawn or unshare rolls
+/// back, drop the draft references without delivering fd-close notifications.
+pub(crate) enum InheritedFiles {
+    Shared(Arc<FileBinding>),
+    Copy(Arc<Files>),
+}
+
+impl InheritedFiles {
+    pub(super) fn bind(self) -> Arc<FileBinding> {
+        match self {
+            Self::Shared(binding) => binding,
+            Self::Copy(draft) => FileBinding::new(draft),
+        }
+    }
+}
 
 enum Slot {
     Free,
@@ -149,16 +198,26 @@ impl Table {
     }
 }
 
-/// Lockdep level 4: PCB (2) -> Files (4), never the reverse. Only inspect or
-/// mutate slot metadata beneath this lock; return references for callbacks.
-pub(crate) struct Files(IrqSpinLock<Table>);
+/// Lockdep level 4. Slot operations do not acquire PCB or binding locks;
+/// return descriptions to the caller for any VFS callback.
+pub(crate) struct Files(IrqSpinLock<Table>, FilesId);
 
 impl Files {
-    fn new(table: Table) -> Self {
-        Self(IrqSpinLock::new_leveled(table, 4, "File descriptor table"))
+    fn new(table: Table) -> Arc<Self> {
+        let id = NEXT_FILES_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("FilesId exhausted");
+        Arc::new(Self(
+            IrqSpinLock::new_leveled(table, 4, "File descriptor table"),
+            FilesId(id),
+        ))
     }
 
-    pub(crate) fn stdio() -> Arc<Self> {
+    pub(crate) fn id(&self) -> FilesId {
+        self.1
+    }
+
+    pub(super) fn stdio() -> Arc<Self> {
         let mut table = Table::default();
         for file in [
             Arc::new(crate::fs::Stdin) as Description,
@@ -175,11 +234,18 @@ impl Files {
                 },
             );
         }
-        Arc::new(Self::new(table))
+        Self::new(table)
     }
 
     pub(crate) fn contains(&self, fd: usize) -> bool {
         self.0.lock().opened(fd).is_some()
+    }
+
+    pub(crate) fn contains_description(&self, fd: usize, file: &Description) -> bool {
+        self.0
+            .lock()
+            .opened(fd)
+            .map_or(false, |current| Arc::ptr_eq(current, file))
     }
 
     pub(crate) fn lookup(&self, fd: usize) -> Option<Description> {
@@ -365,7 +431,7 @@ impl Files {
         table.detach_matching(0..len, true)
     }
 
-    pub(crate) fn snapshot(&self) -> SysResult<Arc<Self>> {
+    pub(super) fn snapshot(&self) -> SysResult<Arc<Self>> {
         let table = self.0.lock();
         let len = table
             .slots
@@ -388,12 +454,12 @@ impl Files {
                 );
             }
         }
-        Ok(Arc::new(Self::new(copy)))
+        drop(table);
+        Ok(Self::new(copy))
     }
 
-    /// Current callers still have one Files per PCB. Retire only when that
-    /// group is done; with independent Files bindings this must follow ownership.
-    pub(crate) fn retire(&self) -> impl Iterator<Item = Description> {
+    /// The last task binding retires the table, even with transient work references.
+    fn retire(&self) -> impl Iterator<Item = Description> {
         let slots = {
             let mut table = self.0.lock();
             table.retired = true;

@@ -14,6 +14,7 @@ use crate::syscall::sync::{Condvar, Mutex, Semaphore};
 use crate::syscall::sysvipc::{shm_detach_id, ShmAttachment};
 use crate::arch::TrapFrameOps;
 use crate::trap::{trap_handler, TrapContext};
+use alloc::collections::BTreeSet;
 use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -62,8 +63,6 @@ pub struct ProcessControlBlockInner {
     pub(crate) sgid: u32,
     pub(crate) fsgid: u32,
     pub(crate) groups: Vec<u32>,
-    // Transitional binding: shared by all tasks in this PCB until TaskResources.
-    pub(crate) files: Arc<Files>,
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
@@ -170,6 +169,13 @@ impl ProcessControlBlockInner {
             .count()
     }
 
+    /// Group-wide observations (signals, mount references) visit each live table once.
+    pub(crate) fn file_tables(&self) -> Vec<Arc<Files>> {
+        let mut seen = BTreeSet::new();
+        self.tasks.iter().flatten().filter_map(|task| task.files())
+            .filter(|files| seen.insert(files.id())).collect()
+    }
+
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
     }
@@ -184,16 +190,6 @@ impl ProcessControlBlock {
             }
         }
         Err(Errno::ESRCH)
-    }
-
-    #[cfg_attr(feature = "lockdep", track_caller)]
-    pub(crate) fn files(&self) -> Arc<Files> {
-        self.inner_exclusive_access().files.clone()
-    }
-
-    pub(crate) fn files_and_limit(&self) -> (Arc<Files>, usize) {
-        let inner = self.inner_exclusive_access();
-        (inner.files.clone(), inner.nofile_limit())
     }
 
     #[cfg_attr(feature = "lockdep", track_caller)]
@@ -251,7 +247,6 @@ impl ProcessControlBlock {
                     sgid: 0,
                     fsgid: 0,
                     groups: Vec::new(),
-                    files: Files::stdio(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -393,12 +388,13 @@ impl ProcessControlBlock {
         let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
         let trap_cx_ppn = TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid);
         self.flush_tty();
-        let (old, old_attachments, close_fds) = {
+        // Fallible fd preparation is the last step before committing the image.
+        let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
+        let (old, old_attachments) = {
             let mut inner = self.inner_exclusive_access();
-            let close_fds = inner.files.detach_cloexec()?;
             let old_attachments = core::mem::take(&mut inner.shm_attachments);
             super::processor::replace_current_address_space(memory_set.active_cpus());
-            (core::mem::replace(&mut inner.memory_set, memory_set), old_attachments, close_fds)
+            (core::mem::replace(&mut inner.memory_set, memory_set), old_attachments)
         };
         drop(old);
         for attachment in old_attachments {
@@ -448,7 +444,7 @@ impl ProcessControlBlock {
             }
             (pinner.uid, pinner.euid, pinner.gid, pinner.egid)
         };
-        crate::syscall::fs::notify_file_closes(self, close_fds, false);
+        crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
         let mut sp = elf.stack_base + USER_STACK_SIZE;
@@ -562,6 +558,7 @@ impl ProcessControlBlock {
         tls: Option<usize>,
         exit_signal: usize,
         clear_sighand: bool,
+        share_files: bool,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
         pid: Option<PidHandle>,
@@ -576,7 +573,7 @@ impl ProcessControlBlock {
             return Err(Errno::EAGAIN); // EAGAIN
         }
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
-        let files = parent.files.snapshot()?;
+        let files = super::current_task().unwrap().inherit_files(share_files)?;
         // Avoid dropping cloned descriptions under the PCB lock on fork failure.
         let memory_set = match parent.memory_set.fork() {
             Ok(memory_set) => memory_set,
@@ -624,7 +621,6 @@ impl ProcessControlBlock {
                     sgid: parent.sgid,
                     fsgid: parent.fsgid,
                     groups: parent.groups.clone(),
-                    files,
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -685,6 +681,7 @@ impl ProcessControlBlock {
             ustack_base,
             kstack,
             cpu_affinity,
+            files,
         ));
         // attach task to child process
         let mut child_inner = child.inner_exclusive_access();
