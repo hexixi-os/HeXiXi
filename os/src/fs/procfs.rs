@@ -545,8 +545,9 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
     }
     match entry {
         "cwd" => {
-            let cwd = inner.cwd.clone();
+            let fs = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?.fs_context()?;
             drop(inner);
+            let cwd = fs.cwd();
             super::directory_is_live(&cwd).then(|| cwd.full_path().into_bytes())
         }
         "exe" => Some(format!("/{}", inner.executable.as_deref()?.trim_start_matches('/')).into_bytes()),

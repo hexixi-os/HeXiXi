@@ -533,7 +533,7 @@ fn check_search_from(start: Option<Arc<Dentry>>, uid: u32, gid: u32, groups: &[u
     if uid == 0 {
         return Ok(());
     }
-    let root = current_process().inner_exclusive_access().root.clone();
+    let root = crate::task::current_fs_context().root();
     let mut ancestor = start;
     while let Some(directory) = ancestor {
         let InodeMeta { mode, uid: owner, gid: group, .. } = fs::metadata(&directory)?;
@@ -673,14 +673,14 @@ pub fn sys_dup3(oldfd: usize, newfd: usize, flags: u32) -> SysResult {
     Ok(newfd)
 }
 
-/// chdir(49) changes the process's working directory.
+/// chdir(49) changes the caller's filesystem context.
 pub fn sys_chdir(path: *const u8) -> SysResult {
     let raw = translated_path(current_user_token(), path)?;
     let directory = resolve_at(AT_FDCWD, &raw)?;
     check_path_search(&directory)?;
     fs::require_directory(&directory)?;
     check_dentry_access(fs::metadata(&directory)?, 1)?;
-    current_process().inner_exclusive_access().cwd = directory;
+    crate::task::current_fs_context().set_cwd(directory);
     Ok(0)
 }
 
@@ -691,7 +691,7 @@ pub fn sys_fchdir(fd: usize) -> SysResult {
         return Err(Errno::ENOENT);
     }
     check_dentry_access(fs::metadata(&directory)?, 1)?;
-    current_process().inner_exclusive_access().cwd = directory;
+    crate::task::current_fs_context().set_cwd(directory);
     Ok(0)
 }
 
@@ -702,11 +702,12 @@ pub fn sys_chroot(path: *const u8) -> SysResult {
     fs::require_directory(&directory)?;
     check_dentry_access(fs::metadata(&directory)?, 1)?;
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let inner = process.inner_exclusive_access();
     if inner.euid != 0 && (inner.caps[0][0] & (1 << 18)) == 0 {
         return Err(Errno::EPERM);
     }
-    inner.root = directory;
+    drop(inner);
+    crate::task::current_fs_context().set_root(directory);
     Ok(0)
 }
 
@@ -727,7 +728,7 @@ pub fn sys_getcwd(buf: *mut u8, size: usize) -> SysResult {
 }
 
 fn creation_permissions(mode: u32) -> u16 {
-    (mode & 0o7777 & !current_process().inner_exclusive_access().umask) as u16
+    (mode & 0o7777 & !crate::task::current_fs_context().umask()) as u16
 }
 
 pub fn sys_mkdirat(dirfd: isize, path: *const u8, mode: u32) -> SysResult {
@@ -1791,7 +1792,7 @@ pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: us
     let raw = translated_path(current_user_token(), path)?;
     if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
         if dirfd == AT_FDCWD {
-            let cwd = current_process().inner_exclusive_access().cwd.clone();
+            let cwd = crate::task::current_fs_context().cwd();
             return chown_inode(fs::inode_at(&cwd)?, cwd.fs(), uid, gid);
         }
         let file = file_by_fd(dirfd as usize)?;

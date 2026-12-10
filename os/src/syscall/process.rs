@@ -522,9 +522,7 @@ pub fn sys_setsid() -> SysResult {
 }
 
 pub fn sys_umask(mask: u32) -> SysResult {
-    let caller = current_process();
-    let mut inner = caller.inner_exclusive_access();
-    Ok(core::mem::replace(&mut inner.umask, mask & 0o777) as usize)
+    Ok(crate::task::current_fs_context().set_umask(mask) as usize)
 }
 
 struct UtsNames {

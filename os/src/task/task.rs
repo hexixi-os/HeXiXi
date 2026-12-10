@@ -1,4 +1,5 @@
 use super::files::{Description, ExecFdCapacity, ExecFiles, FileBinding, Files, FilesId, InheritedFiles};
+use super::fs_context::FsContext;
 use super::id::{try_kstack_alloc, TaskUserRes};
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle, ProcessControlBlock, TaskContext};
 use crate::trap::TrapContext;
@@ -124,6 +125,19 @@ impl TaskControlBlock {
         self.files.lock().take()
     }
 
+    pub(crate) fn fs_context(&self) -> Option<Arc<FsContext>> {
+        self.inner_exclusive_access().fs_context.clone()
+    }
+
+    pub(crate) fn inherit_fs_context(&self, share: bool) -> Arc<FsContext> {
+        let fs = self.fs_context().expect("running task without FsContext");
+        if share { fs } else { fs.snapshot() }
+    }
+
+    pub(super) fn take_fs_context(&self) -> Option<Arc<FsContext>> {
+        self.inner_exclusive_access().fs_context.take()
+    }
+
     pub(crate) fn mm(&self) -> Arc<crate::mm::Mm> {
         self.inner_exclusive_access().res.as_ref().and_then(TaskUserRes::mm)
             .expect("running task without an address space").clone()
@@ -162,6 +176,8 @@ impl SchedAttr {
 }
 
 pub struct TaskControlBlockInner {
+    // Copy the binding before acquiring the FsContext lock or calling VFS.
+    fs_context: Option<Arc<FsContext>>,
     pub res: Option<TaskUserRes>,
     tid_handle: Option<PidHandle>,
     pub task_cx: TaskContext,
@@ -209,7 +225,7 @@ impl TaskControlBlock {
         let res = TaskUserRes::new(&process, ustack_base);
         Self::with_resources(
             process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask(),
-            FileBinding::new(Files::stdio()),
+            FileBinding::new(Files::stdio()), FsContext::initial(),
         )
     }
 
@@ -219,8 +235,9 @@ impl TaskControlBlock {
         kstack: KernelStack,
         cpu_affinity: usize,
         files: InheritedFiles,
+        fs_context: Arc<FsContext>,
     ) -> Self {
-        Self::with_resources(process, res, kstack, None, false, cpu_affinity, files.bind())
+        Self::with_resources(process, res, kstack, None, false, cpu_affinity, files.bind(), fs_context)
     }
 
     /// Linux clone supplies its own stack. Teaching threads pass a stack hint.
@@ -230,6 +247,7 @@ impl TaskControlBlock {
         cpu_affinity: usize,
         tid: Option<PidHandle>,
         files: InheritedFiles,
+        fs_context: Arc<FsContext>,
     ) -> Option<Self> {
         let kstack = try_kstack_alloc()?;
         let res = TaskUserRes::try_for_thread(&process, stack_hint)?;
@@ -241,6 +259,7 @@ impl TaskControlBlock {
             stack_hint.is_none(),
             cpu_affinity,
             files.bind(),
+            fs_context,
         ))
     }
 
@@ -252,6 +271,7 @@ impl TaskControlBlock {
         linux_thread: bool,
         cpu_affinity: usize,
         files: Arc<FileBinding>,
+        fs_context: Arc<FsContext>,
     ) -> Self {
         let kstack_top = kstack.get_top();
         Self {
@@ -263,6 +283,7 @@ impl TaskControlBlock {
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
+                    fs_context: Some(fs_context),
                     res: Some(res),
                     tid_handle: linux_tid,
                     task_cx: TaskContext::goto_trap_return(kstack_top),

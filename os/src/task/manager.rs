@@ -385,14 +385,19 @@ pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -
         if inner.is_zombie {
             continue;
         }
-        if inner.cwd.path_from(root).is_some() || inner.root.path_from(root).is_some() {
-            return true;
-        }
-        if dev.map_or(false, |device| inner.mm.as_ref().map_or(false, |mm| mm.lock().memory_set.has_device_mapping(device))) {
-            return true;
-        }
+        let mm = inner.mm.clone();
+        let contexts: Vec<_> = inner.tasks.iter().flatten().filter_map(|task| task.fs_context()).collect();
         let tables = inner.file_tables();
         drop(inner);
+        if contexts.iter().any(|fs| {
+            let (cwd, task_root) = fs.directories();
+            cwd.path_from(root).is_some() || task_root.path_from(root).is_some()
+        }) {
+            return true;
+        }
+        if dev.map_or(false, |device| mm.map_or(false, |mm| mm.lock().memory_set.has_device_mapping(device))) {
+            return true;
+        }
         for file in tables.iter().flat_map(|table| table.open_files(|_| true)) {
             if file.dentry().map_or(false, |dentry| dentry.path_from(root).is_some()) {
                 return true;

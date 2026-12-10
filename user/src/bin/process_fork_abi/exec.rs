@@ -1,5 +1,5 @@
 //! Exec preparation rollback, de-threading and PID/TID handoff.
-use super::{assert_one_thread, check_child, fd_flags, open, syscall};
+use super::{assert_one_thread, check_child, fd_flags, open, spawn, syscall};
 use core::{
     arch::asm,
     ptr,
@@ -13,32 +13,11 @@ const ELF: &str = "/process_fork_abi\0";
 const LEADER_FD: usize = 55;
 const SURVIVES: usize = 61;
 const CLOEXEC: usize = 62;
-const STACK_SIZE: usize = 4 * 4096;
 static READY: AtomicBool = AtomicBool::new(false);
 static GO: AtomicBool = AtomicBool::new(false);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static CLEAR_TID: AtomicU32 = AtomicU32::new(17);
 const THREAD: usize = 0x10000 | 0x100 | 0x200 | 0x800; // THREAD | VM | FS | SIGHAND
-#[repr(align(16))]
-struct Stacks([u8; 2 * STACK_SIZE]);
-static mut STACKS: Stacks = Stacks([0; 2 * STACK_SIZE]);
-
-fn spawn(flags: usize, stack: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
-    let tid;
-    unsafe {
-        let top = ptr::addr_of_mut!(STACKS.0) as usize + (stack + 1) * STACK_SIZE;
-        #[cfg(target_arch = "riscv64")]
-        asm!("ecall", "bnez a0, 2f", "mv a0, a5", "jalr a6", "2:", in("a7") 220usize,
-            inlateout("a0") flags => tid, in("a1") top, in("a2") 0usize, in("a3") 0usize,
-            in("a4") 0usize, in("a5") arg, in("a6") entry);
-        #[cfg(target_arch = "loongarch64")]
-        asm!("syscall 0", "bnez $a0, 2f", "move $a0, $a5", "jirl $ra, $a6, 0", "2:", in("$a7") 220usize,
-            inlateout("$a0") flags => tid, in("$a1") top, in("$a2") 0usize, in("$a3") 0usize,
-            in("$a4") 0usize, in("$a5") arg, in("$a6") entry);
-    }
-    tid
-}
-
 fn exec_at(argv: &[*const u8]) -> isize {
     let result;
     unsafe {

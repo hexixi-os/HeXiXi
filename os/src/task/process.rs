@@ -7,7 +7,6 @@ use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::PAGE_SIZE;
 use crate::fs::Executable;
-use hx_vfs_core::Dentry;
 use crate::mm::{write_user, MemorySet, Mm, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use crate::syscall::sync::{Condvar, Mutex, Semaphore};
@@ -35,6 +34,7 @@ pub(crate) struct ForkOptions {
     pub(crate) exit_signal: usize,
     pub(crate) clear_sighand: bool,
     pub(crate) share_files: bool,
+    pub(crate) share_fs: bool,
     pub(crate) share_mm: bool,
     pub(crate) vfork_completion: Option<Arc<super::VforkCompletion>>,
     pub(crate) set_parent_tid: Option<usize>,
@@ -73,7 +73,6 @@ pub struct ProcessControlBlockInner {
     pub(crate) execed: bool,
     pub(crate) job_stopped: bool,
     pub(crate) job_wait_status: Option<i32>,
-    pub(crate) umask: u32,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -89,10 +88,6 @@ pub struct ProcessControlBlockInner {
     pub mutex_list: Vec<Option<Arc<Mutex>>>,
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
-    /// 当前工作目录
-    pub cwd: Arc<Dentry>,
-    /// chroot 根目录前缀（空串代表真实根 "/"）
-    pub root: Arc<Dentry>,
     pub executable: Option<String>,
     pub cmdline: Option<Arc<[u8]>>,
     pub(crate) pdeathsig: u8,
@@ -269,7 +264,6 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     job_wait_status: None,
-                    umask: 0o022,
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -285,8 +279,6 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    cwd: crate::fs::root_dentry(),
-                    root: crate::fs::root_dentry(),
                     executable: executable.map(String::from),
                     cmdline: None,
                     pdeathsig: 0,
@@ -531,7 +523,7 @@ impl ProcessControlBlock {
     /// Create one task in a new thread group, with a private or shared Mm.
     pub(crate) fn fork(self: &Arc<Self>, options: ForkOptions) -> SysResult<usize> {
         let ForkOptions {
-            stack, tls, exit_signal, clear_sighand, share_files, share_mm, vfork_completion,
+            stack, tls, exit_signal, clear_sighand, share_files, share_fs, share_mm, vfork_completion,
             set_parent_tid, set_child_tid, clear_child_tid, pid,
         } = options;
         #[cfg(feature = "elf_startup_stats")]
@@ -539,6 +531,8 @@ impl ProcessControlBlock {
         self.flush_tty();
         let caller = super::current_task().unwrap();
         let parent_mm = caller.mm();
+        // Take the caller's filesystem snapshot without holding the group lock.
+        let fs_context = caller.inherit_fs_context(share_fs);
         let parent = self.inner_exclusive_access();
         if !parent.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
@@ -591,7 +585,6 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     job_wait_status: None,
-                    umask: parent.umask,
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,
@@ -607,8 +600,6 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    cwd: parent.cwd.clone(),
-                    root: parent.root.clone(),
                     executable: parent.executable.clone(),
                     cmdline: parent.cmdline.clone(),
                     pdeathsig: 0,
@@ -641,6 +632,7 @@ impl ProcessControlBlock {
             kstack,
             cpu_affinity,
             files,
+            fs_context,
         ));
         // attach task to child process
         let mut child_inner = child.inner_exclusive_access();

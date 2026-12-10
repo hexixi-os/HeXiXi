@@ -49,11 +49,8 @@ pub(crate) fn root_dentry() -> Arc<Dentry> {
 }
 
 pub(crate) fn process_directory() -> (Arc<Dentry>, Arc<Dentry>) {
-    match crate::task::current_task().and_then(|task| task.process.upgrade()) {
-        Some(process) => {
-            let inner = process.inner_exclusive_access();
-            (inner.cwd.clone(), inner.root.clone())
-        }
+    match crate::task::current_task().and_then(|task| task.fs_context()) {
+        Some(fs) => fs.directories(),
         None => {
             let root = root_dentry();
             (root.clone(), root)

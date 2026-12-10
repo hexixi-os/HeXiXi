@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMP creation, address-space isolation, vfork, exec handoff and rollback.
+# SMP creation, filesystem and address-space sharing, vfork, exec handoff and rollback.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -8,7 +8,8 @@ arch=$1
 log=$2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/root" "$(dirname "$log")"
+mkdir -p "$tmp/root/fs-a" "$tmp/root/fs-mount" "$tmp/root/fs-jail/inside" "$(dirname "$log")"
+printf jail > "$tmp/root/fs-jail/inside-only"
 
 case "$arch" in
     riscv64)
@@ -47,6 +48,12 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-45}" "${QEMU:-qemu-system-$arch}" \
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fork-leader-with-sibling-abi-ok' "$log" ||
    ! grep -aqF 'fork-nonleader-abi-ok' "$log" ||
+   ! grep -aqF 'fs-context-fork-copy-ok' "$log" ||
+   ! grep -aqF 'fs-context-cross-group-clone-ok' "$log" ||
+   ! grep -aqF 'fs-context-cross-group-clone3-ok' "$log" ||
+   ! grep -aqF 'fs-context-private-thread-proc-mount-ok' "$log" ||
+   ! grep -aqF 'fs-context-teaching-thread-shared-ok' "$log" ||
+   ! grep -aqF 'fs-context-shared-through-exec-ok' "$log" ||
    ! grep -aqF 'shared-vm-exit-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-new-image-abi-ok' "$log" ||
    ! grep -aqF 'shared-vm-parent-survives-exec-abi-ok' "$log" ||
