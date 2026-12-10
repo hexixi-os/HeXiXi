@@ -60,6 +60,8 @@ if [ "${REAP_INIT_ONLY:-0}" = 1 ]; then
 fi
 
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
+   ! grep -aqF 'clone-exit-signal-abi-ok' "$log" ||
+   ! grep -aqF 'clone-exit-validation-abi-ok' "$log" ||
    ! grep -aqF 'fork-leader-with-sibling-abi-ok' "$log" ||
    ! grep -aqF 'fork-nonleader-abi-ok' "$log" ||
    ! grep -aqF 'fs-context-fork-copy-ok' "$log" ||

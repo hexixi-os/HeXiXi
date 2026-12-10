@@ -324,7 +324,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
             } else {
                 (args[3], args[4])
             };
-            sys_clone_thread(args[0], args[1], args[2], tls, child_tid)
+            sys_clone(args[0], args[1], args[2], tls, child_tid)
         }
         SYSCALL_READV => sys_readv(args[0], args[1] as *const u8, args[2]),
         SYSCALL_PREAD64 | SYSCALL_PWRITE64 => sys_positioned_io(

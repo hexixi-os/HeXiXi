@@ -29,6 +29,9 @@ mod wait_usage;
 #[path = "process_fork_abi/wait_reap.rs"]
 mod wait_reap;
 
+#[path = "process_fork_abi/clone_exit.rs"]
+mod clone_exit;
+
 use core::{arch::asm, ptr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, thread_create, waitpid, waittid, write, yield_};
@@ -228,6 +231,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         exec_handoff::check_convergence(args);
         return 0;
     }
+    clone_exit::run();
     let fd = open("/dev/null\0", 0);
     assert!(fd >= 0);
     let tid = thread_create(worker as *const () as usize, fd as usize);

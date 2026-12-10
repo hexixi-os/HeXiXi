@@ -18,7 +18,7 @@ const SYSCALL_KILL: usize = 129;
 const SYSCALL_SETPGID: usize = 154;
 const SYSCALL_GET_TIME: usize = 169;
 const SYSCALL_GETPID: usize = 172;
-const SYSCALL_FORK: usize = 220;
+const SYSCALL_CLONE: usize = 220;
 const SYSCALL_EXEC: usize = 221;
 const SYSCALL_WAITPID: usize = 260;
 const SYSCALL_THREAD_CREATE: usize = 1000;
@@ -157,7 +157,9 @@ pub fn sys_getpid() -> isize {
 }
 
 pub fn sys_fork() -> isize {
-    syscall(SYSCALL_FORK, [0, 0, 0])
+    const SIGCHLD: usize = 17;
+    // fork has no sharing flags, but does have a SIGCHLD exit notification.
+    syscall(SYSCALL_CLONE, [SIGCHLD, 0, 0])
 }
 
 pub fn sys_exec(path: &str, args: &[*const u8]) -> isize {

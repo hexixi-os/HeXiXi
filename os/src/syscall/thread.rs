@@ -105,9 +105,26 @@ const CLONE_THREAD: usize = 0x10000;
 const CLONE_VFORK: usize = 0x4000;
 const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
 
-fn invalid_sighand_flags(flags: usize) -> bool {
-    (flags & CLONE_SIGHAND != 0 && flags & (CLONE_VM | CLONE_CLEAR_SIGHAND) != CLONE_VM)
-        || (flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0)
+/// ABI-neutral request. Legacy clone encodes the exit signal in its low
+/// flag byte; clone3 has a separate field and encodes a base and size for SP.
+struct SpawnSpec {
+    flags: usize,
+    stack: usize,
+    parent_tid: usize,
+    child_tid: usize,
+    tls: usize,
+    exit_signal: usize,
+    requested_tid: Option<usize>,
+}
+
+fn validate_spawn_flags(flags: usize, exit_signal: usize) -> SysResult<()> {
+    if exit_signal > 64
+        || flags & CLONE_THREAD != 0 && (exit_signal != 0 || flags & CLONE_SIGHAND == 0)
+        || flags & CLONE_SIGHAND != 0 && flags & (CLONE_VM | CLONE_CLEAR_SIGHAND) != CLONE_VM
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
 }
 
 #[repr(C)]
@@ -147,18 +164,18 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
     let flags = args.flags as usize;
     if flags & !(0xffff_ff00 | CLONE_NEWTIME | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) != 0
         || flags & CLONE_DETACHED != 0
-        || invalid_sighand_flags(flags)
         || flags & CLONE_THREAD != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0
         || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
         || flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0
-        || flags & (CLONE_THREAD | CLONE_PARENT) != 0 && args.exit_signal != 0
-        || args.exit_signal > 64
+        || flags & CLONE_PARENT != 0 && args.exit_signal != 0
         || args.set_tid_size > 1
         || (args.set_tid == 0) != (args.set_tid_size == 0)
         || flags & CLONE_INTO_CGROUP != 0 && (size < 88 || args.cgroup > i32::MAX as u64)
     {
         return Err(Errno::EINVAL);
     }
+    let exit_signal = args.exit_signal as usize;
+    validate_spawn_flags(flags, exit_signal)?;
     let stack = match (args.stack, args.stack_size) {
         (0, 0) => 0,
         (0, _) | (_, 0) => return Err(Errno::EINVAL),
@@ -192,36 +209,31 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
     {
         return Err(Errno::EOPNOTSUPP);
     }
-    clone_task(flags, stack, args.parent_tid as usize, args.tls as usize,
-               args.child_tid as usize, args.exit_signal as usize, requested_tid)
+    spawn_task(SpawnSpec {
+        flags,
+        stack,
+        parent_tid: args.parent_tid as usize,
+        child_tid: args.child_tid as usize,
+        tls: args.tls as usize,
+        exit_signal,
+        requested_tid,
+    })
 }
 
-/// clone(220) 的线程语义：CLONE_VM|CLONE_THREAD 时创建同进程内的新线程。
-/// musl 的 __clone 在子线程里需要：sp = stack 参数、tp = tls 参数、a0 = 0。
-pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> SysResult {
-    let exit_signal = flags & 0xff;
-    if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // Honor the signal on the VM/FS sharing and vfork paths. Keep the historic
-    // waitable-child convention for the older CoW paths.
-    let exit_signal = if flags & (CLONE_VM | CLONE_FS | CLONE_VFORK) != 0 {
-        exit_signal
-    } else {
-        17
-    };
-    clone_task(flags & !0xff, stack, ptid, tls, ctid, exit_signal, None)
+/// clone(220) receives a stack pointer and a signal in the low byte of flags.
+/// The architecture-specific argument order has already been decoded.
+pub fn sys_clone(flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> SysResult {
+    const CSIGNAL: usize = 0xff;
+    let exit_signal = flags & CSIGNAL;
+    let flags = flags & !CSIGNAL;
+    validate_spawn_flags(flags, exit_signal)?;
+    spawn_task(SpawnSpec {
+        flags, stack, parent_tid, child_tid, tls, exit_signal, requested_tid: None,
+    })
 }
 
-fn clone_task(
-    flags: usize,
-    stack: usize,
-    ptid: usize,
-    tls: usize,
-    ctid: usize,
-    exit_signal: usize,
-    requested_tid: Option<usize>,
-) -> SysResult {
+fn spawn_task(spec: SpawnSpec) -> SysResult {
+    let SpawnSpec { flags, stack, parent_tid, child_tid, tls, exit_signal, requested_tid } = spec;
     const CLONE_FILES: usize = 0x400;
     const CLONE_SYSVSEM: usize = 0x40000;
     const GROUP: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
@@ -234,9 +246,6 @@ fn clone_task(
         | CLONE_CHILD_CLEARTID
         | CLONE_DETACHED
         | CLONE_CHILD_SETTID;
-    if invalid_sighand_flags(flags) {
-        return Err(Errno::EINVAL);
-    }
     if flags & CLONE_THREAD == 0 {
         const FORK_ALLOWED: usize = CLONE_VM
             | CLONE_FS
@@ -273,9 +282,9 @@ fn clone_task(
             share_fs: flags & CLONE_FS != 0,
             share_mm,
             vfork_completion,
-            set_parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(ptid),
-            set_child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
-            clear_child_tid: (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
+            set_parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tid),
+            set_child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid),
+            clear_child_tid: (flags & CLONE_CHILD_CLEARTID != 0).then_some(child_tid),
             pid,
         })?;
         if let Some(wait) = vfork_wait {
@@ -298,7 +307,7 @@ fn clone_task(
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
     let mm = task.mm();
-    let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(ptid);
+    let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tid);
     if parent_tid.map_or(false, |va| !crate::mm::prepare_tid_word(&mm, va)) {
         return Err(Errno::EFAULT);
     }
@@ -318,12 +327,12 @@ fn clone_task(
     let mut new_task_inner = new_task.inner_exclusive_access();
     new_task_inner.signal_mask = signal_mask;
     new_task_inner.sched = sched;
-    new_task_inner.set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(ctid);
+    new_task_inner.set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid);
     let new_task_res = new_task_inner.res.as_ref().unwrap();
     let new_tid = new_task_res.tid;
     // CLONE_CHILD_CLEARTID：线程退出时由内核清零该地址（musl 的 pthread_join 依赖它）
     if flags & CLONE_CHILD_CLEARTID != 0 {
-        new_task_inner.clear_child_tid = ctid;
+        new_task_inner.clear_child_tid = child_tid;
     }
     let new_cx = new_task_inner.get_trap_cx();
     *new_cx = parent_cx;

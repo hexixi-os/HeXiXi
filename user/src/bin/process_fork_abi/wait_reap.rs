@@ -1,5 +1,5 @@
 //! SIGCHLD policy and parent/adoption races through the raw Linux ABI.
-use super::{clone3, spawn_clone3, syscall, wait_events::{check_info, waitid}, wait_usage};
+use super::{clone3, syscall, wait_events::{check_info, waitid}, wait_usage};
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, pipe, read, sleep, thread_create, waittid, write, yield_};
 
@@ -43,10 +43,6 @@ fn child(exit_code: i32) -> isize {
     pid
 }
 
-extern "C" fn clone_child(code: usize) -> ! {
-    exit(code as i32);
-}
-
 fn check_ignore() {
     set_action(SIGCHLD, 0, 0);
     let existing = child(35);
@@ -64,13 +60,22 @@ fn check_ignore() {
     assert_eq!(status, 35 << 8);
     set_action(SIGUSR1, IGNORE, 0);
     for signal in [0, SIGUSR1] {
-        let mut args = [0u64; 11];
-        args[4] = signal as u64;
-        let pid = spawn_clone3(&mut args, 0, clone_child, 37);
-        assert!(pid > 0);
-        no_exit(pid); // ordinary wait must not select this clone child
-        assert_eq!(wait4(pid, &mut status, WCLONE), pid);
-        assert_eq!(status, 37 << 8);
+        for use_clone3 in [false, true] {
+            let pid = if use_clone3 {
+                let mut args = [0u64; 11];
+                args[4] = signal as u64;
+                clone3(&args)
+            } else {
+                syscall(220, [signal, 0, 0, 0])
+            };
+            if pid == 0 {
+                exit(37);
+            }
+            assert!(pid > 0);
+            no_exit(pid); // ordinary wait must not select this clone child
+            assert_eq!(wait4(pid, &mut status, WCLONE), pid);
+            assert_eq!(status, 37 << 8);
+        }
     }
     set_action(SIGUSR1, 0, 0);
     println!("wait-reap-ignore-and-clone-ok");
