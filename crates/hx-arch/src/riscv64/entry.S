@@ -1,10 +1,12 @@
     .section .text.entry
     .globl _start
 _start:
-    la sp, boot_stack_top
-    la t0, BOOT_DTB
+    csrci sstatus, 2
+    lla sp, boot_stack_top
+    lla t0, BOOT_DTB
     sd a1, 0(t0)
-    call rust_main
+    call __rv64_enter_high_half
+    tail rust_main
 
     .section .bss.stack
     .globl boot_stack

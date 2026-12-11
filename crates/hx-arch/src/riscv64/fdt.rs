@@ -17,11 +17,12 @@ pub fn detect_boot_info() -> BootInfo {
     extern "C" {
         static BOOT_DTB: usize;
     }
-    let dtb = unsafe { BOOT_DTB };
+    let dtb_pa = unsafe { BOOT_DTB };
     let mut info = BootInfo::default();
-    if dtb < 0x8000_0000 || dtb >= 0x1_0000_0000 {
+    if dtb_pa < 0x8000_0000 || dtb_pa >= 0x1_0000_0000 {
         return info;
     }
+    let dtb = crate::phys_to_virt(dtb_pa);
     if read_be32(dtb) != 0xd00d_feed {
         return info;
     }

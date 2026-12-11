@@ -2,6 +2,7 @@ use super::{
     copy_live_bytes, frame_alloc, FrameTracker, MapPermission, PTEFlags, PageFault, PageTable,
     PhysPageNumExt, VirtPageNum,
 };
+use super::frame_allocator::frame_alloc_uninit;
 use super::memory_set::AddressSpaceTlb;
 use crate::config::PAGE_SIZE;
 use alloc::sync::Arc;
@@ -52,12 +53,12 @@ impl ResidentPage {
     }
 
     pub(super) fn private_copy(&self) -> Result<Self, PageFault> {
-        let frame = alloc_page()?;
+        let frame = frame_alloc_uninit().ok_or(PageFault::Invalid)?;
         // A private file mapping can still source its COW bytes from an active shared mapping.
         unsafe { copy_live_bytes(self.frame.ppn.bytes_ptr(), frame.ppn.bytes_ptr(), PAGE_SIZE) };
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::on_frame_copy();
-        Ok(Self::new(frame, false))
+        Ok(Self::new(Arc::new(frame), false))
     }
 
     /// Give a private mapping a writable frame, holding any old frame until the caller's TLB flush.

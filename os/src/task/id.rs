@@ -1,5 +1,9 @@
 use super::ProcessControlBlock;
-use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
+#[cfg(not(target_arch = "riscv64"))]
+use crate::config::TRAP_CONTEXT_BASE;
+#[cfg(target_arch = "riscv64")]
+use crate::mm::{frame_alloc, FrameTracker, PhysPageNumExt};
 use crate::mm::{MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
@@ -107,6 +111,12 @@ pub fn kstack_alloc() -> KernelStack {
 
 pub(super) fn try_kstack_alloc() -> Option<KernelStack> {
     let kstack_id = KSTACK_ALLOCATOR.lock().alloc();
+    #[cfg(target_arch = "riscv64")]
+    if kstack_id >= (1 << 30) / (KERNEL_STACK_SIZE + PAGE_SIZE) {
+        // User roots share the pinned top Sv39 slot for the stack arena.
+        KSTACK_ALLOCATOR.lock().dealloc(kstack_id);
+        return None;
+    }
     let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
     let mapped = KERNEL_SPACE.lock().try_insert_framed_area(
         kstack_bottom.into(),
@@ -147,9 +157,13 @@ pub struct TaskUserRes {
     pub ustack_base: usize,
     pub process: Weak<ProcessControlBlock>,
     owns_stack: bool,
+    #[cfg(not(target_arch = "riscv64"))]
     owns_trap: bool,
+    #[cfg(target_arch = "riscv64")]
+    trap_frame: FrameTracker,
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 fn trap_cx_bottom_from_tid(tid: usize) -> usize {
     TRAP_CONTEXT_BASE - tid * PAGE_SIZE
 }
@@ -159,6 +173,7 @@ impl TaskUserRes {
         process: Arc<ProcessControlBlock>,
         ustack_base: usize,
         alloc_user_res: bool,
+        #[cfg(target_arch = "riscv64")] trap_frame: FrameTracker,
     ) -> Self {
         let tid = process.inner_exclusive_access().alloc_tid();
         let task_user_res = Self {
@@ -166,7 +181,10 @@ impl TaskUserRes {
             ustack_base,
             process: Arc::downgrade(&process),
             owns_stack: true,
+            #[cfg(not(target_arch = "riscv64"))]
             owns_trap: true,
+            #[cfg(target_arch = "riscv64")]
+            trap_frame,
         };
         if alloc_user_res {
             task_user_res.alloc_user_res();
@@ -175,30 +193,38 @@ impl TaskUserRes {
     }
 
     pub(super) fn try_for_thread(process: &Arc<ProcessControlBlock>, stack_hint: Option<usize>) -> Option<Self> {
+        #[cfg(target_arch = "riscv64")]
+        let trap_frame = frame_alloc()?;
         let tid = process.inner_exclusive_access().alloc_tid();
         let mut res = Self {
             tid,
             ustack_base: 0,
             process: Arc::downgrade(process),
             owns_stack: false,
+            #[cfg(not(target_arch = "riscv64"))]
             owns_trap: false,
+            #[cfg(target_arch = "riscv64")]
+            trap_frame,
         };
-        let mut inner = process.inner_exclusive_access();
-        let trap = trap_cx_bottom_from_tid(tid);
-        res.owns_trap = inner.memory_set.try_insert_framed_area(
-            trap.into(),
-            (trap + PAGE_SIZE).into(),
-            MapPermission::R | MapPermission::W,
-        );
-        if !res.owns_trap {
-            return None;
+        let mut memory = process.memory_exclusive_access();
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let trap = trap_cx_bottom_from_tid(tid);
+            res.owns_trap = memory.space.try_insert_framed_area(
+                trap.into(),
+                (trap + PAGE_SIZE).into(),
+                MapPermission::R | MapPermission::W,
+            );
+            if !res.owns_trap {
+                return None;
+            }
         }
         if let Some(hint) = stack_hint {
             // Skip existing mappings and leave space for a guard page.
             let pages = USER_STACK_SIZE / PAGE_SIZE;
-            let range = inner.memory_set.find_vacant((hint / PAGE_SIZE).into(), pages + 2)?;
+            let range = memory.space.find_vacant((hint / PAGE_SIZE).into(), pages + 2)?;
             res.ustack_base = (range.start.0 + 1) * PAGE_SIZE;
-            res.owns_stack = inner.memory_set.try_insert_framed_area(
+            res.owns_stack = memory.space.try_insert_framed_area(
                 res.ustack_base.into(),
                 res.ustack_top().into(),
                 MapPermission::R | MapPermission::W | MapPermission::U,
@@ -207,27 +233,30 @@ impl TaskUserRes {
                 return None;
             }
         }
-        drop(inner);
+        drop(memory);
         Some(res)
     }
 
     fn alloc_user_res(&self) {
         let process = self.process.upgrade().unwrap();
-        let mut process_inner = process.inner_exclusive_access();
-        Self::map_user_res(&mut process_inner.memory_set, self.ustack_base, self.tid);
+        #[cfg(target_arch = "riscv64")]
+        Self::map_user_stack(&mut process.memory_exclusive_access().space, self.ustack_base);
+        #[cfg(not(target_arch = "riscv64"))]
+        Self::map_user_res(&mut process.memory_exclusive_access().space, self.ustack_base, self.tid);
     }
 
-    pub(super) fn map_user_res(
-        memory: &mut MemorySet,
-        ustack_bottom: usize,
-        tid: usize,
-    ) -> PhysPageNum {
+    pub(super) fn map_user_stack(memory: &mut MemorySet, ustack_bottom: usize) {
         let ustack_top = ustack_bottom + USER_STACK_SIZE;
         memory.insert_framed_area(
             ustack_bottom.into(),
             ustack_top.into(),
             MapPermission::R | MapPermission::W | MapPermission::U,
         );
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize, tid: usize) -> PhysPageNum {
+        Self::map_user_stack(memory, ustack_bottom);
         let trap_cx_bottom = trap_cx_bottom_from_tid(tid);
         let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
         memory.insert_framed_area(
@@ -243,6 +272,7 @@ impl TaskUserRes {
             memory.remove_area_with_start_vpn(VirtAddr::from(self.ustack_base).into());
             self.owns_stack = false;
         }
+        #[cfg(not(target_arch = "riscv64"))]
         if self.owns_trap {
             memory.remove_area_with_start_vpn(VirtAddr::from(self.trap_cx_user_va()).into());
             self.owns_trap = false;
@@ -250,15 +280,24 @@ impl TaskUserRes {
     }
 
     pub fn trap_cx_user_va(&self) -> usize {
+        #[cfg(target_arch = "riscv64")]
+        return self.trap_frame.ppn.bytes_ptr() as usize;
+        #[cfg(not(target_arch = "riscv64"))]
         trap_cx_bottom_from_tid(self.tid)
     }
 
+    #[cfg(target_arch = "riscv64")]
+    pub fn trap_cx_ppn(&self) -> PhysPageNum {
+        self.trap_frame.ppn
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
     pub fn trap_cx_ppn(&self) -> PhysPageNum {
         let process = self.process.upgrade().unwrap();
-        let process_inner = process.inner_exclusive_access();
+        let memory = process.memory_exclusive_access();
         let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.tid).into();
-        process_inner
-            .memory_set
+        memory
+            .space
             .translate(trap_cx_bottom_va.into())
             .unwrap()
     }
@@ -276,7 +315,7 @@ impl Drop for TaskUserRes {
         // 延迟回收 TCB 时进程可能已经析构（Weak 升级失败），此时直接跳过
         if let Some(process) = self.process.upgrade() {
             let mut inner = process.inner_exclusive_access();
-            self.release_mappings(&mut inner.memory_set);
+            self.release_mappings(&mut process.memory_exclusive_access().space);
             inner.dealloc_tid(self.tid);
         }
     }

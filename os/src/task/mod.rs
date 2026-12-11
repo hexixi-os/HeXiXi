@@ -114,7 +114,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         (inner.res.as_ref().unwrap().tid, inner.clear_child_tid, inner.robust_list != 0)
     };
     if has_robust || clear_child_tid != 0 {
-        let token = process.inner_exclusive_access().memory_set.token();
+        let token = process.get_user_token();
         if has_robust {
             crate::syscall::futex::exit_robust_list(&task, token);
         }
@@ -131,14 +131,17 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             && process_inner.group_exit.is_none();
         if notify {
             process_inner.group_exit = Some((exit_code, wait_status));
+            process.group_exited.store(true, core::sync::atomic::Ordering::Release);
         }
+        let mut memory = process.memory_exclusive_access();
         let mut task_inner = task.inner_exclusive_access();
         task_inner.exit_code = Some(exit_code);
         task_inner.pending_signals = 0;
         task_inner.signal_info.clear();
         if let Some(res) = task_inner.res.as_mut() {
-            res.release_mappings(&mut process_inner.memory_set);
+            res.release_mappings(&mut memory.space);
         }
+        drop(memory);
         task_inner.buffered_io = None;
         task_inner.user_io_frames.clear();
         let file = task_inner.user_io_file.take();
@@ -261,9 +264,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.children.clear();
         process_inner.cmdline = None;
         // deallocate other data in user space i.e. program code/data section
-        process_inner.memory_set.recycle_data_pages();
+        let old_shm = {
+            let mut memory = process.memory_exclusive_access();
+            memory.space.recycle_data_pages();
+            core::mem::take(&mut memory.shm_attachments)
+        };
         let old_fds = core::mem::take(&mut process_inner.fd_table);
-        let old_shm = core::mem::take(&mut process_inner.shm_attachments);
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);

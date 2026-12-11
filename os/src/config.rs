@@ -7,6 +7,7 @@ pub const MEMORY_END: usize = crate::arch::DEFAULT_MEMORY_END;
 pub use hx_mm_types::PAGE_SIZE;
 
 pub use crate::arch::TRAMPOLINE;
+#[cfg(not(target_arch = "riscv64"))]
 pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 
 static LEGACY_OSCOMP_IMAGE: AtomicBool = AtomicBool::new(false);

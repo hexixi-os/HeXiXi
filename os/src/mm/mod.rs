@@ -1,4 +1,5 @@
 mod address;
+mod buddy;
 mod elf;
 mod frame_allocator;
 mod heap_allocator;
@@ -17,7 +18,7 @@ pub(crate) use frame_allocator::{
     frame_alloc_charged, free_frame_count, total_frame_count, watermarks,
 };
 #[allow(unused_imports)]
-pub use frame_allocator::frame_dealloc;
+pub use frame_allocator::{alloc_pages, alloc_pages_exact, frame_dealloc, FrameRange};
 pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
 pub(crate) use memory_set::{fault_process_page, populate_process_range};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};

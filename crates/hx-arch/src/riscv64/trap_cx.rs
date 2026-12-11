@@ -1,5 +1,8 @@
 use crate::traits::{impl_trap_frame_ops, TrapFrameOps};
 
+const SSTATUS_FS_MASK: usize = 0b11 << 13;
+const SSTATUS_FS_CLEAN: usize = 0b10 << 13;
+
 /// RISC-V64 trap frame saved/restored by `riscv64/trap.S`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -7,7 +10,6 @@ pub struct TrapContext {
     pub x: [usize; 32],
     pub status: usize,
     pub sepc: usize,
-    pub kernel_satp: usize,
     pub kernel_sp: usize,
     pub trap_handler: usize,
     pub kernel_hart: usize,
@@ -21,15 +23,14 @@ impl TrapFrameOps for TrapContext {
     fn new_user(
         entry: usize,
         sp: usize,
-        kernel_token: usize,
+        _kernel_token: usize,
         kernel_sp: usize,
         trap_entry: usize,
     ) -> Self {
         let mut cx = Self {
             x: [0; 32],
-            status: super::user_status(),
+            status: (super::user_status() & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN,
             sepc: entry,
-            kernel_satp: kernel_token,
             kernel_sp,
             trap_handler: trap_entry,
             kernel_hart: 0,

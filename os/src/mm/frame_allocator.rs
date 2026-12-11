@@ -1,7 +1,8 @@
+use super::buddy::page_desc::{Page, ALLOCATED};
+use super::buddy::{Buddy, MAX_ORDER};
 use super::{PhysAddr, PhysPageNum, PhysPageNumExt};
-use crate::config::MEMORY_END;
+use crate::config::{MEMORY_END, PAGE_SIZE};
 use crate::sync::{IrqSpinLock, PerCpu};
-use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lazy_static::*;
@@ -49,11 +50,11 @@ pub struct FrameTracker {
 
 impl FrameTracker {
     pub fn new(ppn: PhysPageNum) -> Self {
-        // page cleaning
-        let bytes_array = ppn.get_bytes_array();
-        for i in bytes_array {
-            *i = 0;
-        }
+        unsafe { core::ptr::write_bytes(ppn.bytes_ptr(), 0, PAGE_SIZE) };
+        Self::new_uninit(ppn)
+    }
+
+    fn new_uninit(ppn: PhysPageNum) -> Self {
         Self { ppn, charge: None }
     }
 }
@@ -73,7 +74,6 @@ impl Drop for FrameTracker {
     }
 }
 
-const BITS_PER_WORD: usize = usize::BITS as usize;
 const MAGAZINE_CAPACITY: usize = 64;
 const MAGAZINE_BATCH: usize = 16;
 
@@ -131,53 +131,81 @@ impl FrameMagazine {
     }
 }
 
-struct BitmapFrameAllocator {
+struct FrameAllocator {
     start: usize,
-    end: usize,
-    allocated: Vec<AtomicUsize>,
-    free: IrqSpinLock<Vec<PhysPageNum>>,
+    pages: &'static [Page],
+    buddy: IrqSpinLock<Buddy<'static>>,
 }
 
-impl BitmapFrameAllocator {
-    fn new(start: PhysPageNum, end: PhysPageNum) -> Self {
-        let words = (end.0 - start.0 + BITS_PER_WORD - 1) / BITS_PER_WORD;
+impl FrameAllocator {
+    fn new(first: PhysPageNum, end: PhysPageNum) -> Self {
+        let available = end.0 - first.0;
+        let desc_size = core::mem::size_of::<Page>();
+        // Carve out the descriptor array from the range before publishing
+        // any free frames. It remains in the direct map for the kernel's life.
+        let unit = PAGE_SIZE + desc_size;
+        let reserved = (available * desc_size + unit - 1) / unit;
+        let start = first.0 + reserved;
+        let count = end.0 - start;
+        let pages = if count == 0 {
+            &[]
+        } else {
+            let ptr = first.bytes_ptr().cast::<Page>();
+            // No other allocator manages these reserved physical pages.
+            unsafe {
+                for index in 0..count {
+                    ptr.add(index).write(Page::new());
+                }
+                core::slice::from_raw_parts(ptr, count)
+            }
+        };
         Self {
-            start: start.0,
-            end: end.0,
-            allocated: (0..words).map(|_| AtomicUsize::new(0)).collect(),
-            // Reserve all entries up front so magazine spills never allocate memory.
-            free: IrqSpinLock::new_leveled((start.0..end.0).rev().map(PhysPageNum).collect(), 7, "FrameAllocator free list"),
+            start,
+            pages,
+            buddy: IrqSpinLock::new_leveled(Buddy::new(start, pages), 7, "FrameAllocator buddy"),
         }
     }
 
-    fn allocation_bit(&self, ppn: PhysPageNum) -> (&AtomicUsize, usize) {
-        let offset = ppn.0 - self.start;
-        let mask = 1 << (offset % BITS_PER_WORD);
-        (&self.allocated[offset / BITS_PER_WORD], mask)
+    fn claim(&self, pfn: usize, count: usize) {
+        let first = pfn - self.start;
+        for page in &self.pages[first..first + count] {
+            assert!(
+                page.ref_count.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok(),
+                "Frame range starting at PFN {pfn:#x} is already allocated"
+            );
+        }
+        FREE_FRAMES.fetch_sub(count, Ordering::Release);
+    }
+
+    fn release_refs(&self, pfn: usize, count: usize) {
+        let first = pfn - self.start;
+        for page in &self.pages[first..first + count] {
+            assert!(
+                page.ref_count.compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok(),
+                "Frame range starting at PFN {pfn:#x} has not been allocated"
+            );
+        }
     }
 
     fn alloc(&self, refill: bool) -> Option<PhysPageNum> {
         MAGAZINES.with_current(|local| {
             let ppn = local.pop().or_else(|| self.refill(local, refill))?;
-            let (word, mask) = self.allocation_bit(ppn);
-            let previous = word.fetch_or(mask, Ordering::Relaxed);
-            assert_eq!(previous & mask, 0, "Frame ppn={:#x} is already allocated!", ppn.0);
-            FREE_FRAMES.fetch_sub(1, Ordering::Release);
+            self.claim(ppn.0, 1);
             Some(ppn)
         })
     }
 
     fn refill(&self, local: &FrameMagazine, refill: bool) -> Option<PhysPageNum> {
         {
-            let mut free = self.free.lock();
-            if let Some(ppn) = free.pop() {
+            let mut buddy = self.buddy.lock();
+            if let Some(pfn) = buddy.alloc_pages(0) {
                 if refill {
                     for _ in 1..MAGAZINE_BATCH {
-                        let Some(spare) = free.pop() else { break };
-                        local.push(spare);
+                        let Some(spare) = buddy.alloc_pages(0) else { break };
+                        local.push(PhysPageNum(spare));
                     }
                 }
-                return Some(ppn);
+                return Some(PhysPageNum(pfn));
             }
         }
         let owner = crate::arch::hart_id();
@@ -189,8 +217,8 @@ impl BitmapFrameAllocator {
                     }
                 }
             }
-            if let Some(ppn) = self.free.lock().pop() {
-                return Some(ppn);
+            if let Some(pfn) = self.buddy.lock().alloc_pages(0) {
+                return Some(PhysPageNum(pfn));
             }
             // A fast-path push publishes its slot after counting the frame; a
             // concurrent pop accounts for the frame before re-enabling IRQs.
@@ -204,19 +232,23 @@ impl BitmapFrameAllocator {
 
     fn dealloc(&self, ppn: PhysPageNum) {
         assert!(
-            (self.start..self.end).contains(&ppn.0),
+            (self.start..self.start + self.pages.len()).contains(&ppn.0),
             "Frame ppn={:#x} is outside the managed range!",
             ppn.0
         );
-        let (word, mask) = self.allocation_bit(ppn);
-        let previous = word.fetch_and(!mask, Ordering::Relaxed);
-        assert_ne!(previous & mask, 0, "Frame ppn={:#x} has not been allocated!", ppn.0);
+        let page = &self.pages[ppn.0 - self.start];
+        assert!(
+            page.flags.load(Ordering::Relaxed) == ALLOCATED && page.order.load(Ordering::Relaxed) == 0,
+            "PFN {:#x} is not an order-zero frame",
+            ppn.0
+        );
+        self.release_refs(ppn.0, 1);
         MAGAZINES.with_current(|local| {
             if local.is_full() {
-                let mut free = self.free.lock();
+                let mut buddy = self.buddy.lock();
                 for _ in 0..MAGAZINE_BATCH {
                     let Some(spare) = local.pop() else { break };
-                    free.push(spare);
+                    buddy.free_pages(spare.0, 0);
                 }
             }
             // Refills, spills and steals move already free frames. Only a frame
@@ -225,21 +257,52 @@ impl BitmapFrameAllocator {
             local.push(ppn);
         });
     }
+
+    fn alloc_exact(&self, count: usize) -> Option<PhysPageNum> {
+        let mut buddy = self.buddy.lock();
+        let pfn = buddy.alloc_pages_exact(count).or_else(|| {
+            drain_magazines(&mut buddy);
+            buddy.alloc_pages_exact(count)
+        })?;
+        self.claim(pfn, count);
+        Some(PhysPageNum(pfn))
+    }
+
+    fn dealloc_exact(&self, ppn: PhysPageNum, count: usize) {
+        let mut buddy = self.buddy.lock();
+        self.release_refs(ppn.0, count);
+        buddy.free_pages_exact(ppn.0, count);
+        FREE_FRAMES.fetch_add(count, Ordering::Release);
+    }
 }
 
 static MAGAZINES: PerCpu<FrameMagazine> = hx_sync::per_cpu_const!(FrameMagazine::new());
 
+fn drain_magazines(buddy: &mut Buddy<'_>) {
+    // Cached pages can prevent coalescing. Take published slots without
+    // changing the owner's stack index or the free-frame count.
+    for cpu in 0..hx_sync::MAX_CPUS {
+        for slot in &MAGAZINES.get(cpu).frames {
+            if slot.load(Ordering::Relaxed) != 0 {
+                if let Some(page) = FrameMagazine::take(slot) {
+                    buddy.free_pages(page.0, 0);
+                }
+            }
+        }
+    }
+}
+
 lazy_static! {
-    static ref FRAME_ALLOCATOR: BitmapFrameAllocator = {
+    static ref FRAME_ALLOCATOR: FrameAllocator = {
         extern "C" {
             fn ekernel();
         }
-        // The heap occupies the physical range between ekernel and heap_end.
+        // The early boot pool occupies the physical range up to heap_end.
         let heap_end = super::heap_allocator::heap_end();
         let ekernel_pa = crate::arch::kernel_virt_to_phys(ekernel as *const () as usize).0;
         let start = PhysAddr::from(heap_end.max(ekernel_pa)).ceil();
         let end = PhysAddr::from(ram_end()).floor();
-        BitmapFrameAllocator::new(start, end)
+        FrameAllocator::new(start, end)
     };
 
     static ref RECLAIMING: PerCpu<AtomicBool> = PerCpu::new_default();
@@ -250,17 +313,22 @@ fn try_direct_reclaim(target: usize) -> usize {
     if guard.swap(true, Ordering::Acquire) {
         return 0;
     }
-    let reclaimed = crate::fs::page_cache::reclaim_batch(target);
+    let slabs = super::heap_allocator::reclaim_empty_slabs(target);
+    let reclaimed = slabs + crate::fs::page_cache::reclaim_batch(target - slabs);
+    if free_frame_count() <= watermarks().min {
+        drain_magazines(&mut FRAME_ALLOCATOR.buddy.lock());
+    }
     guard.store(false, Ordering::Release);
     reclaimed
 }
 
 pub fn init_frame_allocator() {
     let start = FRAME_ALLOCATOR.start;
-    let end = FRAME_ALLOCATOR.end;
-    let count = end - start;
+    let count = FRAME_ALLOCATOR.pages.len();
+    let end = start + count;
     TOTAL_FRAMES.store(count, Ordering::Relaxed);
     FREE_FRAMES.store(count, Ordering::Relaxed);
+    super::heap_allocator::enable_slub();
     println!(
         "[mm] frame allocator: {:#x}..{:#x} = {} pages",
         usize::from(PhysAddr::from(PhysPageNum(start))),
@@ -269,7 +337,101 @@ pub fn init_frame_allocator() {
     );
 }
 
+pub(super) fn alloc_slab_page() -> Option<PhysPageNum> {
+    FRAME_ALLOCATOR.alloc(free_frame_count() >= watermarks().low)
+}
+
+pub(super) fn free_slab_page(ppn: PhysPageNum) {
+    let mut buddy = FRAME_ALLOCATOR.buddy.lock();
+    FRAME_ALLOCATOR.release_refs(ppn.0, 1);
+    buddy.free_pages(ppn.0, 0);
+    FREE_FRAMES.fetch_add(1, Ordering::Release);
+}
+
+pub(super) fn alloc_heap_pages(count: usize) -> Option<PhysPageNum> {
+    if count == 0 || count > 1 << MAX_ORDER {
+        return None;
+    }
+    // The global allocator can run under filesystem locks. Its fallback only
+    // reclaims empty slabs, since PageCache reclaim can itself allocate.
+    FRAME_ALLOCATOR.alloc_exact(count).or_else(|| {
+        super::heap_allocator::reclaim_empty_slabs(count);
+        FRAME_ALLOCATOR.alloc_exact(count)
+    })
+}
+
+pub(super) fn free_heap_pages(ppn: PhysPageNum, count: usize) {
+    // The exact allocation's descriptor checks this count before coalescing.
+    FRAME_ALLOCATOR.dealloc_exact(ppn, count);
+}
+
 pub fn frame_alloc() -> Option<FrameTracker> {
+    alloc_frame_ppn().map(FrameTracker::new)
+}
+
+/// The caller must initialize the entire frame before exposing it to userspace.
+pub(super) fn frame_alloc_uninit() -> Option<FrameTracker> {
+    alloc_frame_ppn().map(FrameTracker::new_uninit)
+}
+
+/// A zeroed, physically contiguous allocation. Dropping it returns the pages.
+pub struct FrameRange {
+    first: PhysPageNum,
+    count: usize,
+}
+
+#[allow(dead_code)] // Consumed by callers of the contiguous allocation API.
+impl FrameRange {
+    pub fn first_ppn(&self) -> PhysPageNum {
+        self.first
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for FrameRange {
+    fn drop(&mut self) {
+        if self.count == 1 {
+            frame_dealloc(self.first);
+        } else {
+            FRAME_ALLOCATOR.dealloc_exact(self.first, self.count);
+        }
+    }
+}
+
+/// Allocate `2^order` pages with physical alignment to the same order.
+#[allow(dead_code)]
+pub fn alloc_pages(order: usize) -> Option<FrameRange> {
+    if order > MAX_ORDER {
+        return None;
+    }
+    alloc_pages_exact(1 << order)
+}
+
+/// Allocate exactly `count` contiguous pages from a rounded-up buddy block.
+#[allow(dead_code)]
+pub fn alloc_pages_exact(count: usize) -> Option<FrameRange> {
+    if count == 0 || count > 1 << MAX_ORDER {
+        return None;
+    }
+    let first = if count == 1 {
+        alloc_frame_ppn()?
+    } else {
+        if free_frame_count() < watermarks().low {
+            let _ = try_direct_reclaim(count);
+        }
+        FRAME_ALLOCATOR.alloc_exact(count).or_else(|| {
+            let _ = try_direct_reclaim(count);
+            FRAME_ALLOCATOR.alloc_exact(count)
+        })?
+    };
+    unsafe { core::ptr::write_bytes(first.bytes_ptr(), 0, count * PAGE_SIZE) };
+    Some(FrameRange { first, count })
+}
+
+fn alloc_frame_ppn() -> Option<PhysPageNum> {
     let wmark = watermarks();
     let below_low = free_frame_count() < wmark.low;
     if below_low {
@@ -289,7 +451,7 @@ pub fn frame_alloc() -> Option<FrameTracker> {
             crate::exec_stats::on_frame_alloc();
             crate::fork_stats::on_frame_alloc();
         }
-        FrameTracker::new(ppn)
+        ppn
     })
 }
 

@@ -53,8 +53,7 @@ impl TaskControlBlock {
 
     pub fn get_user_token(&self) -> usize {
         let process = self.process.upgrade().unwrap();
-        let inner = process.inner_exclusive_access();
-        inner.memory_set.token()
+        process.cached_user_token.load(Ordering::Acquire)
     }
 }
 
@@ -134,7 +133,13 @@ impl TaskControlBlock {
         ustack_base: usize,
         alloc_user_res: bool,
     ) -> Self {
-        let res = TaskUserRes::new(Arc::clone(&process), ustack_base, alloc_user_res);
+        let res = TaskUserRes::new(
+            Arc::clone(&process),
+            ustack_base,
+            alloc_user_res,
+            #[cfg(target_arch = "riscv64")]
+            crate::mm::frame_alloc().expect("out of trap frames"),
+        );
         Self::with_resources(process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask())
     }
 
@@ -143,8 +148,15 @@ impl TaskControlBlock {
         ustack_base: usize,
         kstack: KernelStack,
         cpu_affinity: usize,
+        #[cfg(target_arch = "riscv64")] trap_frame: FrameTracker,
     ) -> Self {
-        let res = TaskUserRes::new(Arc::clone(&process), ustack_base, false);
+        let res = TaskUserRes::new(
+            Arc::clone(&process),
+            ustack_base,
+            false,
+            #[cfg(target_arch = "riscv64")]
+            trap_frame,
+        );
         Self::with_resources(process, res, kstack, None, false, cpu_affinity)
     }
 

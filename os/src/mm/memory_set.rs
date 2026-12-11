@@ -6,7 +6,9 @@ use super::vma::{PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
-use crate::config::{PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
+use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
+#[cfg(not(target_arch = "riscv64"))]
+use crate::config::TRAMPOLINE;
 use crate::fs::{open_dentry_executable, open_executable, resolve_path, Executable};
 use crate::sync::IrqSpinLock;
 use alloc::collections::BTreeMap;
@@ -22,6 +24,9 @@ lazy_static! {
 }
 
 pub fn kernel_token() -> usize {
+    #[cfg(target_arch = "riscv64")]
+    return PageTable::kernel_token();
+    #[cfg(not(target_arch = "riscv64"))]
     KERNEL_SPACE.lock().token()
 }
 
@@ -107,6 +112,17 @@ impl MemorySet {
     }
     pub(crate) fn active_cpus(&self) -> Arc<AtomicUsize> {
         self.tlb.active_cpus.clone()
+    }
+
+    fn try_new_user() -> Option<Self> {
+        let mut space = Self::try_new_bare()?;
+        #[cfg(target_arch = "riscv64")]
+        space.page_table.share_kernel_root();
+        #[cfg(not(target_arch = "riscv64"))]
+        if !space.try_map_trampoline() {
+            return None;
+        }
+        Some(space)
     }
 
     pub fn token(&self) -> usize {
@@ -359,14 +375,18 @@ impl MemorySet {
             cursor = if let Some(end) = self.vmas.covered_until(cursor, permissions) {
                 end?
             } else {
-                self.areas.iter().find(|area| {
-                    area.map_perm.contains(MapPermission::U)
-                        && area.vpn_range.get_start() <= cursor
-                        && cursor < area.vpn_range.get_end()
-                }).map(|area| area.vpn_range.get_end()).ok_or(Errno::ENOMEM)?
+                Self::framed_user_end(&self.areas, cursor)?
             };
         }
         Ok(())
+    }
+
+    fn framed_user_end(areas: &[MapArea], vpn: VirtPageNum) -> SysResult<VirtPageNum> {
+        areas.iter().find(|area| {
+            area.map_perm.contains(MapPermission::U)
+                && area.vpn_range.get_start() <= vpn
+                && vpn < area.vpn_range.get_end()
+        }).map(|area| area.vpn_range.get_end()).ok_or(Errno::ENOMEM)
     }
 
     pub fn set_vma_lock(&mut self, range: Range<VirtPageNum>, locked: bool) -> SysResult<()> {
@@ -385,17 +405,22 @@ impl MemorySet {
     }
 
     pub fn mprotect(&mut self, range: Range<VirtPageNum>, permissions: MapPermission) -> SysResult<()> {
-        self.check_user_range(&range, permissions)?;
-        self.vmas.protect(&mut self.page_table, range.clone(), permissions);
-        for area in &mut self.areas {
-            for (&vpn, page) in area.data_frames.range_mut(range.clone()) {
-                page.permissions = permissions;
-                self.page_table.set_flags(vpn, page.resident.flags(permissions));
-            }
-        }
+        let areas = &self.areas;
+        let mut has_framed = false;
+        // Only resident pages have PTEs that can retain the previous permissions.
         let mut flush = TlbBatch::new();
-        for page in (range.start.0..range.end.0).take(TLB_BATCH_PAGES + 1) {
-            flush.record(VirtPageNum(page));
+        self.vmas.protect(&mut self.page_table, range.clone(), permissions, &mut flush, |vpn| {
+            has_framed = true;
+            Self::framed_user_end(areas, vpn)
+        })?;
+        if has_framed {
+            for area in &mut self.areas {
+                for (&vpn, page) in area.data_frames.range_mut(range.clone()) {
+                    page.permissions = permissions;
+                    self.page_table.set_flags(vpn, page.resident.flags(permissions));
+                    flush.record(vpn);
+                }
+            }
         }
         flush.flush(&self.tlb, false);
         if permissions.contains(MapPermission::X) {
@@ -452,10 +477,12 @@ impl MemorySet {
     }
 
     /// Mention that trampoline is not collected by areas.
+    #[cfg(not(target_arch = "riscv64"))]
     fn map_trampoline(&mut self) {
         assert!(self.try_map_trampoline(), "out of page-table frames for the trampoline");
     }
 
+    #[cfg(not(target_arch = "riscv64"))]
     fn try_map_trampoline(&mut self) -> bool {
         match CurrentArch::trampoline_paddr() {
             Some(pa) => self.page_table.try_map(
@@ -471,6 +498,7 @@ impl MemorySet {
     pub fn new_kernel() -> Self {
         let mut memory_set = Self::new_bare();
         memory_set.tlb.shared_kernel = true;
+        #[cfg(not(target_arch = "riscv64"))]
         memory_set.map_trampoline();
         let regions = CurrentArch::kernel_regions(crate::mm::frame_allocator::ram_end());
         for region in regions.iter() {
@@ -485,6 +513,8 @@ impl MemorySet {
                 None,
             );
         }
+        #[cfg(target_arch = "riscv64")]
+        memory_set.page_table.publish_kernel_root();
         memory_set
     }
     pub fn from_elf(source: Executable) -> SysResult<(Self, ElfHeaders)> {
@@ -531,7 +561,11 @@ impl MemorySet {
         image.load_at(&mut headers, if interpreter.is_some() { PIE_BASE } else { 0 })?;
         headers.stack_base = image.stack_base()?;
 
+        #[cfg(target_arch = "riscv64")]
+        let mut memory_set = Self::try_new_user().ok_or(Errno::ENOMEM)?;
+        #[cfg(not(target_arch = "riscv64"))]
         let mut memory_set = Self::new_bare();
+        #[cfg(not(target_arch = "riscv64"))]
         memory_set.map_trampoline();
         memory_set.map_elf_image(image);
         if let Some(source) = interpreter {
@@ -573,10 +607,7 @@ impl MemorySet {
         }
     }
     pub fn fork(&mut self) -> SysResult<Self> {
-        let mut child = Self::try_new_bare().ok_or(Errno::ENOMEM)?;
-        if !child.try_map_trampoline() {
-            return Err(Errno::ENOMEM);
-        }
+        let mut child = Self::try_new_user().ok_or(Errno::ENOMEM)?;
 
         for area in &self.areas {
             debug_assert_eq!(area.map_type, MapType::Framed);
@@ -678,7 +709,11 @@ impl MapArea {
     fn try_map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> bool {
         let flags = PTEFlags::from_bits(self.map_perm.bits()).unwrap();
         if self.map_type == MapType::Identical {
-            return page_table.try_map(vpn, PhysPageNum(vpn.0), flags);
+            #[cfg(target_arch = "riscv64")]
+            let ppn = crate::arch::kernel_virt_to_phys(usize::from(VirtAddr::from(vpn))).floor();
+            #[cfg(not(target_arch = "riscv64"))]
+            let ppn = PhysPageNum(vpn.0);
+            return page_table.try_map(vpn, ppn, flags);
         }
         let frame = match alloc_page() {
             Ok(frame) => frame,
@@ -725,8 +760,8 @@ pub enum MapType {
     Framed,
 }
 
-/// 两阶段缺页处理：在进程自旋锁内完成 VMA 校验与快速路径；
-/// 若需加载文件或 ELF 后备页，先释放进程锁再执行可能进入 OverlayFS `SleepMutex` 或磁盘 I/O 的加载，
+/// 两阶段缺页处理：在地址空间锁内完成 VMA 校验与快速路径；
+/// 若需加载文件或 ELF 后备页，先释放地址空间锁再执行可能进入 OverlayFS `SleepMutex` 或磁盘 I/O 的加载，
 /// 随后重新加锁复核并安装页表项，避免持自旋锁睡眠或逆序加锁。
 pub(crate) fn fault_process_page(
     process: &Arc<crate::task::ProcessControlBlock>,
@@ -736,18 +771,18 @@ pub(crate) fn fault_process_page(
     try_lock: bool,
 ) -> PageFault {
     let prepared = {
-        let mut inner = if try_lock {
-            let Some(guard) = process.try_inner_exclusive_access() else {
+        let mut memory = if try_lock {
+            let Some(guard) = process.try_memory_exclusive_access() else {
                 return PageFault::Invalid;
             };
             guard
         } else {
-            process.inner_exclusive_access()
+            process.memory_exclusive_access()
         };
-        if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+        if expected_token.map_or(false, |token| memory.space.token() != token) {
             return PageFault::Invalid;
         }
-        inner.memory_set.prepare_page_fault(vpn, access)
+        memory.space.prepare_page_fault(vpn, access)
     };
     match prepared {
         PreparedFault::Done(fault) => fault,
@@ -756,18 +791,18 @@ pub(crate) fn fault_process_page(
                 Ok(page) => page,
                 Err(fault) => return fault,
             };
-            let mut inner = if try_lock {
-                let Some(guard) = process.try_inner_exclusive_access() else {
+            let mut memory = if try_lock {
+                let Some(guard) = process.try_memory_exclusive_access() else {
                     return PageFault::Invalid;
                 };
                 guard
             } else {
-                process.inner_exclusive_access()
+                process.memory_exclusive_access()
             };
-            if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+            if expected_token.map_or(false, |token| memory.space.token() != token) {
                 return PageFault::Invalid;
             }
-            inner.memory_set.finish_page_fault(vpn, access, page)
+            memory.space.finish_page_fault(vpn, access, page)
         }
     }
 }
@@ -777,14 +812,14 @@ pub(crate) fn populate_process_range(
     range: Range<VirtPageNum>,
 ) -> SysResult<()> {
     process
-        .inner_exclusive_access()
-        .memory_set
+        .memory_exclusive_access()
+        .space
         .check_user_range(&range, MapPermission::empty())?;
     for raw in range.start.0..range.end.0 {
         let vpn = VirtPageNum(raw);
         let access = process
-            .inner_exclusive_access()
-            .memory_set
+            .memory_exclusive_access()
+            .space
             .vma_populate_access(vpn);
         if let Some(access) = access {
             if fault_process_page(process, None, vpn, access, false) != PageFault::Resolved {

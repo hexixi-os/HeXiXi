@@ -4,6 +4,7 @@ use crate::arch::{self, TrapCause, TrapFrameOps};
 use crate::syscall::syscall;
 use crate::task::{check_signals_of_current, current_trap_cx};
 use crate::timer::{check_timer, set_next_trigger};
+use core::sync::atomic::Ordering;
 
 pub use irq::{dispatch_external_irqs, init_irq_boot_cpu, register_irq};
 #[cfg(feature = "smp")]
@@ -160,7 +161,7 @@ pub fn trap_handler() -> ! {
 #[no_mangle]
 pub fn trap_return() -> ! {
     let (task, user_token, trap_cx, trap_cx_user_va, child_tid) = loop {
-        if crate::task::current_process().inner_exclusive_access().group_exit.is_some() {
+        if crate::task::current_process().group_exited.load(Ordering::Acquire) {
             crate::task::exit_current_by_signal(9);
             unreachable!("exited task resumed");
         }
@@ -174,6 +175,9 @@ pub fn trap_return() -> ! {
             continue;
         }
         let trap_cx = inner.get_trap_cx();
+        #[cfg(target_arch = "riscv64")]
+        let trap_cx_user_va = trap_cx as *mut TrapContext as usize;
+        #[cfg(not(target_arch = "riscv64"))]
         let trap_cx_user_va = inner.res.as_ref().unwrap().trap_cx_user_va();
         let child_tid = inner.set_child_tid.take();
         drop(inner);

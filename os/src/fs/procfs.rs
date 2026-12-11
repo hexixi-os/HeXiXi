@@ -543,12 +543,12 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         return Some(super::mount::mounts_snapshot());
     }
     let process = crate::task::pid2process(pid)?;
+    if entry == "maps" {
+        return Some(process.memory_exclusive_access().space.maps_snapshot().into_bytes());
+    }
     let inner = process.inner_exclusive_access();
     if entry == "cmdline" {
         return Some(inner.cmdline.as_deref().unwrap_or_default().to_vec());
-    }
-    if entry == "maps" {
-        return Some(inner.memory_set.maps_snapshot().into_bytes());
     }
     let name = inner
         .executable

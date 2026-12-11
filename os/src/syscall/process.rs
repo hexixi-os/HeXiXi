@@ -316,7 +316,7 @@ pub fn sys_waitid(
         } else {
             None
         };
-        let token = inner.get_user_token();
+        let token = process.get_user_token();
         drop(inner);
         if let Some((idx, found_pid, cuid, code, status, exited)) = event {
             if infop != 0 {
@@ -430,7 +430,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         } else {
             None
         };
-        let token = inner.get_user_token();
+        let token = process.get_user_token();
         drop(inner); // Copyout may fault in a page through the calling PCB.
         if let Some((idx, found_pid, status, exited)) = event {
             if !exit_code_ptr.is_null() && try_write_user(token, exit_code_ptr, status).is_none() {
@@ -767,27 +767,27 @@ pub fn sys_gettimeofday(tv: *mut u8, tz: *mut u8) -> SysResult {
 /// brk(214): grow or shrink the anonymous heap without overlapping another mapping.
 pub fn sys_brk(addr: usize) -> SysResult {
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let old = inner.brk;
-    if addr == 0 || addr < inner.brk_base || addr >= USER_END {
+    let mut memory = process.memory_exclusive_access();
+    let old = memory.brk;
+    if addr == 0 || addr < memory.brk_base || addr >= USER_END {
         return Ok(old as usize);
     }
     let old_end = VirtPageNum((old + PAGE_SIZE - 1) / PAGE_SIZE);
     let new_end = VirtPageNum((addr + PAGE_SIZE - 1) / PAGE_SIZE);
     if new_end > old_end {
         let range = old_end..new_end;
-        if !inner.memory_set.vacant(&range) {
+        if !memory.space.vacant(&range) {
             return Ok(old as usize);
         }
-        inner.memory_set.insert_vma(
+        memory.space.insert_vma(
             range,
             MapPermission::U | MapPermission::R | MapPermission::W,
             VmaBacking::Anonymous,
         );
-    } else if new_end < old_end && inner.memory_set.munmap(new_end..old_end).is_err() {
+    } else if new_end < old_end && memory.space.munmap(new_end..old_end).is_err() {
         return Ok(old as usize);
     }
-    inner.brk = addr;
+    memory.brk = addr;
     Ok(addr as usize)
 }
 
@@ -834,10 +834,10 @@ pub fn sys_mmap(
     }
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let backing = if flags & MAP_ANONYMOUS != 0 {
-        VmaBacking::anonymous(shared)
+    let (backing, mut memory) = if flags & MAP_ANONYMOUS != 0 {
+        (VmaBacking::anonymous(shared), process.memory_exclusive_access())
     } else {
+        let inner = process.inner_exclusive_access();
         let file = match inner.fd_table.get(fd).and_then(|file| file.as_ref()) {
             Some(file) => file.clone(),
             None => return Err(Errno::EBADF),
@@ -845,14 +845,16 @@ pub fn sys_mmap(
         if !file.readable() {
             return Err(Errno::EACCES);
         }
-        if crate::fs::is_zero_device(file.as_ref()) {
+        let backing = if crate::fs::is_zero_device(file.as_ref()) {
             VmaBacking::anonymous(shared)
         } else {
             if crate::fs::mapping_size(file.as_ref()).is_none() {
                 return Err(Errno::ENODEV);
             }
             VmaBacking::file(file, offset, shared)
-        }
+        };
+        // Hand off to the address-space lock before a busy-mount scan can see the FD closed.
+        (backing, process.memory_exclusive_access())
     };
     if !backing.allows(permissions) {
         return Err(Errno::EACCES);
@@ -863,10 +865,10 @@ pub fn sys_mmap(
             _ => return Err(Errno::EINVAL),
         };
         if flags & MAP_FIXED_NOREPLACE != 0 {
-            if !inner.memory_set.vacant(&range) {
+            if !memory.space.vacant(&range) {
                 return Err(Errno::EEXIST);
             }
-        } else if let Err(error) = inner.unmap(range.clone(), process.getpid()) {
+        } else if let Err(error) = memory.unmap(range.clone(), process.getpid()) {
             return Err(error);
         }
         range
@@ -874,19 +876,19 @@ pub fn sys_mmap(
         const MMAP_BASE: usize = 0x1000_0000;
         let hint = addr & !(PAGE_SIZE - 1);
         if let Some(range) = page_range(hint, size)
-            .filter(|range| hint >= PAGE_SIZE && inner.memory_set.vacant(range))
+            .filter(|range| hint >= PAGE_SIZE && memory.space.vacant(range))
         {
             range
         } else {
             let pages = size / PAGE_SIZE;
-            let start = VirtPageNum(inner.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
-            match inner
-                .memory_set
+            let start = VirtPageNum(memory.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
+            match memory
+                .space
                 .find_vacant(start, pages)
-                .or_else(|| inner.memory_set.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
+                .or_else(|| memory.space.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
             {
                 Some(range) => {
-                    inner.mmap_top = range.end.0 * PAGE_SIZE;
+                    memory.mmap_top = range.end.0 * PAGE_SIZE;
                     range
                 }
                 None => return Err(Errno::ENOMEM),
@@ -894,7 +896,7 @@ pub fn sys_mmap(
         }
     };
     let start = range.start.0 * PAGE_SIZE;
-    inner.memory_set.insert_vma(range, permissions, backing);
+    memory.space.insert_vma(range, permissions, backing);
     Ok(start as usize)
 }
 
@@ -905,11 +907,11 @@ pub fn sys_munmap(addr: usize, len: usize) -> SysResult {
         None => return Err(Errno::EINVAL),
     };
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    match inner.unmap(range.clone(), process.getpid()) {
+    let mut memory = process.memory_exclusive_access();
+    match memory.unmap(range.clone(), process.getpid()) {
         Ok(()) => {
-            if inner.mmap_top == range.end.0 * PAGE_SIZE {
-                inner.mmap_top = (range.start.0 * PAGE_SIZE).max(MMAP_BASE);
+            if memory.mmap_top == range.end.0 * PAGE_SIZE {
+                memory.mmap_top = (range.start.0 * PAGE_SIZE).max(MMAP_BASE);
             }
             Ok(0)
         }
@@ -975,13 +977,13 @@ pub fn sys_mremap(
     };
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let mut memory = process.memory_exclusive_access();
     let source = old_range.start..old_range.end.max(VirtPageNum(old_range.start.0 + 1));
-    if inner.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
+    if memory.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
         return Err(Errno::EINVAL); // SysV attachments retain their shmat address for shmdt.
     }
     let mmap_base = VirtPageNum(MMAP_BASE / PAGE_SIZE);
-    match inner.memory_set.mremap(
+    match memory.space.mremap(
         old_range,
         new_pages,
         fixed_dest,
@@ -990,11 +992,11 @@ pub fn sys_mremap(
     ) {
         Ok(start) => {
             if let Some(dest) = fixed_dest {
-                inner.forget_shm_range(&(dest..VirtPageNum(dest.0 + new_pages)), process.getpid());
+                memory.forget_shm_range(&(dest..VirtPageNum(dest.0 + new_pages)), process.getpid());
             }
             let end_va = (start.0 + new_pages) * PAGE_SIZE;
-            if end_va > inner.mmap_top {
-                inner.mmap_top = end_va;
+            if end_va > memory.mmap_top {
+                memory.mmap_top = end_va;
             }
             Ok((start.0 * PAGE_SIZE) as usize)
         }
@@ -1018,10 +1020,10 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
     };
     let files = {
         let process = current_process();
-        let inner = process.inner_exclusive_access();
-        inner.memory_set.check_user_range(&range, MapPermission::empty())?;
+        let memory = process.memory_exclusive_access();
+        memory.space.check_user_range(&range, MapPermission::empty())?;
         if flags & MS_SYNC != 0 && range.start < range.end {
-            inner.memory_set.mapped_file_ranges(&range)
+            memory.space.mapped_file_ranges(&range)
         } else {
             Vec::new()
         }
@@ -1580,7 +1582,7 @@ pub fn sys_mprotect(addr: usize, len: usize, prot: usize) -> SysResult {
         _ => return Err(Errno::EINVAL),
     };
     let process = current_process();
-    let result = process.inner_exclusive_access().memory_set.mprotect(range, permissions);
+    let result = process.memory_exclusive_access().space.mprotect(range, permissions);
     result.map(|_| 0)
 }
 
@@ -1601,10 +1603,10 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     let process = current_process();
     if advice == MADV_REMOVE {
         let (files, covered) = {
-            let inner = process.inner_exclusive_access();
-            inner.memory_set.check_remove_mappings(&range)?;
-            let covered = inner.memory_set.check_user_range(&range, MapPermission::U);
-            (inner.memory_set.mapped_file_ranges(&range), covered)
+            let memory = process.memory_exclusive_access();
+            memory.space.check_remove_mappings(&range)?;
+            let covered = memory.space.check_user_range(&range, MapPermission::U);
+            (memory.space.mapped_file_ranges(&range), covered)
         };
         // The filesystem may block or take its own locks. Pin the files, then release the VMA lock.
         for (file, offset, length) in files {
@@ -1612,7 +1614,7 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
         }
         return covered.map(|()| 0);
     }
-    let result = process.inner_exclusive_access().memory_set.madvise(range, advice);
+    let result = process.memory_exclusive_access().space.madvise(range, advice);
     result.map(|_| 0)
 }
 
@@ -2002,8 +2004,8 @@ pub fn sys_mincore(addr: usize, len: usize, vec: *mut u8) -> SysResult {
     let range = VirtPageNum(addr / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     let out = {
         let proc = current_process();
-        let inner = proc.inner_exclusive_access();
-        match inner.memory_set.mincore_vec(range) {
+        let memory = proc.memory_exclusive_access();
+        match memory.space.mincore_vec(range) {
             Ok(v) => v,
             Err(e) => return Err(e),
         }
@@ -2048,7 +2050,7 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
     if flags & 1 == 0 {
         crate::mm::populate_process_range(&proc, range.clone())?;
     }
-    proc.inner_exclusive_access().memory_set.set_vma_lock(range, true)?;
+    proc.memory_exclusive_access().space.set_vma_lock(range, true)?;
     Ok(0)
 }
 
@@ -2068,8 +2070,8 @@ pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
     }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     current_process()
-        .inner_exclusive_access()
-        .memory_set
+        .memory_exclusive_access()
+        .space
         .set_vma_lock(range, false)
         .map(|_| 0)
 }
