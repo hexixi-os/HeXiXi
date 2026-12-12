@@ -595,7 +595,7 @@ QEMU 11.1.3，1 核、1 GiB。使用本地 PR-41 归档内核的同原盘复测�
 
 ### PR-48 双架构低内存回收（2026-12-12）
 
-`5ac302f3` 上的 **32,000 页上限确实使 LA64 压力不足**。未修改探针时 RV64 回收 1,091 页，LA64 在回收增长断言处失败。只加诊断后，LA64 写满预算仍比低水位多 23,090 个空闲帧。分批施压后双架构共 6/6 通过。**RV64 fork OOM 回归仍阻塞整体验收**，见下方独立修复项。
+`5ac302f3` 上的 **32,000 页上限确实使 LA64 压力不足**。未修改探针时 RV64 回收 1,091 页，LA64 在回收增长断言处失败。只加诊断后，LA64 写满预算仍比低水位多 23,090 个空闲帧。分批施压后双架构共 6/6 通过。RV64 fork OOM 回归当时阻塞整体验收，已在下方 PR-48b 复测通过。
 
 Linux 容器，QEMU 10.0.2，动态页缓存，四核。RV64 用 128 MiB、Rust nightly-2022-08-05、GCC 12.2.0 / glibc 2.36、`adaptive`。LA64 用 256 MiB、Rust 1.98.1、Zig 0.15.2 / musl、`lru`。`LA64_CC` 指向执行 `zig cc -target loongarch64-linux-musl "$@"` 的脚本。两端均静态链接 pthread。
 
@@ -623,6 +623,20 @@ WORK="$logs/fork-final" bash tools/oscomp/test_fork_cow.sh
 
 - **fork 内存不足回滚**。RV64 默认单核 128 MiB，工作副本 4 次和干净的 `5ac302f3` 1 次均在 `fork-cow-isolation-ok` 后耗尽帧。`fork-final.trace` 和 `fork-pristine.trace` 指向 `MemorySet::fork`（`memory_set.rs:625`）的 `data_frames.insert`。BTreeMap 节点分配 368 字节失败，触发 `heap_allocator.rs:88` panic。建议让子映射元数据分配失败可返回 `ENOMEM`，回滚已建子映射。验收需两次失败后父页仍可读写，释放压力后再次 fork 成功，出现 `fork-cow-oom-ok`、`fork-cow-test-ok` 并正常退出。本次均未达到。
 - **并发 openat 重复分配描述符**。RV64 试跑在预热前偶发 `worker pread` 返回 `EBADF`。同步四线程打开文件后，在任何关闭前记录到 `4 4 4 3`（`fd-diagnostic-rv-1.log`）。`sys_openat` 选槽与安装分两次加锁，中间槽位仍为空。建议选槽时预留并在错误路径释放，验证同时存活的描述符互异且可独立关闭。探针改由主线程预先分别打开文件，同步复测得到 `3 4 5 6`（`fd-preopen-rv-1.log`），保留四线程并发读取和数据校验。
+
+### PR-48b 用户内存耗尽时为内核堆保留页帧（2026-12-12）
+
+在 `82de9bcc` 上复现了上述 fork OOM panic。修复后，普通单页和连续页分配原子检查并扣减空闲帧，至少留下 `wmark_min` 帧供 SLUB 和内核堆使用。保留区有限，不能保证任意大小或连续性的堆分配都成功。
+
+沿用 PR-48 的环境和命令，未改测试探针。以下正式回归均正常退出，无 panic 或超时。
+
+| 回归 | 结果 |
+|---|---|
+| RV64 单核 128 MiB，`test_fork_cow.sh` | 3/3。普通分配在剩余 606 帧时被拒绝。两次受压 fork 均返回 `ENOMEM`，父页可读写，释放压力后再次 fork 成功。三轮均有 `fork-cow-isolation-ok`、`fork-cow-oom-ok`、`fork-cow-test-ok` |
+| 四核 `test_page_cache_reclaim.sh` | RV64 3/3，每轮回收 230–231 页。LA64 3/3，每轮回收 200 页 |
+| RV64 `test_mmap_vma.sh` 与宿主单测 | `mmap-vma-test-ok`，Buddy 7/7、SLUB 4/4、八个 crate 55/55 |
+
+另在临时内核副本验证边界。RV64 在保留线上方仅剩一页时拒绝普通两页请求，允许最后一页普通分配。到达水位后 SLUB 仍能取一页，内核堆仍能取连续三页。释放后空闲帧数恢复至初值。双架构各做 64 轮四核同时争抢最后一页，每轮仅一次成功。本机日志和临时测试代码在 `.logs/pr48b-82de9bcc/runs/`。
 
 ## 3. 关键性能基准（RISC-V64 单核）
 

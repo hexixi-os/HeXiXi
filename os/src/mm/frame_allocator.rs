@@ -166,7 +166,14 @@ impl FrameAllocator {
         }
     }
 
-    fn claim(&self, pfn: usize, count: usize) {
+    fn try_claim(&self, pfn: usize, count: usize, reserve: usize) -> bool {
+        // Ordinary allocations leave wmark_min for the kernel heap. Check and
+        // charge together: other CPUs can claim magazine pages without the buddy lock.
+        if FREE_FRAMES.fetch_update(Ordering::Release, Ordering::Relaxed, |free| {
+            free.checked_sub(count).filter(|&left| left >= reserve)
+        }).is_err() {
+            return false;
+        }
         let first = pfn - self.start;
         for page in &self.pages[first..first + count] {
             assert!(
@@ -174,7 +181,7 @@ impl FrameAllocator {
                 "Frame range starting at PFN {pfn:#x} is already allocated"
             );
         }
-        FREE_FRAMES.fetch_sub(count, Ordering::Release);
+        true
     }
 
     fn release_refs(&self, pfn: usize, count: usize) {
@@ -187,10 +194,13 @@ impl FrameAllocator {
         }
     }
 
-    fn alloc(&self, refill: bool) -> Option<PhysPageNum> {
+    fn alloc(&self, refill: bool, reserve: usize) -> Option<PhysPageNum> {
         MAGAZINES.with_current(|local| {
             let ppn = local.pop().or_else(|| self.refill(local, refill))?;
-            self.claim(ppn.0, 1);
+            if !self.try_claim(ppn.0, 1, reserve) {
+                local.push(ppn);
+                return None;
+            }
             Some(ppn)
         })
     }
@@ -258,13 +268,16 @@ impl FrameAllocator {
         });
     }
 
-    fn alloc_exact(&self, count: usize) -> Option<PhysPageNum> {
+    fn alloc_exact(&self, count: usize, reserve: usize) -> Option<PhysPageNum> {
         let mut buddy = self.buddy.lock();
         let pfn = buddy.alloc_pages_exact(count).or_else(|| {
             drain_magazines(&mut buddy);
             buddy.alloc_pages_exact(count)
         })?;
-        self.claim(pfn, count);
+        if !self.try_claim(pfn, count, reserve) {
+            buddy.free_pages_exact(pfn, count);
+            return None;
+        }
         Some(PhysPageNum(pfn))
     }
 
@@ -338,7 +351,7 @@ pub fn init_frame_allocator() {
 }
 
 pub(super) fn alloc_slab_page() -> Option<PhysPageNum> {
-    FRAME_ALLOCATOR.alloc(free_frame_count() >= watermarks().low)
+    FRAME_ALLOCATOR.alloc(free_frame_count() >= watermarks().low, 0)
 }
 
 pub(super) fn free_slab_page(ppn: PhysPageNum) {
@@ -354,9 +367,9 @@ pub(super) fn alloc_heap_pages(count: usize) -> Option<PhysPageNum> {
     }
     // The global allocator can run under filesystem locks. Its fallback only
     // reclaims empty slabs, since PageCache reclaim can itself allocate.
-    FRAME_ALLOCATOR.alloc_exact(count).or_else(|| {
+    FRAME_ALLOCATOR.alloc_exact(count, 0).or_else(|| {
         super::heap_allocator::reclaim_empty_slabs(count);
-        FRAME_ALLOCATOR.alloc_exact(count)
+        FRAME_ALLOCATOR.alloc_exact(count, 0)
     })
 }
 
@@ -419,12 +432,13 @@ pub fn alloc_pages_exact(count: usize) -> Option<FrameRange> {
     let first = if count == 1 {
         alloc_frame_ppn()?
     } else {
-        if free_frame_count() < watermarks().low {
+        let wmark = watermarks();
+        if free_frame_count() < wmark.low {
             let _ = try_direct_reclaim(count);
         }
-        FRAME_ALLOCATOR.alloc_exact(count).or_else(|| {
+        FRAME_ALLOCATOR.alloc_exact(count, wmark.min).or_else(|| {
             let _ = try_direct_reclaim(count);
-            FRAME_ALLOCATOR.alloc_exact(count)
+            FRAME_ALLOCATOR.alloc_exact(count, wmark.min)
         })?
     };
     unsafe { core::ptr::write_bytes(first.bytes_ptr(), 0, count * PAGE_SIZE) };
@@ -437,13 +451,13 @@ fn alloc_frame_ppn() -> Option<PhysPageNum> {
     if below_low {
         let _ = try_direct_reclaim(8);
     }
-    let mut ppn = FRAME_ALLOCATOR.alloc(!below_low);
+    let mut ppn = FRAME_ALLOCATOR.alloc(!below_low, wmark.min);
     if ppn.is_none() {
         let _ = try_direct_reclaim(16);
-        ppn = FRAME_ALLOCATOR.alloc(false);
+        ppn = FRAME_ALLOCATOR.alloc(false, wmark.min);
     }
     if ppn.is_none() {
-        println!("[mm] OUT OF FRAMES");
+        println!("[mm] frame allocation denied free={} reserve={}", free_frame_count(), wmark.min);
     }
     ppn.map(|ppn| {
         #[cfg(feature = "elf_startup_stats")]
