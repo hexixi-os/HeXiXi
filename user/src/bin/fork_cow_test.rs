@@ -137,6 +137,44 @@ fn verify_isolation() {
     assert_eq!(syscall(214, [heap, 0, 0, 0, 0, 0]), heap as isize);
 }
 
+fn verify_mixed_vma_fork() {
+    const FIXED: usize = 0x10;
+    const MADV_WIPEONFORK: usize = 18;
+    // Resident private pages straddle a lazy page, then shared | hole | lazy | wipe.
+    let base = mmap(7 * PAGE, PRIVATE);
+    let private = base + 2 * PAGE;
+    let shared = base + 3 * PAGE;
+    let wipe = base + 6 * PAGE;
+    let flags = SHARED | ANONYMOUS | FIXED;
+    assert_eq!(
+        syscall(222, [shared, PAGE, READ | WRITE, flags, usize::MAX, 0]),
+        shared as isize
+    );
+    assert_eq!(syscall(215, [shared + PAGE, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(233, [wipe, PAGE, MADV_WIPEONFORK, 0, 0, 0]), 0);
+    put(base, 10);
+    put(private, 11);
+    put(shared, 22);
+    put(wipe, 33);
+
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(get(base), 10);
+        assert_eq!(get(private), 11);
+        assert_eq!(get(shared), 22);
+        assert_eq!(get(wipe), 0);
+        assert_eq!(get(wipe - PAGE), 0);
+        put(private, 44);
+        put(shared, 55);
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    assert_eq!(get(private), 11);
+    assert_eq!(get(shared), 55);
+    assert_eq!(get(wipe), 33);
+    assert_eq!(syscall(215, [base, 7 * PAGE, 0, 0, 0, 0]), 0);
+}
+
 fn fork_exec() {
     let base = mmap(WORKING_SET, PRIVATE);
     for offset in (0..WORKING_SET).step_by(PAGE) {
@@ -266,14 +304,15 @@ fn verify_fork_oom() {
     if second == 0 {
         exit(99);
     }
+    assert_eq!(get(reserve), 71);
+    put(reserve, 72);
+    assert_eq!(get(reserve), 72);
     let released = syscall(215, [pressure, PRESSURE, 0, 0, 0, 0]);
     assert_eq!(read_result, -14, "copyout must report frame exhaustion");
     assert_eq!(reclaimed, 0);
     assert_eq!(first, -12);
     assert_eq!(second, -12);
     assert_eq!(released, 0);
-    assert_eq!(get(reserve), 71);
-    put(reserve, 72);
     assert_eq!(close(zero as usize), 0);
 
     let pid = fork();
@@ -296,6 +335,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         close(marker as usize);
     } else {
         verify_isolation();
+        verify_mixed_vma_fork();
         verify_signal_context_isolation();
         verify_wait_copyout();
         verify_fork_after_thread_exit();

@@ -269,6 +269,21 @@ impl VmaSpace {
             .map(|(start, area)| (*start, area))
     }
 
+    fn intersecting<'a>(
+        &'a self,
+        range: &Range<VirtPageNum>,
+    ) -> impl Iterator<Item = (VirtPageNum, &'a Vma)> {
+        let start = if range.is_empty() {
+            range.end
+        } else {
+            Self::covering(&self.areas, range.start)
+                .map_or(range.start, |(start, _)| start)
+        };
+        self.areas
+            .range(start..range.end)
+            .map(|(&start, area)| (start, area))
+    }
+
     pub(super) fn covered_until(
         &self,
         vpn: VirtPageNum,
@@ -308,10 +323,7 @@ impl VmaSpace {
         &self,
         range: &Range<VirtPageNum>,
     ) -> Vec<(Arc<dyn OpenFile>, usize, usize)> {
-        self.areas.range(..range.end).filter_map(|(&start, area)| {
-            if area.end <= range.start {
-                return None;
-            }
+        self.intersecting(range).filter_map(|(start, area)| {
             if let VmaBacking::File { file, offset, shared: true } = &area.backing {
                 let low = start.max(range.start);
                 let high = area.end.min(range.end);
@@ -323,7 +335,7 @@ impl VmaSpace {
     }
 
     pub(super) fn check_remove_mappings(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
-        for (_, area) in self.areas.range(..range.end).filter(|(_, area)| area.end > range.start) {
+        for (_, area) in self.intersecting(range) {
             if area.locked {
                 return Err(Errno::EINVAL);
             }
@@ -576,8 +588,14 @@ impl VmaSpace {
         for area in child.areas.values_mut() {
             area.locked = false;
         }
+        // Resident VPNs are sorted but may skip holes and entire VMAs.
+        let mut current: Option<&Vma> = None;
         for (&vpn, page) in &self.pages {
-            let (_, area) = Self::covering(&self.areas, vpn).unwrap();
+            let area = match current {
+                Some(area) if vpn < area.end => area,
+                _ => Self::covering(&self.areas, vpn).unwrap().1,
+            };
+            current = Some(area);
             if area.wipe_on_fork {
                 continue;
             }
@@ -595,8 +613,13 @@ impl VmaSpace {
     }
 
     pub(super) fn write_protect_private(&mut self, table: &mut PageTable, flush: &mut TlbBatch) {
+        let mut current: Option<&Vma> = None;
         for (&vpn, page) in &mut self.pages {
-            let (_, area) = Self::covering(&self.areas, vpn).unwrap();
+            let area = match current {
+                Some(area) if vpn < area.end => area,
+                _ => Self::covering(&self.areas, vpn).unwrap().1,
+            };
+            current = Some(area);
             if !area.backing.is_shared() && page.write_protect(table, vpn, area.permissions) {
                 flush.record(vpn);
             }
@@ -773,8 +796,7 @@ impl VmaSpace {
         advice: i32,
         tlb: &AddressSpaceTlb,
     ) -> SysResult<()> {
-        let areas = self.areas.range(..range.end).filter(|(_, area)| area.end > range.start);
-        for (_, area) in areas {
+        for (_, area) in self.intersecting(&range) {
             match advice {
                 4 if area.locked => return Err(Errno::EINVAL),
                 8 if area.locked || !matches!(area.backing, VmaBacking::Anonymous) => {

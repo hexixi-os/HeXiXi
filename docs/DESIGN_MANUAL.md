@@ -141,14 +141,14 @@ flowchart TB
 
 ### 1.3 系统完成情况
 
-截至 PR-47，HeXiXi 共实现 **200+ 条 Linux 系统调用**（212 个系统调用号定义、204 条分发入口），覆盖进程线程、内存映射、文件系统、网络套接字、信号处理、I/O 多路复用与 SysV IPC。在 RISC-V64 与 LoongArch64 双架构单核、2/4/8 核多核验证中均实现 **0 次内核 panic**，双架构 4 核核心组 **20/20** 全通过，四组官方 LTP（1,394 项清单）达到 **741 ~ 755 项退出码 0 通过**；PR-43 ~ PR-47 进一步完成 RISC-V64 Sv39 共享高半核、`ProcessMemory` 独立锁、Order 0–10 Binary Buddy、静态连续 `Page` 描述符数组与简化 SLUB 堆分配器演进。各子模块完成情况汇总如表 2 所示：
+截至 PR-51，HeXiXi 共实现 **200+ 条 Linux 系统调用**（212 个系统调用号定义、204 条分发入口），覆盖进程线程、内存映射、文件系统、网络套接字、信号处理、I/O 多路复用与 SysV IPC。在 RISC-V64 与 LoongArch64 双架构单核、2/4/8 核多核验证中均实现 **0 次内核 panic**，双架构 4 核核心组 **20/20** 全通过，四组官方 LTP（1,394 项清单）达到 **741 ~ 755 项退出码 0 通过**；PR-43 ~ PR-51 进一步完成 RISC-V64 Sv39 共享高半核、`ProcessMemory` 独立锁、Order 0–10 Binary Buddy、静态连续 `Page` 描述符数组、简化 SLUB 堆分配器、用户 OOM 内核应急帧保留、`O(log V + K)` VMA 区间查询以及 `fork` 驻留页遍历 VMA 复用演进。各子模块完成情况汇总如表 2 所示：
 
 | 子模块 | 核心实现情况 |
 |---|---|
 | **并发基座 (`hx-sync`)** | 全面移除 BKL；8 级全局锁序与零分配运行时 Debug Lockdep（`LOCKDEP=1`）；`IrqGuard` / `IrqSpinLock` / `RwSpinLock` / `SleepMutex` / `PerCpu`；回调式 `WaitQueue` 与 `Pollable`；多核控制台双层串行化 |
 | **任务调度 (`hx-sched`)** | 64B 对齐 Per-CPU RunQueue + 预分配侵入式 `ReadyNode`；`RoundRobin` 5 ms 时间片；局部性优先选核；非阻塞 `try_lock` 队尾 Work Stealing；真实 `sched_setaffinity` 跨核迁移与精准 IPI 唤醒；`/proc/schedstat` 观测 |
 | **进程管理 (`task`)** | `ProcessControlBlock`（资源容器）与 `TaskControlBlock`（线程执行流）解耦；`ProcessMemory`（地址空间/`brk`/`mmap_top`/SysV SHM）独立锁；`group_exited` 与 `cached_user_token` 原子快路径免锁返回；完整 `fork` / `clone` / `clone3` / `execve` / `execveat(AT_EMPTY_PATH)` / `wait4` / `waitid` / `pthread` 线程组；`PostSwitch` 安全切栈交接与 `wfi`/`idle 0` 低功耗等待 |
-| **内存管理 (`mm`)** | 4 MiB 启动早期堆 + 简化 SLUB（11 档 Size Class + 空闲整页归还 + 大对象 Exact Page 后端）；Order 0–10 Binary Buddy（`alloc_pages` / `alloc_pages_exact` / `FrameRange`）+ 静态连续 `Page` 描述符数组 + Per-CPU 64 帧 `FrameMagazine` + 三级水位联动回收（SLUB 空闲页 + 页缓存 + Magazine 排空）；三层通用页表；定向/批量 TLB Shootdown；两阶段无持锁缺页、按需 ELF、CoW 未清零快速拷贝、VMA 拆分与相邻匿名合并、`mremap` 与 `madvise(MADV_REMOVE)` |
+| **内存管理 (`mm`)** | 4 MiB 启动早期堆 + 简化 SLUB（11 档 Size Class + 空闲整页归还 + 大对象 Exact Page 后端）；Order 0–10 Binary Buddy（`alloc_pages` / `alloc_pages_exact` / `FrameRange`）+ 静态连续 `Page` 描述符数组 + Per-CPU 64 帧 `FrameMagazine` + 三级水位联动回收（SLUB 空闲页 + 页缓存 + Magazine 排空）与 `wmark_min` 应急帧保留；三层通用页表；定向/批量 TLB Shootdown；两阶段无持锁缺页、按需 ELF、CoW 未清零快速拷贝、`VmaSpace::intersecting` `O(log V + K)` 区间查询、VMA 拆分与相邻匿名合并、`mremap` 与 `madvise(MADV_REMOVE)` |
 | **架构抽象层 (`hx-arch`)** | 统一 RV64 / LA64 六大 HAL Trait；RV64 Sv39 共享高半核（`0xffff_ffc0_8020_0000`，移除 `trap.S` 双 `satp` 与双 `sfence.vma`）；双架构 2/4/8 核 SMP 启动与远程 TLB 失效；RV64 按 `sstatus.FS` 脏位懒保存 32 个 FP 寄存器与 `fcsr`；PLIC 与 EIOINTC+PCH-PIC 外部中断控制器 |
 | **设备驱动 (`drivers`)** | 统一 `virtio-drivers 0.7.0`（RV64 MMIO + LA64 PCIe ECAM）；`VirtioHal` 线性直映射零拷贝 DMA；4 KiB 多扇区异步 `VirtIOBlock`（RV64 PLIC IRQ + `WaitQueue` / LA64 释锁让权）与 `FLUSH` 刷盘；VirtIO 网卡中断接入 |
 | **文件系统 (`fs`)** | 五层 VFS + 动态 `FileSystemRegistry` + 文件系统级 `namespace_write` 锁（支持 `renameat2(RENAME_EXCHANGE/NOREPLACE)`）；原生可写 EXT4（`e2fsck -fn` 5 Pass 零错误）、只读 EXT4 + OverlayFS、`tmpfs`、EasyFS `/persist`、`/proc`、`/dev`；16 分片动态自适应页缓存（Active/Inactive + `Adaptive` + Single-flight + 脏页版本校验回写） |
@@ -470,11 +470,12 @@ pub enum VmaBacking {
 ```
 
 该抽象统一支撑了 `munmap` / `mprotect` 的任意区间 VMA 拆分与权限修改、相邻匿名私有 VMA 在权限/锁定/`wipe_on_fork` 一致时的自动合并（PR-44）、`mremap` 原地扩缩/搬迁（含 `MREMAP_FIXED` 预分配与回滚）、共享文件截断后的跨 EOF `SIGBUS` 语义，以及 `madvise(MADV_REMOVE)` 打洞与共享页就地清零。PR-45a 将 `MemorySet`、`brk`、`mmap_top` 与 SysV 共享内存挂接记录拆分为独立的 `ProcessMemory` 锁（Level 3），使缺页、匿名 `mmap`/`munmap`/`mprotect`/`brk` 不再争抢 `ProcessControlBlockInner` 进程大锁。
+- **`O(log V + K)` VMA 区间查询（PR-50，`VmaSpace::intersecting`）**：在保持 `BTreeMap<VirtPageNum, Vma>` 结构不变的前提下，通过 `covering(&self.areas, range.start)` 定位可能跨越查询左界的前驱起始键（无覆盖则直接取 `range.start`，空区间返回空迭代器），再以 `self.areas.range(start..range.end)` 按地址升序遍历所有相交段。`mapped_file_ranges`、`check_remove_mappings` 与 `madvise` 均复用该迭代器替代全前缀过滤，在大量离散 VMA 场景下将尾段查询由线性 `O(V)` 降至 `O(log V + K)`。
 
 ### 4.4 延迟分配与两阶段无持锁缺页
 
 1. **按需 ELF 加载**：`execve` 仅解析 ELF 头、程序头及 `PT_INTERP` 解释器，将段区间登记为 `VmaBacking::Executable` 而不立即读盘拷贝，首次访存时按页加载并共享页缓存，使 8 MiB ELF 冷启动延迟从 `2,124.1 ms` 降至 `3.3 ms`（**643×**）。
-2. **写时复制（CoW）**：`fork` 复制可写私密页时共享 `Arc<FrameTracker>` 并将父子页表项降权为只读（保留硬件有效位，只读扫描零缺页）；发生写缺页时，若引用计数为 1 则原地恢复写权限，否则通过 `frame_alloc_uninit()`（PR-43）分配未清零新帧直接整页拷贝并重映射，消除拷贝前的 4 KiB 冗余清零。
+2. **写时复制（CoW）与 `fork` 游标复用（PR-51）**：`fork` 复制可写私密页时共享 `Arc<FrameTracker>` 并将父子页表项降权为只读（保留硬件有效位，只读扫描零缺页）；`VmaSpace::fork_child()` 与 `write_protect_private()` 在按 VPN 升序遍历驻留页时以栈局部变量缓存当前覆盖 VMA，仅越过 `area.end` 时才回退 `covering()` 查找，将重复树查表由 `O(P log V)` 降至 `O(P + V)`。发生写缺页时，若引用计数为 1 则原地恢复写权限，否则通过 `frame_alloc_uninit()`（PR-43）分配未清零新帧直接整页拷贝并重映射，消除拷贝前的 4 KiB 冗余清零。
 3. **两阶段无持锁阻塞缺页与零锁返回路径**：为避免持地址空间自旋锁进入 OverlayFS `SleepMutex` 或块设备磁盘 I/O，全部缺页路径（`handle_user_page_fault`、`resolve_user_page`、`futex` 固定页、`mlock`）统一拆分为两阶段：
    - **Stage 1（`prepare_fault`）**：仅持 `ProcessMemory` 地址空间锁校验故障地址并克隆 `VmaBacking` 句柄，随后**立即释放地址空间锁**；
    - **Stage 2（锁外加载 + `finish_fault`）**：锁外执行页缓存/ELF/Overlay 加载，再重新获取地址空间锁复核 VMA 状态与页表项并安装映射。同时，`trap_return()` 经由 `ProcessControlBlock` 的 `group_exited` 与 `cached_user_token` 原子字段实现常规返回路径零进程锁（PR-43）。
@@ -854,6 +855,32 @@ PR-43 ~ PR-47 依次落地热路径去双写/去锁、VMA 合并、独立 `Proce
 | `libc-bench` `b_malloc_sparse` / `b_malloc_bubble`（单核） | 0.505 s / 0.458 s | **0.245 s / 0.231 s** | **-51.5%** / **-49.6%** |
 | `libc-bench` `b_malloc_big1` / `b_malloc_big2`（单核） | 0.122 s / 0.111 s | **0.075 s / 0.067 s** | **-38.8%** / **-39.9%** |
 | `libc-bench` `b_malloc_thread_stress` / `thread_local`（单核） | 0.089 s / 0.086 s | **0.070 s / 0.061 s** | **-21.4%** / **-29.0%** |
+
+**7. VMA 区间查询 `O(log V + K)` 优化对照（双架构，QEMU 10.0.2，PR-50）**
+
+使用统一新版 `mem_bench --only advise`（64 / 512 / 4096 个带间隙离散 VMA，对末页循环执行 `MADV_DONTNEED`，`mincore` 校验未合并），在相同宿主机与 QEMU 10.0.2 下基线与候选内核交替冷启动（单核各 5 轮、四核各 3 轮，RV64 1 GiB / LA64 256 MiB，中位数，单位 `ns/call`）：
+
+| 架构与核数 | `advise_64`（基线 → 候选） | `advise_512`（基线 → 候选） | `advise_4096`（基线 → 候选） | 4096 段降幅 |
+|---|---:|---:|---:|---:|
+| RV64 1 核（5 轮） | 7,093.87 → **5,101.60** | 20,988.44 → **5,255.16** | 150,456.72 → **5,418.79** | **-96.4%** |
+| LA64 1 核（5 轮） | 11,815.26 → **11,740.17** | 16,445.26 → **11,985.55** | 52,497.70 → **11,996.07** | **-77.2%** |
+| RV64 4 核（3 轮） | 8,833.20 → **6,081.72** | 23,016.33 → **5,933.01** | 155,456.88 → **5,900.16** | **-96.2%** |
+| LA64 4 核（3 轮） | 11,257.30 → **10,569.88** | 15,670.46 → **11,127.05** | 51,967.80 → **11,204.53** | **-78.4%** |
+
+优化后三档 VMA 规模下的单次调用延迟收敛为平坦的对数曲线，单核其余基准项（`anon`/`vma`/`mprotect`/`brk`/`cow`/`mt`）波动均在 ±4.3% 以内，全部回归与性能冷启动 0 panic。
+
+**8. `fork` 驻留页遍历 VMA 复用对照（双架构，QEMU 10.0.2，PR-51）**
+
+在 `VmaSpace::fork_child()` 与 `write_protect_private()` 中复用当前覆盖 VMA（双架构单核/四核交替冷启动各 5 次，共 40 次，中位数 `fork_return_us` 降幅）：
+
+| 架构与核数 | 16 MiB 连续驻留 | 多 VMA 分散驻留 | 稀疏映射 |
+|---|---:|---:|---:|
+| RV64 1 核 | **-26.09%** | **-23.11%** | -4.31% |
+| RV64 4 核 | **-14.35%** | **-21.66%** | -2.92% |
+| LA64 1 核 | -2.61% | **-15.02%** | -3.20% |
+| LA64 4 核 | **-14.39%** | **-22.41%** | -5.15% |
+
+双架构混合 VMA（私有/共享/`MADV_WIPEONFORK`）、OOM 回滚以及 `LOCKDEP=1` 2/4/8 核并发压测 **18/18** 全通过，0 panic、0 锁序违规。
 
 ---
 

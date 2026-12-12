@@ -638,6 +638,56 @@ WORK="$logs/fork-final" bash tools/oscomp/test_fork_cow.sh
 
 另在临时内核副本验证边界。RV64 在保留线上方仅剩一页时拒绝普通两页请求，允许最后一页普通分配。到达水位后 SLUB 仍能取一页，内核堆仍能取连续三页。释放后空闲帧数恢复至初值。双架构各做 64 轮四核同时争抢最后一页，每轮仅一次成功。本机日志和临时测试代码在 `.logs/pr48b-82de9bcc/runs/`。
 
+### PR-49 双架构内存基线（2026-12-12）
+
+内核 `bc9795a5`，工作区探针原样复制到 `tools/oscomp/tests/mem_bench.c`（SHA-256 `1f000bffbab3eff8a697ddc8593fa8e891612561f70f8d235045a6f975523ecd`）。在 i9-14900HX 的 WSL2 Linux 容器内用 QEMU 10.0.2 串行运行。两端均为 release、动态页缓存 `lru`、关闭 LOCKDEP，单核 `SMP=0`，四核 `SMP=1`。探针用 `-O2 -static -pthread`。
+
+| 架构 | QEMU 内存 | Rust | 用户态编译器 / libc |
+|---|---:|---|---|
+| RV64 | 1 GiB | nightly-2022-08-05 | riscv64-linux-gnu-gcc 12.2.0 / glibc 2.36 |
+| LA64 | 256 MiB | 1.98.1 | Zig 0.15.2 / musl 1.2.5 |
+
+在仓库根目录复跑。脚本默认查找 `riscv64-linux-gnu-gcc` 和 `loongarch64-linux-gnu-gcc`，可用 `RV64_CC`、`LA64_CC` 指定可执行文件。本次 LA64 使用以下 Zig 包装脚本。宿主机需要 Python 3、`mkfs.ext4` 和 GNU `timeout`，`QEMU_TIMEOUT` 默认 90 秒。
+
+```bash
+export LA64_CC="$(mktemp)"
+printf '%s\n' '#!/bin/sh' 'exec zig cc -target loongarch64-linux-musl "$@"' > "$LA64_CC"
+chmod +x "$LA64_CC"
+bash -n tools/oscomp/test_mem_bench.sh
+QEMU_MEM=1G bash tools/oscomp/test_mem_bench.sh riscv64 1 /tmp/mm-rv1.log
+QEMU_MEM=1G bash tools/oscomp/test_mem_bench.sh riscv64 4 /tmp/mm-rv4.log
+QEMU_MEM=256M bash tools/oscomp/test_mem_bench.sh loongarch64 1 /tmp/mm-la1.log
+QEMU_MEM=256M bash tools/oscomp/test_mem_bench.sh loongarch64 4 /tmp/mm-la4.log
+```
+
+每列是一次独立冷启动。平铺盘的 `oscomp_runner` 内置 shell 会忽略参数和子进程退出码，临时盘上的 `run_bench` 用 `execl` 执行 `./mem_bench --size-mb 16 --rounds 5 --threads N` 并用 `waitpid` 检查退出状态。N 等于核数，表中为探针内部 5 轮的汇总值。吞吐量保留 CSV 的 `MB/s` 标签，探针按 1 MiB = 1,048,576 字节计算。
+
+| 负载 / 指标 | 单位 | RV64 1 核 | RV64 4 核 | LA64 1 核 | LA64 4 核 |
+|---|---|---:|---:|---:|---:|
+| anon / fault_latency | ns/page | 17349.91 | 16961.94 | 14034.74 | 13908.94 |
+| anon / unmap_latency | ns/page | 1689.24 | 1844.30 | 4841.05 | 4522.77 |
+| anon / throughput | MB/s | 205.08 | 207.62 | 206.75 | 211.71 |
+| vma / map_touch_latency | ns/vma | 30126.76 | 29706.37 | 30267.94 | 27614.02 |
+| vma / unmap_latency | ns/vma | 27206.72 | 27300.55 | 24763.96 | 24223.14 |
+| mprotect / call_latency | ns/call | 22029.69 | 23022.11 | 23090.54 | 21954.34 |
+| mprotect / page_latency | ns/page | 5507.42 | 5755.53 | 5772.63 | 5488.59 |
+| brk / grow_fault_latency | ns/page | 17230.48 | 16119.76 | SKIP | SKIP |
+| brk / shrink_latency | ns/page | 1657.57 | 1693.75 | SKIP | SKIP |
+| cow / ro_scan_latency | ns/page | 169.14 | 193.64 | 352.49 | 328.59 |
+| cow / cow_write_latency | ns/page | 18258.36 | 23776.87 | 17525.63 | 15420.80 |
+| cow / cow_throughput | MB/s | 213.94 | 164.29 | 222.89 | 253.31 |
+| mt / agg_throughput | MB/s | 199.55 | 279.78 | 203.16 | 343.97 |
+| mt / eff_page_time | ns/page | 19575.19 | 13962.06 | 19227.57 | 11356.42 |
+
+四组均通过，探针与内核退出码均为 0，无 panic 或超时，两次四核启动各确认 4 个不同的 hart 上线。LA64 的 musl 对非零 `sbrk` 增量直接返回 `ENOMEM`，两份日志均明确打印 `skipping brk`。本机原始串口日志在 `.logs/pr49-bc9795a5/runs/mm-{rv1,rv4,la1,la4}.log`，同目录有 `logs.sha256`、构建输出和校验样本。单次启动无法估计启动间波动。
+
+PR-50 和 PR-51 各自保存改动前后同配置内核，固定该 PR 的新版探针、交叉编译器和 libc，再交替指定 `KERNEL`。脚本跳过内核构建，仍从当前仓库构建 runner 和探针。下面以 RV64 单核的一对独立日志为例，LA64 换用对应镜像、`loongarch64` 和 `256M`。四核镜像需启用 SMP。仅在同架构、同配置内比较。
+
+```bash
+KERNEL=/tmp/before-rv QEMU_MEM=1G bash tools/oscomp/test_mem_bench.sh riscv64 1 /tmp/before-rv1-1.log
+KERNEL=/tmp/after-rv  QEMU_MEM=1G bash tools/oscomp/test_mem_bench.sh riscv64 1 /tmp/after-rv1-1.log
+```
+
 ## 3. 关键性能基准（RISC-V64 单核）
 
 | 场景 | 基线 | 当前 |

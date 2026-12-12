@@ -15,6 +15,8 @@ const PRIVATE: usize = 2;
 const ANONYMOUS: usize = 0x20;
 const FIXED: usize = 0x10;
 const FIXED_NOREPLACE: usize = 0x100000;
+const MADV_DONTNEED: usize = 4;
+const MADV_REMOVE: usize = 9;
 
 fn syscall(number: usize, args: [usize; 6]) -> isize {
     let result;
@@ -36,6 +38,76 @@ fn mprotect(addr: usize, len: usize, prot: usize) -> isize {
 
 fn munmap(addr: usize, len: usize) -> isize {
     syscall(215, [addr, len, 0, 0, 0, 0])
+}
+
+fn madvise(addr: usize, len: usize, advice: usize) -> isize {
+    syscall(233, [addr, len, advice, 0, 0, 0])
+}
+
+fn check_madvise_ranges() {
+    let a = 0x3000_0000;
+    let b = a + PAGE;
+    let c = b + PAGE;
+    let flags = PRIVATE | ANONYMOUS | FIXED_NOREPLACE;
+    assert_eq!(mmap(a, 3 * PAGE, READ | WRITE, flags, -1, 0), a as isize);
+    store(a, b'A');
+    store(b, b'B');
+    store(c, b'C');
+    assert_eq!(mprotect(c, PAGE, READ), 0);
+    // The locked VMA at the exclusive upper bound must not reject the request.
+    assert_eq!(syscall(228, [c, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(b, 0, MADV_DONTNEED), 0);
+    assert_eq!(load(b), b'B');
+    assert_eq!(madvise(b, PAGE, MADV_DONTNEED), 0);
+    assert_eq!((load(a), load(b), load(c)), (b'A', 0, b'C'));
+
+    store(b, b'B');
+    assert_eq!(madvise(b, 2 * PAGE, MADV_DONTNEED), -22);
+    assert_eq!(load(b), b'B');
+    assert_eq!(syscall(229, [c, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(b, 2 * PAGE, MADV_DONTNEED), 0);
+    assert_eq!((load(a), load(b), load(c)), (b'A', 0, 0));
+    assert_eq!(syscall(228, [a, 2 * PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(b, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(munmap(b, PAGE), 0);
+    assert_eq!(mprotect(c, PAGE, READ | WRITE), 0);
+    store(c, b'C');
+    assert_eq!(madvise(b, 2 * PAGE, MADV_DONTNEED), -12);
+    assert_eq!((load(a), load(c)), (b'A', 0));
+    assert_eq!(munmap(a, 3 * PAGE), 0);
+}
+
+fn check_madvise_remove() {
+    let fd = open("/tmp/mmap-remove\0", OpenFlags::CREATE | OpenFlags::RDWR);
+    assert!(fd >= 0);
+    for value in *b"XABC" {
+        assert_eq!(write(fd as usize, &[value; PAGE]), PAGE as isize);
+    }
+    let a = 0x3000_0000;
+    let b = a + PAGE;
+    let c = b + PAGE;
+    let flags = SHARED | FIXED_NOREPLACE;
+    assert_eq!(mmap(a, 3 * PAGE, READ | WRITE, flags, fd, PAGE), a as isize);
+    assert_eq!(madvise(b, PAGE, MADV_REMOVE), 0);
+    assert_eq!((load(a), load(b), load(c)), (b'A', 0, b'C'));
+    assert_eq!(syscall(62, [fd as usize, 0, 0, 0, 0, 0]), 0);
+    let mut page = [0; PAGE];
+    for value in [b'X', b'A', 0, b'C'] {
+        assert_eq!(read(fd as usize, &mut page), PAGE as isize);
+        assert!(page.iter().all(|&byte| byte == value));
+    }
+
+    // A leading hole reports ENOMEM after processing the mapped suffix.
+    assert_eq!(munmap(b, PAGE), 0);
+    assert_eq!(mprotect(a, PAGE, READ), 0);
+    assert_eq!(madvise(b, 2 * PAGE, MADV_REMOVE), -12);
+    assert_eq!((load(a), load(c)), (b'A', 0));
+    // The first invalid mapping wins over both the hole and the locked page.
+    assert_eq!(syscall(228, [c, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(a, 3 * PAGE, MADV_REMOVE), -13);
+    assert_eq!(madvise(b, 2 * PAGE, MADV_REMOVE), -22);
+    assert_eq!(munmap(a, 3 * PAGE), 0);
+    assert_eq!(close(fd as usize), 0);
 }
 
 fn check_mlock_populates_adjacent_page() {
@@ -128,6 +200,8 @@ fn expect_signal(addr: usize, write_access: bool, signal: i32) {
 
 #[no_mangle]
 fn main() -> i32 {
+    check_madvise_ranges();
+    check_madvise_remove();
     check_mlock_populates_adjacent_page();
     let dir = open("/\0", OpenFlags::RDONLY);
     assert!(dir >= 0);
