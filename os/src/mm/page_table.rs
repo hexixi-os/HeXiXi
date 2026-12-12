@@ -122,6 +122,10 @@ impl PageTable {
         self.0.remap(vpn, ppn, flags).unwrap();
     }
 
+    pub(super) fn unmap_leaf(&mut self, vpn: VirtPageNum) {
+        self.0.unmap(vpn).unwrap();
+    }
+
     /// Unlink empty non-root tables. The caller holds their frames until after the TLB flush.
     pub fn unmap_and_reclaim(&mut self, vpn: VirtPageNum, retired: &mut Vec<FrameTracker>) {
         let tables = self.0.unmap_and_reclaim(vpn).unwrap();

@@ -21,10 +21,17 @@ static mut KERNEL_DESTINATION: u64 = 0x5a5a5a5a5a5a5a5a;
 fn syscall(number: usize, args: [usize; 6]) -> isize {
     let result;
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!(
             "ecall", in("a7") number, inlateout("a0") args[0] => result,
             in("a1") args[1], in("a2") args[2], in("a3") args[3],
             in("a4") args[4], in("a5") args[5],
+        );
+        #[cfg(target_arch = "loongarch64")]
+        asm!(
+            "syscall 0", in("$a7") number, inlateout("$a0") args[0] => result,
+            in("$a1") args[1], in("$a2") args[2], in("$a3") args[3],
+            in("$a4") args[4], in("$a5") args[5],
         );
     }
     result
@@ -63,6 +70,9 @@ fn verify_isolation() {
     let protected = private + PAGE;
     let readonly_after_fork = private + 2 * PAGE;
     let shared = mmap(PAGE, SHARED);
+    let zero = mmap(PAGE, PRIVATE);
+    let shared_zero = mmap(PAGE, SHARED);
+    assert_eq!((get(zero), get(shared_zero)), (0, 0));
     let heap = syscall(214, [0; 6]) as usize;
     assert!(heap != 0);
     assert_eq!(
@@ -106,6 +116,9 @@ fn verify_isolation() {
         put(heap, 23);
         put(data, 24);
         put(shared, 25);
+        put(zero, 26);
+        put(shared_zero, 27);
+        assert_eq!((get(zero), get(shared_zero)), (26, 27));
         exit(0);
     }
 
@@ -123,6 +136,9 @@ fn verify_isolation() {
     assert_eq!(get(heap), 32);
     assert_eq!(get(data), 33);
     assert_eq!(get(shared), 25, "MAP_SHARED remains shared");
+    assert_eq!((get(zero), get(shared_zero)), (0, 27));
+    assert_eq!(syscall(215, [zero, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(215, [shared_zero, PAGE, 0, 0, 0, 0]), 0);
 
     let pid = fork();
     assert!(pid >= 0);
@@ -247,6 +263,7 @@ fn verify_wait_copyout() {
 }
 
 fn verify_fork_after_thread_exit() {
+    const CLONE_FLAGS: usize = 0x0021_0f00;
     let mut clear_tid = 1i32;
     let address = &mut clear_tid as *mut i32;
     let mut child_stack = [0u8; 1024];
@@ -254,17 +271,34 @@ fn verify_fork_after_thread_exit() {
     let tid: isize;
     unsafe {
         // The pthread-style clone shares the process state and clears its TID on exit.
+        #[cfg(target_arch = "riscv64")]
         asm!(
             "ecall", "bnez a0, 2f", "li a7, 93", "ecall", "unimp", "2:",
-            inlateout("a0") 0x0021_0f00usize => tid,
+            inlateout("a0") CLONE_FLAGS => tid,
             in("a1") stack_top, in("a2") 0usize, in("a3") 0usize, in("a4") address,
             inlateout("a7") 220usize => _,
         );
+        #[cfg(target_arch = "loongarch64")]
+        asm!(
+            "syscall 0", "bnez $a0, 2f", "li.w $a7, 93", "syscall 0", "break 0", "2:",
+            inlateout("$a0") CLONE_FLAGS => tid,
+            in("$a1") stack_top, in("$a2") 0usize, in("$a3") address, in("$a4") 0usize,
+            inlateout("$a7") 220usize => _,
+        );
     }
     assert!(tid > 0);
-    while unsafe { address.read_volatile() } != 0 {
+    for _ in 0..64 {
+        if unsafe { address.read_volatile() } == 0 {
+            break;
+        }
         yield_();
     }
+    assert_eq!(
+        unsafe { address.read_volatile() },
+        0,
+        "thread exit must clear TID"
+    );
+    println!("fork-cow-clear-tid-ok");
     let pid = fork();
     assert!(pid >= 0, "an empty thread slot must not prevent fork");
     if pid == 0 {
@@ -330,6 +364,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     if args.get(1) == Some(&"leaf") {
         return 0;
     }
+    #[cfg(target_arch = "riscv64")]
+    println!("fork-cow arch=riscv64");
+    #[cfg(target_arch = "loongarch64")]
+    println!("fork-cow arch=loongarch64");
     let marker = open("fork-cow-perf-only\0", OpenFlags::RDONLY);
     if marker >= 0 {
         close(marker as usize);

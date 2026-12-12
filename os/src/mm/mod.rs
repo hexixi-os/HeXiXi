@@ -38,4 +38,7 @@ pub fn init() {
     heap_allocator::init_heap();
     frame_allocator::init_frame_allocator();
     KERNEL_SPACE.lock().activate();
+    if cfg!(feature = "shared_zero_page") {
+        resident::init_zero_page();
+    }
 }

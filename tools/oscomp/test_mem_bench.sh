@@ -3,7 +3,7 @@
 set -euo pipefail
 
 check_log() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "${3:-all}" <<'PY'
 import math
 import re
 import sys
@@ -49,6 +49,12 @@ for layout in ("contiguous", "fragmented", "sparse"):
     expected[f"fork_{layout}"] = {"fork_return_us": "us"}
 if not skip:
     expected["brk_grow_shrink"] = {"grow_fault_latency": "ns/page", "shrink_latency": "ns/page"}
+if sys.argv[3] == "zero":
+    expected = {}
+for name in ("zero_sparse", "zero_direct", "zero_full"):
+    expected[name] = {"write_latency": "ns/page", "write_frames": "frames", "net_frames": "frames"}
+    if name != "zero_direct":
+        expected[name].update(read_latency="ns/page", read_frames="frames")
 
 start, end = lines.index(header), lines.index(done)
 for i, line in enumerate(lines):
@@ -60,20 +66,27 @@ for i, line in enumerate(lines):
     _, name, metric, value, unit = fields
     if expected.get(name, {}).pop(metric, None) != unit:
         fail(f"unexpected metric, duplicate or wrong unit: {line}")
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) or not 0 < float(value) < math.inf:
+    if unit == "frames":
+        if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value) or not math.isfinite(float(value)):
+            fail(f"invalid frame delta: {line}")
+    elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) or not 0 < float(value) < math.inf:
         fail(f"invalid value: {line}")
     print(line)
 for name, metrics in expected.items():
     if metrics:
         fail(f"missing {name}: {', '.join(metrics)}")
-print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS")
+if sys.argv[3] == "all":
+    print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS")
+print("zero=PASS")
 PY
 }
 
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
-[[ $# == 3 && -n $3 ]] || die "usage: $0 <riscv64|loongarch64> <cores> <serial.log>"
+[[ ( $# == 3 || ( $# == 5 && $4 == --only && $5 == zero ) ) && -n $3 ]] ||
+    die "usage: $0 <riscv64|loongarch64> <cores> <serial.log> [--only zero]"
+only=${5:-all}
 arch=$1
 cores=$2
 log=$3
@@ -121,7 +134,7 @@ flags=(-std=c11 -O2 -Wall -Wextra -Werror -static -pthread)
 "$cc" "${flags[@]}" "$REPO/tools/oscomp/tests/mem_bench.c" -o "$root/mem_bench"
 
 # The runner's built-in shell drops argv and ignores child status.
-"$cc" "${flags[@]}" -DTHREADS="\"$cores\"" -x c - -o "$root/run_bench" <<'C'
+"$cc" "${flags[@]}" -DTHREADS="\"$cores\"" -DONLY="\"$only\"" -x c - -o "$root/run_bench" <<'C'
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -131,7 +144,7 @@ int main(void)
     pid_t pid = fork();
     if (pid == 0) {
         execl("./mem_bench", "./mem_bench", "--size-mb", "16", "--rounds", "5",
-              "--threads", THREADS, (char *)NULL);
+              "--threads", THREADS, "--only", ONLY, (char *)NULL);
         _exit(127);
     }
     int status;
@@ -152,4 +165,4 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-90}" "${QEMU:-qemu-system-$arch}" \
     -device "$device" \
     < /dev/null > "$log" 2>&1 || die "QEMU failed (status $?), see $log"
 
-check_log "$cores" "$log"
+check_log "$cores" "$log" "$only"

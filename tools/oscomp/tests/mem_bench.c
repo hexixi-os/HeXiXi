@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -25,6 +26,7 @@
  *   6. mt_anon_scale    : N-thread concurrent mmap + fault + munmap (no futex in loop)
  *   7. advise           : MADV_DONTNEED on the last of N disjoint VMAs
  *   8. fork             : parent return time for contiguous, fragmented and sparse mappings
+ *   9. zero             : private anonymous reads, sparse writes and full writes
  *
  * Build examples (static):
  *   riscv64-linux-musl-gcc -O2 -static -pthread -o mem_bench-rv64 mem_bench.c
@@ -51,7 +53,7 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static void die(const char *op)
+static _Noreturn void die(const char *op)
 {
     fprintf(stderr, "mem_bench: %s failed (pid=%ld, errno=%d)\n",
             op, (long)getpid(), errno);
@@ -564,10 +566,86 @@ static void bench_fork_return(const char *name, size_t pages, size_t chunk_pages
     report_metric(name, "fork_return_us", total_ns / (1000.0 * g_rounds), "us");
 }
 
+static long free_frames(void)
+{
+    char buf[1024];
+    int fd = open("/proc/page_cache", O_RDONLY);
+    if (fd < 0)
+        die("open page_cache");
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (close(fd) != 0 || n <= 0)
+        die("read page_cache");
+    buf[n] = '\0';
+    const char *field = strstr(buf, "free_frames=");
+    long frames;
+    if (!field || sscanf(field, "free_frames=%ld", &frames) != 1 || frames < 0)
+        die("parse free_frames");
+    return frames;
+}
+
+/* 9. Count global frame consumption outside both timed loops. */
+static void bench_zero(const char *name, int read_first, size_t stride)
+{
+    const size_t bytes = g_size_mb * 1024ULL * 1024ULL;
+    const size_t pages = bytes / g_page_size;
+    const size_t writes = (pages + stride - 1) / stride;
+    uint64_t read_ns = 0, write_ns = 0;
+    long read_frames = 0, write_frames = 0, net_frames = 0;
+
+    for (int r = -1; r < g_rounds; ++r) {
+        long before = free_frames();
+        volatile unsigned char *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            die("zero mmap");
+        long mapped = free_frames();
+        long scanned = mapped;
+        uint64_t elapsed = 0;
+        if (read_first) {
+            uint64_t start = now_ns();
+            for (size_t i = 0; i < pages; ++i) {
+                if (p[i * g_page_size] != 0)
+                    die("zero initial read");
+            }
+            elapsed = now_ns() - start;
+            scanned = free_frames();
+        }
+        uint64_t start = now_ns();
+        for (size_t i = 0; i < pages; i += stride)
+            p[i * g_page_size] = 0x5a;
+        uint64_t written_ns = now_ns() - start;
+        long written = free_frames();
+        for (size_t i = 0; i < pages; ++i) {
+            if (p[i * g_page_size] != (i % stride == 0 ? 0x5a : 0))
+                die("zero write isolation");
+        }
+        if (munmap((void *)p, bytes) != 0)
+            die("zero munmap");
+        long after = free_frames();
+        if (r >= 0) {
+            printf("%s round=%d free_frames before=%ld mapped=%ld scanned=%ld written=%ld unmapped=%ld\n",
+                   name, r, before, mapped, scanned, written, after);
+            read_ns += elapsed;
+            write_ns += written_ns;
+            read_frames += mapped - scanned;
+            write_frames += scanned - written;
+            net_frames += before - after;
+        }
+    }
+    double rounds = g_rounds;
+    if (read_first) {
+        report_metric(name, "read_latency", read_ns / (rounds * pages), "ns/page");
+        report_metric(name, "read_frames", read_frames / rounds, "frames");
+    }
+    report_metric(name, "write_latency", write_ns / (rounds * writes), "ns/page");
+    report_metric(name, "write_frames", write_frames / rounds, "frames");
+    report_metric(name, "net_frames", net_frames / rounds, "frames");
+}
+
 static void usage(const char *prog)
 {
     printf("Usage: %s [--size-mb M] [--rounds R] [--threads N] [--only NAME]\n"
-           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork\n",
+           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork | zero\n",
            prog);
 }
 
@@ -615,6 +693,12 @@ int main(int argc, char **argv)
         bench_fork_return("fork_contiguous", pages, pages, 1);
         bench_fork_return("fork_fragmented", pages, 16, 1);
         bench_fork_return("fork_sparse", pages, pages, 64);
+    }
+
+    if (all || strcmp(only, "zero") == 0) {
+        bench_zero("zero_sparse", 1, 64);
+        bench_zero("zero_direct", 0, 1);
+        bench_zero("zero_full", 1, 1);
     }
 
     printf("==== mem_bench done ====\n");

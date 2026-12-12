@@ -200,13 +200,13 @@ impl MemorySet {
         self.vmas.insert(range, permissions, backing);
     }
 
-    pub(super) fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PreparedFault {
+    fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission, user_read: bool) -> PreparedFault {
         if let Some(page) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
             return PreparedFault::Done(
                 page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access, &self.tlb),
             );
         }
-        self.vmas.prepare_fault(&mut self.page_table, vpn, access, &self.tlb)
+        self.vmas.prepare_fault(&mut self.page_table, vpn, access, user_read, &self.tlb)
     }
 
     pub(super) fn finish_page_fault(
@@ -391,6 +391,9 @@ impl MemorySet {
 
     pub fn set_vma_lock(&mut self, range: Range<VirtPageNum>, locked: bool) -> SysResult<()> {
         self.check_user_range(&range, MapPermission::empty())?;
+        if cfg!(feature = "shared_zero_page") && locked {
+            self.vmas.materialize_zero_pages(&mut self.page_table, range.clone(), &self.tlb)?;
+        }
         self.vmas.set_locked(range, locked);
         Ok(())
     }
@@ -770,6 +773,18 @@ pub(crate) fn fault_process_page(
     access: MapPermission,
     try_lock: bool,
 ) -> PageFault {
+    // Kernel accesses and mlock population must not install shared zero pages.
+    resolve_page_fault(process, expected_token, vpn, access, try_lock, false)
+}
+
+fn resolve_page_fault(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    expected_token: Option<usize>,
+    vpn: VirtPageNum,
+    access: MapPermission,
+    try_lock: bool,
+    user_read: bool,
+) -> PageFault {
     let prepared = {
         let mut memory = if try_lock {
             let Some(guard) = process.try_memory_exclusive_access() else {
@@ -782,7 +797,7 @@ pub(crate) fn fault_process_page(
         if expected_token.map_or(false, |token| memory.space.token() != token) {
             return PageFault::Invalid;
         }
-        memory.space.prepare_page_fault(vpn, access)
+        memory.space.prepare_page_fault(vpn, access, user_read)
     };
     match prepared {
         PreparedFault::Done(fault) => fault,
@@ -837,7 +852,8 @@ pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault 
     }
     let vpn = VirtPageNum(stval / PAGE_SIZE);
     let process = crate::task::current_process();
-    fault_process_page(&process, None, vpn, access, false)
+    let user_read = cfg!(feature = "shared_zero_page") && access == MapPermission::R;
+    resolve_page_fault(&process, None, vpn, access, false, user_read)
 }
 
 pub fn remap_test() {

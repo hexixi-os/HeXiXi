@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::elf::ElfImage;
 use super::memory_set::{AddressSpaceTlb, TlbBatch};
-use super::resident::{alloc_page, ResidentPage};
+use super::resident::{alloc_page, shared_zero_page, ResidentPage};
 use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
 use crate::{config::PAGE_SIZE, fs::{self, OpenFile}, sync::IrqSpinLock};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -482,10 +482,17 @@ impl VmaSpace {
         let Some(first) = vpns.next() else { return Vec::new() };
         let remaining: Vec<_> = vpns.collect();
         let mut retired = Vec::with_capacity(remaining.len() + 1);
-        for vpn in core::iter::once(first).chain(remaining) {
-            table.unmap_and_reclaim(vpn, tables);
+        let mut remaining = remaining.into_iter();
+        let mut next = Some(first);
+        while let Some(vpn) = next {
+            table.unmap_leaf(vpn);
             flush.record(vpn);
             retired.push(self.pages.remove(&vpn).unwrap().frame);
+            // Sorted VPNs share a leaf until either directory index changes.
+            next = remaining.next();
+            if next.map_or(true, |n| n.indexes()[..2] != vpn.indexes()[..2]) {
+                table.reclaim_empty_path(vpn, tables);
+            }
         }
         retired
     }
@@ -526,6 +533,7 @@ impl VmaSpace {
         table: &mut PageTable,
         vpn: VirtPageNum,
         access: MapPermission,
+        user_read: bool,
         tlb: &AddressSpaceTlb,
     ) -> PreparedFault {
         let (start, area) = match Self::covering(&self.areas, vpn) {
@@ -535,6 +543,11 @@ impl VmaSpace {
         let permissions = area.permissions;
         if let Some(page) = self.pages.get_mut(&vpn) {
             return PreparedFault::Done(page.write_fault(table, vpn, permissions, access, tlb));
+        }
+        if user_read && !area.locked && matches!(area.backing, VmaBacking::Anonymous) {
+            if let Some(page) = shared_zero_page() {
+                return PreparedFault::Done(self.finish_fault(table, vpn, access, page, tlb));
+            }
         }
         let offset = (vpn.0 - start.0) * PAGE_SIZE;
         if area.backing.needs_unlocked_load() {
@@ -779,6 +792,23 @@ impl VmaSpace {
                 ino,
             );
         }
+    }
+
+    // Population skips present PTEs. Both mlock and MLOCK_ONFAULT must cover
+    // existing zero pages under the same address-space lock as set_locked.
+    pub(super) fn materialize_zero_pages(
+        &mut self,
+        table: &mut PageTable,
+        range: Range<VirtPageNum>,
+        tlb: &AddressSpaceTlb,
+    ) -> SysResult<()> {
+        for (&vpn, page) in self.pages.range_mut(range) {
+            if page.is_zero_page() {
+                let permissions = Self::covering(&self.areas, vpn).unwrap().1.permissions;
+                page.materialize(table, vpn, permissions, tlb).map_err(|_| Errno::ENOMEM)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn set_locked(&mut self, range: Range<VirtPageNum>, locked: bool) {

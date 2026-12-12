@@ -6,6 +6,20 @@ use super::frame_allocator::frame_alloc_uninit;
 use super::memory_set::AddressSpaceTlb;
 use crate::config::PAGE_SIZE;
 use alloc::sync::Arc;
+use lazy_static::lazy_static;
+
+lazy_static! {
+    // Keep a permanent owner so make_writable can never upgrade this frame in place.
+    static ref ZERO_FRAME: Option<Arc<FrameTracker>> = frame_alloc().map(Arc::new);
+}
+
+pub(super) fn init_zero_page() {
+    lazy_static::initialize(&ZERO_FRAME);
+}
+
+pub(super) fn shared_zero_page() -> Option<ResidentPage> {
+    ZERO_FRAME.as_ref().map(|frame| ResidentPage::new(frame.clone(), true))
+}
 
 pub(super) fn alloc_page() -> Result<Arc<FrameTracker>, PageFault> {
     frame_alloc().map(Arc::new).ok_or(PageFault::Invalid)
@@ -18,6 +32,10 @@ pub(super) struct ResidentPage {
 }
 
 impl ResidentPage {
+    pub(super) fn is_zero_page(&self) -> bool {
+        ZERO_FRAME.as_ref().map_or(false, |zero| Arc::ptr_eq(zero, &self.frame))
+    }
+
     pub(super) fn new(frame: Arc<FrameTracker>, copy_on_write: bool) -> Self {
         Self {
             frame,
@@ -96,13 +114,23 @@ impl ResidentPage {
             }
             return PageFault::Invalid;
         }
-        let retired = match self.make_writable() {
-            Ok(retired) => retired,
-            Err(fault) => return fault,
-        };
+        match self.materialize(table, vpn, permissions, tlb) {
+            Ok(()) => PageFault::Resolved,
+            Err(fault) => fault,
+        }
+    }
+
+    pub(super) fn materialize(
+        &mut self,
+        table: &mut PageTable,
+        vpn: VirtPageNum,
+        permissions: MapPermission,
+        tlb: &AddressSpaceTlb,
+    ) -> Result<(), PageFault> {
+        let retired = self.make_writable()?;
         table.remap(vpn, self.frame.ppn, self.flags(permissions));
         tlb.flush_page(vpn);
         drop(retired);
-        PageFault::Resolved
+        Ok(())
     }
 }

@@ -21,9 +21,14 @@ const MADV_REMOVE: usize = 9;
 fn syscall(number: usize, args: [usize; 6]) -> isize {
     let result;
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") number, inlateout("a0") args[0] => result,
             in("a1") args[1], in("a2") args[2], in("a3") args[3],
             in("a4") args[4], in("a5") args[5]);
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") number, inlateout("$a0") args[0] => result,
+            in("$a1") args[1], in("$a2") args[2], in("$a3") args[3],
+            in("$a4") args[4], in("$a5") args[5]);
     }
     result
 }
@@ -126,6 +131,120 @@ fn check_mlock_populates_adjacent_page() {
     assert_eq!(munmap(addr, 2 * PAGE), 0);
 }
 
+fn free_frames() -> isize {
+    let fd = open("/proc/page_cache\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let mut buf = [0; 1024];
+    let n = read(fd as usize, &mut buf);
+    assert!(n > 0);
+    assert_eq!(close(fd as usize), 0);
+    core::str::from_utf8(&buf[..n as usize]).unwrap().lines()
+        .find_map(|line| line.strip_prefix("free_frames="))
+        .unwrap().parse().unwrap()
+}
+
+fn check_zero_lock(on_fault: bool) {
+    const N: usize = 128;
+    let addr = mmap(0, N * PAGE, READ | WRITE, PRIVATE | ANONYMOUS, -1, 0);
+    assert!(addr > 0);
+    let addr = addr as usize;
+    let mut resident = [0u8; N];
+    let mincore = [addr, N * PAGE, resident.as_mut_ptr() as usize, 0, 0, 0];
+    let before = free_frames();
+    for i in 0..N / 2 {
+        assert_eq!(load(addr + i * PAGE), 0);
+    }
+    let scanned = free_frames();
+    assert_eq!(syscall(284, [addr, N * PAGE, on_fault as usize, 0, 0, 0]), 0);
+    let locked = free_frames();
+    assert_eq!(syscall(232, mincore), 0);
+    assert!(resident[..N / 2].iter().all(|&v| v == 1));
+    assert!(resident[N / 2..].iter().all(|&v| v == u8::from(!on_fault)));
+    for i in N / 2..N {
+        assert_eq!(load(addr + i * PAGE), 0);
+    }
+    let ready = free_frames();
+    for i in 0..N {
+        store(addr + i * PAGE, i as u8);
+    }
+    let written = free_frames();
+    println!("zero-lock onfault={} read={} lock={} touch={} write={}",
+        on_fault, before - scanned, scanned - locked, locked - ready, ready - written);
+    // Allow small global allocator fluctuations, never a deferred half-range of COW faults.
+    assert!(before - ready >= N as isize - 8);
+    assert!((ready - written).abs() <= 8);
+    assert_eq!(madvise(addr, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(munmap(addr, N * PAGE), 0);
+}
+
+fn check_zero_isolation() {
+    let a = mmap(0, PAGE, READ, PRIVATE | ANONYMOUS, -1, 0);
+    let b = mmap(0, PAGE, READ | WRITE, PRIVATE | ANONYMOUS, -1, 0);
+    assert!(a > 0 && b > 0);
+    let (a, b) = (a as usize, b as usize);
+    assert_eq!((load(a), load(b)), (0, 0));
+    assert_eq!(mprotect(a, PAGE, READ | WRITE), 0);
+    store(a, 42);
+    assert_eq!((load(a), load(b)), (42, 0));
+    let mut resident = 0u8;
+    let mincore = [a, PAGE, &mut resident as *mut u8 as usize, 0, 0, 0];
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), 0);
+    assert_eq!(syscall(232, mincore), 0);
+    assert_eq!(resident, 0);
+    assert_eq!(load(a), 0);
+    assert_eq!(syscall(232, mincore), 0);
+    assert_eq!(resident, 1);
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    assert_eq!(syscall(63, [fd as usize, b, 1, 0, 0, 0]), 1);
+    assert_eq!((load(a), load(b)), (0, b'A'));
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(munmap(a, PAGE), 0);
+    assert_eq!(munmap(b, PAGE), 0);
+}
+
+fn map_anon(addr: usize, len: usize) {
+    let flags = PRIVATE | ANONYMOUS | FIXED_NOREPLACE;
+    assert_eq!(mmap(addr, len, READ | WRITE, flags, -1, 0), addr as isize);
+}
+
+fn check_leaf_unmap() {
+    let base = 0x3000_0000;
+    let leaf = 512 * PAGE;
+    // Single page, full leaf, and a final group of just one page.
+    for len in [PAGE, leaf, leaf + PAGE] {
+        map_anon(base, len);
+        for offset in (0..len).step_by(PAGE) {
+            store(base + offset, b'X');
+        }
+        assert_eq!(munmap(base, len), 0);
+        map_anon(base, len);
+        for offset in (0..len).step_by(PAGE) {
+            assert_eq!(load(base + offset), 0);
+        }
+        assert_eq!(munmap(base, len), 0);
+    }
+
+    // Leave one live PTE in each outer leaf and empty the sparse middle leaf.
+    let len = 2 * leaf;
+    let end = base + PAGE + len;
+    let offsets = [leaf - PAGE, leaf, leaf + 7 * PAGE, 2 * leaf];
+    map_anon(base, len + 2 * PAGE);
+    store(base, b'L');
+    store(end, b'R');
+    for offset in offsets {
+        store(base + offset, b'X');
+    }
+    assert_eq!(munmap(base + PAGE, len), 0);
+    assert_eq!((load(base), load(end)), (b'L', b'R'));
+    map_anon(base + PAGE, len);
+    for offset in offsets {
+        assert_eq!(load(base + offset), 0);
+    }
+    assert_eq!((load(base), load(end)), (b'L', b'R'));
+    assert_eq!(munmap(base, len + 2 * PAGE), 0);
+}
+
 fn check_fixed_remap() {
     const MAY_MOVE: usize = 1;
     const REMAP_FIXED: usize = 2;
@@ -144,6 +263,29 @@ fn check_fixed_remap() {
     );
     assert_eq!((load(target), load(target + PAGE)), (b'A', b'B'));
     assert_eq!(munmap(target, 2 * PAGE), 0);
+
+    // Shrink a sparse source, then replace a populated target in the same leaf.
+    map_anon(source, 5 * PAGE);
+    store(source, b'A');
+    store(source + 2 * PAGE, b'C');
+    store(source + 3 * PAGE, b'D');
+    store(source + 4 * PAGE, b'E');
+    assert_eq!(syscall(216, [source, 5 * PAGE, 3 * PAGE, 0, 0, 0]), source as isize);
+    assert_eq!((load(source), load(source + 2 * PAGE)), (b'A', b'C'));
+    let dest = source + 3 * PAGE;
+    map_anon(dest, 3 * PAGE);
+    for i in 0..3 {
+        assert_eq!(load(dest + i * PAGE), 0);
+        store(dest + i * PAGE, b'X');
+    }
+    assert_eq!(
+        syscall(216, [source, 3 * PAGE, 3 * PAGE, MAY_MOVE | REMAP_FIXED, dest, 0]),
+        dest as isize
+    );
+    assert_eq!((load(dest), load(dest + PAGE), load(dest + 2 * PAGE)), (b'A', 0, b'C'));
+    map_anon(source, 3 * PAGE);
+    assert_eq!((load(source), load(source + 2 * PAGE)), (0, 0));
+    assert_eq!(munmap(source, 6 * PAGE), 0);
 }
 
 fn load(addr: usize) -> u8 {
@@ -161,6 +303,7 @@ fn clone_with_clear_tid(addr: usize) -> isize {
     let tid;
     unsafe {
         // The child exits from assembly without accessing its supplied stack.
+        #[cfg(target_arch = "riscv64")]
         asm!(
             "ecall",
             "bnez a0, 2f",
@@ -171,6 +314,18 @@ fn clone_with_clear_tid(addr: usize) -> isize {
             inlateout("a0") CLONE_FLAGS => tid,
             in("a1") stack_top, in("a2") 0usize, in("a3") 0usize, in("a4") addr,
             inlateout("a7") 220usize => _,
+        );
+        #[cfg(target_arch = "loongarch64")]
+        asm!(
+            "syscall 0",
+            "bnez $a0, 2f",
+            "li.w $a7, 93",
+            "syscall 0",
+            "break 0",
+            "2:",
+            inlateout("$a0") CLONE_FLAGS => tid,
+            in("$a1") stack_top, in("$a2") 0usize, in("$a3") addr, in("$a4") 0usize,
+            inlateout("$a7") 220usize => _,
         );
     }
     tid
@@ -200,9 +355,17 @@ fn expect_signal(addr: usize, write_access: bool, signal: i32) {
 
 #[no_mangle]
 fn main() -> i32 {
+    #[cfg(target_arch = "riscv64")]
+    println!("mmap-vma arch=riscv64");
+    #[cfg(target_arch = "loongarch64")]
+    println!("mmap-vma arch=loongarch64");
     check_madvise_ranges();
     check_madvise_remove();
     check_mlock_populates_adjacent_page();
+    check_zero_isolation();
+    check_zero_lock(false);
+    check_zero_lock(true);
+    println!("mmap-vma-zero-ok");
     let dir = open("/\0", OpenFlags::RDONLY);
     assert!(dir >= 0);
     assert_eq!(mmap(0, PAGE, READ, PRIVATE, dir, 0), -19);
@@ -391,7 +554,10 @@ fn main() -> i32 {
         "thread exit cleared TID through a private file mapping"
     );
     assert_eq!(load(mirror), b'B');
+    println!("mmap-vma-clear-tid-ok");
+    check_leaf_unmap();
     check_fixed_remap();
+    println!("mmap-vma-leaf-unmap-ok");
     println!("mmap-vma-test-ok");
     0
 }

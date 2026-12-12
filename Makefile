@@ -21,6 +21,7 @@ LA_TARGET := loongarch64-unknown-none-softfloat
 LA_TOOLCHAIN ?= 1.98.1
 LA_KERNEL_OUT ?= kernel-la
 LA_FEATURES := oscomp_runner $(if $(filter 1,$(SMP)),smp) $(if $(filter 1,$(SCHED_SWITCH_STATS)),sched_switch_stats) $(if $(filter 1,$(LOCKDEP)),lockdep)
+LA_FEATURES += $(if $(filter 1,$(SHARED_ZERO_PAGE)),shared_zero_page)
 
 kernel-la:
 	cd user && RUSTC_BOOTSTRAP=user_lib cargo +$(LA_TOOLCHAIN) build --locked --release --target $(LA_TARGET) --bin oscomp_runner
