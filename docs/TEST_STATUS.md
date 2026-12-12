@@ -593,6 +593,37 @@ QEMU 11.1.3，1 核、1 GiB。使用本地 PR-41 归档内核的同原盘复测�
 
 四核故障的原始对照、FP 干扰与冷启动探针在 `~/oscomp-work/pr42.QvGqUD`。最终源码的构建、专项和原盘记录在 `~/oscomp-work/pr42-serial.EGpTT1`，其中 `status` 记录退出码，`kernels.sha256` 记录内核摘要，`case-summary.txt` 保留逐例差异。
 
+### PR-48 双架构低内存回收（2026-12-12）
+
+`5ac302f3` 上的 **32,000 页上限确实使 LA64 压力不足**。未修改探针时 RV64 回收 1,091 页，LA64 在回收增长断言处失败。只加诊断后，LA64 写满预算仍比低水位多 23,090 个空闲帧。分批施压后双架构共 6/6 通过。**RV64 fork OOM 回归仍阻塞整体验收**，见下方独立修复项。
+
+Linux 容器，QEMU 10.0.2，动态页缓存，四核。RV64 用 128 MiB、Rust nightly-2022-08-05、GCC 12.2.0 / glibc 2.36、`adaptive`。LA64 用 256 MiB、Rust 1.98.1、Zig 0.15.2 / musl、`lru`。`LA64_CC` 指向执行 `zig cc -target loongarch64-linux-musl "$@"` 的脚本。两端均静态链接 pthread。
+
+| 阶段 | 架构 | 预热空闲帧 | min / low | 预算 / 实触页 | 压力后空闲帧 | 回收增量（页） | 容量（页） | 通过 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 仅加诊断 | RV64 | 27,258 | 603 / 1,811 | 25,703 / 25,703 | 1,811 | 1,098 | 15,095 → 256 | 1/1 |
+| 仅加诊断 | LA64 | 59,929 | 1,254 / 3,763 | 32,000 / 32,000 | 26,853 | 0 | 16,384 → 16,384 | 0/1 |
+| 最终 1–3 轮 | RV64 | 27,260 | 603 / 1,811 | 26,401 / 24,832 | 1,816 | 231 | 15,095 → 276 | 3/3 |
+| 最终 1–3 轮 | LA64 | 59,929 | 1,254 / 3,763 | 58,419 / 54,528 | 3,768 | 200 | 16,384 → 266 | 3/3 |
+
+每架构三次独立启动的表内读数相同。六轮均有 `page-cache-reclaim-ok` 和 `Idle process exit with exit_code 0`，脚本退出码均为 0，无 panic 或超时。`direct_reclaims` 累计淘汰的页数，回收后空闲帧可以回升至低水位以上。探针每批最多写 256 页，每批后重读统计，为下一批、页表和元数据、最低水位以上的余量各留一批空间。另用临时副本限制预算为 257 页，实触 257 页后报 `budget-exhausted`，原断言失败，脚本退出码为 1。
+
+```bash
+logs=$(mktemp -d)
+for n in 1 2 3; do
+    ARCH=riscv64 QEMU_MEM=128M QEMU_SMP=4 bash tools/oscomp/test_page_cache_reclaim.sh "$logs/final-rv-$n.log"
+    ARCH=loongarch64 QEMU_MEM=256M QEMU_SMP=4 bash tools/oscomp/test_page_cache_reclaim.sh "$logs/final-la-$n.log"
+done
+WORK="$logs/fork-final" bash tools/oscomp/test_fork_cow.sh
+```
+
+本机归档在 `.logs/pr48-5ac302f3/runs/`，原版、仅加诊断和最终串口分别为 `baseline-*.log`、`diagnostic-*.log`、`final-*.log`。同名 `.build` 和 `.rc` 记录构建及脚本退出码。
+
+#### 独立内核修复项（本次未改内核）
+
+- **fork 内存不足回滚**。RV64 默认单核 128 MiB，工作副本 4 次和干净的 `5ac302f3` 1 次均在 `fork-cow-isolation-ok` 后耗尽帧。`fork-final.trace` 和 `fork-pristine.trace` 指向 `MemorySet::fork`（`memory_set.rs:625`）的 `data_frames.insert`。BTreeMap 节点分配 368 字节失败，触发 `heap_allocator.rs:88` panic。建议让子映射元数据分配失败可返回 `ENOMEM`，回滚已建子映射。验收需两次失败后父页仍可读写，释放压力后再次 fork 成功，出现 `fork-cow-oom-ok`、`fork-cow-test-ok` 并正常退出。本次均未达到。
+- **并发 openat 重复分配描述符**。RV64 试跑在预热前偶发 `worker pread` 返回 `EBADF`。同步四线程打开文件后，在任何关闭前记录到 `4 4 4 3`（`fd-diagnostic-rv-1.log`）。`sys_openat` 选槽与安装分两次加锁，中间槽位仍为空。建议选槽时预留并在错误路径释放，验证同时存活的描述符互异且可独立关闭。探针改由主线程预先分别打开文件，同步复测得到 `3 4 5 6`（`fd-preopen-rv-1.log`），保留四线程并发读取和数据校验。
+
 ## 3. 关键性能基准（RISC-V64 单核）
 
 | 场景 | 基线 | 当前 |

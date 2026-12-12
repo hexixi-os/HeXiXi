@@ -13,6 +13,7 @@ enum {
     PAGE_SIZE = 4096,
     FILE_PAGES = 2048, // 8 MiB backing file
     READ_WORKERS = 4,
+    BATCH_PAGES = 256,
 };
 
 struct cache_stats {
@@ -23,6 +24,7 @@ struct cache_stats {
     unsigned long inactive;
     unsigned long direct_reclaims;
     unsigned long free_frames;
+    unsigned long wmark_min;
     unsigned long wmark_low;
     unsigned long hits;
     unsigned long misses;
@@ -64,6 +66,7 @@ static struct cache_stats read_proc_stats(void)
             else if (strcmp(line, "inactive_pages") == 0) st.inactive = val;
             else if (strcmp(line, "direct_reclaims") == 0) st.direct_reclaims = val;
             else if (strcmp(line, "free_frames") == 0) st.free_frames = val;
+            else if (strcmp(line, "wmark_min") == 0) st.wmark_min = val;
             else if (strcmp(line, "wmark_low") == 0) st.wmark_low = val;
             else if (strcmp(line, "hits") == 0) st.hits = val;
             else if (strcmp(line, "misses") == 0) st.misses = val;
@@ -73,11 +76,16 @@ static struct cache_stats read_proc_stats(void)
     return st;
 }
 
+struct reader {
+    unsigned id;
+    int fd;
+};
+
 static void *reader_worker(void *arg)
 {
-    unsigned id = (unsigned)(uintptr_t)arg;
-    int fd = open("bulk.bin", O_RDONLY);
-    check(fd >= 0, "worker open bulk.bin");
+    const struct reader *reader = arg;
+    unsigned id = reader->id;
+    int fd = reader->fd;
     unsigned char buf[PAGE_SIZE];
     // Read overlapping hot pages and distinct cold pages concurrently across shards.
     for (unsigned round = 0; round < 3; ++round) {
@@ -121,9 +129,16 @@ int main(void)
     close(fd);
 
     // 3. Multi-core concurrent shard reads.
+    // Give each reader its own descriptor before starting concurrent pread calls.
+    struct reader readers[READ_WORKERS];
     pthread_t workers[READ_WORKERS];
+    for (unsigned i = 0; i < READ_WORKERS; ++i) {
+        readers[i].id = i;
+        readers[i].fd = open("bulk.bin", O_RDONLY);
+        check(readers[i].fd >= 0, "worker open bulk.bin");
+    }
     for (unsigned i = 0; i < READ_WORKERS; ++i)
-        check(pthread_create(&workers[i], NULL, reader_worker, (void *)(uintptr_t)i) == 0, "pthread_create");
+        check(pthread_create(&workers[i], NULL, reader_worker, &readers[i]) == 0, "pthread_create");
     for (unsigned i = 0; i < READ_WORKERS; ++i)
         check(pthread_join(workers[i], NULL) == 0, "pthread_join");
 
@@ -133,25 +148,43 @@ int main(void)
     check(warm.resident > 256, "resident pages exceeded 256 in dynamic mode");
     check(warm.active > 0, "active pages populated");
 
-    // 4. Allocate anonymous pages until free_frames dips below wmark_low, forcing direct reclaim.
-    size_t target_pages = warm.free_frames > warm.wmark_low
-                              ? (warm.free_frames - warm.wmark_low + 256)
-                              : 512;
-    // LA64's 256 MiB guest has roughly twice the allocator pool of RV64's 128 MiB guest.
-    if (target_pages > 32000)
-        target_pages = 32000;
+    // 4. Bound total pressure by the warm snapshot, even if reclaim frees more frames.
+    check(warm.wmark_min > 0 && warm.wmark_low > warm.wmark_min, "valid frame watermarks");
+    check(warm.free_frames > warm.wmark_min && warm.free_frames - warm.wmark_min > BATCH_PAGES,
+          "enough free frames for pressure above minimum reserve");
+    size_t target_pages = warm.free_frames - warm.wmark_min - BATCH_PAGES;
+    check(target_pages <= SIZE_MAX / PAGE_SIZE, "pressure mapping size");
+    fprintf(stderr, "page-cache-reclaim-warm free_frames=%lu wmark_min=%lu wmark_low=%lu planned=%zu capacity=%lu\n",
+            warm.free_frames, warm.wmark_min, warm.wmark_low, target_pages, warm.capacity);
     size_t alloc_bytes = target_pages * PAGE_SIZE;
-    unsigned char *anon = mmap(NULL, alloc_bytes, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    volatile unsigned char *anon = mmap(NULL, alloc_bytes, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(anon != MAP_FAILED, "mmap anonymous pressure");
-    for (size_t p = 0; p < target_pages; ++p) {
-        anon[p * PAGE_SIZE] = (unsigned char)(p ^ 0xa5);
+    size_t touched = 0;
+    struct cache_stats after = read_proc_stats();
+    const char *stop = "budget-exhausted";
+    while (touched < target_pages) {
+        // Allow for the next batch, page tables and metadata, and one spare batch.
+        if (after.free_frames <= after.wmark_min ||
+            after.free_frames - after.wmark_min < 3 * BATCH_PAGES) {
+            stop = "min-reserve";
+            break;
+        }
+        size_t end = target_pages - touched > BATCH_PAGES ? touched + BATCH_PAGES : target_pages;
+        for (; touched < end; ++touched)
+            anon[touched * PAGE_SIZE] = (unsigned char)(touched ^ 0xa5);
+        after = read_proc_stats();
+        if (after.direct_reclaims > warm.direct_reclaims && after.capacity < warm.capacity) {
+            stop = "reclaimed";
+            break;
+        }
     }
 
-    struct cache_stats after = read_proc_stats();
+    fprintf(stderr, "page-cache-reclaim-after touched=%zu free_frames=%lu capacity=%lu direct_reclaims_delta=%lu stop=%s\n",
+            touched, after.free_frames, after.capacity, after.direct_reclaims - warm.direct_reclaims, stop);
+    check(munmap((void *)anon, alloc_bytes) == 0, "munmap anonymous pressure");
     check(after.direct_reclaims > warm.direct_reclaims, "direct reclaim triggered under memory pressure");
     check(after.capacity < warm.capacity, "dynamic capacity shrank under memory pressure");
-    check(munmap(anon, alloc_bytes) == 0, "munmap anonymous pressure");
 
     printf("page-cache-reclaim-ok shards=%lu warm_cap=%lu warm_res=%lu active=%lu after_cap=%lu after_res=%lu direct_reclaims=%lu hits=%lu misses=%lu\n",
            warm.shards, warm.capacity, warm.resident, warm.active,
