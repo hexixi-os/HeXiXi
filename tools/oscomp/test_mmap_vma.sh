@@ -50,7 +50,7 @@ truncate -s 32M "$tmp/disk.img"
 mkfs.ext4 -q -F -b 4096 -d "$tmp/root" "$tmp/disk.img"
 
 timeout --kill-after=5 "${QEMU_TIMEOUT:-30}" "${QEMU:-qemu-system-$arch}" \
-    -machine virt -smp 1 -m "$memory" -nographic "${platform[@]}" -kernel "$KERNEL" -no-reboot \
+    -machine virt -smp "${QEMU_SMP:-1}" -m "$memory" -nographic "${platform[@]}" -kernel "$KERNEL" -no-reboot \
     -drive "file=$tmp/disk.img,if=none,format=raw,id=x0" \
     -device "$device" \
     < /dev/null > "$log" 2>&1 || die "QEMU 未正常退出（状态 $?），见 $log"
@@ -58,6 +58,9 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-30}" "${QEMU:-qemu-system-$arch}" \
 if grep -aiqE 'panic|\[kfault\]|terminating on signal' "$log" || \
    ! grep -aqF "mmap-vma arch=$arch" "$log" || \
    ! grep -aqF 'mmap-vma-clear-tid-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-vmlck-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-memlock-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-mlockall-ok' "$log" || \
    ! grep -aqF 'mmap-vma-zero-ok' "$log" || \
    ! grep -aqF 'mmap-vma-test-ok' "$log" || \
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then

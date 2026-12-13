@@ -13,6 +13,9 @@ const WRITE: usize = 2;
 const SHARED: usize = 1;
 const PRIVATE: usize = 2;
 const ANONYMOUS: usize = 0x20;
+const MADV_DONTFORK: usize = 10;
+const MADV_DOFORK: usize = 11;
+const MADV_WIPEONFORK: usize = 18;
 const WORKING_SET: usize = 40 * 1024 * 1024;
 
 static mut DATA: u8 = 37;
@@ -48,6 +51,16 @@ fn mmap(len: usize, flags: usize) -> usize {
 
 fn read_only(page: usize) {
     assert_eq!(syscall(226, [page, PAGE, READ, 0, 0, 0]), 0);
+}
+
+fn advise(addr: usize, len: usize, advice: usize) {
+    assert_eq!(syscall(233, [addr, len, advice, 0, 0, 0]), 0);
+}
+
+fn mincore(addr: usize) -> (isize, u8) {
+    let mut resident = 0u8;
+    let result = syscall(232, [addr, PAGE, &mut resident as *mut u8 as usize, 0, 0, 0]);
+    (result, resident)
 }
 
 fn get(addr: usize) -> u8 {
@@ -155,7 +168,6 @@ fn verify_isolation() {
 
 fn verify_mixed_vma_fork() {
     const FIXED: usize = 0x10;
-    const MADV_WIPEONFORK: usize = 18;
     // Resident private pages straddle a lazy page, then shared | hole | lazy | wipe.
     let base = mmap(7 * PAGE, PRIVATE);
     let private = base + 2 * PAGE;
@@ -189,6 +201,170 @@ fn verify_mixed_vma_fork() {
     assert_eq!(get(shared), 55);
     assert_eq!(get(wipe), 33);
     assert_eq!(syscall(215, [base, 7 * PAGE, 0, 0, 0, 0]), 0);
+}
+
+fn verify_dontfork() {
+    let base = mmap(4 * PAGE, PRIVATE);
+    let written = base + PAGE;
+    let lazy = base + 2 * PAGE;
+    let last = base + 3 * PAGE;
+    put(base, 1);
+    put(written, 2);
+    put(last, 4);
+    advise(written, 2 * PAGE, MADV_DONTFORK);
+    assert_eq!(mincore(written), (0, 1));
+    assert_eq!(mincore(lazy), (0, 0));
+
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(
+            (mincore(written).0, mincore(lazy).0),
+            (-12, -12),
+            "DONTFORK mincore (written, lazy)"
+        );
+        assert_eq!((get(base), get(last)), (1, 4));
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    assert_eq!((get(base), get(written), get(last)), (1, 2, 4));
+    assert_eq!(mincore(lazy), (0, 0));
+
+    read_only(lazy);
+    // Restoring permissions may merge the middle pages, but not the sentinels.
+    assert_eq!(syscall(226, [lazy, PAGE, READ | WRITE, 0, 0, 0]), 0);
+    advise(written, PAGE, MADV_DOFORK);
+    advise(written, 0, MADV_DONTFORK);
+    advise(lazy, 0, MADV_DOFORK);
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(get(written), 2);
+        assert_eq!(mincore(lazy).0, -12);
+        put(written, 22);
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    assert_eq!(get(written), 2);
+
+    // A single mremap cannot represent two different inheritance policies.
+    assert_eq!(syscall(216, [written, 2 * PAGE, 2 * PAGE, 0, 0, 0]), -14);
+    put(lazy, 3);
+    let dest = mmap(PAGE, PRIVATE);
+    const MAYMOVE_FIXED: usize = 1 | 2;
+    assert_eq!(
+        syscall(216, [lazy, PAGE, PAGE, MAYMOVE_FIXED, dest, 0]),
+        dest as isize
+    );
+    assert_eq!(mincore(lazy).0, -12);
+    advise(written, PAGE, MADV_WIPEONFORK);
+    advise(written, PAGE, MADV_DONTFORK);
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(mincore(dest).0, -12);
+        assert_eq!(mincore(written).0, -12);
+        assert_eq!((get(base), get(last)), (1, 4));
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    advise(written, PAGE, MADV_DOFORK);
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(mincore(written), (0, 0));
+        assert_eq!(get(written), 0);
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    assert_eq!((get(written), get(dest)), (2, 3));
+    assert_eq!(syscall(215, [dest, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(215, [base, 4 * PAGE, 0, 0, 0, 0]), 0);
+}
+
+fn verify_dontfork_backings() {
+    let fd = open("fork-cow-leaf\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let shared = mmap(PAGE, SHARED);
+    put(shared, 42);
+    let file = |flags| {
+        let addr = syscall(222, [0, PAGE, READ, flags, fd as usize, 0]);
+        assert!(addr > 0);
+        addr as usize
+    };
+    for (addr, value) in [(shared, 42), (file(PRIVATE), 0x7f), (file(SHARED), 0x7f)] {
+        assert_eq!(get(addr), value);
+        advise(addr, PAGE, MADV_DONTFORK);
+        let pid = fork();
+        if pid == 0 {
+            assert_eq!(mincore(addr).0, -12);
+            exit(0);
+        }
+        assert_eq!(child_status(pid), 0);
+        assert_eq!(get(addr), value);
+        advise(addr, PAGE, MADV_DOFORK);
+        let pid = fork();
+        if pid == 0 {
+            assert_eq!(get(addr), value);
+            exit(0);
+        }
+        assert_eq!(child_status(pid), 0);
+        assert_eq!(syscall(215, [addr, PAGE, 0, 0, 0, 0]), 0);
+    }
+    assert_eq!(close(fd as usize), 0);
+}
+
+fn verify_dontfork_shmat_boundary() {
+    const SHM_REMAP: usize = 0o40000;
+    let base = mmap(3 * PAGE, PRIVATE);
+    let shm = base + PAGE;
+    let id = syscall(194, [0, 2 * PAGE, 0o600, 0, 0, 0]);
+    assert!(id >= 0);
+    assert_eq!(syscall(196, [id as usize, shm, SHM_REMAP, 0, 0, 0]), shm as isize);
+    assert_eq!(syscall(195, [id as usize, 0, 0, 0, 0, 0]), 0);
+    put(shm, 7);
+    // Partial and full overlap must keep the SysV attachment intact.
+    for len in [2 * PAGE, 3 * PAGE] {
+        advise(base, len, MADV_DONTFORK);
+        let pid = fork();
+        if pid == 0 {
+            assert_eq!(mincore(base).0, -12);
+            assert_eq!((mincore(shm).0, mincore(shm + PAGE).0), (0, 0));
+            assert_eq!(get(shm), 7);
+            assert_eq!(syscall(197, [shm, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(mincore(shm).0, -12);
+            exit(0);
+        }
+        assert_eq!(child_status(pid), 0);
+        assert_eq!(get(shm), 7);
+    }
+    assert_eq!(syscall(197, [shm, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(215, [base, PAGE, 0, 0, 0, 0]), 0);
+}
+
+fn verify_dontfork_existing_cow() {
+    let addr = mmap(PAGE, PRIVATE);
+    put(addr, 41);
+    let mut sync = [0; 2];
+    assert_eq!(pipe(&mut sync), 0);
+    let old = fork();
+    assert!(old >= 0);
+    if old == 0 {
+        close(sync[1] as usize);
+        assert_eq!(read(sync[0] as usize, &mut [0]), 1);
+        assert_eq!(get(addr), 41);
+        exit(0);
+    }
+    close(sync[0] as usize);
+    advise(addr, PAGE, MADV_DONTFORK);
+    let pid = fork();
+    if pid == 0 {
+        assert_eq!(mincore(addr).0, -12);
+        exit(0);
+    }
+    assert_eq!(child_status(pid), 0);
+    put(addr, 42);
+    assert_eq!(get(addr), 42);
+    assert_eq!(write(sync[1] as usize, &[1]), 1);
+    close(sync[1] as usize);
+    assert_eq!(child_status(old), 0);
+    assert_eq!(syscall(215, [addr, PAGE, 0, 0, 0, 0]), 0);
 }
 
 fn fork_exec() {
@@ -374,6 +550,11 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     } else {
         verify_isolation();
         verify_mixed_vma_fork();
+        verify_dontfork();
+        verify_dontfork_backings();
+        verify_dontfork_shmat_boundary();
+        verify_dontfork_existing_cow();
+        println!("fork-cow-dontfork-ok");
         verify_signal_context_isolation();
         verify_wait_copyout();
         verify_fork_after_thread_exit();

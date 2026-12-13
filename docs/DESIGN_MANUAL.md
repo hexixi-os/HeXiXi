@@ -461,6 +461,7 @@ pub enum VmaBacking {
         file: Arc<dyn OpenFile>,
         offset: usize,
         shared: bool,
+        sysv: bool,
     },
     Executable {
         image: Arc<ElfImage>,
@@ -469,16 +470,28 @@ pub enum VmaBacking {
 }
 ```
 
-该抽象统一支撑了 `munmap` / `mprotect` 的任意区间 VMA 拆分与权限修改、相邻匿名私有 VMA 在权限/锁定/`wipe_on_fork` 一致时的自动合并（PR-44）、`mremap` 原地扩缩/搬迁（含 `MREMAP_FIXED` 预分配与回滚）、共享文件截断后的跨 EOF `SIGBUS` 语义，以及 `madvise(MADV_REMOVE)` 打洞与共享页就地清零。PR-45a 将 `MemorySet`、`brk`、`mmap_top` 与 SysV 共享内存挂接记录拆分为独立的 `ProcessMemory` 锁（Level 3），使缺页、匿名 `mmap`/`munmap`/`mprotect`/`brk` 不再争抢 `ProcessControlBlockInner` 进程大锁。
+该抽象统一支撑了 `munmap` / `mprotect` 的任意区间 VMA 拆分与权限修改、相邻匿名私有 VMA 在权限、锁定状态、`dont_fork` 和 `wipe_on_fork` 一致时的自动合并（PR-44）、`mremap` 原地扩缩/搬迁（含 `MREMAP_FIXED` 预分配与回滚）、共享文件截断后的跨 EOF `SIGBUS` 语义，以及 `madvise(MADV_REMOVE)` 打洞与共享页就地清零。PR-45a 将 `MemorySet`、`brk`、`mmap_top` 与 SysV 共享内存挂接记录拆分为独立的 `ProcessMemory` 锁（Level 3），使缺页、匿名 `mmap`/`munmap`/`mprotect`/`brk` 不再争抢 `ProcessControlBlockInner` 进程大锁。
+- **映射继承（PR-56）** 在 `VmaSpace` 管理的 `mmap` 区，`MADV_DONTFORK`（10）按区间设置 `dont_fork`，`MADV_DOFORK`（11）只清除指定范围内的该标志。默认继承。拆分和搬迁保留标志，`mremap` 跨越不同继承设置时返回 `-EFAULT`。
+  - `shmat` 创建的文件 VMA 标记为 `sysv`，10 和 11 不改变其继承行为，确保映射和单独复制的 SysV 挂接记录一致。固定 `MapArea` 沿用原有复制规则，未实现按页控制继承。共享地址空间的线程继续使用同一份映射。
+- **锁页统计与全部解锁（PR-60）** `VmaSpace::locked_pages` 遍历互不重叠的 VMA，对 `locked` 段累加起止 VPN 之差。按需锁定涵盖未驻留页，重复锁定只计一次。部分解锁和解除映射后，统计随现存区间变化。`mincore` 单独反映驻留情况。
+  - `/proc/self/status`、`/proc/<pid>/status` 和线程的 `status` 都以目标进程的地址空间为准。procfs 在 `ProcessMemory` 锁内取页数，按 `PAGE_SIZE / 1024` 换算为 `VmLck` 的 kB 值，释放锁后再读进程与线程信息。各字段可能来自不同瞬间。
+  - `munlockall`（231）在地址空间锁内清除 VMA 和固定用户页的锁标志，保留映射、驻留页、内容、权限和继承属性。`fork` 子进程的锁标志初始为假。
+- **累计锁页额度（PR-61）** 同一地址空间的线程共用 `RLIMIT_MEMLOCK`。普通区域沿用 VMA 锁标志。固定用户栈在 `MapArea` 的 `FramedPage` 上记录锁标志，线程释放栈映射时一并释放。只统计带 U 的固定用户区，排除内核映射和 trap 上下文。`VmLck`、额度和全部解锁使用相同记录，遍历 VMA 和固定用户页，不扫描 PTE，不维护第二份累计值。
+  - `mlock` 和 `mlock2` 按页向外对齐。新增页数等于请求页数减去 `intersecting` 得到的已锁交集和已锁固定用户页。仅有效 `CAP_IPC_LOCK` 可豁免额度。无此能力时，非空请求遇到零软限额返回 `EPERM`，其余按软限额向下取整至整页，新增页超过剩余额度返回 `ENOMEM`。降低限额不撤销既有锁，解锁不受额度限制。
+  - 普通锁页按进程信息锁（L2）到地址空间锁（L3）的顺序预检，释放两把锁后逐页预填充。文件读取沿用两阶段缺页路径。提交时重新读取能力和额度，在同一次地址空间持锁期间复查覆盖和新增页数，完成已有共享零页的私有化后再设置标志。`MLOCK_ONFAULT` 跳过预填充，仍按整个区间计费。失败不新增锁标志，已经完成的预填充或私有化可能保留。
+  - `mremap` 对锁定区扩张检查净增页数。固定替换扣除目的区已锁交集，旧长度为零的共享别名保留源锁，按新增虚拟区间计费。超额在改动源和目的映射前返回 `EAGAIN`。缩小、移动及解映射后按实际留存的区间统计。扩张沿用原有按需分配路径。此项未实现 `mlockall`。
 - **`O(log V + K)` VMA 区间查询（PR-50，`VmaSpace::intersecting`）**：在保持 `BTreeMap<VirtPageNum, Vma>` 结构不变的前提下，通过 `covering(&self.areas, range.start)` 定位可能跨越查询左界的前驱起始键（无覆盖则直接取 `range.start`，空区间返回空迭代器），再以 `self.areas.range(start..range.end)` 按地址升序遍历所有相交段。`mapped_file_ranges`、`check_remove_mappings` 与 `madvise` 均复用该迭代器替代全前缀过滤，在大量离散 VMA 场景下将尾段查询由线性 `O(V)` 降至 `O(log V + K)`。
-- **按叶页表分组回收（PR-54，`PageTable::unmap_leaf`）**：`VmaSpace::unmap` 按升序收集同一张叶页表（512 页）内的所有待撤销页，逐页清零叶 PTE 后仅在叶页表切换或末尾执行一次判空与空中间页表回收，将对齐 512 页 / 4096 页的判空次数由 `512` / `4096` 次分别降至 `1` / `8` 次；旧数据帧与回收页表帧仍统一保留至 `TlbBatch::flush()` 完成后释放。
+- **顺序首次适配空洞查找（PR-58，`VmaSpace::find_vacant`）**：保留 `MemorySet::find_vacant(start, pages)` 原有接口、`checked_add` 溢出校验、`USER_END` 上界、固定 `MapArea` 排除及 `mmap_top`／提示地址／回退语义，不引入额外索引或持久缓存。无冲突时通过单次 `overlap_end(&range)` 直接返回；命中重叠时跳过最末相交段至 `next`，仅再经一次 `self.areas.range(next..)` 顺序向后扫描，遇到首个满足 `range.end <= addr` 的空隙即停止，再由 `MemorySet::find_vacant` 经 `framed_overlap_end` 复核固定区。在连续跨越 `N` 段碎片区间时，查树次数由 `N + 1` 降至 `2` 次（`O(log V + N)`）。
+- **按叶页表分组回收（PR-54、PR-57）** `VmaSpace::retire_pages` 按 VPN 升序撤销驻留页。通过 `PageTable::unmap_leaf` 逐页清除叶 PTE 并记录刷新地址，若下一页的顶层或中间目录索引发生变化，或当前页是最后一页，就检查叶表是否为空。每张涉及的叶表只检查一次，表内仍有有效邻页时保留该表。2 MiB 对齐的 512、4096 个连续驻留页分别判空 1、8 次。旧数据帧与摘下的页表帧均保留到 `TlbBatch::flush()` 完成。
+  - `unmap` 先删除区间内的 VMA，再调用该方法。`MADV_DONTNEED`（4）通过锁页校验后直接调用，保留 VMA。私有匿名页丢弃后 `mincore` 报告未驻留，再次访问读零。范围内有锁页时返回 `-EINVAL`，跨空洞时已映射部分可先丢弃，随后返回 `-ENOMEM`。
 
 ### 4.4 延迟分配与两阶段无持锁缺页
 
 1. **按需 ELF 加载**：`execve` 仅解析 ELF 头、程序头及 `PT_INTERP` 解释器，将段区间登记为 `VmaBacking::Executable` 而不立即读盘拷贝，首次访存时按页加载并共享页缓存，使 8 MiB ELF 冷启动延迟从 `2,124.1 ms` 降至 `3.3 ms`（**643×**）。
 2. **写时复制（CoW）与 `fork` 游标复用（PR-51）**：`fork` 复制可写私有页时共享 `Arc<FrameTracker>` 并将父子页表项降权为只读（保留硬件有效位，只读扫描零缺页）。发生写缺页时，若引用计数为 1 则原地恢复写权限，否则通过 `frame_alloc_uninit()`（PR-43）分配未清零新帧直接整页拷贝并重映射，消除拷贝前的 4 KiB 冗余清零。
    - `VmaSpace::fork_child()` 建立子映射，成功后 `write_protect_private()` 写保护父映射。两趟各自按 VPN 升序扫描驻留页，独立缓存当前 VMA。首个 VPN 或 `vpn >= area.end` 时调用 `covering()` 重新定位，可直接跳过空洞和未驻留的段。游标只消除同一段内的重复查找。
-   - 设 V 为 VMA 总数，P 为驻留页数，R 为扫描实际遇到的不同 VMA 数。每趟访问 P 页、查树 R 次，查找部分的时间上界为 `O(P + R log V)`。若每段只驻留一页，R 仍可等于 P。此上界不含子进程 VMA 树克隆、驻留页插入建树和页表构建成本。
+   - 两趟都从父表判断继承设置。`dont_fork` 生效时，子进程跳过整段 VMA 及其驻留页，`mincore` 返回 `-ENOMEM`。父页权限不变，已有的 CoW 关系仍然有效。`wipe_on_fork` 独立生效，恢复继承后若仍设有该标志，子进程保留映射，首次读取为零。
+   - 设 V 为 VMA 总数，P 为驻留页数，R 为扫描实际遇到的不同 VMA 数。每趟访问 P 页、查树 R 次，查找部分的时间上界为 `O(P + R log V)`。若每段只驻留一页，R 仍可等于 P。此上界不含子进程 VMA 树构建、驻留页插入建树和页表构建成本。
 3. **两阶段无持锁阻塞缺页与零锁返回路径**：为避免持地址空间自旋锁进入 OverlayFS `SleepMutex` 或块设备磁盘 I/O，全部缺页路径（`handle_user_page_fault`、`resolve_user_page`、`futex` 固定页、`mlock`）统一拆分为两阶段：
    - **Stage 1（`prepare_fault`）**：仅持 `ProcessMemory` 地址空间锁校验故障地址并克隆 `VmaBacking` 句柄，随后**立即释放地址空间锁**；
    - **Stage 2（锁外加载 + `finish_fault`）**：锁外执行页缓存/ELF/Overlay 加载，再重新获取地址空间锁复核 VMA 状态与页表项并安装映射。同时，`trap_return()` 经由 `ProcessControlBlock` 的 `group_exited` 与 `cached_user_token` 原子字段实现常规返回路径零进程锁（PR-43）。

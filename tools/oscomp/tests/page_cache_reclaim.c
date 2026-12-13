@@ -12,6 +12,8 @@
 enum {
     PAGE_SIZE = 4096,
     FILE_PAGES = 2048, // 8 MiB backing file
+    HELD_PAGES = 1792,
+    SHARDS = 16,
     READ_WORKERS = 4,
     BATCH_PAGES = 256,
 };
@@ -19,6 +21,8 @@ enum {
 struct cache_stats {
     unsigned long capacity;
     unsigned long resident;
+    unsigned long pinned;
+    unsigned long bypasses;
     unsigned long shards;
     unsigned long active;
     unsigned long inactive;
@@ -61,6 +65,8 @@ static struct cache_stats read_proc_stats(void)
             unsigned long val = strtoul(eq + 1, NULL, 10);
             if (strcmp(line, "capacity") == 0) st.capacity = val;
             else if (strcmp(line, "resident_pages") == 0) st.resident = val;
+            else if (strcmp(line, "pinned_pages") == 0) st.pinned = val;
+            else if (strcmp(line, "bypasses") == 0) st.bypasses = val;
             else if (strcmp(line, "shards") == 0) st.shards = val;
             else if (strcmp(line, "active_pages") == 0) st.active = val;
             else if (strcmp(line, "inactive_pages") == 0) st.inactive = val;
@@ -100,6 +106,16 @@ static void *reader_worker(void *arg)
     return NULL;
 }
 
+// One cold page per shard, in reverse order to avoid sequential bypass.
+static void probe_shards(int fd, unsigned end)
+{
+    unsigned char buf[PAGE_SIZE];
+    for (unsigned p = end; p-- > end - SHARDS;) {
+        check(pread(fd, buf, PAGE_SIZE, (off_t)p * PAGE_SIZE) == PAGE_SIZE, "cold admission");
+        check(buf[0] == (unsigned char)p && buf[PAGE_SIZE - 1] == (unsigned char)p, "cold data");
+    }
+}
+
 int main(void)
 {
     // 1. Verify /proc/meminfo includes Cached.
@@ -114,11 +130,11 @@ int main(void)
         check(strstr(meminfo, "Cached:") != NULL, "/proc/meminfo has Cached:");
     }
 
-    // 2. Fill dynamic page cache with 8 MiB file (2048 pages).
+    // 2. Reserve two cold pages per shard for admissions under pressure.
     int fd = open("bulk.bin", O_RDONLY);
     check(fd >= 0, "open bulk.bin");
     unsigned char page_buf[PAGE_SIZE];
-    for (unsigned p = 0; p < FILE_PAGES; ++p) {
+    for (unsigned p = 0; p < FILE_PAGES - 2 * SHARDS; ++p) {
         check(pread(fd, page_buf, PAGE_SIZE, (off_t)p * PAGE_SIZE) == PAGE_SIZE, "fill pread");
         check(page_buf[0] == (unsigned char)(p & 0xff), "fill verify");
     }
@@ -126,7 +142,6 @@ int main(void)
     for (unsigned p = 0; p < 256; ++p) {
         check(pread(fd, page_buf, PAGE_SIZE, (off_t)p * PAGE_SIZE) == PAGE_SIZE, "hot pread");
     }
-    close(fd);
 
     // 3. Multi-core concurrent shard reads.
     // Give each reader its own descriptor before starting concurrent pread calls.
@@ -142,8 +157,14 @@ int main(void)
     for (unsigned i = 0; i < READ_WORKERS; ++i)
         check(pthread_join(workers[i], NULL) == 0, "pthread_join");
 
+    size_t held_bytes = HELD_PAGES * PAGE_SIZE;
+    const volatile unsigned char *held = mmap(NULL, held_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    check(held != MAP_FAILED, "map bulk.bin");
+    for (unsigned p = 0; p < HELD_PAGES; ++p)
+        check(held[p * PAGE_SIZE] == (unsigned char)p, "fault mapped page");
     struct cache_stats warm = read_proc_stats();
-    check(warm.shards == 16, "shards == 16");
+    check(warm.shards == SHARDS, "shards == 16");
+    check(warm.pinned >= HELD_PAGES, "file mapping pins cache pages");
     check(warm.capacity > 256, "dynamic capacity expanded above 256");
     check(warm.resident > 256, "resident pages exceeded 256 in dynamic mode");
     check(warm.active > 0, "active pages populated");
@@ -182,9 +203,32 @@ int main(void)
 
     fprintf(stderr, "page-cache-reclaim-after touched=%zu free_frames=%lu capacity=%lu direct_reclaims_delta=%lu stop=%s\n",
             touched, after.free_frames, after.capacity, after.direct_reclaims - warm.direct_reclaims, stop);
-    check(munmap((void *)anon, alloc_bytes) == 0, "munmap anonymous pressure");
     check(after.direct_reclaims > warm.direct_reclaims, "direct reclaim triggered under memory pressure");
     check(after.capacity < warm.capacity, "dynamic capacity shrank under memory pressure");
+
+    // 5. Keep pressure constant while releasing the file mapping.
+    probe_shards(fd, FILE_PAGES);
+    struct cache_stats full = read_proc_stats();
+    check(full.pinned >= HELD_PAGES && full.bypasses > after.bypasses, "pinned shard bypass");
+    for (unsigned p = 0; p < HELD_PAGES; ++p)
+        check(held[p * PAGE_SIZE] == (unsigned char)p &&
+              held[(p + 1) * PAGE_SIZE - 1] == (unsigned char)p, "mapped data under pressure");
+    check(munmap((void *)held, held_bytes) == 0, "unmap bulk.bin");
+    probe_shards(fd, FILE_PAGES - SHARDS);
+    struct cache_stats released = read_proc_stats();
+    check(released.pinned < HELD_PAGES && released.resident < HELD_PAGES, "mapped pages reclaimed");
+    check(munmap((void *)anon, alloc_bytes) == 0, "munmap anonymous pressure");
+    for (unsigned p = 0; p < HELD_PAGES; ++p) {
+        check(pread(fd, page_buf, PAGE_SIZE, (off_t)p * PAGE_SIZE) == PAGE_SIZE, "reload after unmap");
+        check(page_buf[0] == (unsigned char)p && page_buf[PAGE_SIZE - 1] == (unsigned char)p,
+              "reloaded data");
+    }
+    close(fd);
+    struct cache_stats reload = read_proc_stats();
+    check(reload.misses >= released.misses + HELD_PAGES - released.resident, "reload missed reclaimed pages");
+    printf("page-cache-mapping-ok pinned=%lu bypasses=%lu released_pinned=%lu resident=%lu reload_misses=%lu\n",
+           full.pinned, full.bypasses - after.bypasses, released.pinned, released.resident,
+           reload.misses - released.misses);
 
     printf("page-cache-reclaim-ok shards=%lu warm_cap=%lu warm_res=%lu active=%lu after_cap=%lu after_res=%lu direct_reclaims=%lu hits=%lu misses=%lu\n",
            warm.shards, warm.capacity, warm.resident, warm.active,

@@ -977,7 +977,10 @@ pub fn sys_mremap(
     };
 
     let process = current_process();
+    let inner = process.inner_exclusive_access();
+    let limit = memlock_limit(&inner);
     let mut memory = process.memory_exclusive_access();
+    drop(inner);
     let source = old_range.start..old_range.end.max(VirtPageNum(old_range.start.0 + 1));
     if memory.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
         return Err(Errno::EINVAL); // SysV attachments retain their shmat address for shmdt.
@@ -989,6 +992,7 @@ pub fn sys_mremap(
         fixed_dest,
         flags & MREMAP_MAYMOVE != 0,
         mmap_base,
+        limit,
     ) {
         Ok(start) => {
             if let Some(dest) = fixed_dest {
@@ -2017,6 +2021,12 @@ pub fn sys_mincore(addr: usize, len: usize, vec: *mut u8) -> SysResult {
     Ok(0)
 }
 
+fn memlock_limit(inner: &crate::task::ProcessControlBlockInner) -> Option<usize> {
+    const CAP_IPC_LOCK: u32 = 1 << 14;
+    const RLIMIT_MEMLOCK: usize = 8;
+    (inner.caps[0][0] & CAP_IPC_LOCK == 0).then_some(inner.resource_limits[RLIMIT_MEMLOCK][0])
+}
+
 pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
     if flags & !1 != 0 {
         return Err(Errno::EINVAL);
@@ -2035,22 +2045,17 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
         return Err(Errno::ENOMEM);
     }
     let proc = current_process();
-    let inner = proc.inner_exclusive_access();
-    if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 {
-        let limit = inner.resource_limits[8][0]; // RLIMIT_MEMLOCK
-        if limit == 0 {
-            return Err(Errno::EPERM); // EPERM
-        }
-        if end - start > limit {
-            return Err(Errno::ENOMEM); // ENOMEM
-        }
-    }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
-    drop(inner);
     if flags & 1 == 0 {
+        {
+            let inner = proc.inner_exclusive_access();
+            proc.memory_exclusive_access().space.check_mlock(&range, memlock_limit(&inner))?;
+        }
         crate::mm::populate_process_range(&proc, range.clone())?;
     }
-    proc.memory_exclusive_access().space.set_vma_lock(range, true)?;
+    // Permissions, limits and mappings may have changed while faulting pages in.
+    let inner = proc.inner_exclusive_access();
+    proc.memory_exclusive_access().space.set_user_lock(range, true, memlock_limit(&inner))?;
     Ok(0)
 }
 
@@ -2072,7 +2077,7 @@ pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
     current_process()
         .memory_exclusive_access()
         .space
-        .set_vma_lock(range, false)
+        .set_user_lock(range, false, None)
         .map(|_| 0)
 }
 
@@ -2082,9 +2087,34 @@ pub fn sys_mlockall(flags: u32) -> SysResult {
     }
     let proc = current_process();
     let inner = proc.inner_exclusive_access();
-    if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 && inner.resource_limits[8][0] == 0 {
+    let limit = memlock_limit(&inner);
+    if limit == Some(0) {
         return Err(Errno::EPERM);
     }
+    if flags & 1 != 0 {
+        let mut memory = proc.memory_exclusive_access();
+        memory.space.check_mlockall(limit)?;
+        if flags & 4 == 0 {
+            let version = memory.space.mapping_version();
+            drop(memory);
+            drop(inner);
+            crate::mm::populate_current(&proc, version)?;
+            let inner = proc.inner_exclusive_access();
+            let mut memory = proc.memory_exclusive_access();
+            if memory.space.mapping_version() != version {
+                return Err(Errno::EAGAIN);
+            }
+            memory.space.check_mlockall(memlock_limit(&inner))?;
+            memory.space.lock_current()?;
+        } else {
+            memory.space.lock_current()?;
+        }
+    }
+    Ok(0)
+}
+
+pub fn sys_munlockall() -> SysResult {
+    current_process().memory_exclusive_access().space.unlock_all();
     Ok(0)
 }
 

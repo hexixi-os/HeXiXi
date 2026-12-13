@@ -3,8 +3,11 @@
 
 #[macro_use]
 extern crate user_lib;
+extern crate alloc;
 
+use alloc::format;
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use user_lib::{close, exit, fork, open, read, waitpid, write, yield_, OpenFlags};
 
 const PAGE: usize = 4096;
@@ -131,6 +134,553 @@ fn check_mlock_populates_adjacent_page() {
     assert_eq!(munmap(addr, 2 * PAGE), 0);
 }
 
+const SELF_STATUS: &str = "/proc/self/status\0";
+
+fn locked_kb(path: &str) -> Option<usize> {
+    let fd = open(path, OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let mut buf = [0; 1024];
+    let n = read(fd as usize, &mut buf);
+    assert!(n > 0);
+    assert_eq!(close(fd as usize), 0);
+    core::str::from_utf8(&buf[..n as usize]).unwrap().lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))
+        .map(|value| value.trim().strip_suffix(" kB").unwrap().trim().parse().unwrap())
+}
+
+fn thread_locked_status(expected: usize) -> ! {
+    let tid = syscall(178, [0; 6]);
+    let path = format!("/proc/{}/task/{}/status\0", user_lib::getpid(), tid);
+    assert_eq!(locked_kb(&path), Some(expected));
+    assert_eq!(locked_kb("/proc/thread-self/status\0"), Some(expected));
+    exit(17)
+}
+
+fn check_locked_status() {
+    let addr = 0x3000_0000;
+    // Record both failures even on kernels without VmLck.
+    let initial = locked_kb(SELF_STATUS);
+    println!("vmlck initial-kB={:?}", initial);
+    map_anon(addr, PAGE);
+    assert_eq!(syscall(228, [addr, PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(addr, PAGE, MADV_DONTNEED), -22);
+    let unlock = syscall(231, [0; 6]);
+    let discard = madvise(addr, PAGE, MADV_DONTNEED);
+    println!("vmlck munlockall={} dontneed={}", unlock, discard);
+    assert_eq!((unlock, discard), (0, 0));
+    assert_eq!(munmap(addr, PAGE), 0);
+    let base = initial.expect("missing VmLck");
+
+    let check = |stage: &str, pages: usize, kb: usize, present: usize| {
+        let delta = locked_kb(SELF_STATUS).unwrap() - base;
+        let mut vec = [0u8; 4];
+        assert_eq!(syscall(232, [addr, pages * PAGE, vec.as_mut_ptr() as usize, 0, 0, 0]), 0);
+        let count = vec[..pages].iter().filter(|&&v| v & 1 != 0).count();
+        println!("vmlck {} delta-kB={} resident={}", stage, delta, count);
+        assert_eq!(delta, kb);
+        assert_eq!(count, present);
+    };
+    let len = 4 * PAGE;
+    map_anon(addr, len);
+    store(addr, b'A');
+    assert_eq!(syscall(284, [addr, len, 1, 0, 0, 0]), 0);
+    check("onfault", 4, 16, 1);
+    assert_eq!(madvise(addr + PAGE, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(syscall(228, [addr, len, 0, 0, 0, 0]), 0);
+    check("repeat", 4, 16, 4);
+    let tid = user_lib::thread_create(thread_locked_status as *const () as usize, base + 16);
+    assert!(tid > 0);
+    assert_eq!(user_lib::waittid(tid as usize), 17);
+    assert_eq!(syscall(229, [addr + PAGE, 2 * PAGE, 0, 0, 0, 0]), 0);
+    check("middle", 4, 8, 4);
+    let parent = format!("/proc/{}/status\0", user_lib::getpid());
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(locked_kb(&parent), Some(base + 8));
+        assert_eq!(madvise(addr, len, MADV_DONTNEED), 0);
+        store(addr, b'C');
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(pid as usize, &mut code), pid);
+    assert_eq!(code, 17);
+    check("parent", 4, 8, 4);
+    assert_eq!(madvise(addr, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(addr + 3 * PAGE, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(addr + PAGE, 2 * PAGE, MADV_DONTNEED), 0);
+    assert_eq!(madvise(addr, PAGE, 10), 0); // MADV_DONTFORK
+    assert_eq!(mprotect(addr + 3 * PAGE, PAGE, READ), 0);
+    assert_eq!(syscall(231, [0; 6]), 0);
+    check("unlockall", 4, 0, 2);
+    assert_eq!(load(addr), b'A');
+    expect_signal(addr, false, 11);
+    assert_eq!(load(addr + 3 * PAGE), 0);
+    expect_signal(addr + 3 * PAGE, true, 11);
+    assert_eq!(madvise(addr, len, MADV_DONTNEED), 0);
+    check("discard", 4, 0, 0);
+    assert_eq!(load(addr), 0);
+    store(addr, b'B');
+    assert_eq!(load(addr), b'B');
+    assert_eq!(munmap(addr, len), 0);
+
+    let flags = SHARED | ANONYMOUS | FIXED_NOREPLACE;
+    assert_eq!(mmap(addr, len, READ | WRITE, flags, -1, 0), addr as isize);
+    store(addr, b'S');
+    assert_eq!(syscall(284, [addr, 2 * PAGE + 1, 1, 0, 0, 0]), 0);
+    check("shared+1", 4, 12, 1);
+    assert_eq!(madvise(addr + 2 * PAGE, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(syscall(231, [0; 6]), 0);
+    check("shared-unlock", 4, 0, 1);
+    assert_eq!(load(addr), b'S');
+    assert_eq!(syscall(284, [addr, 2 * PAGE - 1, 0, 0, 0, 0]), 0);
+    check("shared-1", 4, 8, 2);
+    assert_eq!(madvise(addr + 2 * PAGE, PAGE, MADV_DONTNEED), 0);
+    assert_eq!(munmap(addr + PAGE, 3 * PAGE), 0);
+    check("unmap-tail", 1, 4, 1);
+    assert_eq!(munmap(addr, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(base));
+    println!("mmap-vma-vmlck-ok");
+}
+
+fn memlock_limit(bytes: usize) {
+    let mut limits = [0usize; 2];
+    let ptr = limits.as_mut_ptr() as usize;
+    assert_eq!(syscall(261, [0, 8, 0, ptr, 0, 0]), 0);
+    limits[0] = bytes;
+    assert_eq!(syscall(261, [0, 8, ptr, 0, 0, 0]), 0);
+    limits[0] = usize::MAX;
+    assert_eq!(syscall(261, [0, 8, 0, ptr, 0, 0]), 0);
+    assert_eq!(limits[0], bytes);
+}
+
+fn mlock(addr: usize, len: usize) -> isize {
+    syscall(228, [addr, len, 0, 0, 0, 0])
+}
+
+fn munlock(addr: usize, len: usize) -> isize {
+    syscall(229, [addr, len, 0, 0, 0, 0])
+}
+
+fn resident(addr: usize) -> u8 {
+    let mut bit = 0u8;
+    assert_eq!(syscall(232, [addr, PAGE, &mut bit as *mut u8 as usize, 0, 0, 0]), 0);
+    bit & 1
+}
+
+const IPC_LOCK: u32 = 1 << 14;
+
+fn capabilities() -> [u32; 6] {
+    let mut header = [0x2008_0522u32, 0];
+    let mut caps = [0u32; 6];
+    assert_eq!(syscall(90, [header.as_mut_ptr() as usize, caps.as_mut_ptr() as usize, 0, 0, 0, 0]), 0);
+    caps
+}
+
+fn set_effective_lock_cap(enabled: bool) {
+    let header = [0x2008_0522u32, 0];
+    let mut caps = capabilities();
+    if enabled {
+        caps[0] |= IPC_LOCK;
+    } else {
+        caps[0] &= !IPC_LOCK;
+    }
+    assert_eq!(syscall(91, [header.as_ptr() as usize, caps.as_ptr() as usize, 0, 0, 0, 0]), 0);
+    assert_eq!(capabilities()[0] & IPC_LOCK != 0, enabled);
+}
+
+fn check_memlock_caps(a: usize) {
+    memlock_limit(0);
+    assert_eq!(syscall(175, [0; 6]), 0);
+    assert_ne!(capabilities()[0] & IPC_LOCK, 0);
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(munlock(a, PAGE), 0);
+    set_effective_lock_cap(false);
+    let root_without_cap = mlock(a, PAGE);
+    assert_eq!(munlock(a, PAGE), 0);
+    // Keep the permitted set while changing only the effective UID.
+    assert_eq!(syscall(147, [0, 1000, 0, 0, 0, 0]), 0);
+    assert_eq!(syscall(175, [0; 6]), 1000);
+    assert_eq!(capabilities()[0] & IPC_LOCK, 0);
+    let denied = mlock(a, PAGE);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    set_effective_lock_cap(true);
+    let allowed = mlock(a, PAGE);
+    println!("memlock zero root-no-cap={} uid1000-no-cap={} uid1000-cap={}", root_without_cap, denied, allowed);
+    assert_eq!((root_without_cap, denied, allowed), (-1, -1, 0));
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 3, a + 4 * PAGE, 0]), (a + 4 * PAGE) as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+}
+
+fn check_memlock_ranges(a: usize) {
+    let b = a + PAGE;
+    let c = b + PAGE;
+    store(a, b'A');
+    store(b, b'B');
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(b, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    let third = mlock(c, PAGE);
+    println!("memlock A,A,B,C={} kB={:?}", third, locked_kb(SELF_STATUS));
+    assert_eq!(third, -12);
+    assert_eq!(resident(c), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!((load(a), load(b)), (b'A', b'B'));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(b, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(munlock(a, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(c, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(munlock(c + 1, 1), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(b - 1, 2), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(mlock(a + 1, 2 * PAGE), -12);
+    assert_eq!(syscall(284, [b, PAGE + 1, 1, 0, 0, 0]), -12);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(madvise(c, PAGE, MADV_DONTNEED), 0);
+    assert_eq!(munmap(b, PAGE), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(a, 2 * PAGE), -12);
+    assert_eq!(mlock(a, 3 * PAGE), -12);
+    assert_eq!(munlock(a, 3 * PAGE), -12);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(load(a), b'A');
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    memlock_limit(2 * PAGE - 1);
+    assert_eq!(mlock(c, 1), -12);
+    memlock_limit(2 * PAGE);
+    assert_eq!(syscall(284, [c, PAGE, 1, 0, 0, 0]), 0);
+    assert_eq!(resident(c), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(mlock(c, PAGE), 0);
+    assert_eq!(resident(c), 1);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+}
+
+fn lock_thread_stack(arg: usize) -> ! {
+    assert_eq!(mlock(&arg as *const usize as usize, 1), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    exit(17)
+}
+
+fn check_memlock_stack(a: usize) {
+    let local = &a as *const usize as usize;
+    let page = local & !(PAGE - 1);
+    assert_eq!(mlock(page - 1, 2), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(mlock(local, 1), 0);
+    assert_eq!(mlock(a, PAGE), -12);
+    assert_eq!(munlock(page - 1, 1), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(a, PAGE), 0);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(mlock(a, 2 * PAGE), 0);
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(child as usize, &mut code), child);
+    assert_eq!(code, 17);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(madvise(page, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 1, 0, 0]), -11);
+    assert_eq!(syscall(231, [0; 6]), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    assert_eq!(mlock(a, PAGE), 0);
+    let tid = user_lib::thread_create(lock_thread_stack as *const () as usize, 0);
+    assert!(tid > 0);
+    assert_eq!(user_lib::waittid(tid as usize), 17);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mlock(a + PAGE, PAGE), 0);
+}
+
+fn check_memlock_remap(a: usize) {
+    let dest = a + 4 * PAGE;
+    map_anon(dest, 3 * PAGE);
+    store(a, b'A');
+    store(dest, b'X');
+    store(dest + PAGE, b'Y');
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(mlock(dest, PAGE), 0);
+    let rc = syscall(216, [a, PAGE, 3 * PAGE, 3, dest, 0]);
+    println!("memlock fixed-grow={} kB={:?}", rc, locked_kb(SELF_STATUS));
+    assert_eq!(rc, -11);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!((load(a), load(dest), load(dest + PAGE)), (b'A', b'X', b'Y'));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(dest, PAGE, MADV_DONTNEED), -22);
+    // Replacing one locked page pays for one page of growth.
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 3, dest, 0]), dest as isize);
+    assert_eq!((load(dest), load(dest + PAGE)), (b'A', 0));
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(madvise(dest + PAGE, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(syscall(216, [dest, 2 * PAGE, PAGE, 0, 0, 0]), dest as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(syscall(216, [dest, PAGE, 2 * PAGE, 0, 0, 0]), dest as isize);
+    store(dest + PAGE, b'B');
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(munmap(dest + 2 * PAGE, PAGE), 0);
+    assert_eq!(syscall(216, [dest, 2 * PAGE, 3 * PAGE, 0, 0, 0]), -11);
+    assert_eq!((load(dest), load(dest + PAGE)), (b'A', b'B'));
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(syscall(216, [dest, 2 * PAGE, 2 * PAGE, 3, a, 0]), a as isize);
+    assert_eq!((load(a), load(a + PAGE)), (b'A', b'B'));
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+}
+
+fn check_memlock_alias(a: usize) {
+    let src = mmap(0, PAGE, READ | WRITE, SHARED | ANONYMOUS, -1, 0);
+    assert!(src > 0);
+    let src = src as usize;
+    store(src, b'S');
+    store(a, b'A');
+    assert_eq!(mlock(src, PAGE), 0);
+    assert_eq!(syscall(216, [src, 0, 2 * PAGE, 3, a, 0]), -11);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!((load(src), load(a)), (b'S', b'A'));
+    assert_eq!(syscall(216, [src, 0, PAGE, 3, a, 0]), a as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    store(a, b'X');
+    assert_eq!(load(src), b'X');
+    assert_eq!(mlock(a + PAGE, PAGE), -12);
+}
+
+fn check_memlock_prefault(a: usize) {
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let tail = mmap(0, 2 * PAGE, READ, PRIVATE, fd, 4 * PAGE);
+    assert!(tail > 0);
+    let tail = tail as usize;
+    assert_eq!(close(fd as usize), 0);
+    store(a, b'A');
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(resident(tail), 0);
+    assert_eq!(mlock(tail, 2 * PAGE), -12);
+    let before = resident(tail);
+    memlock_limit(3 * PAGE);
+    assert_eq!(mlock(tail, 2 * PAGE), -12); // Second page is past EOF.
+    println!("memlock file quota/EOF resident={}/{}", before, resident(tail));
+    assert_eq!((before, resident(tail), resident(tail + PAGE)), (0, 1, 0));
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!((load(a), load(tail)), (b'A', b'E'));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(tail, PAGE, MADV_DONTNEED), 0);
+}
+
+fn check_memlock_oom(a: usize) {
+    // Exceed physical RAM with a valid budget, including on fixed-RAM LA64.
+    let pressure = 0x4000_0000;
+    let size = 1024 * 1024 * 1024;
+    memlock_limit(size + PAGE);
+    map_anon(pressure, size);
+    store(a, b'A');
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(resident(pressure), 0);
+    let result = mlock(pressure, size);
+    // Release the bulk before reading procfs or printing diagnostics.
+    assert_eq!(munmap(pressure + PAGE, size - PAGE), 0);
+    println!("memlock OOM={} first-resident={} kB={:?}", result, resident(pressure), locked_kb(SELF_STATUS));
+    assert_eq!(result, -12);
+    assert_eq!(resident(pressure), 1);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(load(a), b'A');
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(pressure, PAGE, MADV_DONTNEED), 0);
+}
+
+static LOCK_READY: AtomicUsize = AtomicUsize::new(0);
+
+fn race_mlock(addr: usize) -> ! {
+    LOCK_READY.fetch_add(1, Ordering::AcqRel);
+    while LOCK_READY.load(Ordering::Acquire) != 2 {
+        yield_();
+    }
+    exit(-mlock(addr, PAGE) as i32)
+}
+
+fn check_memlock_race(a: usize) {
+    assert_eq!(mlock(a, PAGE), 0);
+    let entry = race_mlock as *const () as usize;
+    let left = user_lib::thread_create(entry, a + PAGE);
+    let right = user_lib::thread_create(entry, a + 2 * PAGE);
+    assert!(left > 0 && right > 0);
+    let results = (user_lib::waittid(left as usize), user_lib::waittid(right as usize));
+    println!("memlock race errno={:?} kB={:?}", results, locked_kb(SELF_STATUS));
+    assert!(matches!(results, (0, 12) | (12, 0)));
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    for (addr, errno) in [(a + PAGE, results.0), (a + 2 * PAGE, results.1)] {
+        assert_eq!(madvise(addr, PAGE, MADV_DONTNEED), if errno == 0 { -22 } else { 0 });
+    }
+}
+
+fn check_memlock() {
+    let cases: [fn(usize); 8] = [
+        check_memlock_caps, check_memlock_ranges, check_memlock_stack,
+        check_memlock_remap, check_memlock_alias, check_memlock_prefault,
+        check_memlock_race, check_memlock_oom,
+    ];
+    let mut passed = 0;
+    for (index, test) in cases.iter().enumerate() {
+        let pid = fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            if index != 0 {
+                memlock_limit(2 * PAGE);
+                assert_eq!(syscall(146, [1000, 0, 0, 0, 0, 0]), 0);
+                assert_eq!(syscall(175, [0; 6]), 1000);
+                assert_eq!(capabilities()[0] & IPC_LOCK, 0);
+            }
+            map_anon(0x3000_0000, 3 * PAGE);
+            test(0x3000_0000);
+            exit(17);
+        }
+        let mut code = 0;
+        assert_eq!(waitpid(pid as usize, &mut code), pid);
+        println!("memlock case={} exit={}", index, code);
+        passed += usize::from(code == 17);
+    }
+    assert_eq!(passed, cases.len());
+    println!("mmap-vma-memlock-ok");
+}
+
+fn mlockall(flags: usize) -> isize {
+    syscall(230, [flags, 0, 0, 0, 0, 0])
+}
+
+fn check_all_flags(flags: usize) {
+    let a = 0x3000_0000;
+    let b = a + 8 * PAGE;
+    map_anon(a, 2 * PAGE);
+    assert_eq!(load(a), 0);
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let file = mmap(0, PAGE, READ, PRIVATE, fd, PAGE);
+    let shared = mmap(0, PAGE, READ | WRITE, SHARED | ANONYMOUS, -1, 0);
+    let none = mmap(0, PAGE, 0, PRIVATE | ANONYMOUS, -1, 0);
+    assert!(file > 0 && shared > 0 && none > 0);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    let rc = mlockall(flags);
+    let old = locked_kb(SELF_STATUS).unwrap();
+    map_anon(b, PAGE);
+    let new = locked_kb(SELF_STATUS).unwrap();
+    let bits = (resident(a + PAGE), resident(b), resident(file as usize),
+        resident(shared as usize), resident(none as usize));
+    let advice = (madvise(a + PAGE, PAGE, MADV_DONTNEED), madvise(b, PAGE, MADV_DONTNEED));
+    println!("mlockall flags={} rc={} kB={}/{} resident={:?} advice={:?}",
+        flags, rc, old, new, bits, advice);
+    let valid = matches!(flags, 1..=3 | 5..=7);
+    let current = valid && flags & 1 != 0;
+    let future = valid && flags & 2 != 0;
+    let eager = flags & 4 == 0;
+    let populated = u8::from(current && eager);
+    assert_eq!(rc, if valid { 0 } else { -22 });
+    assert_eq!(old >= 1024 + 20, current);
+    assert_eq!(new, old + if future { 4 } else { 0 });
+    assert_eq!(bits, (populated, u8::from(future && eager), populated, populated, 0));
+    let locked = if current { -22 } else { 0 };
+    assert_eq!(advice, (locked, if future { -22 } else { 0 }));
+    if current {
+        let stack = &flags as *const usize as usize & !(PAGE - 1);
+        for page in [stack, a, file as usize, shared as usize, none as usize] {
+            assert_eq!(madvise(page, PAGE, MADV_DONTNEED), -22);
+        }
+        assert_eq!(load(file as usize), b'B');
+        assert_eq!(load(shared as usize), 0);
+        assert_eq!(munlock(none as usize, PAGE), 0);
+        assert_eq!(locked_kb(SELF_STATUS), Some(new - 4));
+    }
+    assert_eq!(syscall(231, [0; 6]), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), 0);
+    map_anon(b + PAGE, PAGE);
+    assert_eq!(resident(b + PAGE), 0);
+    assert_eq!(madvise(b + PAGE, PAGE, MADV_DONTNEED), 0);
+}
+
+fn check_all_limits() {
+    memlock_limit(0);
+    assert_eq!(mlockall(5), 0);
+    assert_eq!(syscall(231, [0; 6]), 0);
+    set_effective_lock_cap(false);
+    let root = mlockall(1);
+    assert_eq!(syscall(146, [1000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(capabilities()[0] & IPC_LOCK, 0);
+    let zero = mlockall(1);
+    let invalid = mlockall(4);
+    memlock_limit(7);
+    let tiny = mlockall(1);
+    println!("mlockall zero root={} user={} invalid={} tiny={}", root, zero, invalid, tiny);
+    assert_eq!((root, zero, invalid, tiny), (-1, -1, -22, -12));
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+}
+
+fn check_all_failure(oom: bool) {
+    let a = 0x3000_0000;
+    let pressure = 0x4000_0000;
+    let size = if oom { 1 << 30 } else { 2 * PAGE };
+    map_anon(a, PAGE);
+    store(a, b'A');
+    assert_eq!(mlock(a, PAGE), 0);
+    if oom {
+        map_anon(pressure, size);
+    } else {
+        let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+        assert!(fd >= 0);
+        assert_eq!(mmap(pressure, size, READ, PRIVATE | FIXED, fd, 4 * PAGE), pressure as isize);
+        assert_eq!(close(fd as usize), 0);
+    }
+    let rc = mlockall(3);
+    if oom {
+        assert_eq!(munmap(pressure + PAGE, size - PAGE), 0);
+    } else {
+        assert_eq!(resident(pressure + PAGE), 0);
+    }
+    println!("mlockall oom={} rc={} first={} kB={:?}", oom, rc, resident(pressure), locked_kb(SELF_STATUS));
+    assert_eq!(rc, -12);
+    assert_eq!(resident(pressure), 1);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(load(a), b'A');
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(pressure, PAGE, MADV_DONTNEED), 0);
+    map_anon(a + PAGE, PAGE);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+}
+
+fn check_mlockall() {
+    let mut failures = 0;
+    for case in [0, 1, 4, 5, 8, 9, 10, 11] {
+        let pid = fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            match case {
+                9 => check_all_limits(),
+                10 | 11 => check_all_failure(case == 11),
+                flags => check_all_flags(flags),
+            }
+            exit(17);
+        }
+        let mut code = 0;
+        assert_eq!(waitpid(pid as usize, &mut code), pid);
+        println!("mlockall case={} exit={}", case, code);
+        failures += usize::from(code != 17);
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    }
+    assert_eq!(failures, 0);
+    println!("mmap-vma-mlockall-ok");
+}
+
 fn free_frames() -> isize {
     let fd = open("/proc/page_cache\0", OpenFlags::RDONLY);
     assert!(fd >= 0);
@@ -206,6 +756,96 @@ fn check_zero_isolation() {
 fn map_anon(addr: usize, len: usize) {
     let flags = PRIVATE | ANONYMOUS | FIXED_NOREPLACE;
     assert_eq!(mmap(addr, len, READ | WRITE, flags, -1, 0), addr as isize);
+}
+
+fn check_first_fit() {
+    const BASE: usize = 0x1000_0000;
+    const END: usize = 1 << 38;
+    let map = |hint, len| mmap(hint, len, READ | WRITE, PRIVATE | ANONYMOUS, -1, 0);
+    assert_eq!(map(0, PAGE), BASE as isize);
+    // The fixed extension merges with the anchor, leaving mmap_top inside it.
+    map_anon(BASE + PAGE, 2 * PAGE);
+    let hint = BASE + 5 * PAGE;
+    assert_eq!(map(hint, PAGE), hint as isize);
+    assert_eq!(map(hint, 2 * PAGE), (hint - 2 * PAGE) as isize);
+
+    map_anon(hint + 2 * PAGE, PAGE);
+    let id = syscall(194, [0, 2 * PAGE, 0o600, 0, 0, 0]);
+    assert!(id >= 0);
+    let shm = hint + 3 * PAGE;
+    assert_eq!(syscall(196, [id as usize, 0, 0, 0, 0, 0]), shm as isize);
+    assert_eq!(syscall(195, [id as usize, 0, 0, 0, 0, 0]), 0);
+    store(shm + PAGE, 42);
+    assert_eq!(map(0, PAGE), (shm + 2 * PAGE) as isize);
+    assert_eq!(load(shm + PAGE), 42);
+    assert_eq!(syscall(197, [shm, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(munmap(BASE, 11 * PAGE), 0);
+
+    // Fill the tail lazily. Only a retry from BASE can reuse the interior hole.
+    assert_eq!(map(0, END - BASE), BASE as isize);
+    assert_eq!(map(0, PAGE), -12);
+    assert_eq!(munmap(BASE + PAGE, 2 * PAGE), 0);
+    assert_eq!(map(0, 2 * PAGE), (BASE + PAGE) as isize);
+    assert_eq!(map(0, usize::MAX), -22);
+    assert_eq!(munmap(BASE + 3 * PAGE, END - BASE - 3 * PAGE), 0);
+    assert_eq!(munmap(BASE, 3 * PAGE), 0);
+}
+
+fn stack_probe(blocker: usize) -> ! {
+    let local = &blocker as *const usize as usize;
+    // One guard page after the blocker, then the 256-page thread stack.
+    assert!((blocker + 2 * PAGE..blocker + 258 * PAGE).contains(&local));
+    exit(17)
+}
+
+fn check_thread_stack() {
+    let marker = 0u8;
+    let blocker = (&marker as *const u8 as usize & !(PAGE - 1)) + 16 * PAGE;
+    // Leave exactly enough space for the fixed stack and both guard pages.
+    let right = blocker + 259 * PAGE;
+    map_anon(blocker, PAGE);
+    map_anon(right, PAGE);
+    store(blocker, 42);
+    store(right, 43);
+    let tid = user_lib::thread_create(stack_probe as *const () as usize, blocker);
+    assert!(tid > 0);
+    assert_eq!(user_lib::waittid(tid as usize), 17);
+    assert_eq!((load(blocker), load(right)), (42, 43));
+    assert_eq!(munmap(blocker, right + PAGE - blocker), 0);
+}
+
+fn check_dontneed_range() {
+    let base = 0x3000_0000;
+    for (pages, sparse) in [(1, false), (512, false), (513, false), (4096, false), (1024, true)] {
+        // The sparse range shares both outer leaf tables with its sentinels.
+        let start = if sparse { base + PAGE } else { base };
+        let end = start + pages * PAGE;
+        map_anon(start - PAGE, (pages + 2) * PAGE);
+        store(start - PAGE, b'L');
+        store(end, b'R');
+        let written = |i| !sparse || matches!(i, 510 | 511 | 518 | 1023);
+        for i in 0..pages {
+            if written(i) {
+                store(start + i * PAGE, b'X');
+            }
+        }
+        let mut resident = [0u8; 4096];
+        let mincore = [start, pages * PAGE, resident.as_mut_ptr() as usize, 0, 0, 0];
+        assert_eq!(syscall(232, mincore), 0);
+        for i in 0..pages {
+            assert_eq!(resident[i], u8::from(written(i)));
+        }
+        assert_eq!(madvise(start, pages * PAGE, MADV_DONTNEED), 0);
+        assert_eq!(syscall(232, mincore), 0);
+        assert!(resident[..pages].iter().all(|&v| v == 0));
+        for addr in (start..end).step_by(PAGE) {
+            assert_eq!(load(addr), 0);
+            store(addr, b'Y');
+            assert_eq!(load(addr), b'Y');
+        }
+        assert_eq!((load(start - PAGE), load(end)), (b'L', b'R'));
+        assert_eq!(munmap(start - PAGE, (pages + 2) * PAGE), 0);
+    }
 }
 
 fn check_leaf_unmap() {
@@ -359,9 +999,17 @@ fn main() -> i32 {
     println!("mmap-vma arch=riscv64");
     #[cfg(target_arch = "loongarch64")]
     println!("mmap-vma arch=loongarch64");
+    check_first_fit();
+    check_thread_stack();
+    println!("mmap-vma-first-fit-ok");
     check_madvise_ranges();
+    check_dontneed_range();
+    println!("mmap-vma-dontneed-range-ok");
     check_madvise_remove();
     check_mlock_populates_adjacent_page();
+    check_locked_status();
+    check_memlock();
+    check_mlockall();
     check_zero_isolation();
     check_zero_lock(false);
     check_zero_lock(true);
@@ -547,7 +1195,13 @@ fn main() -> i32 {
 
     assert_eq!(load(clear_tid_copy), b'B');
     assert!(clone_with_clear_tid(clear_tid_copy) > 0);
-    yield_();
+    // On SMP one yield need not outlast the child's exit on another CPU.
+    let deadline = user_lib::get_monotonic_ms() + 1000;
+    while unsafe { (clear_tid_copy as *const i32).read_volatile() } != 0
+        && user_lib::get_monotonic_ms() < deadline
+    {
+        yield_();
+    }
     assert_eq!(
         unsafe { (clear_tid_copy as *const i32).read_volatile() },
         0,

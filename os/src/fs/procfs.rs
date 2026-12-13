@@ -546,6 +546,10 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
     if entry == "maps" {
         return Some(process.memory_exclusive_access().space.maps_snapshot().into_bytes());
     }
+    // Release the target's address-space lock before taking process and task locks.
+    let locked_kb = (entry == "status").then(|| {
+        process.memory_exclusive_access().space.locked_pages() * (crate::config::PAGE_SIZE / 1024)
+    });
     let inner = process.inner_exclusive_access();
     if entry == "cmdline" {
         return Some(inner.cmdline.as_deref().unwrap_or_default().to_vec());
@@ -575,7 +579,7 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             (_, TaskStatus::Blocking) => 'S',
         }
     };
-    let text = if entry == "status" {
+    let text = if let Some(locked_kb) = locked_kb {
         let groups = inner
             .groups
             .iter()
@@ -583,7 +587,7 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nThreads:\t{}\n",
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nVmLck:\t{} kB\nThreads:\t{}\n",
             name,
             state,
             pid,
@@ -598,6 +602,7 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             inner.sgid,
             inner.fsgid,
             groups,
+            locked_kb,
             threads
         )
     } else {

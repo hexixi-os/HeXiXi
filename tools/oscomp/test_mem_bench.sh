@@ -45,6 +45,10 @@ expected = {
 }
 for count in (64, 512, 4096):
     expected[f"advise_{count}"] = {"call_latency": "ns/call"}
+for count in (0, 64, 512, 4096):
+    expected[f"mmap_find_{count}"] = {"call_latency": "ns/call"}
+for count in (512, 4096):
+    expected[f"advise_range_{count}"] = {"discard_latency": "ns/page"}
 for layout in ("contiguous", "fragmented", "sparse"):
     expected[f"fork_{layout}"] = {"fork_return_us": "us"}
 if not skip:
@@ -76,7 +80,7 @@ for name, metrics in expected.items():
     if metrics:
         fail(f"missing {name}: {', '.join(metrics)}")
 if sys.argv[3] == "all":
-    print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS")
+    print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS find=PASS")
 print("zero=PASS")
 PY
 }

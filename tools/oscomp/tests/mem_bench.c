@@ -24,9 +24,10 @@
  *   4. brk_grow_shrink  : sbrk(+N) + 4KB touch + sbrk(-N)
  *   5. cow_fault        : post-fork read-only scan + CoW write-fault (excludes fork cost)
  *   6. mt_anon_scale    : N-thread concurrent mmap + fault + munmap (no futex in loop)
- *   7. advise           : MADV_DONTNEED on the last of N disjoint VMAs
+ *   7. advise           : MADV_DONTNEED on the last of N disjoint VMAs and on resident ranges
  *   8. fork             : parent return time for contiguous, fragmented and sparse mappings
  *   9. zero             : private anonymous reads, sparse writes and full writes
+ *  10. find             : first fit for two pages after N isolated mappings
  *
  * Build examples (static):
  *   riscv64-linux-musl-gcc -O2 -static -pthread -o mem_bench-rv64 mem_bench.c
@@ -527,6 +528,47 @@ static void bench_advise(void)
     }
 }
 
+/* Align the resident range to a leaf table, leaving the padding untouched. */
+static void bench_advise_range(void)
+{
+    const size_t counts[] = {512, 4096};
+    const size_t leaf = 512 * g_page_size;
+    unsigned char resident[4096];
+
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        size_t pages = counts[i];
+        size_t bytes = pages * g_page_size;
+        unsigned char *base = mmap(NULL, bytes + leaf, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED)
+            die("advise_range mmap");
+        volatile unsigned char *p = (void *)(((uintptr_t)base + leaf - 1) & ~(leaf - 1));
+        uint64_t total_ns = 0;
+        for (int r = -1; r < g_rounds; ++r) {
+            for (size_t j = 0; j < pages; ++j)
+                p[j * g_page_size] = 1;
+            uint64_t t0 = now_ns();
+            int rc = madvise((void *)p, bytes, MADV_DONTNEED);
+            uint64_t elapsed = now_ns() - t0;
+            if (rc != 0)
+                die("advise_range madvise");
+            if (mincore((void *)p, bytes, resident) != 0)
+                die("advise_range mincore");
+            for (size_t j = 0; j < pages; ++j) {
+                if ((resident[j] & 1) || p[j * g_page_size] != 0)
+                    die("advise_range discard");
+            }
+            if (r >= 0)
+                total_ns += elapsed;
+        }
+        if (munmap(base, bytes + leaf) != 0)
+            die("advise_range munmap");
+        char label[32];
+        snprintf(label, sizeof(label), "advise_range_%zu", pages);
+        report_metric(label, "discard_latency", total_ns / ((double)g_rounds * pages), "ns/page");
+    }
+}
+
 /* 8. Fresh writable mappings each round so the parent needs write protection. */
 static void bench_fork_return(const char *name, size_t pages, size_t chunk_pages, size_t stride)
 {
@@ -642,10 +684,57 @@ static void bench_zero(const char *name, int read_first, size_t stride)
     report_metric(name, "net_frames", net_frames / rounds, "frames");
 }
 
+/* 10. Fixed mappings leave HeXiXi's mmap_top just above the anchor. */
+static void bench_mmap_find(void)
+{
+    const size_t counts[] = {0, 64, 512, 4096};
+    const size_t page = g_page_size;
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    uintptr_t start = 0;
+    for (size_t k = 0; k < sizeof(counts) / sizeof(counts[0]); ++k) {
+        size_t count = counts[k];
+        uint64_t total_ns = 0;
+        for (int r = -1; r < g_rounds; ++r) {
+            void *anchor = mmap(NULL, page, PROT_NONE, flags, -1, 0);
+            if (anchor == MAP_FAILED || (start && (uintptr_t)anchor + page != start))
+                die("mmap_find anchor drift");
+            start = (uintptr_t)anchor + page;
+            for (size_t i = 0; i < count; ++i) {
+                void *addr = (void *)(start + 2 * i * page);
+                if (mmap(addr, page, PROT_READ, flags | MAP_FIXED_NOREPLACE, -1, 0) != addr)
+                    die("mmap_find fixed");
+            }
+            size_t skip = count ? 2 * count - 1 : 0;
+            for (size_t i = 0; i <= skip + 1; ++i) {
+                unsigned char resident;
+                int rc = mincore((void *)(start + i * page), page, &resident);
+                if (i < skip && i % 2 == 0 ? rc != 0 : (rc != -1 || errno != ENOMEM))
+                    die("mmap_find layout");
+            }
+
+            uint64_t t0 = now_ns();
+            void *p = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, flags, -1, 0);
+            uint64_t elapsed = now_ns() - t0;
+            if ((uintptr_t)p != start + skip * page)
+                die("mmap_find first fit");
+            if (r >= 0)
+                total_ns += elapsed;
+            if (r == 0)
+                printf("mmap_find count=%zu start=%p result=%p\n", count, (void *)start, p);
+            /* Unmapping through the new top rewinds it to the anchor. */
+            if (munmap(anchor, (skip + 3) * page) != 0)
+                die("mmap_find munmap");
+        }
+        char label[32];
+        snprintf(label, sizeof(label), "mmap_find_%zu", count);
+        report_metric(label, "call_latency", total_ns / (double)g_rounds, "ns/call");
+    }
+}
+
 static void usage(const char *prog)
 {
     printf("Usage: %s [--size-mb M] [--rounds R] [--threads N] [--only NAME]\n"
-           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork | zero\n",
+           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork | zero | find\n",
            prog);
 }
 
@@ -687,7 +776,10 @@ int main(int argc, char **argv)
     if (all || strcmp(only, "brk") == 0)      bench_brk_grow_shrink();
     if (all || strcmp(only, "cow") == 0)      bench_cow_fault();
     if (all || strcmp(only, "mt") == 0)       bench_mt_anon_scale();
-    if (all || strcmp(only, "advise") == 0)   bench_advise();
+    if (all || strcmp(only, "advise") == 0) {
+        bench_advise();
+        bench_advise_range();
+    }
     if (all || strcmp(only, "fork") == 0) {
         size_t pages = g_size_mb * 1024ULL * 1024ULL / g_page_size;
         bench_fork_return("fork_contiguous", pages, pages, 1);
@@ -701,6 +793,7 @@ int main(int argc, char **argv)
         bench_zero("zero_full", 1, 1);
     }
 
+    if (all || strcmp(only, "find") == 0)     bench_mmap_find();
     printf("==== mem_bench done ====\n");
     return 0;
 }

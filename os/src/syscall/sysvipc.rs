@@ -342,9 +342,8 @@ pub fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: usize) -> SysResult {
         }
     };
     let mapped_va = range.start.0 * PAGE_SIZE;
-    memory
-        .space
-        .insert_vma(range.clone(), perms, VmaBacking::file(backing, 0, true));
+    let backing = VmaBacking::File { file: backing, offset: 0, shared: true, sysv: true };
+    memory.space.insert_vma(range.clone(), perms, backing);
     {
         let mut table = SHM_TABLE.lock();
         let seg = table.segments.get_mut(&id).unwrap();
