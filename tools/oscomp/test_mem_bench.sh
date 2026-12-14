@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the anonymous memory benchmark on a temporary EXT4 disk.
+# Run the anonymous benchmark or the file population matrix on temporary EXT4 disks.
 set -euo pipefail
 
 check_log() {
@@ -45,6 +45,11 @@ expected = {
 }
 for count in (64, 512, 4096):
     expected[f"advise_{count}"] = {"call_latency": "ns/call"}
+    for kind in ("dontfork", "wipe", "lock"):
+        expected[f"restore_{kind}_{count}"] = {
+            "initial": "vmas", "split": "vmas", "restored": "vmas",
+            "toggle_us": "us", "fork_return_us": "us",
+        }
 for count in (0, 64, 512, 4096):
     expected[f"mmap_find_{count}"] = {"call_latency": "ns/call"}
 for count in (512, 4096):
@@ -61,6 +66,7 @@ for name in ("zero_sparse", "zero_direct", "zero_full"):
         expected[name].update(read_latency="ns/page", read_frames="frames")
 
 start, end = lines.index(header), lines.index(done)
+fragmented = []
 for i, line in enumerate(lines):
     if not line.startswith("MEMBENCH_CSV"):
         continue
@@ -70,7 +76,13 @@ for i, line in enumerate(lines):
     _, name, metric, value, unit = fields
     if expected.get(name, {}).pop(metric, None) != unit:
         fail(f"unexpected metric, duplicate or wrong unit: {line}")
-    if unit == "frames":
+    if unit == "vmas":
+        pages = int(name.rsplit("_", 1)[1])
+        if not re.fullmatch(r"[1-9][0-9]*(?:\.0+)?", value) or float(value) > pages:
+            fail(f"invalid VMA count: {line}")
+        if float(value) != (pages if metric == "split" else 1):
+            fragmented.append(f"{name}.{metric}={value}")
+    elif unit == "frames":
         if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value) or not math.isfinite(float(value)):
             fail(f"invalid frame delta: {line}")
     elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) or not 0 < float(value) < math.inf:
@@ -79,8 +91,10 @@ for i, line in enumerate(lines):
 for name, metrics in expected.items():
     if metrics:
         fail(f"missing {name}: {', '.join(metrics)}")
+if fragmented:
+    fail("unexpected VMA counts: " + ", ".join(fragmented))
 if sys.argv[3] == "all":
-    print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS find=PASS")
+    print(f"anon=PASS vma=PASS mprotect=PASS brk={'SKIP' if skip else 'PASS'} cow=PASS mt=PASS advise=PASS fork=PASS find=PASS restore=PASS")
 print("zero=PASS")
 PY
 }
@@ -88,8 +102,9 @@ PY
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
-[[ ( $# == 3 || ( $# == 5 && $4 == --only && $5 == zero ) ) && -n $3 ]] ||
-    die "usage: $0 <riscv64|loongarch64> <cores> <serial.log> [--only zero]"
+[[ ( $# == 3 || ( $# == 5 && $4 == --only && $5 == zero ) ||
+    ( $# == 5 && $4 == --populate && $5 =~ ^[1-9][0-9]*$ ) ) && -n $3 ]] ||
+    die "usage: $0 <arch> <cores> <serial.log> [--only zero] | <arch> <cores> <new-dir> --populate <rounds>"
 only=${5:-all}
 arch=$1
 cores=$2
@@ -122,20 +137,37 @@ esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+probe=mem_bench
+if [[ ${4:-} == --populate ]]; then
+    [[ -z ${KERNEL:-} ]] || die "populate builds its own fixed-capacity kernel"
+    probe=populate
+    rounds=$5
+    only=populate
+    out=$log
+    mkdir "$out"
+    memory=256M
+    export LOCKDEP=0 SHARED_ZERO_PAGE=0 PAGE_CACHE_POLICY=lru PAGE_CACHE_FIXED_256=1
+    # kernel-la does not translate PAGE_CACHE_FIXED_256 into a Cargo feature.
+    if [[ $arch == loongarch64 ]]; then
+        features="oscomp_runner page_cache_fixed_256"
+        if (( smp )); then features+=" smp"; fi
+        build+=("LA_FEATURES=$features")
+    fi
+fi
 kernel=${KERNEL:-$tmp/kernel}
 if [[ -n ${KERNEL:-} ]]; then
     [[ -f $kernel && -s $kernel && ! $kernel -ef $log ]] || die "invalid KERNEL or log aliases KERNEL"
     (cd "$REPO/user" && RUSTC_BOOTSTRAP=user_lib cargo "${cargo_args[@]}" build \
         --locked --release --target "$target" --bin oscomp_runner)
 else
-    make -C "$REPO" "${build[0]}" SMP="$smp" "${build[1]}=$kernel"
+    make -C "$REPO" "${build[0]}" SMP="$smp" "${build[1]}=$kernel" "${build[@]:2}"
 fi
 
 root=$tmp/root
 mkdir -p "$root" "$(dirname "$log")"
 cp "$REPO/user/target/$target/release/oscomp_runner" "$root/"
 flags=(-std=c11 -O2 -Wall -Wextra -Werror -static -pthread)
-"$cc" "${flags[@]}" "$REPO/tools/oscomp/tests/mem_bench.c" -o "$root/mem_bench"
+"$cc" "${flags[@]}" "$REPO/tools/oscomp/tests/$probe.c" -o "$root/mem_bench"
 
 # The runner's built-in shell drops argv and ignores child status.
 "$cc" "${flags[@]}" -DTHREADS="\"$cores\"" -DONLY="\"$only\"" -x c - -o "$root/run_bench" <<'C'
@@ -159,14 +191,49 @@ int main(void)
 }
 C
 printf './run_bench\n' > "$root/basic_testcode.sh"
-truncate -s 32M "$tmp/disk.img"
-mkfs.ext4 -q -F -b 4096 -d "$root" "$tmp/disk.img"
+boot() {
+    local log=$1
+    truncate -s 32M "$tmp/disk.img"
+    mkfs.ext4 -q -F -b 4096 -d "$root" "$tmp/disk.img"
 
-timeout --kill-after=5 "${QEMU_TIMEOUT:-90}" "${QEMU:-qemu-system-$arch}" \
-    -machine virt -smp "$cores" -m "$memory" -nographic "${platform[@]}" \
-    -kernel "$kernel" -no-reboot \
-    -drive "file=$tmp/disk.img,if=none,format=raw,id=x0,readonly=on" \
-    -device "$device" \
-    < /dev/null > "$log" 2>&1 || die "QEMU failed (status $?), see $log"
+    timeout --kill-after=5 "${QEMU_TIMEOUT:-90}" "${QEMU:-qemu-system-$arch}" \
+        -machine virt -smp "$cores" -m "$memory" -nographic "${platform[@]}" \
+        -kernel "$kernel" -no-reboot \
+        -drive "file=$tmp/disk.img,if=none,format=raw,id=x0,readonly=on" \
+        -device "$device" \
+        < /dev/null > "$log" 2>&1 || die "QEMU failed (status $?), see $log"
+}
 
-check_log "$cores" "$log" "$only"
+if [[ $probe == mem_bench ]]; then
+    boot "$log"
+    check_log "$cores" "$log" "$only"
+    exit 0
+fi
+
+echo "arch=$arch cores=$cores memory=$memory smp=$smp lockdep=0 policy=lru capacity=256"
+sha256sum "$kernel" "$root/mem_bench"
+python3 - "$root/bulk.bin" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as f:
+    for p in range(128 + 2 * 256):
+        f.write((0x10000 + p).to_bytes(4, "little") * 1024)
+PY
+
+modes=(lazy map read write)
+declare -A skip=()
+for ((r=0; r<=rounds; r++)); do
+    phase=time
+    if (( r == 0 )); then phase=check; fi
+    for access in read write; do
+        for i in 0 1 2 3; do
+            mode=${modes[(i+r)%4]}
+            [[ -z ${skip[$access-$mode]:-} ]] || continue
+            log=$out/$access-$mode-$r.log
+            echo "$access $mode $phase" > "$root/scenario"
+            boot "$log"
+            result=$(python3 "$REPO/tools/oscomp/check_populate.py" "$log" "$arch" "$cores" "$access" "$mode" "$phase")
+            echo "$log $result"
+            if [[ $result == SKIP* ]]; then skip[$access-$mode]=1; fi
+        done
+    done
+done

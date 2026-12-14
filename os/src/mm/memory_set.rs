@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
-use super::vma::{PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
+use super::vma::{LockMode, PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
@@ -36,6 +36,7 @@ pub struct MemorySet {
     vmas: VmaSpace,
     // Invalidate unlocked population on replacement, protection changes or discarded pages.
     mapping_epoch: usize,
+    pub(crate) future_lock: LockMode,
     tlb: AddressSpaceTlb,
 }
 
@@ -110,6 +111,7 @@ impl MemorySet {
             areas: Vec::new(),
             vmas: VmaSpace::default(),
             mapping_epoch: 0,
+            future_lock: LockMode::Unlocked,
             tlb: AddressSpaceTlb::default(),
         })
     }
@@ -157,6 +159,11 @@ impl MemorySet {
                 return false;
             }
         }
+        if permission.contains(MapPermission::U) && self.future_lock != LockMode::Unlocked {
+            for page in area.data_frames.values_mut() {
+                page.locked = true;
+            }
+        }
         self.mapping_epoch += 1;
         self.areas.push(area);
         true
@@ -198,7 +205,52 @@ impl MemorySet {
 
     pub fn insert_vma(&mut self, range: Range<VirtPageNum>, permissions: MapPermission, backing: VmaBacking) {
         self.mapping_epoch += 1;
-        self.vmas.insert(range, permissions, backing);
+        self.vmas.insert(range, permissions, backing, LockMode::Unlocked);
+    }
+
+    pub(crate) fn check_future(&self, range: &Range<VirtPageNum>, limit: Option<usize>) -> SysResult<()> {
+        if self.future_lock == LockMode::Unlocked {
+            return Ok(());
+        }
+        self.check_locked_mapping(range, limit)
+    }
+
+    pub(crate) fn check_locked_mapping(&self, range: &Range<VirtPageNum>, limit: Option<usize>) -> SysResult<()> {
+        if limit.is_some() {
+            let added = (range.end.0 - range.start.0)
+                .checked_sub(self.vmas.locked_in(range)).ok_or(Errno::ENOMEM)?;
+            if added > self.lock_headroom(limit) {
+                return Err(Errno::EAGAIN);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn map_new(
+        &mut self,
+        range: Range<VirtPageNum>,
+        permissions: MapPermission,
+        backing: VmaBacking,
+        pages: Vec<ResidentPage>,
+        replace: bool,
+        lock: LockMode,
+    ) -> SysResult<()> {
+        if pages.is_empty() {
+            if replace {
+                self.munmap(range.clone())?;
+            }
+        } else {
+            let mut tables = Vec::new();
+            let mut flush = TlbBatch::new();
+            let retired = self.vmas.install_populated(
+                &mut self.page_table, range.start, permissions, pages, &mut tables, &mut flush,
+            );
+            flush.flush(&self.tlb, !tables.is_empty());
+            drop(retired?);
+        }
+        self.mapping_epoch += 1;
+        self.vmas.insert(range, permissions, backing, lock);
+        Ok(())
     }
 
     fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission, user_read: bool) -> PreparedFault {
@@ -251,14 +303,17 @@ impl MemorySet {
         self.vmas.has_shared_writable_mapping(identity)
     }
 
+    pub(crate) fn is_user_page_resident(&self, vpn: VirtPageNum) -> bool {
+        self.vmas.is_resident(vpn) || self.areas.iter().any(|area| {
+            area.map_perm.contains(MapPermission::U) && area.data_frames.contains_key(&vpn)
+        })
+    }
+
     pub(crate) fn mincore_vec(&self, range: Range<VirtPageNum>) -> SysResult<Vec<u8>> {
         self.check_user_range(&range, MapPermission::empty())?;
         let mut out = Vec::with_capacity(range.end.0 - range.start.0);
         for raw in range.start.0..range.end.0 {
-            let vpn = VirtPageNum(raw);
-            let resident = self.vmas.is_resident(vpn)
-                || self.areas.iter().any(|area| area.data_frames.contains_key(&vpn));
-            out.push(u8::from(resident));
+            out.push(u8::from(self.is_user_page_resident(VirtPageNum(raw))));
         }
         Ok(out)
     }
@@ -281,11 +336,16 @@ impl MemorySet {
         self.vmas.is_shared_at(vpn)
     }
 
-    pub fn munmap(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
+    pub(crate) fn check_replace(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
         // ELF segments and task resources follow their existing allocation lifecycle.
-        if self.framed_overlap_end(&range).is_some() || self.vmas.overlaps_executable(&range) {
+        if self.framed_overlap_end(range).is_some() || self.vmas.overlaps_executable(range) {
             return Err(Errno::EINVAL);
         }
+        Ok(())
+    }
+
+    pub fn munmap(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
+        self.check_replace(&range)?;
         let mut tables = Vec::new();
         let mut flush = TlbBatch::new();
         self.mapping_epoch += 1;
@@ -295,7 +355,21 @@ impl MemorySet {
         Ok(())
     }
 
-    pub fn mremap(
+    pub(crate) fn remap_population(
+        &self,
+        old: &Range<VirtPageNum>,
+        new_pages: usize,
+        dest: Option<VirtPageNum>,
+        may_move: bool,
+        limit: Option<usize>,
+    ) -> SysResult<Option<VmaBacking>> {
+        if let Some(start) = dest {
+            self.check_replace(&(start..VirtPageNum(start.0 + new_pages)))?;
+        }
+        self.vmas.remap_population(old, new_pages, dest, may_move, self.lock_headroom(limit))
+    }
+
+    pub(crate) fn mremap(
         &mut self,
         old_range: Range<VirtPageNum>,
         new_pages: usize,
@@ -303,12 +377,11 @@ impl MemorySet {
         may_move: bool,
         mmap_base: VirtPageNum,
         memlock_limit: Option<usize>,
+        pages: Vec<ResidentPage>,
     ) -> SysResult<VirtPageNum> {
         if let Some(dest) = fixed_dest {
             let target = dest..VirtPageNum(dest.0 + new_pages);
-            if self.framed_overlap_end(&target).is_some() || self.vmas.overlaps_executable(&target) {
-                return Err(Errno::EINVAL);
-            }
+            self.check_replace(&target)?;
         }
         let lock_headroom = if new_pages > old_range.end.0 - old_range.start.0 {
             self.lock_headroom(memlock_limit)
@@ -353,6 +426,7 @@ impl MemorySet {
             fixed_dest,
             may_move,
             lock_headroom,
+            pages,
             find_slot,
             check_vacant,
             &mut tables,
@@ -432,20 +506,20 @@ impl MemorySet {
     pub(crate) fn set_user_lock(
         &mut self,
         range: Range<VirtPageNum>,
-        locked: bool,
+        lock: LockMode,
         limit: Option<usize>,
     ) -> SysResult<()> {
         self.check_mlock(&range, limit)?;
-        if cfg!(feature = "shared_zero_page") && locked {
-            self.vmas.materialize_zero_pages(&mut self.page_table, range.clone(), &self.tlb)?;
+        if cfg!(feature = "shared_zero_page") && lock != LockMode::Unlocked {
+            self.vmas.materialize_zero_pages(&mut self.page_table, range.clone(), &self.tlb, None)?;
         }
         for area in self.areas.iter_mut().filter(|area| area.map_perm.contains(MapPermission::U)) {
             for (_, page) in area.data_frames.range_mut(range.clone()) {
-                page.locked = locked;
+                page.locked = lock != LockMode::Unlocked;
             }
         }
         self.mapping_epoch += 1;
-        self.vmas.set_locked(range, locked);
+        self.vmas.set_locked(range, lock);
         Ok(())
     }
 
@@ -473,25 +547,30 @@ impl MemorySet {
         Ok(())
     }
 
-    pub(crate) fn lock_current(&mut self) -> SysResult<()> {
+    pub(crate) fn zero_page_count(&self) -> usize {
+        if cfg!(feature = "shared_zero_page") { self.vmas.zero_page_count() } else { 0 }
+    }
+
+    pub(crate) fn lock_current(&mut self, lock: LockMode, private: Vec<ResidentPage>) -> SysResult<()> {
         if cfg!(feature = "shared_zero_page") {
             let user = VirtPageNum(0)..VirtPageNum(USER_END / PAGE_SIZE);
-            self.vmas.materialize_zero_pages(&mut self.page_table, user, &self.tlb)?;
+            self.vmas.materialize_zero_pages(&mut self.page_table, user, &self.tlb, Some(private))?;
         }
-        self.set_all_locked(true);
+        self.set_all_locked(lock);
         Ok(())
     }
 
     pub fn unlock_all(&mut self) {
-        self.set_all_locked(false);
+        self.future_lock = LockMode::Unlocked;
+        self.set_all_locked(LockMode::Unlocked);
     }
 
-    fn set_all_locked(&mut self, locked: bool) {
+    fn set_all_locked(&mut self, lock: LockMode) {
         self.mapping_epoch += 1;
-        self.vmas.set_all_locked(locked);
+        self.vmas.set_all_locked(lock);
         for area in self.areas.iter_mut().filter(|area| area.map_perm.contains(MapPermission::U)) {
             for page in area.data_frames.values_mut() {
-                page.locked = locked;
+                page.locked = lock != LockMode::Unlocked;
             }
         }
     }
@@ -815,7 +894,7 @@ impl MapArea {
         }
     }
     fn try_map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> bool {
-        let flags = PTEFlags::from_bits(self.map_perm.bits()).unwrap();
+        let flags = self.map_perm.to_pte_flags();
         if self.map_type == MapType::Identical {
             #[cfg(target_arch = "riscv64")]
             let ppn = crate::arch::kernel_virt_to_phys(usize::from(VirtAddr::from(vpn))).floor();
@@ -927,6 +1006,65 @@ fn resolve_page_fault(
     }
 }
 
+/// Explicit population visits resident pages too: a write may still need to break COW.
+pub(crate) fn populate_advice(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    range: Range<VirtPageNum>,
+    access: MapPermission,
+) -> SysResult<()> {
+    let version = process.memory_exclusive_access().space.mapping_version();
+    let user_read = cfg!(feature = "shared_zero_page") && access == MapPermission::R;
+    let mut result = Ok(());
+    let mut vpn = range.start;
+    while vpn < range.end {
+        let mut memory = process.memory_exclusive_access();
+        let space = &mut memory.space;
+        if space.mapping_version() != version {
+            return Err(Errno::EAGAIN);
+        }
+        let permissions = space.vmas.permissions_at(vpn).or_else(|| {
+            space.areas.iter().find_map(|area| area.data_frames.get(&vpn).map(|page| page.permissions))
+        });
+        let Some(permissions) = permissions.filter(|p| p.contains(MapPermission::U)) else {
+            // A hole does not stop population of later mappings. Skip sparse gaps in one step.
+            result = Err(Errno::ENOMEM);
+            vpn = space.areas.iter()
+                .filter(|area| area.map_perm.contains(MapPermission::U))
+                .map(|area| area.vpn_range.get_start())
+                .filter(|&start| start > vpn)
+                .chain(space.vmas.next_start(vpn))
+                .min().unwrap_or(range.end);
+            continue;
+        };
+        if !permissions.contains(access)
+            || (access == MapPermission::R && permissions.contains(MapPermission::IMPLICIT_READ))
+        {
+            return Err(Errno::EINVAL);
+        }
+        let fault = match space.prepare_page_fault(vpn, access, user_read) {
+            PreparedFault::Done(fault) => fault,
+            PreparedFault::Load { backing, offset } => {
+                drop(memory);
+                let loaded = backing.load(offset);
+                let mut memory = process.memory_exclusive_access();
+                if memory.space.mapping_version() != version {
+                    return Err(Errno::EAGAIN);
+                }
+                match loaded {
+                    Ok(page) => memory.space.finish_page_fault(vpn, access, page),
+                    Err(fault) => fault,
+                }
+            }
+        };
+        match fault {
+            PageFault::Resolved => vpn.step(),
+            PageFault::Invalid | PageFault::FileUnavailable(Errno::ENOMEM) => return Err(Errno::ENOMEM),
+            PageFault::FileUnavailable(_) => return Err(Errno::EFAULT),
+        }
+    }
+    result
+}
+
 pub(crate) fn populate_current(
     process: &Arc<crate::task::ProcessControlBlock>,
     version: (usize, usize),
@@ -938,6 +1076,14 @@ pub(crate) fn populate_current(
         }
         memory.space.vmas.populate_ranges()
     };
+    populate_ranges(process, version, ranges)
+}
+
+pub(crate) fn populate_ranges(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    version: (usize, usize),
+    ranges: impl IntoIterator<Item = (Range<VirtPageNum>, VmaBacking, MapPermission)>,
+) -> SysResult<()> {
     for (range, backing, access) in ranges {
         for raw in range.start.0..range.end.0 {
             let vpn = VirtPageNum(raw);

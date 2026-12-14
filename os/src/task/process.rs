@@ -7,7 +7,7 @@ use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::{Executable, OpenFile, Stdin, Stdout};
 use hx_vfs_core::Dentry;
-use crate::mm::{kernel_token, write_user, MemorySet, VirtPageNum};
+use crate::mm::{kernel_token, write_user, LockMode, MapPermission, MemorySet, ResidentPage, VirtPageNum, VmaBacking};
 use crate::sync::IrqSpinLock;
 use crate::syscall::sync::{Condvar, Mutex, Semaphore};
 use crate::syscall::sysvipc::{shm_detach_id, ShmAttachment};
@@ -137,6 +137,12 @@ impl ProcessMemory {
 }
 
 impl ProcessControlBlockInner {
+    pub(crate) fn memlock_limit(&self) -> Option<usize> {
+        const CAP_IPC_LOCK: u32 = 1 << 14;
+        const RLIMIT_MEMLOCK: usize = 8;
+        (self.caps[0][0] & CAP_IPC_LOCK == 0).then_some(self.resource_limits[RLIMIT_MEMLOCK][0])
+    }
+
     pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
         let lost_root = [self.uid, self.euid, self.suid].contains(&0)
             && ![uid, euid, suid].contains(&0);
@@ -236,6 +242,50 @@ impl ProcessControlBlock {
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub(crate) fn memory_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessMemory> {
         self.memory_set.lock()
+    }
+
+    pub(crate) fn memory_for_mapping(&self) -> (IrqSpinGuard<'_, ProcessMemory>, Option<usize>) {
+        let memory = self.memory_exclusive_access();
+        if memory.space.future_lock == LockMode::Unlocked {
+            return (memory, None);
+        }
+        // Only FUTURE needs the limit. Reacquire in process -> address-space order.
+        drop(memory);
+        let inner = self.inner_exclusive_access();
+        (self.memory_exclusive_access(), inner.memlock_limit())
+    }
+
+    // Return the revalidated guard so the caller can publish mapping and metadata together.
+    pub(crate) fn prepare_mapping<'a>(
+        &'a self,
+        memory: IrqSpinGuard<'a, ProcessMemory>,
+        limit: Option<usize>,
+        range: &Range<VirtPageNum>,
+        permissions: MapPermission,
+        backing: &VmaBacking,
+    ) -> SysResult<(IrqSpinGuard<'a, ProcessMemory>, Vec<ResidentPage>)> {
+        memory.space.check_future(range, limit)?;
+        if memory.space.future_lock != LockMode::Eager
+            || !permissions.intersects(MapPermission::R | MapPermission::X)
+        {
+            return Ok((memory, Vec::new()));
+        }
+        memory.space.check_replace(range)?;
+        let version = memory.space.mapping_version();
+        drop(memory);
+        let pages = backing.populate(range.end.0 - range.start.0)?;
+        let inner = self.inner_exclusive_access();
+        let memory = self.memory_exclusive_access();
+        if memory.space.mapping_version() != version || memory.space.future_lock != LockMode::Eager {
+            return Err(Errno::EAGAIN);
+        }
+        if let VmaBacking::File { file, sysv: false, .. } = backing {
+            if !inner.fd_table.iter().flatten().any(|fd| Arc::ptr_eq(fd, file)) {
+                return Err(Errno::EBADF);
+            }
+        }
+        memory.space.check_future(range, inner.memlock_limit())?;
+        Ok((memory, pages))
     }
 
     #[cfg_attr(feature = "lockdep", track_caller)]

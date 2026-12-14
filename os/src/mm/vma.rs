@@ -6,7 +6,7 @@ use super::resident::{alloc_page, shared_zero_page, ResidentPage};
 use super::{FrameTracker, MapPermission, PageTable, PhysPageNumExt, VirtPageNum};
 use crate::{config::PAGE_SIZE, fs::{self, OpenFile}, sync::IrqSpinLock};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::ops::{Bound::Excluded, Range};
+use core::ops::{Bound::Excluded, Range, RangeBounds};
 
 pub const USER_END: usize = 1 << 38;
 
@@ -14,7 +14,7 @@ pub const USER_END: usize = 1 << 38;
 pub enum PageFault {
     Resolved,
     Invalid,
-    FileUnavailable,
+    FileUnavailable(Errno),
 }
 
 pub(super) enum PreparedFault {
@@ -95,6 +95,15 @@ impl VmaBacking {
         matches!(self, Self::File { .. } | Self::Executable { .. })
     }
 
+    pub(crate) fn populate(&self, count: usize) -> SysResult<Vec<ResidentPage>> {
+        let mut pages = Vec::new();
+        for index in 0..count {
+            pages.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            pages.push(self.load(index * PAGE_SIZE).map_err(|_| Errno::ENOMEM)?);
+        }
+        Ok(pages)
+    }
+
     pub(super) fn load(&self, bytes: usize) -> Result<ResidentPage, PageFault> {
         let (frame, copy_on_write) = match self {
             Self::Anonymous => (alloc_page()?, false),
@@ -118,9 +127,9 @@ impl VmaBacking {
             } => {
                 let offset = offset + bytes;
                 if offset >= fs::mapping_size(file.as_ref()).ok_or(PageFault::Invalid)? {
-                    return Err(PageFault::FileUnavailable);
+                    return Err(PageFault::FileUnavailable(Errno::EFAULT));
                 }
-                let page = fs::mapping_page(file.as_ref(), offset, *shared).ok_or(PageFault::FileUnavailable)?;
+                let page = fs::mapping_page(file.as_ref(), offset, *shared).map_err(PageFault::FileUnavailable)?;
                 (page, !shared)
             }
             Self::Executable { image, address } => return load_elf_page(image, address + bytes),
@@ -148,6 +157,13 @@ fn load_elf_page(image: &ElfImage, address: usize) -> Result<ResidentPage, PageF
     Ok(ResidentPage::new(frame, false))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Unlocked,
+    OnFault,
+    Eager,
+}
+
 #[derive(Clone)]
 struct Vma {
     end: VirtPageNum,
@@ -155,7 +171,7 @@ struct Vma {
     backing: VmaBacking,
     dont_fork: bool,
     wipe_on_fork: bool,
-    locked: bool,
+    lock: LockMode,
 }
 
 impl Vma {
@@ -177,7 +193,7 @@ impl Vma {
     fn compatible_with_anonymous(&self, other: &Self) -> bool {
         matches!(self.backing, VmaBacking::Anonymous)
             && self.permissions == other.permissions
-            && self.locked == other.locked
+            && self.lock == other.lock
             && self.dont_fork == other.dont_fork
             && self.wipe_on_fork == other.wipe_on_fork
     }
@@ -199,6 +215,7 @@ impl VmaSpace {
         range: Range<VirtPageNum>,
         permissions: MapPermission,
         backing: VmaBacking,
+        lock: LockMode,
     ) {
         self.insert_mapping(
             range.start,
@@ -208,7 +225,7 @@ impl VmaSpace {
                 backing,
                 dont_fork: false,
                 wipe_on_fork: false,
-                locked: false,
+                lock,
             },
         );
     }
@@ -229,11 +246,11 @@ impl VmaSpace {
             start
         };
         if self.areas.contains_key(&end) {
-            self.merge_adjacent(start);
+            self.merge_adjacent(start, ..);
         }
     }
 
-    fn merge_adjacent(&mut self, start: VirtPageNum) -> VirtPageNum {
+    fn merge_adjacent(&mut self, start: VirtPageNum, boundaries: impl RangeBounds<VirtPageNum>) -> VirtPageNum {
         let area = &self.areas[&start];
         let right_start = area.end;
         if !matches!(area.backing, VmaBacking::Anonymous) {
@@ -241,14 +258,14 @@ impl VmaSpace {
         }
         let mut first = start;
         for (&previous, left) in self.areas.range(..start).rev() {
-            if left.end != first || !left.compatible_with_anonymous(area) {
+            if !boundaries.contains(&first) || left.end != first || !left.compatible_with_anonymous(area) {
                 break;
             }
             first = previous;
         }
         let mut end = right_start;
         for (&next, right) in self.areas.range(right_start..) {
-            if next != end || !right.compatible_with_anonymous(area) {
+            if !boundaries.contains(&end) || next != end || !right.compatible_with_anonymous(area) {
                 break;
             }
             end = right.end;
@@ -359,7 +376,7 @@ impl VmaSpace {
 
     pub(super) fn check_remove_mappings(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
         for (_, area) in self.intersecting(range) {
-            if area.locked {
+            if area.lock != LockMode::Unlocked {
                 return Err(Errno::EINVAL);
             }
             match &area.backing {
@@ -434,7 +451,7 @@ impl VmaSpace {
                         self.areas.insert(range.end, right);
                     }
                     if can_merge {
-                        self.merge_adjacent(range.start);
+                        self.merge_adjacent(range.start, ..);
                     }
                 }
                 return Ok(());
@@ -466,14 +483,19 @@ impl VmaSpace {
         for (_, area) in self.areas.range_mut(range.clone()) {
             area.permissions = permissions;
         }
+        self.merge_anonymous(range);
+        Ok(())
+    }
+
+    fn merge_anonymous(&mut self, range: &Range<VirtPageNum>) {
         let mut cursor = range.start;
         while cursor < range.end {
             let Some((&start, _)) = self.areas.range(cursor..range.end)
                 .find(|(_, area)| matches!(area.backing, VmaBacking::Anonymous))
             else { break };
-            cursor = self.merge_adjacent(start);
+            // Only remove boundaries inside the update or at its two edges.
+            cursor = self.merge_adjacent(start, range.start..=range.end);
         }
-        Ok(())
     }
 
     fn remove(&mut self, range: &Range<VirtPageNum>) {
@@ -491,6 +513,45 @@ impl VmaSpace {
                 self.areas.remove(&start);
             }
         }
+    }
+
+    // Reserve every page-table path before replacing even the first destination PTE.
+    // Old frames remain live until the caller finishes the TLB shootdown.
+    pub(super) fn install_populated(
+        &mut self,
+        table: &mut PageTable,
+        start: VirtPageNum,
+        perms: MapPermission,
+        pages: Vec<ResidentPage>,
+        tables: &mut Vec<FrameTracker>,
+        flush: &mut TlbBatch,
+    ) -> SysResult<Vec<Arc<FrameTracker>>> {
+        if pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start.0 + pages.len();
+        for raw in start.0..end {
+            if !table.prepare_mapping(VirtPageNum(raw)) {
+                for prepared in start.0..raw {
+                    table.reclaim_empty_path(VirtPageNum(prepared), tables);
+                }
+                return Err(Errno::ENOMEM);
+            }
+        }
+        self.remove(&(start..VirtPageNum(end)));
+        let mut retired = Vec::new();
+        for (raw, page) in (start.0..end).zip(pages) {
+            let vpn = VirtPageNum(raw);
+            table.install_prepared(vpn, page.frame.ppn, page.flags(perms));
+            if let Some(old) = self.pages.insert(vpn, page) {
+                flush.record(vpn);
+                retired.push(old.frame);
+            }
+        }
+        if perms.contains(MapPermission::X) {
+            crate::arch::fence_icache();
+        }
+        Ok(retired)
     }
 
     pub(super) fn unmap(
@@ -577,7 +638,7 @@ impl VmaSpace {
         if let Some(page) = self.pages.get_mut(&vpn) {
             return PreparedFault::Done(page.write_fault(table, vpn, permissions, access, tlb));
         }
-        if user_read && !area.locked && matches!(area.backing, VmaBacking::Anonymous) {
+        if user_read && area.lock == LockMode::Unlocked && matches!(area.backing, VmaBacking::Anonymous) {
             if let Some(page) = shared_zero_page() {
                 return PreparedFault::Done(self.finish_fault(table, vpn, access, page, tlb));
             }
@@ -630,7 +691,7 @@ impl VmaSpace {
         let mut child = Self::default();
         for (&start, area) in &self.areas {
             if !area.dont_fork {
-                child.areas.insert(start, Vma { locked: false, ..area.clone() });
+                child.areas.insert(start, Vma { lock: LockMode::Unlocked, ..area.clone() });
             }
         }
         // Resident VPNs are sorted but may skip holes and entire VMAs.
@@ -675,26 +736,21 @@ impl VmaSpace {
         }
     }
 
-    pub(super) fn mremap(
-        &mut self,
-        table: &mut PageTable,
-        old_range: Range<VirtPageNum>,
+    fn remap_source(
+        &self,
+        old_range: &Range<VirtPageNum>,
         new_pages: usize,
         fixed_dest: Option<VirtPageNum>,
         may_move: bool,
         lock_headroom: usize,
-        vacant_at: impl FnOnce(VirtPageNum, usize) -> Option<Range<VirtPageNum>>,
-        check_vacant: impl Fn(&Range<VirtPageNum>) -> bool,
-        tables: &mut Vec<FrameTracker>,
-        flush: &mut TlbBatch,
-    ) -> SysResult<(VirtPageNum, Vec<Arc<FrameTracker>>)> {
+    ) -> SysResult<Vma> {
         let old_pages = old_range.end.0 - old_range.start.0;
         let check_end = VirtPageNum(old_range.start.0 + old_pages.max(1));
         // Verify [old_range.start, check_end) is contiguously mapped with uniform VMA properties.
         let (first_start, first_area) = Self::covering(&self.areas, old_range.start).ok_or(Errno::EFAULT)?;
         let perms = first_area.permissions;
         let wipe_on_fork = first_area.wipe_on_fork;
-        let locked = first_area.locked;
+        let lock = first_area.lock;
         let mut mapping = first_area.clone();
         mapping.backing.advance((old_range.start.0 - first_start.0) * PAGE_SIZE);
         if matches!(mapping.backing, VmaBacking::Executable { .. }) {
@@ -704,7 +760,7 @@ impl VmaSpace {
         while cursor < check_end {
             let (_, next) = Self::covering(&self.areas, cursor).ok_or(Errno::EFAULT)?;
             if next.permissions != perms || next.dont_fork != first_area.dont_fork
-                || next.wipe_on_fork != wipe_on_fork || next.locked != locked
+                || next.wipe_on_fork != wipe_on_fork || next.lock != lock
             {
                 return Err(Errno::EFAULT);
             }
@@ -715,7 +771,7 @@ impl VmaSpace {
         }
         // Source and fixed destination are disjoint. A shared alias (old_size == 0)
         // keeps the source locked, so it gets no credit for source pages.
-        if locked && new_pages > old_pages {
+        if lock != LockMode::Unlocked && new_pages > old_pages {
             let replaced = fixed_dest.map_or(0, |dest| {
                 self.locked_in(&(dest..VirtPageNum(dest.0 + new_pages)))
             });
@@ -723,22 +779,43 @@ impl VmaSpace {
                 return Err(Errno::EAGAIN);
             }
         }
-        if old_pages == 0 {
-            let dest = if let Some(dest) = fixed_dest {
-                let target = dest..VirtPageNum(dest.0 + new_pages);
-                let retired = self.unmap(table, target.clone(), tables, flush);
-                mapping.end = target.end;
-                self.insert_mapping(dest, mapping);
-                return Ok((dest, retired));
-            } else {
-                vacant_at(old_range.start, new_pages).ok_or(Errno::ENOMEM)?
-            };
-            mapping.end = dest.end;
-            self.insert_mapping(dest.start, mapping);
-            return Ok((dest.start, Vec::new()));
-        }
+        Ok(mapping)
+    }
 
-        if fixed_dest.is_none() {
+    pub(super) fn remap_population(
+        &self,
+        old: &Range<VirtPageNum>,
+        new_pages: usize,
+        dest: Option<VirtPageNum>,
+        may_move: bool,
+        headroom: usize,
+    ) -> SysResult<Option<VmaBacking>> {
+        let mut source = self.remap_source(old, new_pages, dest, may_move, headroom)?;
+        if source.lock != LockMode::Eager || !source.permissions.intersects(MapPermission::R | MapPermission::X) {
+            return Ok(None);
+        }
+        source.backing.advance((old.end.0 - old.start.0) * PAGE_SIZE);
+        Ok(Some(source.backing))
+    }
+
+    pub(super) fn mremap(
+        &mut self,
+        table: &mut PageTable,
+        old_range: Range<VirtPageNum>,
+        new_pages: usize,
+        fixed_dest: Option<VirtPageNum>,
+        may_move: bool,
+        lock_headroom: usize,
+        pages: Vec<ResidentPage>,
+        vacant_at: impl FnOnce(VirtPageNum, usize) -> Option<Range<VirtPageNum>>,
+        check_vacant: impl Fn(&Range<VirtPageNum>) -> bool,
+        tables: &mut Vec<FrameTracker>,
+        flush: &mut TlbBatch,
+    ) -> SysResult<(VirtPageNum, Vec<Arc<FrameTracker>>)> {
+        let old_pages = old_range.end.0 - old_range.start.0;
+        let mut mapping = self.remap_source(&old_range, new_pages, fixed_dest, may_move, lock_headroom)?;
+        let perms = mapping.permissions;
+        if fixed_dest.is_none() && old_pages != 0 {
             if new_pages <= old_pages {
                 let unmap_range = VirtPageNum(old_range.start.0 + new_pages)..old_range.end;
                 let retired = if unmap_range.start < unmap_range.end {
@@ -750,10 +827,11 @@ impl VmaSpace {
             }
             let extra = old_range.end..VirtPageNum(old_range.start.0 + new_pages);
             if extra.end.0 <= USER_END / PAGE_SIZE && check_vacant(&extra) {
+                let retired = self.install_populated(table, extra.start, perms, pages, tables, flush)?;
                 mapping.backing.advance(old_pages * PAGE_SIZE);
                 mapping.end = extra.end;
                 self.insert_mapping(extra.start, mapping);
-                return Ok((old_range.start, Vec::new()));
+                return Ok((old_range.start, retired));
             }
             if !may_move {
                 return Err(Errno::ENOMEM);
@@ -780,8 +858,17 @@ impl VmaSpace {
             }
         }
 
+        let tail = VirtPageNum(target.end.0 - pages.len());
+        let mut retired = match self.install_populated(table, tail, perms, pages, tables, flush) {
+            Ok(retired) => retired,
+            Err(err) => {
+                for &vpn in move_vpns {
+                    table.reclaim_empty_path(dest_for(vpn), tables);
+                }
+                return Err(err);
+            }
+        };
         self.remove(&old_range);
-        let mut retired = Vec::new();
         let mut moved_pages = Vec::with_capacity(resident_to_move);
         for &vpn in move_vpns {
             let page = self.pages.remove(&vpn).unwrap();
@@ -802,7 +889,7 @@ impl VmaSpace {
             }
         }
         if fixed_dest.is_some() {
-            retired.extend(self.unmap(table, target.clone(), tables, flush));
+            retired.extend(self.unmap(table, target.start..tail, tables, flush));
         }
         for (new_vpn, page) in moved_pages {
             self.pages.insert(new_vpn, page);
@@ -843,6 +930,10 @@ impl VmaSpace {
         }
     }
 
+    pub(super) fn zero_page_count(&self) -> usize {
+        self.pages.values().filter(|page| page.is_zero_page()).count()
+    }
+
     // Population skips present PTEs. Both mlock and MLOCK_ONFAULT must cover
     // existing zero pages under the same address-space lock as set_locked.
     pub(super) fn materialize_zero_pages(
@@ -850,11 +941,20 @@ impl VmaSpace {
         table: &mut PageTable,
         range: Range<VirtPageNum>,
         tlb: &AddressSpaceTlb,
+        mut prepared: Option<Vec<ResidentPage>>,
     ) -> SysResult<()> {
         for (&vpn, page) in self.pages.range_mut(range) {
             if page.is_zero_page() {
                 let permissions = Self::covering(&self.areas, vpn).unwrap().1.permissions;
-                page.materialize(table, vpn, permissions, tlb).map_err(|_| Errno::ENOMEM)?;
+                if let Some(pool) = &mut prepared {
+                    // A concurrent read can install another shared zero PTE during population.
+                    let private = pool.pop().ok_or(Errno::EAGAIN)?;
+                    table.remap(vpn, private.frame.ppn, private.flags(permissions));
+                    tlb.flush_page(vpn);
+                    *page = private;
+                } else {
+                    page.materialize(table, vpn, permissions, tlb).map_err(|_| Errno::ENOMEM)?;
+                }
             }
         }
         Ok(())
@@ -862,7 +962,7 @@ impl VmaSpace {
 
     pub(super) fn locked_in(&self, range: &Range<VirtPageNum>) -> usize {
         self.intersecting(range)
-            .filter(|(_, area)| area.locked)
+            .filter(|(_, area)| area.lock != LockMode::Unlocked)
             .map(|(start, area)| area.end.min(range.end).0 - start.max(range.start).0)
             .sum()
     }
@@ -870,7 +970,7 @@ impl VmaSpace {
     pub(super) fn locked_pages(&self) -> usize {
         self.areas
             .iter()
-            .filter(|(_, area)| area.locked)
+            .filter(|(_, area)| area.lock != LockMode::Unlocked)
             .map(|(start, area)| area.end.0 - start.0)
             .sum()
     }
@@ -892,18 +992,19 @@ impl VmaSpace {
         }).collect()
     }
 
-    pub(super) fn set_all_locked(&mut self, locked: bool) {
+    pub(super) fn set_all_locked(&mut self, lock: LockMode) {
         for area in self.areas.values_mut() {
-            area.locked = locked;
+            area.lock = lock;
         }
     }
 
-    pub(super) fn set_locked(&mut self, range: Range<VirtPageNum>, locked: bool) {
+    pub(super) fn set_locked(&mut self, range: Range<VirtPageNum>, lock: LockMode) {
         self.split(range.start);
         self.split(range.end);
-        for (_, area) in self.areas.range_mut(range) {
-            area.locked = locked;
+        for (_, area) in self.areas.range_mut(range.clone()) {
+            area.lock = lock;
         }
+        self.merge_anonymous(&range);
     }
 
     pub(super) fn madvise(
@@ -915,8 +1016,8 @@ impl VmaSpace {
     ) -> SysResult<()> {
         for (_, area) in self.intersecting(&range) {
             match advice {
-                4 if area.locked => return Err(Errno::EINVAL),
-                8 if area.locked || !matches!(area.backing, VmaBacking::Anonymous) => {
+                4 if area.lock != LockMode::Unlocked => return Err(Errno::EINVAL),
+                8 if area.lock != LockMode::Unlocked || !matches!(area.backing, VmaBacking::Anonymous) => {
                     return Err(Errno::EINVAL);
                 }
                 18 if !matches!(area.backing, VmaBacking::Anonymous) => return Err(Errno::EINVAL),
@@ -934,7 +1035,7 @@ impl VmaSpace {
             10 | 11 | 18 | 19 => {
                 self.split(range.start);
                 self.split(range.end);
-                for (_, area) in self.areas.range_mut(range) {
+                for (_, area) in self.areas.range_mut(range.clone()) {
                     if matches!(advice, 10 | 11) {
                         // SysV attachments are inherited separately by ProcessMemory.
                         if !matches!(area.backing, VmaBacking::File { sysv: true, .. }) {
@@ -944,6 +1045,7 @@ impl VmaSpace {
                         area.wipe_on_fork = advice == 18;
                     }
                 }
+                self.merge_anonymous(&range);
             }
             _ => {}
         }
@@ -967,5 +1069,9 @@ impl VmaSpace {
 
     pub(super) fn permissions_at(&self, vpn: VirtPageNum) -> Option<MapPermission> {
         Self::covering(&self.areas, vpn).map(|(_, area)| area.permissions)
+    }
+
+    pub(super) fn next_start(&self, vpn: VirtPageNum) -> Option<VirtPageNum> {
+        self.areas.range(VirtPageNum(vpn.0 + 1)..).next().map(|(&start, _)| start)
     }
 }

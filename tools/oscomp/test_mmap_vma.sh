@@ -57,11 +57,19 @@ timeout --kill-after=5 "${QEMU_TIMEOUT:-30}" "${QEMU:-qemu-system-$arch}" \
 
 if grep -aiqE 'panic|\[kfault\]|terminating on signal' "$log" || \
    ! grep -aqF "mmap-vma arch=$arch" "$log" || \
+   ! grep -aqF 'mmap-vma-restore-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-first-fit-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-dontneed-range-ok' "$log" || \
    ! grep -aqF 'mmap-vma-clear-tid-ok' "$log" || \
    ! grep -aqF 'mmap-vma-vmlck-ok' "$log" || \
    ! grep -aqF 'mmap-vma-memlock-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-map-locked-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-populate-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-pagemap-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-madv-populate-ok' "$log" || \
    ! grep -aqF 'mmap-vma-mlockall-ok' "$log" || \
    ! grep -aqF 'mmap-vma-zero-ok' "$log" || \
+   ! grep -aqF 'mmap-vma-leaf-unmap-ok' "$log" || \
    ! grep -aqF 'mmap-vma-test-ok' "$log" || \
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "mmap/VMA 回归失败，见 $log"

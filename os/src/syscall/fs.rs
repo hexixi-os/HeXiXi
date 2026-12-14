@@ -44,10 +44,19 @@ fn with_buffered_transfer<T>(
 }
 
 fn read_user_buffer(file: &dyn fs::OpenFile, user: UserBuffer, offset: Option<usize>) -> SysResult {
-    if offset.is_none() && file.io_buffering() != IoBuffering::Streaming {
-        let len = user.len().min(BUFFERED_IO_LIMIT);
+    // Keep a pagemap entry intact even when the destination spans user pages.
+    let pagemap = fs::is_pagemap(file);
+    if pagemap || (offset.is_none() && file.io_buffering() != IoBuffering::Streaming) {
+        let len = if pagemap {
+            fs::pagemap_read_len(offset.unwrap_or(0), user.len())?
+        } else {
+            user.len()
+        }.min(BUFFERED_IO_LIMIT);
         return with_buffered_transfer(user, len, |transfer| {
-            let n = file.read(&mut transfer.bytes)?;
+            let n = match offset {
+                Some(pos) => file.read_at(pos, &mut transfer.bytes)?,
+                None => file.read(&mut transfer.bytes)?,
+            };
             transfer.user.copy_from(&transfer.bytes[..n]);
             Ok(n)
         });
@@ -137,7 +146,12 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> SysResult {
     if file.as_any().is::<fs::DirectoryOpenFile>() {
         return Err(Errno::EISDIR);
     }
-    let user = translated_byte_buffer(current_user_token(), buf, len.min(MAX_RW_COUNT), MapPermission::W)
+    let len = if fs::is_pagemap(file.as_ref()) {
+        fs::pagemap_read_len(0, len)?.min(BUFFERED_IO_LIMIT)
+    } else {
+        len.min(MAX_RW_COUNT)
+    };
+    let user = translated_byte_buffer(current_user_token(), buf, len, MapPermission::W)
         .map(UserBuffer::new).ok_or(Errno::EFAULT)?;
     with_io_file(file, |file| read_user_buffer(file, user, None))
 }
@@ -220,36 +234,11 @@ pub fn sys_dup(fd: usize) -> SysResult {
 
 /// writev(2)：把多个 iovec 拼成一个 UserBuffer 后写出
 pub fn sys_writev(fd: usize, iov: *const u8, iovcnt: usize) -> SysResult {
-    let result = (|| {
-        let file = file_by_fd(fd)?;
-        if !file.writable() || file.path_only() {
-            return Err(Errno::EBADF);
-        }
-        let token = current_user_token();
-        let segments = read_iovecs(token, iov as usize, iovcnt)?;
-        for &(base, len) in &segments {
-            if len != 0 && base.checked_add(len).map_or(true, |end| end > crate::mm::USER_END) {
-                return Err(Errno::EFAULT);
-            }
-        }
-        let mut buffers = Vec::new();
-        for &(base, len) in &segments {
-            let (mut chunk, copied) =
-                crate::mm::translated_byte_prefix(token, base as *const u8, len, MapPermission::R);
-            buffers.append(&mut chunk);
-            if copied < len {
-                if buffers.is_empty() {
-                    return Err(Errno::EFAULT);
-                }
-                break;
-            }
-        }
-        if buffers.is_empty() {
-            return Ok(0);
-        }
-        with_io_file(file, |file| write_user_buffer(file, UserBuffer::new(buffers), None))
-    })();
-    result
+    let file = file_by_fd(fd)?;
+    if !file.writable() || file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    vectored_io(file, iov, iovcnt, true)
 }
 
 // Both guest architectures use the asm-generic kernel termios layout:
@@ -1529,6 +1518,58 @@ fn read_iovecs(token: usize, iov: usize, count: usize) -> SysResult<alloc::vec::
     Ok(vectors)
 }
 
+fn validate_segments(segments: &[(usize, usize)]) -> SysResult<()> {
+    for &(base, len) in segments {
+        if len != 0 && base.checked_add(len).map_or(true, |end| end > crate::mm::USER_END) {
+            return Err(Errno::EFAULT);
+        }
+    }
+    Ok(())
+}
+
+// Validate all ranges first, then allow a short transfer on a later page fault.
+fn transfer_segments(
+    file: Arc<dyn fs::OpenFile>,
+    token: usize,
+    segments: &[(usize, usize)],
+    write: bool,
+    offset: Option<usize>,
+    mut remaining: usize,
+) -> SysResult {
+    let access = if write { MapPermission::R } else { MapPermission::W };
+    let mut buffers = Vec::new();
+    for &(base, len) in segments {
+        let len = len.min(remaining);
+        let (mut chunk, copied) = crate::mm::translated_byte_prefix(token, base as *const u8, len, access);
+        buffers.append(&mut chunk);
+        if copied < len {
+            if buffers.is_empty() {
+                return Err(Errno::EFAULT);
+            }
+            break;
+        }
+        remaining -= copied;
+    }
+    if buffers.is_empty() {
+        return Ok(0);
+    }
+    let buffer = UserBuffer::new(buffers);
+    with_io_file(file, |file| {
+        if write {
+            write_user_buffer(file, buffer, offset)
+        } else {
+            read_user_buffer(file, buffer, offset)
+        }
+    })
+}
+
+fn vectored_io(file: Arc<dyn fs::OpenFile>, iov: *const u8, count: usize, write: bool) -> SysResult {
+    let token = current_user_token();
+    let segments = read_iovecs(token, iov as usize, count)?;
+    validate_segments(&segments)?;
+    transfer_segments(file, token, &segments, write, None, MAX_RW_COUNT)
+}
+
 pub(super) fn sys_positioned_io(args: [usize; 6], write: bool, vectored: bool, v2: bool) -> SysResult {
     let [fd, address, count, position, _, flags] = args;
     // Both native 64-bit ABIs carry the full off_t in the low argument.
@@ -1537,116 +1578,62 @@ pub(super) fn sys_positioned_io(args: [usize; 6], write: bool, vectored: bool, v
     if position < 0 && !use_cursor {
         return Err(Errno::EINVAL);
     }
-    let result = (|| {
-        let file = file_by_fd(fd)?;
-        if file.path_only() {
-            return Err(Errno::EBADF);
-        }
-        if file.as_any().is::<fs::DirectoryOpenFile>() {
-            return Err(if write { Errno::EBADF } else { Errno::EISDIR });
-        }
-        if !use_cursor && !supports_positioned_io(file.as_ref()) {
-            return Err(Errno::ESPIPE);
-        }
-        if (write && !file.writable()) || (!write && !file.readable()) {
-            return Err(Errno::EBADF);
-        }
-        if v2 && flags as u32 != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let token = current_user_token();
-        let access = if write { MapPermission::R } else { MapPermission::W };
-        let single = [(address, count.min(MAX_RW_COUNT))];
-        let vectors;
-        let segments: &[(usize, usize)] = if vectored {
-            vectors = read_iovecs(token, address, count)?;
-            &vectors
-        } else {
-            &single
-        };
-        let length = if vectored { segments.iter().map(|&(_, len)| len).sum() } else { count };
-        if !use_cursor && (length > isize::MAX as usize || position.checked_add(length as isize).is_none()) {
-            return Err(Errno::EINVAL);
-        }
-        for &(base, len) in segments {
-            if len != 0 && base.checked_add(len).map_or(true, |end| end > crate::mm::USER_END) {
-                return Err(Errno::EFAULT);
-            }
-        }
-        let mut remaining = if write || use_cursor {
-            MAX_RW_COUNT
-        } else {
-            file.metadata().map_or(0, |meta| meta.size as usize).saturating_sub(position as usize)
-        };
-        let mut buffers = alloc::vec::Vec::new();
-        for &(base, len) in segments {
-            let len = len.min(remaining);
-            let (mut chunk, copied) = crate::mm::translated_byte_prefix(token, base as *const u8, len, access);
-            buffers.append(&mut chunk);
-            if copied < len {
-                if buffers.is_empty() {
-                    return Err(Errno::EFAULT);
-                }
-                break;
-            }
-            remaining -= copied;
-        }
-        if buffers.is_empty() {
-            return Ok(0);
-        }
-        let buffer = UserBuffer::new(buffers);
-        let target_offset = (!use_cursor).then_some(position as usize);
-        with_io_file(file, |file| {
-            if write {
-                write_user_buffer(file, buffer, target_offset)
-            } else {
-                read_user_buffer(file, buffer, target_offset)
-            }
-        })
-    })();
-    result
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    if file.as_any().is::<fs::DirectoryOpenFile>() {
+        return Err(if write { Errno::EBADF } else { Errno::EISDIR });
+    }
+    if !use_cursor && !supports_positioned_io(file.as_ref()) {
+        return Err(Errno::ESPIPE);
+    }
+    if (write && !file.writable()) || (!write && !file.readable()) {
+        return Err(Errno::EBADF);
+    }
+    if v2 && flags as u32 != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let token = current_user_token();
+    let single = [(address, count.min(MAX_RW_COUNT))];
+    let vectors;
+    let segments: &[(usize, usize)] = if vectored {
+        vectors = read_iovecs(token, address, count)?;
+        &vectors
+    } else {
+        &single
+    };
+    let length = if vectored { segments.iter().map(|&(_, len)| len).sum() } else { count };
+    if !use_cursor && (length > isize::MAX as usize || position.checked_add(length as isize).is_none()) {
+        return Err(Errno::EINVAL);
+    }
+    validate_segments(segments)?;
+    let remaining = if !write && fs::is_pagemap(file.as_ref()) {
+        // Dynamic pagemap entries remain readable despite st_size == 0.
+        fs::pagemap_read_len(if use_cursor { 0 } else { position as usize }, length)?
+            .min(BUFFERED_IO_LIMIT)
+    } else if write || use_cursor {
+        MAX_RW_COUNT
+    } else {
+        file.metadata().map_or(0, |meta| meta.size as usize).saturating_sub(position as usize)
+    };
+    let offset = (!use_cursor).then_some(position as usize);
+    transfer_segments(file, token, segments, write, offset, remaining)
 }
 
 /// readv(65)：把多个 iovec 拼成一个 UserBuffer 后读出
 pub fn sys_readv(fd: usize, iov: *const u8, iovcnt: usize) -> SysResult {
-    let result = (|| {
-        let file = file_by_fd(fd)?;
-        if file.path_only() {
-            return Err(Errno::EBADF);
-        }
-        if file.as_any().is::<fs::DirectoryOpenFile>() {
-            return Err(Errno::EISDIR); // EISDIR
-        }
-        if !file.readable() {
-            return Err(Errno::EBADF);
-        }
-        let token = current_user_token();
-        let segments = read_iovecs(token, iov as usize, iovcnt)?;
-        for &(base, len) in &segments {
-            if len != 0 && base.checked_add(len).map_or(true, |end| end > crate::mm::USER_END) {
-                return Err(Errno::EFAULT);
-            }
-        }
-        let mut buffers = Vec::new();
-        for &(base, len) in &segments {
-            let (mut chunk, copied) =
-                crate::mm::translated_byte_prefix(token, base as *const u8, len, MapPermission::W);
-            buffers.append(&mut chunk);
-            if copied < len {
-                if buffers.is_empty() {
-                    return Err(Errno::EFAULT);
-                }
-                break;
-            }
-        }
-        if buffers.is_empty() {
-            return Ok(0);
-        }
-        with_io_file(file, |file| {
-            read_user_buffer(file, UserBuffer::new(buffers), None)
-        })
-    })();
-    result
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    if file.as_any().is::<fs::DirectoryOpenFile>() {
+        return Err(Errno::EISDIR);
+    }
+    if !file.readable() {
+        return Err(Errno::EBADF);
+    }
+    vectored_io(file, iov, iovcnt, false)
 }
 
 pub fn sys_ftruncate(fd: usize, len: isize) -> SysResult {
@@ -1770,19 +1757,18 @@ fn validate_chown(
     Ok((new_uid, new_gid))
 }
 
+fn current_cred_groups() -> (u32, u32, Vec<u32>) {
+    let p = current_process();
+    let inner = p.inner_exclusive_access();
+    (inner.euid, inner.egid, inner.groups.clone())
+}
+
 pub fn sys_fchmod(fd: usize, mode: u32) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
-    };
+    let file = file_by_fd(fd)?;
     if file.path_only() {
         return Err(Errno::EBADF);
     }
-    let (euid, egid, groups) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
-        (inner.euid, inner.egid, inner.groups.clone())
-    };
+    let (euid, egid, groups) = current_cred_groups();
     let meta = file.metadata()?;
     let perm = sanitize_chmod(euid, egid, &groups, meta.uid, meta.gid, mode)?;
     file.inode()
@@ -1798,24 +1784,19 @@ pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> S
     if flags.contains(AtFlags::SYMLINK_NOFOLLOW) {
         return Err(Errno::EOPNOTSUPP); // Linux returns EOPNOTSUPP for AT_SYMLINK_NOFOLLOW in fchmodat.
     }
-    let result = (|| {
-        let raw = translated_path(current_user_token(), path)?;
-        let resolved = resolve_at_with(dirfd, &raw, true)?;
-        check_path_search(&resolved)?;
-        if raw.ends_with('/') {
-            fs::require_directory(&resolved)?;
-        }
-        let (euid, egid, groups) = {
-            let p = current_process();
-            let inner = p.inner_exclusive_access();
-            (inner.euid, inner.egid, inner.groups.clone())
-        };
-        let inode = fs::inode_at(&resolved)?;
-        let meta = inode.metadata()?;
-        let perm = sanitize_chmod(euid, egid, &groups, meta.uid, meta.gid, mode)?;
-        inode.set_metadata(MetaPatch { mode: Some(perm), ..MetaPatch::default() })
-    })();
-    result.map(|_| 0)
+    let raw = translated_path(current_user_token(), path)?;
+    let resolved = resolve_at_with(dirfd, &raw, true)?;
+    check_path_search(&resolved)?;
+    if raw.ends_with('/') {
+        fs::require_directory(&resolved)?;
+    }
+    let (euid, egid, groups) = current_cred_groups();
+    let inode = fs::inode_at(&resolved)?;
+    let meta = inode.metadata()?;
+    let perm = sanitize_chmod(euid, egid, &groups, meta.uid, meta.gid, mode)?;
+    inode
+        .set_metadata(MetaPatch { mode: Some(perm), ..MetaPatch::default() })
+        .map(|()| 0)
 }
 
 fn chown_inode(inode: Arc<dyn Inode>, filesystem: Option<Arc<dyn hx_vfs_core::FileSystem>>,
@@ -1823,11 +1804,7 @@ fn chown_inode(inode: Arc<dyn Inode>, filesystem: Option<Arc<dyn hx_vfs_core::Fi
     if filesystem.map_or(false, |fs| fs.is_read_only()) {
         return Err(Errno::EROFS);
     }
-    let (euid, egid, groups) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
-        (inner.euid, inner.egid, inner.groups.clone())
-    };
+    let (euid, egid, groups) = current_cred_groups();
     let meta = inode.metadata()?;
     let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
     inode.set_metadata(MetaPatch { uid, gid, clear_setid: true, ..MetaPatch::default() })
@@ -2157,37 +2134,11 @@ pub fn sys_vmsplice(fd: usize, iov: *const u8, nr_segs: usize, flags: u32) -> Sy
     if flags & !0xf != 0 {
         return Err(Errno::EINVAL);
     }
-    let result = (|| -> SysResult<isize> {
-        let file = file_by_fd(fd)?;
-        if file.path_only() || fs::as_pipe(file.as_ref()).is_none() || !file.writable() {
-            return Err(Errno::EBADF); // EBADF
-        }
-        let token = current_user_token();
-        let segments = read_iovecs(token, iov as usize, nr_segs)?;
-        for &(base, len) in &segments {
-            if len != 0 && base.checked_add(len).map_or(true, |end| end > crate::mm::USER_END) {
-                return Err(Errno::EFAULT);
-            }
-        }
-        let mut buffers = Vec::new();
-        for &(base, len) in &segments {
-            let (mut chunk, copied) =
-                crate::mm::translated_byte_prefix(token, base as *const u8, len, MapPermission::R);
-            buffers.append(&mut chunk);
-            if copied < len {
-                if buffers.is_empty() {
-                    return Err(Errno::EFAULT);
-                }
-                break;
-            }
-        }
-        if buffers.is_empty() {
-            return Ok(0);
-        }
-        with_io_file(file, |f| write_user_buffer(f, UserBuffer::new(buffers), None))
-            .map(|n| n as isize)
-    })();
-    result.map(|value| value as usize)
+    let file = file_by_fd(fd)?;
+    if file.path_only() || fs::as_pipe(file.as_ref()).is_none() || !file.writable() {
+        return Err(Errno::EBADF);
+    }
+    vectored_io(file, iov, nr_segs, true)
 }
 
 pub fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: u32) -> SysResult {

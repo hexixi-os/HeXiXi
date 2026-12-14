@@ -473,13 +473,33 @@ pub enum VmaBacking {
 该抽象统一支撑了 `munmap` / `mprotect` 的任意区间 VMA 拆分与权限修改、相邻匿名私有 VMA 在权限、锁定状态、`dont_fork` 和 `wipe_on_fork` 一致时的自动合并（PR-44）、`mremap` 原地扩缩/搬迁（含 `MREMAP_FIXED` 预分配与回滚）、共享文件截断后的跨 EOF `SIGBUS` 语义，以及 `madvise(MADV_REMOVE)` 打洞与共享页就地清零。PR-45a 将 `MemorySet`、`brk`、`mmap_top` 与 SysV 共享内存挂接记录拆分为独立的 `ProcessMemory` 锁（Level 3），使缺页、匿名 `mmap`/`munmap`/`mprotect`/`brk` 不再争抢 `ProcessControlBlockInner` 进程大锁。
 - **映射继承（PR-56）** 在 `VmaSpace` 管理的 `mmap` 区，`MADV_DONTFORK`（10）按区间设置 `dont_fork`，`MADV_DOFORK`（11）只清除指定范围内的该标志。默认继承。拆分和搬迁保留标志，`mremap` 跨越不同继承设置时返回 `-EFAULT`。
   - `shmat` 创建的文件 VMA 标记为 `sysv`，10 和 11 不改变其继承行为，确保映射和单独复制的 SysV 挂接记录一致。固定 `MapArea` 沿用原有复制规则，未实现按页控制继承。共享地址空间的线程继续使用同一份映射。
-- **锁页统计与全部解锁（PR-60）** `VmaSpace::locked_pages` 遍历互不重叠的 VMA，对 `locked` 段累加起止 VPN 之差。按需锁定涵盖未驻留页，重复锁定只计一次。部分解锁和解除映射后，统计随现存区间变化。`mincore` 单独反映驻留情况。
+- **锁页统计与全部解锁（PR-60）** `VmaSpace::locked_pages` 遍历互不重叠的 VMA，对已锁定的段累加起止 VPN 之差。按需锁定涵盖未驻留页，重复锁定只计一次。部分解锁和解除映射后，统计随现存区间变化。`mincore` 单独反映驻留情况。
   - `/proc/self/status`、`/proc/<pid>/status` 和线程的 `status` 都以目标进程的地址空间为准。procfs 在 `ProcessMemory` 锁内取页数，按 `PAGE_SIZE / 1024` 换算为 `VmLck` 的 kB 值，释放锁后再读进程与线程信息。各字段可能来自不同瞬间。
   - `munlockall`（231）在地址空间锁内清除 VMA 和固定用户页的锁标志，保留映射、驻留页、内容、权限和继承属性。`fork` 子进程的锁标志初始为假。
 - **累计锁页额度（PR-61）** 同一地址空间的线程共用 `RLIMIT_MEMLOCK`。普通区域沿用 VMA 锁标志。固定用户栈在 `MapArea` 的 `FramedPage` 上记录锁标志，线程释放栈映射时一并释放。只统计带 U 的固定用户区，排除内核映射和 trap 上下文。`VmLck`、额度和全部解锁使用相同记录，遍历 VMA 和固定用户页，不扫描 PTE，不维护第二份累计值。
   - `mlock` 和 `mlock2` 按页向外对齐。新增页数等于请求页数减去 `intersecting` 得到的已锁交集和已锁固定用户页。仅有效 `CAP_IPC_LOCK` 可豁免额度。无此能力时，非空请求遇到零软限额返回 `EPERM`，其余按软限额向下取整至整页，新增页超过剩余额度返回 `ENOMEM`。降低限额不撤销既有锁，解锁不受额度限制。
   - 普通锁页按进程信息锁（L2）到地址空间锁（L3）的顺序预检，释放两把锁后逐页预填充。文件读取沿用两阶段缺页路径。提交时重新读取能力和额度，在同一次地址空间持锁期间复查覆盖和新增页数，完成已有共享零页的私有化后再设置标志。`MLOCK_ONFAULT` 跳过预填充，仍按整个区间计费。失败不新增锁标志，已经完成的预填充或私有化可能保留。
-  - `mremap` 对锁定区扩张检查净增页数。固定替换扣除目的区已锁交集，旧长度为零的共享别名保留源锁，按新增虚拟区间计费。超额在改动源和目的映射前返回 `EAGAIN`。缩小、移动及解映射后按实际留存的区间统计。扩张沿用原有按需分配路径。此项未实现 `mlockall`。
+  - `mremap` 对锁定区扩张检查净增页数。固定替换扣除目的区已锁交集，旧长度为零的共享别名保留源锁，按新增虚拟区间计费。超额在改动源和目的映射前返回 `EAGAIN`。缩小、移动及解映射后按实际留存的区间统计。扩张的驻留行为由源区的锁定模式决定。
+- **全地址空间锁页（PR-62）** `mlockall`（230）接受 CURRENT（1）、FUTURE（2）或二者组合，可叠加 ONFAULT（4）。没有选择当前或未来范围、含未知位均返回 `EINVAL`。无有效 `CAP_IPC_LOCK` 且软额度为零时返回 `EPERM`，即使 euid 为 0。CURRENT 按全部用户映射与带 U 的固定页校验整页额度，超额返回 `ENOMEM`。同一虚拟页只计一次。
+  - `Vma.lock` 和 `MemorySet.future_lock` 分别记录已有段与未来映射的模式，取值为未锁、按需、立即。CURRENT 快照实际 VMA，预填充可读或可执行的匿名、文件和 ELF 区。ONFAULT 保留冷页。两种方式都私有化已映射的共享零页，锁定后的匿名读缺页跳过共享零页。PROT_NONE 计费并限制 DONTNEED，跳过预填充。固定用户栈和用户信号页参加计费，trap 上下文、内核映射和栈间空洞排除。
+  - FUTURE 单独设置时保留已有锁。新 `mmap`、跨页 `brk` 增长、`shmat` 和内核分配的线程用户栈按当时的能力与软限额计费。固定栈仍一次分配，退出释放。普通 `mmap` 和 `shmat` 超额返回 `EAGAIN`，教学线程创建失败返回 `ENOMEM`，堆增长失败保持原 break。固定替换抵扣被覆盖区的锁页。`mremap` 保留源模式，立即锁定的区扩张时预填充新增部分，原来未锁的区保持未锁。SysV 挂接仍禁止作为重映射源。
+  - 额度预检和提交遵守 L2 → L3。无需 FUTURE 的匿名建图和堆调整只取 L3。预填充释放进程锁与地址空间锁，在锁外加载后备页。提交复核地址空间 token、映射版本与额度。期间换图、修改权限或丢页可使请求以 `EAGAIN` 退出。CURRENT 逐页安装，最后才设置全部锁。失败可能留下已完成的驻留变化。立即锁定的新映射先暂存页并准备目的页表路径，再覆盖旧 PTE，刷新 TLB 后释放旧帧。文件越过 EOF 或分配失败返回 `ENOMEM`，不提交新锁与未来策略。
+  - 成功的 CURRENT 或 CURRENT|ONFAULT 会取消未来策略。`munlockall` 清空现有锁与未来策略。共享地址空间的线程共用策略。`fork` 复制时清锁，`exec` 使用新地址空间，两者都从未启用 FUTURE 的状态开始。
+- **单次映射锁页（PR-65）** `mmap(MAP_LOCKED)`（0x2000）只锁定本次映射。有效 `CAP_IPC_LOCK` 可豁免额度，否则零软限额返回 `EPERM`，新增页超额返回 `EAGAIN`。固定替换先抵扣目标区已有锁页，检查通过后才替换。计费与发布 VMA 在同一次地址空间持锁期间完成。
+  - 默认立即锁定，遇到 `MCL_FUTURE | MCL_ONFAULT` 时保留按需模式。`PROT_NONE` 计费并跳过预填充。按 [mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html) 的语义，显式 `MAP_LOCKED` 先提交映射，再尝试逐页预填充。锁外加载后复核地址空间版本。遇到文件尾、内存不足或并发换图时停止预填充，已提交的映射仍返回成功。仅由 FUTURE 触发的立即锁定沿用 PR-62 的提交前预填充。
+- **建图时预填充（PR-66）** 普通 `mmap` 带 `MAP_POPULATE`（0x8000）时，按向上取整的页数尝试预填充。`MAP_NONBLOCK`（0x10000）单独使用无效果，与 `MAP_POPULATE` 同用时取消这次请求。两者都不设置 VMA 锁标志，不占锁页额度，普通映射仍允许 `MADV_DONTNEED`。
+  - `PROT_NONE` 跳过预填充。普通私有可写区按写访问预填充，通过已有的写时复制路径隔离文件内容。其余可访问区按读或执行访问处理。建图错误照常返回。成功发布后复用 `populate_ranges`，加载后备页前释放地址空间锁，安装前复核 token 和映射版本。跨 EOF、缺帧或版本变化会停止预填充，保留已完成的页，`mmap` 仍返回地址。
+  - 锁页模式决定是否已安排加载。`MAP_LOCKED` 立即锁定时只在发布后尝试一次，单靠立即 `MCL_FUTURE` 锁定时仍在发布前准备页面，失败沿用原错误。`MAP_NONBLOCK` 不取消这两种锁页行为。`MCL_FUTURE | MCL_ONFAULT` 下即使指定 `MAP_POPULATE` 或 `MAP_LOCKED` 也保持冷页。各种组合均只按实际锁定区间计费一次。
+- **只读驻留位（PR-67）** `/proc/self` 解析到当前 PID。只有当前进程的目录列出 `pagemap`，打开时再核对进程对象身份。直接使用自己的数字 PID 等价，其他 PID 和 `task/<tid>` 路径不提供此项。写模式或截断打开沿用 procfs 的只读限制，向只读 fd 写入返回 `EBADF`。
+  - 打开文件保留原进程的弱引用。每次读查询该进程当时的地址空间。fork 继承的 fd 仍指向打开者且共享游标，子进程重新打开 self 才查自己。打开者成为僵尸或对象已释放时返回 EOF，不按 PID 重新查找。`maps`、`status` 仍在打开时生成快照。
+  - 每页一个本机字节序的 `u64`，偏移为 `(va / PAGE_SIZE) * 8`。仅 bit 63 表示驻留，其他位恒零，不输出 PFN。与 `mincore` 共用 VMA 驻留记录和固定用户页的帧记录。查询不会触发目标页缺页处理。空洞返回零项，`mincore` 仍先检查完整映射范围。
+  - `lseek` 沿用普通文件游标，读取时要求偏移和长度均为 8 的倍数，否则返回 `EINVAL`。`st_size` 保持 0，`pread` 单独按 `USER_END / PAGE_SIZE * 8` 裁剪且不移动游标。跨末尾短读，到达或越过末尾返回 EOF。复用最多 64 KiB 的内核中转缓冲区，允许用户缓冲区跨页，释放地址空间锁后复制给用户。多次或分段读取之间驻留情况可以变化。
+- **已有映射的显式预填充（PR-68）** 按 [madvise(2)](https://man7.org/linux/man-pages/man2/madvise.2.html)，`MADV_POPULATE_READ`（22）要求读权限，`MADV_POPULATE_WRITE`（23）要求写权限。只写映射保留 Sv39 所需的读位，用 `IMPLICIT_READ` 标记该位来源，转换为 PTE 时去掉标记。只写区的 READ 返回 `EINVAL`。两种操作都不改变锁页模式或 `VmLck`。
+  - `populate_advice` 按地址顺序走 `prepare_page_fault` 和 `finish_page_fault`。READ 保留已有 CoW，启用共享零页时允许未锁定私有匿名区首读共享零页。WRITE 对冷页和已驻留页都按写缺页处理，复用 `make_writable`，保留原内容。已有 CoW 页重映射并刷新 TLB 后才释放旧帧。共享文件仍共享。
+  - 文件和 ELF 后备页在地址空间锁外加载。逐页检查 token 和映射版本，锁外加载后再检查一次，安装时复核权限。期间若换图、解除映射或修改权限导致版本变化，返回 `EAGAIN`，丢弃尚未安装的结果。版本号覆盖整个地址空间，其他区间的变更也可能触发重试。
+  - 空洞跳到下一映射，处理完其余可访问页后报 `ENOMEM`。权限不足、越过文件最后一页、缺帧分别以 `EINVAL`、`EFAULT`、`ENOMEM` 停止，已完成的页保留。文件后备保留分配错误，普通访问的文件缺页异常仍走原 SIGBUS 路径。建图时的 `MAP_POPULATE` 继续尽力预填充，其他 advice 走原分支。
+- **局部合并私有匿名映射（PR-63）** `set_locked` 和 `MADV_DONTFORK/DOFORK`、`MADV_WIPEONFORK/KEEPONFORK` 更新属性后，复用多段 `mprotect` 的遍历和 `merge_adjacent`。只消除目标区内部及两端的分界，最多吸收左右各一个紧邻段。游标按合并后的段尾推进，达到或越过右端即停止。
+  - 双方必须是地址连续的私有匿名区，权限、锁定模式（未锁、按需、立即）、`dont_fork`、`wipe_on_fork` 均相同。空洞、共享匿名、文件、SysV 和 ELF 保持边界。合并只改变 VMA 元数据，保留驻留页和页表。全进程改锁与 fork 清锁不额外整理全树。
 - **`O(log V + K)` VMA 区间查询（PR-50，`VmaSpace::intersecting`）**：在保持 `BTreeMap<VirtPageNum, Vma>` 结构不变的前提下，通过 `covering(&self.areas, range.start)` 定位可能跨越查询左界的前驱起始键（无覆盖则直接取 `range.start`，空区间返回空迭代器），再以 `self.areas.range(start..range.end)` 按地址升序遍历所有相交段。`mapped_file_ranges`、`check_remove_mappings` 与 `madvise` 均复用该迭代器替代全前缀过滤，在大量离散 VMA 场景下将尾段查询由线性 `O(V)` 降至 `O(log V + K)`。
 - **顺序首次适配空洞查找（PR-58，`VmaSpace::find_vacant`）**：保留 `MemorySet::find_vacant(start, pages)` 原有接口、`checked_add` 溢出校验、`USER_END` 上界、固定 `MapArea` 排除及 `mmap_top`／提示地址／回退语义，不引入额外索引或持久缓存。无冲突时通过单次 `overlap_end(&range)` 直接返回；命中重叠时跳过最末相交段至 `next`，仅再经一次 `self.areas.range(next..)` 顺序向后扫描，遇到首个满足 `range.end <= addr` 的空隙即停止，再由 `MemorySet::find_vacant` 经 `framed_overlap_end` 复核固定区。在连续跨越 `N` 段碎片区间时，查树次数由 `N + 1` 降至 `2` 次（`O(log V + N)`）。
 - **按叶页表分组回收（PR-54、PR-57）** `VmaSpace::retire_pages` 按 VPN 升序撤销驻留页。通过 `PageTable::unmap_leaf` 逐页清除叶 PTE 并记录刷新地址，若下一页的顶层或中间目录索引发生变化，或当前页是最后一页，就检查叶表是否为空。每张涉及的叶表只检查一次，表内仍有有效邻页时保留该表。2 MiB 对齐的 512、4096 个连续驻留页分别判空 1、8 次。旧数据帧与摘下的页表帧均保留到 `TlbBatch::flush()` 完成。
@@ -692,6 +712,7 @@ flowchart LR
 
 - **水位驱动弹性容量（`dynamic_capacity()`）**：空闲帧 `≥ WMARK_HIGH` 时最高扩展至可用物理页的一半（上限 16,384 页 / 64 MiB）；低于 `WMARK_LOW` 时收缩至 256 页；低于 `WMARK_MIN` 时收缩至 128 页，主动让出物理内存给匿名页与进程栈。
 - **Active / Inactive 与 `adaptive` 抗扫描污染**：新页默认进入 Inactive，二次命中或从幽灵历史（`History`）重入（refault）时晋升 Active；淘汰与回收优先驱逐 Inactive 尾部未固定干净页（`Arc::strong_count == 1`）。`adaptive` 模式通过 `ReadStream`（`SCAN_PAGES = 8`）识别顺序大文件扫描，分片满载时自动旁路冷页以保护热点工作集。
+- **热点保护与压力回归（PR-64）** 默认策略仍为 `lru`。`lru` 和 `adaptive` 都先在分片内选择最久未用的可淘汰 Inactive 页，找不到时才考虑 Active 页。固定 256 页的 `hot_stride` 将 128 个热点预读两遍使其晋升，要求三轮跨步冷读后 384 次重访全部命中。动态容量的 `pressure` 只预读一遍，要求发生淘汰并计满 128 次重访，命中率随负载变化。两项均由 [RV64 单核回归](TEST_STATUS.md#pr-64页缓存热点与压力回归2026-12-14) 验证。
 - **并发 Single-flight 与无丢脏回写**：`get_or_load` 为在途缺页登记 `LoadingPage`（内置 `WaitQueue`），同页并发 miss 仅触发一次磁盘读；回写时在**释放分片锁后**执行 Level 5 块设备写盘，通过脏页版本号校验防止回写窗口内的新写入被误清脏标，并在 `flush_range()` 中自动纳入可写 `MAP_SHARED` 映射页（`entry.writable_mapping`）。
 
 ### 7.3 文件系统实例
@@ -794,7 +815,7 @@ pub(crate) fn poll_from_irq() {
 
 ### 10.1 双架构与多核评测结果
 
-全部 6 套构建目标（`make all`、`make all SMP=1`、`make kernel-la`、`make kernel-la SMP=1` 及双架构 `SMP=1 LOCKDEP=1`）均保持 **0 条编译器告警**；8 个核心 Crate 宿主机单元测试 **55/55** 全绿，`hx-sync --features lockdep` 单测 **22/22** 全绿，评测脚本单测 **9/9** 全绿（完整历史与原始日志路径见 [TEST_STATUS.md](TEST_STATUS.md)）。
+本节汇总历史测量。官方盘基线截至 PR-42，后续性能对照分别标注版本与运行条件。[测试状态](TEST_STATUS.md)列出专项回归入口和内存实验记录。
 
 **1. 2025 官方初赛原盘双架构核心矩阵（QEMU 11.1.3，1 GiB RAM，`--legacy-image --strict`，0 次内核 panic）**
 

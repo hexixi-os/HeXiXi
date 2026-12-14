@@ -17,23 +17,17 @@ const SHARED: usize = 1;
 const PRIVATE: usize = 2;
 const ANONYMOUS: usize = 0x20;
 const FIXED: usize = 0x10;
+const LOCKED: usize = 0x2000;
+const POPULATE: usize = 0x8000;
+const NONBLOCK: usize = 0x10000;
 const FIXED_NOREPLACE: usize = 0x100000;
 const MADV_DONTNEED: usize = 4;
 const MADV_REMOVE: usize = 9;
+const MADV_POPULATE_READ: usize = 22;
+const MADV_POPULATE_WRITE: usize = 23;
 
-fn syscall(number: usize, args: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!("ecall", in("a7") number, inlateout("a0") args[0] => result,
-            in("a1") args[1], in("a2") args[2], in("a3") args[3],
-            in("a4") args[4], in("a5") args[5]);
-        #[cfg(target_arch = "loongarch64")]
-        asm!("syscall 0", in("$a7") number, inlateout("$a0") args[0] => result,
-            in("$a1") args[1], in("$a2") args[2], in("$a3") args[3],
-            in("$a4") args[4], in("$a5") args[5]);
-    }
-    result
+fn syscall(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: isize, offset: usize) -> isize {
@@ -294,6 +288,11 @@ fn check_memlock_caps(a: usize) {
     memlock_limit(0);
     assert_eq!(syscall(175, [0; 6]), 0);
     assert_ne!(capabilities()[0] & IPC_LOCK, 0);
+    let none = mmap(0, PAGE, 0, PRIVATE | ANONYMOUS | LOCKED, -1, 0);
+    assert!(none > 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(resident(none as usize), 0);
+    assert_eq!(munmap(none as usize, PAGE), 0);
     assert_eq!(mlock(a, PAGE), 0);
     assert_eq!(locked_kb(SELF_STATUS), Some(4));
     assert_eq!(munlock(a, PAGE), 0);
@@ -524,11 +523,586 @@ fn check_memlock_race(a: usize) {
     }
 }
 
+fn check_map_locked(a: usize) {
+    let flags = PRIVATE | ANONYMOUS | LOCKED;
+    let size = 1024 * 1024;
+    memlock_limit(size);
+    let base = mmap(0, size, READ | WRITE, flags, -1, 0);
+    assert!(base > 0);
+    let base = base as usize;
+    let kb = locked_kb(SELF_STATUS);
+    let ends = (resident(base), resident(base + size - PAGE));
+    println!("map-locked 1MiB kB={:?} resident={:?}", kb, ends);
+    assert_eq!((kb, ends), (Some(1024), (1, 1)));
+    assert_eq!(madvise(base, PAGE, MADV_DONTNEED), -22);
+    let ordinary = mmap(0, PAGE, READ, PRIVATE | ANONYMOUS, -1, 0);
+    assert!(ordinary > 0);
+    assert_eq!(resident(ordinary as usize), 0);
+    assert_eq!(munmap(ordinary as usize, PAGE), 0);
+    assert_eq!(munmap(base, size), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+
+    memlock_limit(0);
+    assert_eq!(mmap(0, PAGE, READ, flags, -1, 0), -1);
+    memlock_limit(2 * PAGE);
+    assert_eq!(mmap(a, PAGE + 1, READ | WRITE, flags | FIXED, -1, 0), a as isize);
+    store(a, b'X');
+    assert_eq!(mmap(a, 3 * PAGE, READ, flags | FIXED, -1, 0), -11);
+    assert_eq!(load(a), b'X');
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(madvise(a + 2 * PAGE, PAGE, MADV_DONTNEED), 0);
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    // The second page lies beyond EOF. A failed prefault must not undo the mapping.
+    assert_eq!(mmap(a, 2 * PAGE, READ, SHARED | FIXED | LOCKED, fd, 4 * PAGE), a as isize);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!((resident(a), resident(a + PAGE)), (1, 0));
+    assert_eq!(load(a), b'E');
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(munlock(a, 2 * PAGE), 0);
+    assert_eq!(mlockall(6), 0);
+    assert_eq!(mmap(a, PAGE, READ, flags | FIXED, -1, 0), a as isize);
+    assert_eq!(resident(a), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    println!("mmap-vma-map-locked-ok");
+}
+
+fn check_populate_flags() {
+    memlock_limit(2 * PAGE);
+    set_effective_lock_cap(false);
+    let len = PAGE + 1;
+    // Linux mincore before first access, in order: neither, P, N, P|N.
+    for (future, lock, expected) in [
+        (0, 0, [0, 1, 0, 0]),
+        (0, LOCKED, [1; 4]),
+        (2, 0, [1; 4]),
+        (2, LOCKED, [1; 4]),
+        (6, 0, [0; 4]),
+        (6, LOCKED, [0; 4]),
+    ] {
+        if future != 0 {
+            assert_eq!(mlockall(future), 0);
+        }
+        let locked = future != 0 || lock != 0;
+        for (i, extra) in [0, POPULATE, NONBLOCK, POPULATE | NONBLOCK].iter().enumerate() {
+            let flags = PRIVATE | ANONYMOUS | lock | extra;
+            let rc = mmap(0, len, READ | WRITE, flags, -1, 0);
+            assert!(rc > 0);
+            let a = rc as usize;
+            let bits = (resident(a), resident(a + PAGE));
+            let kb = locked_kb(SELF_STATUS);
+            println!("populate future={} flags={:#x} rc={:#x} bits={:?} kB={:?}", future, flags, rc, bits, kb);
+            assert_eq!(bits, (expected[i], expected[i]));
+            assert_eq!(kb, Some(if locked { 8 } else { 0 }));
+            assert_eq!((load(a), load(a + PAGE)), (0, 0));
+            store(a, b'X');
+            assert_eq!(load(a), b'X');
+            if locked {
+                assert_eq!(mmap(0, PAGE, READ, flags, -1, 0), -11);
+                assert_eq!(madvise(a, len, MADV_DONTNEED), -22);
+                assert_eq!(locked_kb(SELF_STATUS), Some(8));
+            } else {
+                assert_eq!(madvise(a, len, MADV_DONTNEED), 0);
+                assert_eq!((resident(a), resident(a + PAGE)), (0, 0));
+                assert_eq!(load(a), 0);
+            }
+            assert_eq!(munmap(a, len), 0);
+            assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        }
+    }
+    assert_eq!(syscall(231, [0; 6]), 0);
+}
+
+fn check_populate_backings() {
+    let a = 0x3000_0000;
+    let flags = POPULATE | FIXED_NOREPLACE;
+    let len = 2 * PAGE;
+    assert_eq!(mmap(a, len, READ | WRITE, SHARED | ANONYMOUS | flags, -1, 0), a as isize);
+    assert_eq!((resident(a), resident(a + PAGE)), (1, 1));
+    assert_eq!((load(a), load(a + PAGE)), (0, 0));
+    store(a, b'S');
+    assert_eq!(madvise(a, len, MADV_DONTNEED), 0);
+    assert_eq!(load(a), b'S');
+    assert_eq!(munmap(a, len), 0);
+
+    assert_eq!(mmap(a, PAGE, 0, PRIVATE | ANONYMOUS | flags, -1, 0), a as isize);
+    assert_eq!(resident(a), 0);
+    expect_signal(a, false, 11);
+    assert_eq!(mprotect(a, PAGE, READ), 0);
+    assert_eq!(load(a), 0);
+    assert_eq!(munmap(a, PAGE), 0);
+
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    assert_eq!(mmap(a, len, READ, PRIVATE | flags, -1, 0), -9);
+    assert_eq!(mmap(a, len, READ, PRIVATE | flags, fd, 1), -22);
+    assert_eq!(mmap(a, len, READ | WRITE, SHARED | flags, fd, 0), -13);
+    assert_eq!(mmap(a, len, READ | WRITE, PRIVATE | flags, fd, PAGE), a as isize);
+    assert_eq!(mmap(a, len, READ, PRIVATE | flags, fd, 0), -17);
+    assert_eq!((resident(a), resident(a + PAGE)), (1, 1));
+    assert_eq!((load(a), load(a + PAGE)), (b'B', b'C'));
+    store(a, b'X');
+    let mirror = mmap(0, PAGE, READ, SHARED, fd, PAGE);
+    assert!(mirror > 0);
+    assert_eq!((load(a), load(mirror as usize)), (b'X', b'B'));
+    assert_eq!(munmap(mirror as usize, PAGE), 0);
+    assert_eq!(munmap(a, len), 0);
+
+    // Eager FUTURE must still fail before publishing a mapping that crosses EOF.
+    assert_eq!(mlockall(2), 0);
+    assert_eq!(mmap(a, len, READ, SHARED | flags, fd, 4 * PAGE), -12);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    assert_eq!(syscall(231, [0; 6]), 0);
+    assert_eq!(mmap(a, len, READ, SHARED | flags, fd, 4 * PAGE), a as isize);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!((resident(a), resident(a + PAGE)), (1, 0));
+    assert_eq!((load(a + 10), load(a + 11)), (b'E', 0));
+    expect_signal(a + PAGE, false, 7);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    assert_eq!(munmap(a, len), 0);
+    println!("populate shared/none/file/EOF ok");
+}
+
+fn check_populate() {
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        check_populate_flags();
+        check_populate_backings();
+        // Exceed RAM, then release the middle before touching either end.
+        let size = 1 << 30;
+        let a = 0x4000_0000;
+        let flags = PRIVATE | ANONYMOUS | POPULATE | FIXED_NOREPLACE;
+        assert_eq!(mmap(a, size, READ | WRITE, flags, -1, 0), a as isize);
+        let last = a + size - PAGE;
+        assert_eq!(munmap(a + PAGE, size - 2 * PAGE), 0);
+        assert_eq!((resident(a), resident(last)), (1, 0));
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!((load(a), load(last)), (0, 0));
+        store(last, b'Z');
+        assert_eq!(load(last), b'Z');
+        println!("populate OOM rc={:#x} ends=10 kB=0", a);
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(pid as usize, &mut code), pid);
+    assert_eq!(code, 17);
+    println!("mmap-vma-populate-ok");
+}
+
+fn check_madv_cow(a: usize, advice: usize, file: bool) {
+    const N: usize = 128;
+    let fd = if file {
+        let fd = open("/tmp/madv-cow\0", OpenFlags::CREATE | OpenFlags::RDWR);
+        assert!(fd >= 0);
+        for i in 0..N {
+            assert_eq!(write(fd as usize, &[i as u8 + 1; PAGE]), PAGE as isize);
+        }
+        assert_eq!(mmap(a, N * PAGE, READ | WRITE, PRIVATE | FIXED_NOREPLACE, fd, 0), a as isize);
+        for i in 0..N {
+            assert_eq!(load(a + i * PAGE), i as u8 + 1);
+        }
+        fd
+    } else {
+        map_anon(a, N * PAGE);
+        for i in 0..N {
+            store(a + i * PAGE, i as u8 + 1);
+        }
+        -1
+    };
+    assert_eq!(resident(a), 1);
+    assert_eq!(resident(a + (N - 1) * PAGE), 1);
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        // The parent waits without touching or dropping its references.
+        let before = free_frames();
+        assert_eq!(madvise(a, N * PAGE, advice), 0);
+        let ready = free_frames();
+        for i in 0..N {
+            assert_eq!(load(a + i * PAGE), i as u8 + 1);
+            store(a + i * PAGE, b'Z');
+        }
+        let written = free_frames();
+        println!("madv-cow {} file={} frames={}/{}/{}", advice, file, before, ready, written);
+        let copies = if advice == MADV_POPULATE_WRITE { N as isize } else { 0 };
+        assert!((before - ready - copies).abs() <= 8);
+        assert!((ready - written - (N as isize - copies)).abs() <= 8);
+        for i in 0..N {
+            assert_eq!(load(a + i * PAGE), b'Z');
+        }
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(pid as usize, &mut code), pid);
+    assert_eq!(code, 17);
+    for i in 0..N {
+        assert_eq!(load(a + i * PAGE), i as u8 + 1);
+    }
+    if file {
+        assert_eq!(syscall(62, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        let mut page = [0; PAGE];
+        for i in 0..N {
+            assert_eq!(read(fd as usize, &mut page), PAGE as isize);
+            assert!(page.iter().all(|&v| v == i as u8 + 1));
+        }
+        assert_eq!(close(fd as usize), 0);
+    }
+    assert_eq!(munmap(a, N * PAGE), 0);
+}
+
+fn check_madv_zero(a: usize) {
+    const N: usize = 128;
+    map_anon(a, N * PAGE);
+    let before = free_frames();
+    assert_eq!(madvise(a, N * PAGE, MADV_POPULATE_READ), 0);
+    let read = free_frames();
+    for i in 0..N {
+        assert_eq!(resident(a + i * PAGE), 1);
+        assert_eq!(load(a + i * PAGE), 0);
+    }
+    assert_eq!(madvise(a, N * PAGE, MADV_POPULATE_WRITE), 0);
+    let ready = free_frames();
+    for i in 0..N {
+        store(a + i * PAGE, i as u8);
+    }
+    let written = free_frames();
+    println!("madv-zero frames read={} write={} store={}", before - read, read - ready, ready - written);
+    assert!((before - ready - N as isize).abs() <= 8);
+    assert!((ready - written).abs() <= 8);
+    for i in 0..N {
+        assert_eq!(load(a + i * PAGE), i as u8);
+    }
+    assert_eq!(munmap(a, N * PAGE), 0);
+}
+
+fn check_madv_file(a: usize) {
+    let fd = open("/tmp/madv-file\0", OpenFlags::CREATE | OpenFlags::RDWR);
+    assert!(fd >= 0);
+    assert_eq!(write(fd as usize, &[b'A'; PAGE]), PAGE as isize);
+    assert_eq!(write(fd as usize, b"BC"), 2);
+    for flags in [PRIVATE, SHARED] {
+        for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
+            assert_eq!(mmap(a, 2 * PAGE, READ | WRITE, flags | FIXED_NOREPLACE, fd, PAGE), a as isize);
+            assert_eq!((resident(a), resident(a + PAGE)), (0, 0));
+            assert_eq!(madvise(a, 2 * PAGE, advice), -14);
+            assert_eq!((resident(a), resident(a + PAGE)), (1, 0));
+            assert_eq!((load(a), load(a + 1), load(a + 2)), (b'B', b'C', 0));
+            assert_eq!(munmap(a, 2 * PAGE), 0);
+        }
+    }
+    let shared = a + 2 * PAGE;
+    for (addr, flags) in [(a, PRIVATE), (shared, SHARED)] {
+        assert_eq!(mmap(addr, 2 * PAGE, READ | WRITE, flags | FIXED_NOREPLACE, fd, 0), addr as isize);
+        assert_eq!(madvise(addr, 2 * PAGE, MADV_POPULATE_READ), 0);
+        assert_eq!((resident(addr), resident(addr + PAGE)), (1, 1));
+        assert_eq!(madvise(addr, PAGE, MADV_POPULATE_WRITE), 0);
+        assert_eq!(load(addr), b'A');
+    }
+    // A shared store distinguishes an already detached private PTE from a deferred copy.
+    store(shared, b'S');
+    assert_eq!(load(a), b'A');
+    store(shared, b'A');
+    assert_eq!(syscall(62, [fd as usize, 0, 0, 0, 0, 0]), 0);
+    let mut byte = [0];
+    assert_eq!(read(fd as usize, &mut byte), 1);
+    assert_eq!(byte[0], b'A');
+    let cold = a + 4 * PAGE;
+    assert_eq!(syscall(46, [fd as usize, 3 * PAGE, 0, 0, 0, 0]), 0);
+    assert_eq!(mmap(cold, PAGE, READ, PRIVATE | FIXED_NOREPLACE, fd, 2 * PAGE), cold as isize);
+    assert_eq!(close(fd as usize), 0);
+    println!("madv-file private/shared EOF=-14/10 isolation ok");
+
+    // Exhaust allocatable frames. The prepared page must still accept a store,
+    // while WRITE on the other resident private file page still needs a copy.
+    let pressure = 0x4000_0000;
+    let size = 1 << 30;
+    map_anon(pressure, size);
+    let oom = madvise(pressure, size, MADV_POPULATE_WRITE);
+    let cow = madvise(a + PAGE, PAGE, MADV_POPULATE_WRITE);
+    let file = madvise(cold, PAGE, MADV_POPULATE_READ);
+    store(a, b'Z');
+    assert_eq!(munmap(pressure + PAGE, size - 2 * PAGE), 0);
+    let ends = (resident(pressure), resident(pressure + size - PAGE));
+    println!("madv-oom write={} cow={} file={} ends={:?}", oom, cow, file, ends);
+    assert_eq!((oom, cow, file, ends), (-12, -12, -12, (1, 0)));
+    assert_eq!(resident(cold), 0);
+    assert_eq!(madvise(cold, PAGE, MADV_POPULATE_READ), 0);
+    assert_eq!(load(cold), 0);
+    assert_eq!((load(a), load(a + PAGE), load(shared)), (b'Z', b'B', b'A'));
+    assert_eq!(madvise(a + PAGE, PAGE, MADV_POPULATE_WRITE), 0);
+    store(a + PAGE, b'X');
+    assert_eq!(load(shared + PAGE), b'B');
+    assert_eq!(munmap(pressure, size), 0);
+    assert_eq!(munmap(a, 5 * PAGE), 0);
+}
+
+const RACE_LEN: usize = 512 * PAGE;
+
+fn race_madv_write(a: usize) -> ! {
+    exit(-madvise(a, RACE_LEN, MADV_POPULATE_WRITE) as i32)
+}
+
+fn check_madv_race(a: usize) {
+    let fd = open("/tmp/madv-race\0", OpenFlags::CREATE | OpenFlags::RDWR);
+    assert!(fd >= 0);
+    assert_eq!(syscall(62, [fd as usize, RACE_LEN - PAGE, 0, 0, 0, 0]), (RACE_LEN - PAGE) as isize);
+    assert_eq!(write(fd as usize, b"F"), 1);
+    let last = a + RACE_LEN - PAGE;
+    for op in 0..3 {
+        assert_eq!(mmap(a, RACE_LEN, READ | WRITE, PRIVATE | FIXED_NOREPLACE, fd, 0), a as isize);
+        let tid = user_lib::thread_create(race_madv_write as *const () as usize, a);
+        assert!(tid > 0);
+        while resident(a) == 0 {
+            yield_();
+        }
+        match op {
+            0 => assert_eq!(munmap(last, PAGE), 0),
+            1 => assert_eq!(mprotect(last, PAGE, 0), 0),
+            _ => assert_eq!(mmap(a, RACE_LEN, READ | WRITE, PRIVATE | ANONYMOUS | FIXED, -1, 0), a as isize),
+        }
+        let errno = user_lib::waittid(tid as usize);
+        println!("madv-race op={} errno={}", op, errno);
+        assert!(matches!(errno, 0 | 11)); // Completed before the change, or version mismatch.
+        match op {
+            0 => map_anon(last, PAGE),
+            1 => {
+                assert_eq!(madvise(last, PAGE, MADV_POPULATE_WRITE), -22);
+                assert_eq!(mprotect(last, PAGE, READ), 0);
+                assert_eq!(load(last), b'F');
+            }
+            _ => {
+                let mut bits = [0xffu8; RACE_LEN / PAGE];
+                assert_eq!(syscall(232, [a, RACE_LEN, bits.as_mut_ptr() as usize, 0, 0, 0]), 0);
+                assert!(bits.iter().all(|&bit| bit == 0));
+            }
+        }
+        if op != 1 {
+            assert_eq!(load(last), 0);
+        }
+        assert_eq!(munmap(a, RACE_LEN), 0);
+    }
+    assert_eq!(close(fd as usize), 0);
+}
+
+fn check_madv_populate() {
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        let a = 0x3000_0000;
+        let b = a + PAGE;
+        let c = b + PAGE;
+        map_anon(a, 3 * PAGE);
+        let rc = (madvise(a, PAGE, MADV_POPULATE_READ), madvise(b, PAGE, MADV_POPULATE_WRITE));
+        println!("madv-populate 22/23 rc={:?} resident={:?}", rc, (resident(a), resident(b)));
+        assert_eq!(rc, (0, 0));
+        assert_eq!((resident(a), resident(b), resident(c)), (1, 1, 0));
+        assert_eq!((load(a), load(b)), (0, 0));
+        assert_eq!(munmap(a, 3 * PAGE), 0);
+        for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
+            assert_eq!(madvise(0, 0, advice), 0);
+            assert_eq!(madvise(1, 0, advice), -22);
+            assert_eq!(madvise(a + 1, PAGE, advice), -22);
+            assert_eq!(madvise(0, usize::MAX, advice), -22);
+            assert_eq!(madvise(usize::MAX - PAGE + 1, PAGE, advice), -22);
+            assert_eq!(madvise(a, PAGE, advice), -12);
+            map_anon(a, 3 * PAGE);
+            assert_eq!(mprotect(b, PAGE, 0), 0);
+            assert_eq!(madvise(a, 3 * PAGE, advice), -22);
+            assert_eq!((resident(a), resident(b), resident(c)), (1, 0, 0));
+            assert_eq!(madvise(a, PAGE, MADV_DONTNEED), 0);
+            assert_eq!(munmap(b, PAGE), 0);
+            assert_eq!(madvise(a, 2 * PAGE + 1, advice), -12);
+            assert_eq!((resident(a), resident(c)), (1, 1));
+            assert_eq!(munmap(a, 3 * PAGE), 0);
+            println!("madv-populate {} denied=-22/100 hole=-12/1-1", advice);
+            check_madv_cow(a, advice, false);
+            check_madv_cow(a, advice, true);
+        }
+        for (prot, read_rc, write_rc) in [(READ, 0, -22), (WRITE, -22, 0), (0, -22, -22)] {
+            assert_eq!(mmap(a, PAGE, prot, PRIVATE | ANONYMOUS | FIXED_NOREPLACE, -1, 0), a as isize);
+            assert_eq!(madvise(a, PAGE, MADV_POPULATE_READ), read_rc);
+            assert_eq!(resident(a), u8::from(read_rc == 0));
+            assert_eq!(madvise(a, PAGE, MADV_POPULATE_WRITE), write_rc);
+            assert_eq!(resident(a), u8::from(prot != 0));
+            assert_eq!(mprotect(a, PAGE, WRITE), 0);
+            assert_eq!(madvise(a, PAGE, MADV_POPULATE_READ), -22);
+            assert_eq!(mprotect(a, PAGE, READ | WRITE), 0);
+            assert_eq!(madvise(a, PAGE, MADV_POPULATE_READ), 0);
+            assert_eq!(munmap(a, PAGE), 0);
+        }
+        map_anon(a, 2 * PAGE);
+        assert_eq!(syscall(284, [a, 2 * PAGE, 1, 0, 0, 0]), 0); // MLOCK_ONFAULT
+        assert_eq!((resident(a), resident(b)), (0, 0));
+        assert_eq!(locked_kb(SELF_STATUS), Some(8));
+        assert_eq!(madvise(a, PAGE, MADV_POPULATE_READ), 0);
+        assert_eq!(madvise(b, PAGE, MADV_POPULATE_WRITE), 0);
+        assert_eq!((resident(a), resident(b)), (1, 1));
+        assert_eq!(locked_kb(SELF_STATUS), Some(8));
+        assert_eq!(madvise(a, 2 * PAGE, MADV_DONTNEED), -22);
+        assert_eq!(munmap(a, 2 * PAGE), 0);
+        check_madv_zero(a);
+        check_madv_file(a);
+        check_madv_race(a);
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(pid as usize, &mut code), pid);
+    assert_eq!(code, 17);
+    println!("mmap-vma-madv-populate-ok");
+}
+
+const PAGEMAP: &str = "/proc/self/pagemap\0";
+const PRESENT: [u8; 8] = (1u64 << 63).to_ne_bytes();
+
+fn check_pagemap_fork(pm: usize, addr: usize) {
+    let parent = format!("/proc/{}/pagemap\0", user_lib::getpid());
+    let mut done = [0; 2];
+    assert_eq!(user_lib::pipe(&mut done), 0);
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        assert_eq!(open(&parent, OpenFlags::RDONLY), -2);
+        assert_eq!(munmap(addr, PAGE), 0);
+        let mut bytes = [0xff; 8];
+        assert_eq!(read(pm, &mut bytes), 8);
+        assert_eq!(bytes, PRESENT);
+        let own = open(PAGEMAP, OpenFlags::RDONLY);
+        assert!(own >= 0);
+        let pos = addr / PAGE * 8;
+        assert_eq!(syscall(62, [own as usize, pos, 0, 0, 0, 0]), pos as isize);
+        assert_eq!(read(own as usize, &mut bytes), 8);
+        assert_eq!(bytes, [0; 8]);
+
+        // Wait for reparenting, then report EOF to the original test process.
+        let opener = user_lib::getpid();
+        let child = fork();
+        assert!(child >= 0);
+        if child == 0 {
+            while syscall(173, [0; 6]) == opener {
+                yield_();
+            }
+            assert_eq!(read(own as usize, &mut bytes), 0);
+            assert_eq!(write(done[1] as usize, b"E"), 1);
+            exit(0);
+        }
+        exit(17);
+    }
+    assert_eq!(close(done[1] as usize), 0);
+    let mut code = 0;
+    assert_eq!(waitpid(pid as usize, &mut code), pid);
+    assert_eq!(code, 17);
+    assert_eq!(read(done[0] as usize, &mut [0]), 1);
+    assert_eq!(close(done[0] as usize), 0);
+    assert_eq!(syscall(62, [pm, 0, 1, 0, 0, 0]), (addr / PAGE * 8 + 8) as isize);
+}
+
+fn check_pagemap() {
+    const END: usize = (1usize << 38) / PAGE * 8;
+    let pm = open(PAGEMAP, OpenFlags::RDONLY);
+    println!("pagemap open={}", pm);
+    assert!(pm >= 0);
+    let pm = pm as usize;
+    let offset = |addr: usize| addr / PAGE * 8;
+    let seek = |pos| assert_eq!(syscall(62, [pm, pos, 0, 0, 0, 0]), pos as isize);
+    let pread = |pos, buf: &mut [u8]| {
+        syscall(67, [pm, buf.as_mut_ptr() as usize, buf.len(), pos, 0, 0])
+    };
+    let check = |addr, expected| {
+        let mut bytes = [0xff; 8];
+        seek(offset(addr));
+        assert_eq!(read(pm, &mut bytes), 8);
+        assert_eq!(u64::from_ne_bytes(bytes), (expected as u64) << 63);
+        assert_eq!(resident(addr), expected);
+    };
+    let a = 0x3000_0000;
+    let b = a + PAGE;
+    let c = b + PAGE;
+    map_anon(a, 3 * PAGE);
+    for addr in [a, b, c] {
+        check(addr, 0);
+    }
+    store(b, 1);
+    check(b, 1);
+    check(a, 0);
+    check(c, 0);
+    assert_eq!(madvise(b, PAGE, MADV_DONTNEED), 0);
+    check(b, 0);
+    store(b, 2);
+    assert_eq!(munmap(b, PAGE), 0);
+    store(a, 3);
+    store(c, 4);
+    let mut buf = [0xff; 24];
+    seek(offset(a));
+    assert_eq!(read(pm, &mut buf[..8]), 8);
+    assert_eq!(pread(offset(c), &mut buf[16..]), 8);
+    assert_eq!(read(pm, &mut buf[8..]), 16);
+    assert_eq!(buf[..8], PRESENT);
+    assert_eq!(buf[8..16], [0; 8]);
+    assert_eq!(buf[16..], PRESENT);
+    let mut span = [0; 24];
+    assert_eq!(pread(offset(a), &mut span), 24);
+    assert_eq!(span, buf);
+    check(buf.as_ptr() as usize & !(PAGE - 1), 1);
+
+    seek(offset(a));
+    check_pagemap_fork(pm, a);
+    assert_eq!(munmap(a, 3 * PAGE), 0);
+    assert_eq!(pread(offset(a), &mut span), 24);
+    assert_eq!(span, [0; 24]);
+
+    seek(1);
+    assert_eq!(read(pm, &mut buf[..8]), -22);
+    assert_eq!(pread(1, &mut buf[..8]), -22);
+    seek(PAGE - 8);
+    assert_eq!(read(pm, &mut buf[..9]), -22);
+    assert_eq!(pread(END - 8, &mut buf[..9]), -22);
+    assert_eq!(pread(usize::MAX - 7, &mut buf[..8]), -22);
+    assert_eq!(pread(END + 8, &mut buf), 0);
+    assert_eq!(pread(END - 8, &mut buf), 8);
+    seek(END - 8);
+    buf.fill(0xff);
+    assert_eq!(read(pm, &mut buf), 8);
+    assert_eq!(buf[8..], [0xff; 16]);
+    assert_eq!(read(pm, &mut buf), 0);
+    seek(isize::MAX as usize - 7);
+    assert_eq!(read(pm, &mut buf), 0);
+    assert_eq!(write(pm, &buf[..8]), -9);
+    for flags in [OpenFlags::WRONLY, OpenFlags::RDWR, OpenFlags::TRUNC] {
+        assert_eq!(open(PAGEMAP, flags), -30);
+    }
+
+    // Mirror mmap12, but fail on any missing page before reading file contents.
+    let fd = open("/tmp/pagemap-file\0", OpenFlags::CREATE | OpenFlags::RDWR);
+    assert!(fd >= 0);
+    let len = 1 << 20;
+    assert_eq!(syscall(46, [fd as usize, len, 0, 0, 0, 0]), 0);
+    let flags = PRIVATE | POPULATE | FIXED_NOREPLACE;
+    assert_eq!(mmap(a, len, READ | WRITE, flags, fd, 0), a as isize);
+    assert_eq!(close(fd as usize), 0);
+    for addr in (a..a + len).step_by(PAGE) {
+        check(addr, 1);
+    }
+    // A single entry may straddle two destination pages.
+    let split = unsafe { core::slice::from_raw_parts_mut((b - 3) as *mut u8, 8) };
+    seek(offset(a));
+    assert_eq!(read(pm, split), 8);
+    assert_eq!(split, PRESENT);
+    split.fill(0);
+    assert_eq!(pread(offset(c), split), 8);
+    assert_eq!(split, PRESENT);
+    assert_eq!(munmap(a, len), 0);
+    assert_eq!(close(pm), 0);
+    println!("mmap-vma-pagemap-ok populate=256/256");
+}
+
 fn check_memlock() {
-    let cases: [fn(usize); 8] = [
+    let cases: [fn(usize); 9] = [
         check_memlock_caps, check_memlock_ranges, check_memlock_stack,
         check_memlock_remap, check_memlock_alias, check_memlock_prefault,
-        check_memlock_race, check_memlock_oom,
+        check_memlock_race, check_memlock_oom, check_map_locked,
     ];
     let mut passed = 0;
     for (index, test) in cases.iter().enumerate() {
@@ -586,7 +1160,11 @@ fn check_all_flags(flags: usize) {
     let eager = flags & 4 == 0;
     let populated = u8::from(current && eager);
     assert_eq!(rc, if valid { 0 } else { -22 });
-    assert_eq!(old >= 1024 + 20, current);
+    if current {
+        assert!(old >= 1024 + 20);
+    } else {
+        assert_eq!(old, 0);
+    }
     assert_eq!(new, old + if future { 4 } else { 0 });
     assert_eq!(bits, (populated, u8::from(future && eager), populated, populated, 0));
     let locked = if current { -22 } else { 0 };
@@ -658,15 +1236,229 @@ fn check_all_failure(oom: bool) {
     assert_eq!(locked_kb(SELF_STATUS), Some(4));
 }
 
+fn future_stack(base: usize) -> ! {
+    let stack = &base as *const usize as usize & !(PAGE - 1);
+    assert_eq!(locked_kb(SELF_STATUS), Some(base + 1024));
+    assert_eq!(resident(stack), 1);
+    assert_eq!(madvise(stack, PAGE, MADV_DONTNEED), -22);
+    exit(17)
+}
+
+fn check_future(flags: usize) {
+    let a = 0x3000_0000;
+    map_anon(a, PAGE);
+    let brk = syscall(214, [0; 6]) as usize;
+    assert_eq!(mlockall(flags), 0);
+    let eager = u8::from(flags == 2);
+    // Linux keeps the source's lock mode, including for a previously unlocked VMA.
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 0, 0, 0]), a as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    let heap = (brk + PAGE - 1) & !(PAGE - 1);
+    assert_eq!(syscall(214, [heap + PAGE, 0, 0, 0, 0, 0]), (heap + PAGE) as isize);
+    assert_eq!(resident(heap), eager);
+    assert_eq!(madvise(heap, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(syscall(214, [brk, 0, 0, 0, 0, 0]), brk as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(0));
+    let b = a + 4 * PAGE;
+    map_anon(b, PAGE);
+    store(b, b'X');
+    assert_eq!(syscall(216, [b, PAGE, 2 * PAGE, 0, 0, 0]), b as isize);
+    assert_eq!(resident(b + PAGE), eager);
+    assert_eq!(syscall(216, [b, 2 * PAGE, 3 * PAGE, 3, a, 0]), a as isize);
+    assert_eq!(load(a), b'X');
+    assert_eq!(resident(a + 2 * PAGE), eager);
+    assert_eq!(locked_kb(SELF_STATUS), Some(12));
+    let id = syscall(194, [0, PAGE, 0o600, 0, 0, 0]);
+    assert!(id >= 0);
+    let shm = syscall(196, [id as usize, 0, 0, 0, 0, 0]);
+    assert_eq!(syscall(195, [id as usize, 0, 0, 0, 0, 0]), 0);
+    assert!(shm > 0);
+    assert_eq!(resident(shm as usize), eager);
+    assert_eq!(madvise(shm as usize, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(locked_kb(SELF_STATUS), Some(16));
+    assert_eq!(syscall(197, [shm as usize, 0, 0, 0, 0, 0]), 0);
+    let tid = user_lib::thread_create(future_stack as *const () as usize, 12);
+    assert!(tid > 0);
+    assert_eq!(user_lib::waittid(tid as usize), 17);
+    assert_eq!(locked_kb(SELF_STATUS), Some(12));
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    assert_eq!(mmap(b, PAGE, READ, SHARED | FIXED, fd, PAGE), b as isize);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(resident(b), eager);
+    assert_eq!(load(b), b'B');
+    assert_eq!(madvise(b, PAGE, MADV_DONTNEED), -22);
+    let none = mmap(0, PAGE, 0, PRIVATE | ANONYMOUS, -1, 0);
+    assert!(none > 0);
+    assert_eq!(resident(none as usize), 0);
+    assert_eq!(locked_kb(SELF_STATUS), Some(20));
+    println!("mlockall future={} heap/remap/shm/file={} stack=1024 kB=20", flags, eager);
+}
+
+fn check_future_limit() {
+    let a = 0x3000_0000;
+    let fixed = PRIVATE | ANONYMOUS | FIXED;
+    let brk = syscall(214, [0; 6]) as usize;
+    memlock_limit(PAGE);
+    set_effective_lock_cap(false);
+    assert_eq!(mlockall(2), 0);
+    map_anon(a, PAGE);
+    store(a, b'A');
+    assert_eq!(mlockall(5), -12);
+    assert_eq!(mmap(a, 2 * PAGE, READ, fixed, -1, 0), -11);
+    assert_eq!(syscall(214, [brk + PAGE, 0, 0, 0, 0, 0]), brk as isize);
+    assert_eq!(syscall(214, [0; 6]), brk as isize);
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 0, 0, 0]), -11);
+    assert_eq!(user_lib::thread_create(future_stack as *const () as usize, 4), -12);
+    let id = syscall(194, [0, 2 * PAGE, 0o600, 0, 0, 0]);
+    assert!(id >= 0);
+    let rc = syscall(196, [id as usize, a, 0o40000, 0, 0, 0]);
+    assert_eq!(syscall(195, [id as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(rc, -11);
+    memlock_limit(2 * PAGE);
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    assert_eq!(mmap(a, 2 * PAGE, READ, PRIVATE | FIXED, fd, 4 * PAGE), -12);
+    assert_eq!(load(a), b'A');
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(mmap(a, PAGE, READ, PRIVATE | FIXED, fd, 4 * PAGE), a as isize);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(syscall(216, [a, PAGE, 2 * PAGE, 0, 0, 0]), -12);
+    assert_eq!(load(a), b'E');
+    assert_eq!(mmap(a, 2 * PAGE, READ, fixed, -1, 0), a as isize);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!(mmap(0, PAGE, READ, PRIVATE | ANONYMOUS, -1, 0), -11);
+    println!("mlockall future quota brk unchanged fixed=8 EOF=-12");
+}
+
+fn check_future_reset() {
+    let a = 0x3000_0000;
+    assert_eq!(mlockall(2), 0);
+    map_anon(a, PAGE);
+    assert_eq!(mlockall(6), 0);
+    map_anon(a + PAGE, PAGE);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    assert_eq!((resident(a), resident(a + PAGE)), (1, 0));
+    assert_eq!(mlockall(1), 0);
+    let current = locked_kb(SELF_STATUS);
+    assert_eq!(resident(a + PAGE), 1);
+    map_anon(a + 2 * PAGE, PAGE);
+    assert_eq!(locked_kb(SELF_STATUS), current);
+    assert_eq!(madvise(a + 2 * PAGE, PAGE, MADV_DONTNEED), 0);
+    assert_eq!(mlockall(2), 0);
+    assert_eq!(locked_kb(SELF_STATUS), current);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        map_anon(a + 3 * PAGE, PAGE);
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(madvise(a, PAGE, MADV_DONTNEED), 0);
+        exit(17);
+    }
+    let mut code = 0;
+    assert_eq!(waitpid(child as usize, &mut code), child);
+    assert_eq!(code, 17);
+    assert_eq!(locked_kb(SELF_STATUS), current);
+    map_anon(a + 3 * PAGE, PAGE);
+    assert_eq!(madvise(a + 3 * PAGE, PAGE, MADV_DONTNEED), -22);
+    let path = "/mmap_vma_test\0";
+    user_lib::exec(path, &[path.as_ptr(), b"check-unlocked\0".as_ptr(), core::ptr::null()]);
+    panic!("exec failed");
+}
+
+fn race_future(addr: usize) -> ! {
+    LOCK_READY.fetch_add(1, Ordering::AcqRel);
+    while LOCK_READY.load(Ordering::Acquire) != 3 {
+        yield_();
+    }
+    let rc = mmap(addr, PAGE, READ, PRIVATE | ANONYMOUS | FIXED_NOREPLACE, -1, 0);
+    exit(if rc == addr as isize { 0 } else { -rc as i32 })
+}
+
+fn check_future_race() {
+    let a = 0x3000_0000;
+    let entry = race_future as *const () as usize;
+    let l = user_lib::thread_create(entry, a);
+    let r = user_lib::thread_create(entry, a + PAGE);
+    assert!(l > 0 && r > 0);
+    memlock_limit(PAGE);
+    set_effective_lock_cap(false);
+    assert_eq!(mlockall(2), 0);
+    LOCK_READY.fetch_add(1, Ordering::AcqRel);
+    let pair = (user_lib::waittid(l as usize), user_lib::waittid(r as usize));
+    println!("mlockall future race={:?} kB={:?}", pair, locked_kb(SELF_STATUS));
+    assert!(matches!(pair, (0, 11) | (11, 0)));
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    let win = if pair.0 == 0 { a } else { a + PAGE };
+    assert_eq!(resident(win), 1);
+    assert_eq!(madvise(win, PAGE, MADV_DONTNEED), -22);
+}
+
+fn check_all_zero(flags: usize) {
+    let a = 0x3000_0000;
+    map_anon(a, 128 * PAGE);
+    for i in 0..64 {
+        assert_eq!(load(a + i * PAGE), 0);
+    }
+    let before = free_frames();
+    assert_eq!(mlockall(flags), 0);
+    let after = free_frames();
+    assert_eq!(resident(a + 64 * PAGE), u8::from(flags == 1));
+    for i in 0..128 {
+        assert_eq!(load(a + i * PAGE), 0);
+    }
+    let ready = free_frames();
+    for i in 0..128 {
+        store(a + i * PAGE, b'X');
+    }
+    let written = free_frames();
+    println!("mlockall zero flags={} lock={} touch={} write={}", flags,
+        before - after, after - ready, ready - written);
+    assert!((ready - written).abs() <= 8);
+    let kb = locked_kb(SELF_STATUS).unwrap();
+    memlock_limit(kb * 1024);
+    set_effective_lock_cap(false);
+    assert_eq!(mlockall(flags), 0);
+    memlock_limit(kb * 1024 - 1);
+    assert_eq!(mlockall(flags), -12);
+    assert_eq!(locked_kb(SELF_STATUS), Some(kb));
+}
+
+fn check_future_oom() {
+    let a = 0x4000_0000;
+    let size = 1 << 30;
+    assert_eq!(mlockall(2), 0);
+    map_anon(a, PAGE);
+    store(a, b'A');
+    let rc = mmap(a, size, READ, PRIVATE | ANONYMOUS | FIXED, -1, 0);
+    assert_eq!(rc, -12);
+    assert_eq!(load(a), b'A');
+    assert_eq!(madvise(a, PAGE, MADV_DONTNEED), -22);
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    map_anon(a + PAGE, PAGE);
+    assert_eq!(locked_kb(SELF_STATUS), Some(8));
+    println!("mlockall future OOM={} fixed preserved", rc);
+}
+
 fn check_mlockall() {
     let mut failures = 0;
-    for case in [0, 1, 4, 5, 8, 9, 10, 11] {
+    for case in 0..=19 {
         let pid = fork();
         assert!(pid >= 0);
         if pid == 0 {
             match case {
                 9 => check_all_limits(),
                 10 | 11 => check_all_failure(case == 11),
+                12 => check_future(2),
+                13 => check_future(6),
+                14 => check_future_limit(),
+                15 => check_future_reset(),
+                16 => check_future_race(),
+                17 => check_all_zero(1),
+                18 => check_all_zero(5),
+                19 => check_future_oom(),
                 flags => check_all_flags(flags),
             }
             exit(17);
@@ -756,6 +1548,167 @@ fn check_zero_isolation() {
 fn map_anon(addr: usize, len: usize) {
     let flags = PRIVATE | ANONYMOUS | FIXED_NOREPLACE;
     assert_eq!(mmap(addr, len, READ | WRITE, flags, -1, 0), addr as isize);
+}
+
+fn map_count(addr: usize, len: usize) -> usize {
+    let fd = open("/proc/self/maps\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    let mut buf = [0; 8192];
+    let mut used = 0;
+    loop {
+        assert!(used < buf.len());
+        let n = read(fd as usize, &mut buf[used..]);
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+        used += n as usize;
+    }
+    assert_eq!(close(fd as usize), 0);
+    core::str::from_utf8(&buf[..used]).unwrap().lines().filter(|line| {
+        let (lo, hi) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        usize::from_str_radix(lo, 16).unwrap() < addr + len
+            && addr < usize::from_str_radix(hi, 16).unwrap()
+    }).count()
+}
+
+fn check_vma_restore() {
+    let a = 0x3000_0000;
+    let b = a + PAGE;
+    let len = 3 * PAGE;
+    let mut ok = true;
+    // Use fresh mappings so a failed restore cannot mask the next split.
+    for (name, advice) in [("dontfork", 10), ("wipe", 18), ("lock", 0)] {
+        assert_eq!(map_count(a - PAGE, len + 2 * PAGE), 0);
+        map_anon(a, len);
+        store(b, 42);
+        let initial = map_count(a, len);
+        assert_eq!(if advice == 0 { mlock(b, PAGE) } else { madvise(b, PAGE, advice) }, 0);
+        let split = map_count(a, len);
+        if advice == 0 {
+            assert_eq!(locked_kb(SELF_STATUS), Some(4));
+            assert_eq!(madvise(b, PAGE, MADV_DONTNEED), -22);
+            assert_eq!(munlock(b, PAGE), 0);
+        } else {
+            assert_eq!(madvise(b, PAGE, advice + 1), 0);
+        }
+        let counts = (initial, split, map_count(a, len));
+        println!("vma-restore {} {:?}", name, counts);
+        ok &= counts == (1, 3, 1);
+        assert_eq!((resident(a), resident(b), resident(b + PAGE)), (0, 1, 0));
+        assert_eq!(load(b), 42);
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(munmap(a, len), 0);
+    }
+    assert!(ok);
+
+    map_anon(a, 7 * PAGE);
+    for i in [1, 3, 5] {
+        assert_eq!(madvise(a + i * PAGE, PAGE, 10), 0);
+    }
+    assert_eq!(map_count(a, 7 * PAGE), 7);
+    assert_eq!(madvise(b, 3 * PAGE, 11), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 3);
+    let c = a + 5 * PAGE;
+    store(b, 23);
+    store(c, 42);
+    assert_eq!(madvise(b, PAGE, 18), 0);
+    assert_eq!(mlock(b, PAGE), 0);
+    assert_eq!(mlock(a, PAGE), 0);
+    assert_eq!(munlock(b, PAGE), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 5);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(map_count(c, PAGE), 0);
+        assert_eq!(resident(b), 0);
+        assert_eq!(load(b), 0);
+        assert_eq!(madvise(b, PAGE, 19), 0);
+        store(b, 99);
+        exit(17);
+    }
+    let mut status = 0;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 17);
+    assert_eq!((load(b), load(c)), (23, 42));
+    assert_eq!(locked_kb(SELF_STATUS), Some(4));
+    assert_eq!(madvise(a, 7 * PAGE, 11), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 3);
+    assert_eq!(madvise(b, PAGE, 19), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 2);
+    assert_eq!(syscall(284, [b, PAGE, 1, 0, 0, 0]), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 3);
+    assert_eq!(munlock(a, 2 * PAGE), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 1);
+    for i in [1, 3, 5] {
+        assert_eq!(mlock(a + i * PAGE, PAGE), 0);
+    }
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        // Fork clears the locks. Restoring the middle may only absorb its two neighbours.
+        assert_eq!((load(b), load(c)), (23, 42));
+        assert_eq!(map_count(a, 7 * PAGE), 7);
+        assert_eq!(madvise(a + 3 * PAGE, PAGE, 18), 0);
+        assert_eq!(madvise(a + 3 * PAGE, PAGE, 19), 0);
+        assert_eq!(map_count(a, 7 * PAGE), 5);
+        exit(17);
+    }
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 17);
+    assert_eq!(map_count(a, 7 * PAGE), 7);
+    assert_eq!(locked_kb(SELF_STATUS), Some(12));
+    assert_eq!(mprotect(b, PAGE, READ), 0);
+    assert_eq!(mlock(a, 7 * PAGE), 0);
+    assert_eq!(munlock(a, 7 * PAGE), 0);
+    assert_eq!(map_count(a, 7 * PAGE), 3);
+    expect_signal(b, true, 11);
+    assert_eq!(munmap(b, PAGE), 0);
+    for advice in [10, 11] {
+        assert_eq!(madvise(a, 7 * PAGE, advice), -12);
+        assert_eq!(map_count(a, 7 * PAGE), 2);
+        assert_eq!(map_count(b, PAGE), 0);
+    }
+    assert_eq!(munmap(a, 7 * PAGE), 0);
+}
+
+fn check_vma_backings() {
+    let a = 0x3000_0000;
+    let b = a + PAGE;
+    let c = b + PAGE;
+    let d = c + PAGE;
+    let rw = READ | WRITE;
+    map_anon(a, PAGE);
+    map_anon(d + PAGE, PAGE);
+    assert_eq!(mmap(b, PAGE, rw, SHARED | ANONYMOUS | FIXED_NOREPLACE, -1, 0), b as isize);
+    let fd = open("mmap-fixture.bin\0", OpenFlags::RDONLY);
+    assert!(fd >= 0);
+    assert_eq!(mmap(c, PAGE, rw, PRIVATE | FIXED_NOREPLACE, fd, PAGE), c as isize);
+    assert_eq!(close(fd as usize), 0);
+    let id = syscall(194, [0, PAGE, 0o600, 0, 0, 0]);
+    assert!(id >= 0);
+    assert_eq!(syscall(196, [id as usize, d, 0, 0, 0, 0]), d as isize);
+    assert_eq!(syscall(195, [id as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(madvise(a, 5 * PAGE, 18), -22);
+    assert_eq!(madvise(a, 5 * PAGE, 10), 0);
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(map_count(a, 5 * PAGE), 1);
+        store(d, 55);
+        exit(17);
+    }
+    let mut status = 0;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 17);
+    assert_eq!(madvise(a, 5 * PAGE, 11), 0);
+    assert_eq!(mlock(a, 5 * PAGE), 0);
+    assert_eq!(munlock(a, 5 * PAGE), 0);
+    assert_eq!(map_count(a, 5 * PAGE), 5);
+    assert_eq!((load(b), load(c), load(d)), (0, b'B', 55));
+    assert_eq!(syscall(197, [d, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(munmap(a, 5 * PAGE), 0);
 }
 
 fn check_first_fit() {
@@ -994,11 +1947,21 @@ fn expect_signal(addr: usize, write_access: bool, signal: i32) {
 }
 
 #[no_mangle]
-fn main() -> i32 {
+fn main(_argc: usize, argv: &[&str]) -> i32 {
+    if argv.get(1) == Some(&"check-unlocked") {
+        map_anon(0x3000_0000, PAGE);
+        assert_eq!(locked_kb(SELF_STATUS), Some(0));
+        assert_eq!(resident(0x3000_0000), 0);
+        println!("mlockall exec reset");
+        return 17;
+    }
     #[cfg(target_arch = "riscv64")]
     println!("mmap-vma arch=riscv64");
     #[cfg(target_arch = "loongarch64")]
     println!("mmap-vma arch=loongarch64");
+    check_vma_restore();
+    check_vma_backings();
+    println!("mmap-vma-restore-ok");
     check_first_fit();
     check_thread_stack();
     println!("mmap-vma-first-fit-ok");
@@ -1009,6 +1972,9 @@ fn main() -> i32 {
     check_mlock_populates_adjacent_page();
     check_locked_status();
     check_memlock();
+    check_populate();
+    check_pagemap();
+    check_madv_populate();
     check_mlockall();
     check_zero_isolation();
     check_zero_lock(false);

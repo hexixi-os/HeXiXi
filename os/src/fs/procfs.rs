@@ -1,5 +1,7 @@
 use super::mount::PROC_MAGIC;
 use super::{default_statfs, open_directory_dentry, open_regular, page_cache};
+use crate::config::PAGE_SIZE;
+use crate::mm::{VirtPageNum, USER_END};
 use crate::task::{pid2process, ProcessControlBlock, TaskControlBlock, TaskStatus};
 use alloc::{
     format,
@@ -14,7 +16,7 @@ use hx_vfs_core::{
     Dentry, DirEntry, FileSystem, FileSystemType, FileType, Inode, InodeMeta, MountFlags, OpenFile,
 };
 
-const PROCESS_FILES: &[&str] = &["stat", "status", "cmdline", "mounts", "maps", "cwd", "exe"];
+const PROCESS_FILES: &[&str] = &["stat", "status", "cmdline", "mounts", "maps", "cwd", "exe", "pagemap"];
 const PROCESS_DIRS: &[&str] = &["fd", "task"];
 
 pub(super) struct ProcFs {
@@ -171,10 +173,54 @@ impl ProcInode {
             .transpose()
     }
 
+    fn is_pagemap(&self) -> bool {
+        self.path.ends_with("/pagemap")
+    }
+
+    fn read_pagemap(&self, offset: usize, buf: &mut [u8]) -> SysResult<usize> {
+        let count = pagemap_read_len(offset, buf.len())?;
+        if count == 0 {
+            return Ok(0);
+        }
+        let first = offset / 8;
+        let end = first.checked_add(count / 8).ok_or(Errno::EOVERFLOW)?;
+        // A sequential read holds the cursor lock. Avoid the lower-level PID
+        // table lock and never follow a recycled PID.
+        let Some(process) = self.scope.as_ref().and_then(|scope| scope.process.upgrade()) else {
+            return Ok(0);
+        };
+        let inner = process.inner_exclusive_access();
+        if inner.is_zombie {
+            return Ok(0);
+        }
+        let memory = process.memory_exclusive_access();
+        drop(inner);
+        for (vpn, entry) in (first..end).zip(buf[..count].chunks_exact_mut(8)) {
+            let present = memory.space.is_user_page_resident(VirtPageNum(vpn));
+            entry.copy_from_slice(&(u64::from(present) << 63).to_ne_bytes());
+        }
+        Ok(count)
+    }
+
     fn snapshot_bytes(&self) -> SysResult<Vec<u8>> {
         let _process = self.live_process()?;
         super::virtual_file_for_proc_path(&self.path).ok_or(Errno::ENOENT)
     }
+}
+
+pub(crate) fn is_pagemap(file: &dyn OpenFile) -> bool {
+    file.inode().map_or(false, |inode| {
+        inode.as_any().downcast_ref::<ProcInode>().map_or(false, ProcInode::is_pagemap)
+    })
+}
+
+pub(crate) fn pagemap_read_len(offset: usize, len: usize) -> SysResult<usize> {
+    if offset % 8 != 0 || len % 8 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // Clip before adding the entry index, including seeks near off_t::MAX.
+    let remaining = (USER_END / PAGE_SIZE * 8).saturating_sub(offset);
+    Ok(len.min(remaining))
 }
 
 fn proc_entry_kind(kind: u8) -> FileType {
@@ -331,6 +377,9 @@ impl Inode for ProcInode {
         if self.kind != FileType::Regular {
             return Err(Errno::EINVAL);
         }
+        if self.is_pagemap() {
+            return self.read_pagemap(offset, buf);
+        }
         let contents;
         let bytes = match &self.snapshot {
             Some(bytes) => bytes,
@@ -365,6 +414,13 @@ impl Inode for ProcInode {
         }
         if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
             return Err(Errno::EROFS);
+        }
+        if self.is_pagemap() {
+            let process = self.live_process()?.ok_or(Errno::ENOENT)?;
+            if !Arc::ptr_eq(&process, &crate::task::current_process()) {
+                return Err(Errno::ENOENT);
+            }
+            return open_regular(self, dentry, flags);
         }
         let bytes = self.snapshot_bytes()?;
         let snapshot = Arc::new(Self {
@@ -739,6 +795,10 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
             .iter()
             .enumerate()
             .filter(|(_, name)| **name != "exe" || inner.executable.is_some())
+            .filter(|(_, name)| {
+                **name != "pagemap" || (raw_entry.is_empty()
+                    && Arc::ptr_eq(&process, &crate::task::current_process()))
+            })
             .map(|(i, name)| {
                 (
                     String::from(*name),

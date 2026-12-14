@@ -17,6 +17,7 @@ mod symlink;
 
 pub(crate) use devfs::{is_zero_device, DEV_DEVICE};
 pub(crate) use opened::DirectoryOpenFile;
+pub(crate) use procfs::{is_pagemap, pagemap_read_len};
 pub(crate) use stdio::is_terminal;
 pub use executable::{open_executable, open_dentry_executable, Executable};
 pub(crate) use executable::open_inode_executable;
@@ -278,10 +279,10 @@ pub(crate) fn supports_mapped_writes(file: &dyn OpenFile) -> bool {
     })
 }
 
-pub(crate) fn mapping_page(file: &dyn OpenFile, offset: usize, shared: bool) -> Option<Arc<crate::mm::FrameTracker>> {
-    let inode = file.inode()?;
-    if let Some(frame) = overlay::mapping_page(inode.as_ref(), offset, shared) {
-        return Some(frame);
+pub(crate) fn mapping_page(file: &dyn OpenFile, offset: usize, shared: bool) -> SysResult<Arc<crate::mm::FrameTracker>> {
+    let inode = file.inode().ok_or(Errno::EFAULT)?;
+    if let Some(result) = overlay::mapping_page(inode.as_ref(), offset, shared) {
+        return result;
     }
     let index = (offset / crate::config::PAGE_SIZE) as u64;
     let access = if shared && file.writable() {
@@ -289,8 +290,10 @@ pub(crate) fn mapping_page(file: &dyn OpenFile, offset: usize, shared: bool) -> 
     } else {
         hx_vfs_core::CacheAccess::Fault
     };
-    let page = inode.page_cache()?.get_or_load_page(index, access).ok().flatten()?;
-    Some(page.backing().as_any().downcast_ref::<page_cache::FramePageBacking>()?.frame().clone())
+    let cache = inode.page_cache().ok_or(Errno::EFAULT)?;
+    let page = cache.get_or_load_page(index, access)?.ok_or(Errno::EFAULT)?;
+    let frame = page.backing().as_any().downcast_ref::<page_cache::FramePageBacking>().ok_or(Errno::EFAULT)?;
+    Ok(frame.frame().clone())
 }
 
 fn default_statfs(magic: u64) -> StatFs {

@@ -3,7 +3,7 @@ use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, USER_STACK_SIZE};
 #[cfg(not(target_arch = "riscv64"))]
 use crate::config::TRAP_CONTEXT_BASE;
 #[cfg(target_arch = "riscv64")]
-use crate::mm::{frame_alloc, FrameTracker, PhysPageNumExt};
+use crate::mm::{frame_alloc, FrameTracker};
 use crate::mm::{MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::IrqSpinLock;
 use alloc::{
@@ -206,7 +206,7 @@ impl TaskUserRes {
             #[cfg(target_arch = "riscv64")]
             trap_frame,
         };
-        let mut memory = process.memory_exclusive_access();
+        let (mut memory, limit) = process.memory_for_mapping();
         #[cfg(not(target_arch = "riscv64"))]
         {
             let trap = trap_cx_bottom_from_tid(tid);
@@ -224,6 +224,8 @@ impl TaskUserRes {
             let pages = USER_STACK_SIZE / PAGE_SIZE;
             let range = memory.space.find_vacant((hint / PAGE_SIZE).into(), pages + 2)?;
             res.ustack_base = (range.start.0 + 1) * PAGE_SIZE;
+            let stack = VirtAddr::from(res.ustack_base).floor()..VirtAddr::from(res.ustack_top()).floor();
+            memory.space.check_future(&stack, limit).ok()?;
             res.owns_stack = memory.space.try_insert_framed_area(
                 res.ustack_base.into(),
                 res.ustack_top().into(),
@@ -279,10 +281,8 @@ impl TaskUserRes {
         }
     }
 
+    #[cfg(not(target_arch = "riscv64"))]
     pub fn trap_cx_user_va(&self) -> usize {
-        #[cfg(target_arch = "riscv64")]
-        return self.trap_frame.ppn.bytes_ptr() as usize;
-        #[cfg(not(target_arch = "riscv64"))]
         trap_cx_bottom_from_tid(self.tid)
     }
 

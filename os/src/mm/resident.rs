@@ -26,7 +26,7 @@ pub(super) fn alloc_page() -> Result<Arc<FrameTracker>, PageFault> {
 }
 
 #[derive(Clone)]
-pub(super) struct ResidentPage {
+pub(crate) struct ResidentPage {
     pub(super) frame: Arc<FrameTracker>,
     copy_on_write: bool,
 }
@@ -47,7 +47,7 @@ impl ResidentPage {
         if self.copy_on_write {
             permissions.remove(MapPermission::W);
         }
-        PTEFlags::from_bits(permissions.bits()).unwrap()
+        permissions.to_pte_flags()
     }
 
     pub(super) fn share_private(&self) -> Self {

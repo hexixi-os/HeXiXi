@@ -20,8 +20,9 @@ pub use fs::{
 };
 pub use layout::{
     EpollEvent, Flock, ITimerSpec, ITimerVal, PollFd, Rusage, SignalAction, Stat, Statx,
-    StatxTimestamp, SysInfo, UtsName, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE,
-    MAP_SHARED, MAP_SHARED_VALIDATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    StatxTimestamp, SysInfo, UtsName, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_LOCKED,
+    MAP_NONBLOCK, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE,
 };
 pub use time::{
     Timespec, Timeval, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,

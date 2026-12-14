@@ -20,9 +20,11 @@ pub(crate) use frame_allocator::{
 #[allow(unused_imports)]
 pub use frame_allocator::{alloc_pages, alloc_pages_exact, frame_dealloc, FrameRange};
 pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
-pub(crate) use memory_set::{fault_process_page, populate_current, populate_process_range};
+pub(crate) use memory_set::{fault_process_page, populate_advice, populate_current, populate_process_range, populate_ranges};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};
 pub use hx_mm_types::MapPermission;
+pub(crate) use vma::LockMode;
+pub(crate) use resident::ResidentPage;
 pub use vma::{PageFault, VmaBacking, USER_END};
 use page_table::PTEFlags;
 pub(crate) use page_table::{

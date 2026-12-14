@@ -28,6 +28,7 @@
  *   8. fork             : parent return time for contiguous, fragmented and sparse mappings
  *   9. zero             : private anonymous reads, sparse writes and full writes
  *  10. find             : first fit for two pages after N isolated mappings
+ *  11. restore          : alternate VMA attributes, restore them and fork
  *
  * Build examples (static):
  *   riscv64-linux-musl-gcc -O2 -static -pthread -o mem_bench-rv64 mem_bench.c
@@ -570,6 +571,22 @@ static void bench_advise_range(void)
 }
 
 /* 8. Fresh writable mappings each round so the parent needs write protection. */
+static uint64_t fork_return_ns(void)
+{
+    /* Wall time includes scheduling until the parent runs again. */
+    uint64_t t0 = now_ns();
+    pid_t pid = fork();
+    if (pid == 0)
+        _Exit(0);
+    uint64_t elapsed = now_ns() - t0;
+    if (pid < 0)
+        die("fork");
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        die("fork waitpid");
+    return elapsed;
+}
+
 static void bench_fork_return(const char *name, size_t pages, size_t chunk_pages, size_t stride)
 {
     size_t gaps = (pages - 1) / chunk_pages;
@@ -589,17 +606,7 @@ static void bench_fork_return(const char *name, size_t pages, size_t chunk_pages
         for (size_t i = 0; i < pages; i += stride)
             ((volatile unsigned char *)base)[(i + i / chunk_pages) * g_page_size] = 1;
 
-        /* Wall time includes scheduling until the parent runs again. */
-        uint64_t t0 = now_ns();
-        pid_t pid = fork();
-        if (pid == 0)
-            _Exit(0);
-        uint64_t elapsed = now_ns() - t0;
-        if (pid < 0)
-            die("fork");
-        int status;
-        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-            die("fork waitpid");
+        uint64_t elapsed = fork_return_ns();
         if (munmap(base, bytes) != 0)
             die("fork munmap");
         if (r >= 0)
@@ -731,10 +738,96 @@ static void bench_mmap_find(void)
     }
 }
 
+static size_t count_maps(uintptr_t start, size_t bytes)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps)
+        die("open maps");
+    char line[256];
+    size_t count = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        char *sep, *end;
+        uintptr_t lo = strtoul(line, &sep, 16);
+        if (sep == line || *sep != '-')
+            die("maps start");
+        uintptr_t hi = strtoul(sep + 1, &end, 16);
+        if (*end != ' ' || lo >= hi)
+            die("maps end");
+        if (lo < start + bytes && start < hi)
+            ++count;
+    }
+    if (ferror(maps) || fclose(maps) != 0)
+        die("read maps");
+    return count;
+}
+
+static void bench_restore(const char *kind, int set, int reset)
+{
+    const size_t page = g_page_size;
+    for (size_t pages = 64; pages <= 4096; pages *= 8) {
+        size_t bytes = pages * page;
+        uint64_t toggle_ns = 0, fork_ns = 0;
+        size_t initial = 0, split = 0, restored = 0;
+        for (int r = -1; r < g_rounds; ++r) {
+            unsigned char *p = mmap(NULL, bytes + 2 * page, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED || munmap(p, page) || munmap(p + page + bytes, page))
+                die("restore guards");
+            p += page;
+            for (size_t i = 0; i < pages; ++i)
+                p[i * page] = 1;
+            initial = count_maps((uintptr_t)p, bytes);
+            if (initial != 1)
+                die("restore initial layout");
+            for (int undo = 0; undo <= 1; ++undo) {
+                uint64_t t0 = now_ns();
+                for (size_t i = 1; i < pages; i += 2) {
+                    void *addr = p + i * page;
+                    int rc = set ? madvise(addr, page, undo ? reset : set)
+                                 : (undo ? munlock(addr, page) : mlock(addr, page));
+                    if (rc != 0)
+                        die("restore toggle");
+                }
+                uint64_t elapsed = now_ns() - t0;
+                if (r >= 0)
+                    toggle_ns += elapsed;
+                size_t count = count_maps((uintptr_t)p, bytes);
+                if (!undo) {
+                    split = count;
+                    if (split != pages)
+                        die("restore split layout");
+                } else {
+                    if (r >= 0 && count != restored)
+                        die("restore unstable layout");
+                    restored = count;
+                }
+            }
+            unsigned char bits[4096];
+            if (mincore(p, bytes, bits))
+                die("restore mincore");
+            for (size_t i = 0; i < pages; ++i)
+                if (!(bits[i] & 1) || p[i * page] != 1)
+                    die("restore data");
+            uint64_t elapsed = fork_return_ns();
+            if (r >= 0)
+                fork_ns += elapsed;
+            if (munmap(p, bytes))
+                die("restore munmap");
+        }
+        char label[32];
+        snprintf(label, sizeof(label), "restore_%s_%zu", kind, pages);
+        report_metric(label, "initial", initial, "vmas");
+        report_metric(label, "split", split, "vmas");
+        report_metric(label, "restored", restored, "vmas");
+        report_metric(label, "toggle_us", toggle_ns / (1000.0 * g_rounds), "us");
+        report_metric(label, "fork_return_us", fork_ns / (1000.0 * g_rounds), "us");
+    }
+}
+
 static void usage(const char *prog)
 {
     printf("Usage: %s [--size-mb M] [--rounds R] [--threads N] [--only NAME]\n"
-           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork | zero | find\n",
+           "  NAME: all | anon | vma | mprotect | brk | cow | mt | advise | fork | zero | find | restore\n",
            prog);
 }
 
@@ -794,6 +887,11 @@ int main(int argc, char **argv)
     }
 
     if (all || strcmp(only, "find") == 0)     bench_mmap_find();
+    if (all || strcmp(only, "restore") == 0) {
+        bench_restore("dontfork", MADV_DONTFORK, MADV_DOFORK);
+        bench_restore("wipe", MADV_WIPEONFORK, MADV_KEEPONFORK);
+        bench_restore("lock", 0, 0);
+    }
     printf("==== mem_bench done ====\n");
     return 0;
 }
