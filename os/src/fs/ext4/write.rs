@@ -1124,19 +1124,34 @@ impl Ext4Storage {
 
     // --- High-level locked operations called by Ext4Inode ---
 
-    pub(super) fn create_child(&self, dir_ino: u32, name: &str, spec: CreateSpec) -> SysResult<Inode> {
-        self.check_writable()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+    fn validate_entry_name(name: &str, reject_slash: bool) -> SysResult<()> {
+        if name.is_empty() || name == "." || name == ".." || (reject_slash && name.contains('/')) {
             return Err(Errno::EINVAL);
         }
-        let _guard = self.write_lock.lock();
-        let mut dir = self.inode(dir_ino).ok_or(Errno::ENOENT)?;
+        Ok(())
+    }
+
+    fn open_dir_locked(&self, dir_ino: u32) -> SysResult<Inode> {
+        let dir = self.inode(dir_ino).ok_or(Errno::ENOENT)?;
         if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
+        Ok(dir)
+    }
+
+    fn open_dir_for_insert_locked(&self, dir_ino: u32, name: &str) -> SysResult<Inode> {
+        let dir = self.open_dir_locked(dir_ino)?;
         if self.lookup_child_uncached(&dir, name).is_some() {
             return Err(Errno::EEXIST);
         }
+        Ok(dir)
+    }
+
+    pub(super) fn create_child(&self, dir_ino: u32, name: &str, spec: CreateSpec) -> SysResult<Inode> {
+        self.check_writable()?;
+        Self::validate_entry_name(name, true)?;
+        let _guard = self.write_lock.lock();
+        let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let is_dir = spec.kind == FileType::Directory;
         let mode = file_type_mode_bits(spec.kind) | (spec.mode & 0o7777);
         let hint_group = (dir_ino.saturating_sub(1)) / self.inodes_per_group;
@@ -1169,20 +1184,12 @@ impl Ext4Storage {
         gid: u32,
     ) -> SysResult<Inode> {
         self.check_writable()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return Err(Errno::EINVAL);
-        }
+        Self::validate_entry_name(name, true)?;
         if target.is_empty() || target.len() >= 4096 || target.contains(&0) {
             return Err(Errno::EINVAL);
         }
         let _guard = self.write_lock.lock();
-        let mut dir = self.inode(dir_ino).ok_or(Errno::ENOENT)?;
-        if !dir.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if self.lookup_child_uncached(&dir, name).is_some() {
-            return Err(Errno::EEXIST);
-        }
+        let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let hint_group = (dir_ino.saturating_sub(1)) / self.inodes_per_group;
         let mut child = self.alloc_inode_locked(hint_group, 0o120777, uid, gid, false)?;
         if target.len() <= 60 {
@@ -1206,17 +1213,9 @@ impl Ext4Storage {
 
     pub(super) fn link_entry(&self, dir_ino: u32, name: &str, target_ino: u32) -> SysResult<u16> {
         self.check_writable()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return Err(Errno::EINVAL);
-        }
+        Self::validate_entry_name(name, true)?;
         let _guard = self.write_lock.lock();
-        let mut dir = self.inode(dir_ino).ok_or(Errno::ENOENT)?;
-        if !dir.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if self.lookup_child_uncached(&dir, name).is_some() {
-            return Err(Errno::EEXIST);
-        }
+        let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let mut target = self.inode(target_ino).ok_or(Errno::ENOENT)?;
         if target.is_dir() {
             return Err(Errno::EPERM);
@@ -1237,14 +1236,9 @@ impl Ext4Storage {
         is_dir: bool,
     ) -> SysResult<(u32, u16, bool)> {
         self.check_writable()?;
-        if name.is_empty() || name == "." || name == ".." {
-            return Err(Errno::EINVAL);
-        }
+        Self::validate_entry_name(name, false)?;
         let _guard = self.write_lock.lock();
-        let mut dir = self.inode(dir_ino).ok_or(Errno::ENOENT)?;
-        if !dir.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
+        let mut dir = self.open_dir_locked(dir_ino)?;
         let mut target = self.lookup_child_uncached(&dir, name).ok_or(Errno::ENOENT)?;
         if is_dir {
             if !target.is_dir() {
@@ -1497,11 +1491,5 @@ impl Ext4Storage {
         self.lookup_cache
             .lock()
             .retain(|(parent, _, _)| *parent != dir_ino);
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn invalidate_all_caches(&self) {
-        self.directory_cache.lock().clear();
-        self.lookup_cache.lock().clear();
     }
 }

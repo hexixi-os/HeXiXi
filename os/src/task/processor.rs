@@ -123,7 +123,6 @@ fn finish_post_switch() {
 pub fn run_tasks() -> ! {
     loop {
         finish_post_switch();
-        super::drain_recycled_tasks();
         if let Some((task, next_task_cx_ptr)) = manager::fetch_task() {
             let process = task.process.upgrade().unwrap();
             // Serialize publication with PTE changes and exec. Both architectures
@@ -204,17 +203,6 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
         .get_trap_cx()
 }
 
-#[allow(dead_code)]
-pub fn current_trap_cx_user_va() -> usize {
-    current_task()
-        .unwrap()
-        .inner_exclusive_access()
-        .res
-        .as_ref()
-        .unwrap()
-        .trap_cx_user_va()
-}
-
 pub fn current_kstack_top() -> usize {
     // panic 处理器会调用这里；没有当前任务时返回 0，避免二次 panic
     current_task().map(|t| t.kstack.get_top()).unwrap_or(0)
@@ -240,9 +228,4 @@ pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, actio
     }
     #[cfg(feature = "lockdep")]
     hx_sync::lockdep::resume(held);
-}
-
-#[allow(dead_code)]
-pub fn schedule(switched_task_cx_ptr: *mut TaskContext) {
-    schedule_with_action(switched_task_cx_ptr, None);
 }

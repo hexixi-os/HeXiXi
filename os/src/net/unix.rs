@@ -230,6 +230,96 @@ enum UnixPhase {
     },
 }
 
+impl UnixPhase {
+    fn pair(kind: UnixKind, send_cap: usize, recv_cap: usize) -> (Self, Self) {
+        match kind {
+            UnixKind::Stream => {
+                let a_to_b = StreamBuffer::new(send_cap);
+                let b_to_a = StreamBuffer::new(recv_cap);
+                (
+                    UnixPhase::StreamConnected {
+                        rx: Arc::clone(&b_to_a),
+                        tx: Arc::clone(&a_to_b),
+                    },
+                    UnixPhase::StreamConnected {
+                        rx: a_to_b,
+                        tx: b_to_a,
+                    },
+                )
+            }
+            UnixKind::SeqPacket => {
+                let a_to_b = DgramQueue::new(MAX_DGRAM_BYTES);
+                let b_to_a = DgramQueue::new(MAX_DGRAM_BYTES);
+                (
+                    UnixPhase::SeqConnected {
+                        rx: Arc::clone(&b_to_a),
+                        tx: Arc::clone(&a_to_b),
+                    },
+                    UnixPhase::SeqConnected {
+                        rx: a_to_b,
+                        tx: b_to_a,
+                    },
+                )
+            }
+            UnixKind::Dgram => {
+                let a_to_b = DgramQueue::new(MAX_DGRAM_BYTES);
+                let b_to_a = DgramQueue::new(MAX_DGRAM_BYTES);
+                (
+                    UnixPhase::Dgram {
+                        rx: Arc::clone(&b_to_a),
+                        tx: Some(Arc::clone(&a_to_b)),
+                        paired: true,
+                    },
+                    UnixPhase::Dgram {
+                        rx: a_to_b,
+                        tx: Some(b_to_a),
+                        paired: true,
+                    },
+                )
+            }
+        }
+    }
+
+    fn close_ends(&self, close_read: bool, close_write: bool, dgram_unpaired_write: bool) {
+        match self {
+            UnixPhase::StreamConnected { rx, tx } => {
+                if close_read {
+                    rx.lock().close_read();
+                }
+                if close_write {
+                    tx.lock().close_write();
+                }
+            }
+            UnixPhase::SeqConnected { rx, tx } => {
+                if close_read {
+                    rx.lock().close_read();
+                }
+                if close_write {
+                    tx.lock().close_write();
+                }
+            }
+            UnixPhase::Dgram { rx, tx, paired } => {
+                if close_read {
+                    rx.lock().close_read();
+                }
+                if close_write && (*paired || dgram_unpaired_write) {
+                    if let Some(tx) = tx {
+                        tx.lock().close_write();
+                    }
+                }
+            }
+            UnixPhase::Listening(listener) => {
+                let mut l = listener.lock();
+                l.closed = true;
+                l.acceptors.wake_all(PollEvents::all());
+                l.connectors.wake_all(PollEvents::all());
+                wake_poll_waiters();
+            }
+            UnixPhase::Fresh => {}
+        }
+    }
+}
+
 struct UnixState {
     phase: UnixPhase,
     local_addr: UnixAddress,
@@ -246,6 +336,28 @@ struct UnixState {
     send_timeout: Option<usize>,
     read_shutdown: bool,
     write_shutdown: bool,
+}
+
+impl UnixState {
+    fn new(phase: UnixPhase, nonblock: bool) -> Self {
+        Self {
+            phase,
+            local_addr: UnixAddress::Unnamed,
+            bound_key: None,
+            bound_token: None,
+            peer_addr: UnixAddress::Unnamed,
+            peer_cred: None,
+            nonblock,
+            reuse_addr: false,
+            passcred: false,
+            send_limit: DEFAULT_BUF_CAP,
+            receive_limit: DEFAULT_BUF_CAP,
+            receive_timeout: None,
+            send_timeout: None,
+            read_shutdown: false,
+            write_shutdown: false,
+        }
+    }
 }
 
 pub struct UnixSocket {
@@ -294,96 +406,20 @@ impl UnixSocket {
             },
             UnixKind::Stream | UnixKind::SeqPacket => UnixPhase::Fresh,
         };
-        Arc::new(Self {
-            kind,
-            state: IrqSpinLock::new(UnixState {
-                    phase,
-                    local_addr: UnixAddress::Unnamed,
-                    bound_key: None,
-                    bound_token: None,
-                    peer_addr: UnixAddress::Unnamed,
-                    peer_cred: None,
-                    nonblock,
-                    reuse_addr: false,
-                    passcred: false,
-                    send_limit: DEFAULT_BUF_CAP,
-                    receive_limit: DEFAULT_BUF_CAP,
-                    receive_timeout: None,
-                    send_timeout: None,
-                    read_shutdown: false,
-                    write_shutdown: false,
-                }),
-        })
+        Self::from_state(kind, UnixState::new(phase, nonblock))
+    }
+
+    fn from_state(kind: UnixKind, state: UnixState) -> Arc<Self> {
+        Arc::new(Self { kind, state: IrqSpinLock::new(state) })
     }
 
     pub fn pair(kind: UnixKind, nonblock: bool) -> (Arc<Self>, Arc<Self>) {
         let cred = current_cred();
-        let (phase_a, phase_b) = match kind {
-            UnixKind::Stream => {
-                let a_to_b = StreamBuffer::new(DEFAULT_BUF_CAP);
-                let b_to_a = StreamBuffer::new(DEFAULT_BUF_CAP);
-                (
-                    UnixPhase::StreamConnected {
-                        rx: Arc::clone(&b_to_a),
-                        tx: Arc::clone(&a_to_b),
-                    },
-                    UnixPhase::StreamConnected {
-                        rx: a_to_b,
-                        tx: b_to_a,
-                    },
-                )
-            }
-            UnixKind::SeqPacket => {
-                let a_to_b = DgramQueue::new(MAX_DGRAM_BYTES);
-                let b_to_a = DgramQueue::new(MAX_DGRAM_BYTES);
-                (
-                    UnixPhase::SeqConnected {
-                        rx: Arc::clone(&b_to_a),
-                        tx: Arc::clone(&a_to_b),
-                    },
-                    UnixPhase::SeqConnected {
-                        rx: a_to_b,
-                        tx: b_to_a,
-                    },
-                )
-            }
-            UnixKind::Dgram => {
-                let a_to_b = DgramQueue::new(MAX_DGRAM_BYTES);
-                let b_to_a = DgramQueue::new(MAX_DGRAM_BYTES);
-                (
-                    UnixPhase::Dgram {
-                        rx: Arc::clone(&b_to_a),
-                        tx: Some(Arc::clone(&a_to_b)),
-                        paired: true,
-                    },
-                    UnixPhase::Dgram {
-                        rx: a_to_b,
-                        tx: Some(b_to_a),
-                        paired: true,
-                    },
-                )
-            }
-        };
+        let (phase_a, phase_b) = UnixPhase::pair(kind, DEFAULT_BUF_CAP, DEFAULT_BUF_CAP);
         let make = |phase| {
-            Arc::new(Self {
-                kind,
-                state: IrqSpinLock::new(UnixState {
-                        phase,
-                        local_addr: UnixAddress::Unnamed,
-                        bound_key: None,
-                    bound_token: None,
-                        peer_addr: UnixAddress::Unnamed,
-                        peer_cred: Some(cred),
-                        nonblock,
-                        reuse_addr: false,
-                        passcred: false,
-                        send_limit: DEFAULT_BUF_CAP,
-                        receive_limit: DEFAULT_BUF_CAP,
-                        receive_timeout: None,
-                        send_timeout: None,
-                        read_shutdown: false,
-                        write_shutdown: false,
-                    }),
+            Self::from_state(kind, UnixState {
+                peer_cred: Some(cred),
+                ..UnixState::new(phase, nonblock)
             })
         };
         (make(phase_a), make(phase_b))
@@ -567,56 +603,16 @@ impl UnixSocket {
                     if l.queue.len() < l.backlog {
                         let server_cred = l.cred;
                         let server_local = l.local_addr.clone();
-                        let (client_phase, server_phase) = match self.kind {
-                            UnixKind::Stream => {
-                                let c_to_s = StreamBuffer::new(send_cap.max(DEFAULT_BUF_CAP));
-                                let s_to_c = StreamBuffer::new(recv_cap.max(DEFAULT_BUF_CAP));
-                                (
-                                    UnixPhase::StreamConnected {
-                                        rx: Arc::clone(&s_to_c),
-                                        tx: Arc::clone(&c_to_s),
-                                    },
-                                    UnixPhase::StreamConnected {
-                                        rx: c_to_s,
-                                        tx: s_to_c,
-                                    },
-                                )
-                            }
-                            UnixKind::SeqPacket => {
-                                let c_to_s = DgramQueue::new(MAX_DGRAM_BYTES);
-                                let s_to_c = DgramQueue::new(MAX_DGRAM_BYTES);
-                                (
-                                    UnixPhase::SeqConnected {
-                                        rx: Arc::clone(&s_to_c),
-                                        tx: Arc::clone(&c_to_s),
-                                    },
-                                    UnixPhase::SeqConnected {
-                                        rx: c_to_s,
-                                        tx: s_to_c,
-                                    },
-                                )
-                            }
-                            UnixKind::Dgram => unreachable!(),
-                        };
-                        let server_sock = Arc::new(Self {
-                            kind: self.kind,
-                            state: IrqSpinLock::new(UnixState {
-                                    phase: server_phase,
-                                    local_addr: server_local.clone(),
-                                    bound_key: None,
-                    bound_token: None,
-                                    peer_addr: local_addr.clone(),
-                                    peer_cred: Some(client_cred),
-                                    nonblock: false,
-                                    reuse_addr: false,
-                                    passcred: false,
-                                    send_limit: DEFAULT_BUF_CAP,
-                                    receive_limit: DEFAULT_BUF_CAP,
-                                    receive_timeout: None,
-                                    send_timeout: None,
-                                    read_shutdown: false,
-                                    write_shutdown: false,
-                                }),
+                        let (client_phase, server_phase) = UnixPhase::pair(
+                            self.kind,
+                            send_cap.max(DEFAULT_BUF_CAP),
+                            recv_cap.max(DEFAULT_BUF_CAP),
+                        );
+                        let server_sock = Self::from_state(self.kind, UnixState {
+                            local_addr: server_local.clone(),
+                            peer_addr: local_addr.clone(),
+                            peer_cred: Some(client_cred),
+                            ..UnixState::new(server_phase, false)
                         });
                         l.queue.push_back((server_sock, local_addr));
                         l.in_gen = l.in_gen.wrapping_add(1);
@@ -670,46 +666,8 @@ impl UnixSocket {
         if how != 0 {
             state.write_shutdown = true;
         }
-        match state.phase {
-            UnixPhase::StreamConnected { ref rx, ref tx } => {
-                if how != 1 {
-                    rx.lock().close_read();
-                }
-                if how != 0 {
-                    tx.lock().close_write();
-                }
-                Ok(())
-            }
-            UnixPhase::SeqConnected { ref rx, ref tx } => {
-                if how != 1 {
-                    rx.lock().close_read();
-                }
-                if how != 0 {
-                    tx.lock().close_write();
-                }
-                Ok(())
-            }
-            UnixPhase::Dgram { ref rx, ref tx, .. } => {
-                if how != 1 {
-                    rx.lock().close_read();
-                }
-                if how != 0 {
-                    if let Some(tx) = tx {
-                        tx.lock().close_write();
-                    }
-                }
-                Ok(())
-            }
-            UnixPhase::Listening(ref listener) => {
-                let mut l = listener.lock();
-                l.closed = true;
-                l.acceptors.wake_all(PollEvents::all());
-                l.connectors.wake_all(PollEvents::all());
-                wake_poll_waiters();
-                Ok(())
-            }
-            UnixPhase::Fresh => unreachable!(),
-        }
+        state.phase.close_ends(how != 1, how != 0, true);
+        Ok(())
     }
 
     pub(crate) fn send(
@@ -1055,36 +1013,7 @@ impl Drop for UnixSocket {
                 .lock()
                 .remove(&UnixKey::Abstract(bytes));
         }
-        match state.phase {
-            UnixPhase::StreamConnected { ref rx, ref tx } => {
-                rx.lock().close_read();
-                tx.lock().close_write();
-            }
-            UnixPhase::SeqConnected { ref rx, ref tx } => {
-                rx.lock().close_read();
-                tx.lock().close_write();
-            }
-            UnixPhase::Dgram {
-                ref rx,
-                ref tx,
-                paired,
-            } => {
-                rx.lock().close_read();
-                if paired {
-                    if let Some(tx) = tx {
-                        tx.lock().close_write();
-                    }
-                }
-            }
-            UnixPhase::Listening(ref listener) => {
-                let mut l = listener.lock();
-                l.closed = true;
-                l.acceptors.wake_all(PollEvents::all());
-                l.connectors.wake_all(PollEvents::all());
-                wake_poll_waiters();
-            }
-            UnixPhase::Fresh => {}
-        }
+        state.phase.close_ends(true, true, false);
     }
 }
 

@@ -11,7 +11,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(target_arch = "riscv64")]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering;
 
 pub use hx_mm_types::PTEFlags;
 use hx_mm_types::{GenericPageTable, MapError, PageTableMemory, RawPte, ReclaimedTables, PTE_PER_PAGE};
@@ -180,7 +181,7 @@ fn phys_addr_sane(pa: usize) -> bool {
 
 /// 发现异常页表项时打印一次现场（诊断用），然后调用方退回哑页
 fn dummy_warned() -> bool {
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::AtomicBool;
     static WARNED: AtomicBool = AtomicBool::new(false);
     WARNED.swap(true, Ordering::Relaxed)
 }

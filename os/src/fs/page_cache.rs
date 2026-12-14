@@ -19,7 +19,7 @@ pub(super) fn new_fs_id() -> usize {
 
 pub(super) const NUM_SHARDS: usize = 16;
 const FIXED_CAPACITY: usize = 256;
-#[allow(dead_code)]
+#[allow(dead_code)] // Used by tools/oscomp/tests/ext4_probe.rs
 pub(super) const CAPACITY: usize = FIXED_CAPACITY;
 const MIN_DYNAMIC_CAPACITY: usize = 256;
 const MAX_DYNAMIC_CAPACITY: usize = 16384;
@@ -536,7 +536,7 @@ pub(crate) fn reclaim_batch(target: usize) -> usize {
     reclaimed
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // Used by tools/oscomp/tests/ext4_probe.rs
 pub(crate) fn reclaim_one() -> bool {
     reclaim_batch(1) > 0
 }
@@ -561,7 +561,6 @@ impl FramePageBacking {
         Self { frame }
     }
 
-    #[allow(dead_code)]
     pub fn frame(&self) -> &Arc<FrameTracker> {
         &self.frame
     }

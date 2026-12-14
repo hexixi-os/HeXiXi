@@ -100,11 +100,6 @@ pub(super) fn root_dentry() -> Arc<Dentry> {
     MOUNTS.read()[0].covered.clone()
 }
 
-#[allow(dead_code)]
-pub fn register_filesystem(fs_type: Arc<dyn FileSystemType>) {
-    FS_REGISTRY.register_or_replace(fs_type);
-}
-
 pub(super) fn mount_tmpfs_at_boot(target: Arc<Dentry>) -> SysResult<()> {
     if target.mountpoint_dentry().is_none() {
         mount_fs("tmpfs", &target, "tmpfs", 0)?;
