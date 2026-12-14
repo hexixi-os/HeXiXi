@@ -48,7 +48,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 回归项 | 命令 |
 |---|---|
-| 基座与 EasyFS 宿主单元测试（55 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
+| 基座与 EasyFS 宿主单元测试（57 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
 | `hx-sync` Lockdep 宿主单元测试（22 项） | `cargo test -p hx-sync --features lockdep` |
 | EXT4 区间读取、可写持久化与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
 | 双架构 2/4/8 核并发压测 | `bash tools/oscomp/test_smp_scale.sh all "$HOME/oscomp-work/smp-scale"` |
