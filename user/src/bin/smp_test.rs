@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use core::hint::spin_loop;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -26,16 +25,8 @@ struct Handshake {
     stage: AtomicU32,
 }
 
-fn syscall(number: usize, args: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        asm!(
-            "ecall", in("a7") number, inlateout("a0") args[0] => result,
-            in("a1") args[1], in("a2") args[2], in("a3") args[3],
-            in("a4") args[4], in("a5") args[5],
-        );
-    }
-    result
+fn syscall(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn cpu_id(node: *mut u32) -> u32 {

@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use user_lib::{close, exec, fork, open, waitpid, OpenFlags};
 
 fn run(path: &str) {
@@ -37,16 +36,7 @@ fn reject_bad_argv() {
     let path = b"elf-startup\0";
     let with_bad_string = [INVALID, 0];
     for pointer in [INVALID, with_bad_string.as_ptr() as usize] {
-        let result: isize;
-        unsafe {
-            asm!(
-                "ecall",
-                in("a7") 221,
-                inlateout("a0") path.as_ptr() => result,
-                in("a1") pointer,
-                in("a2") 0usize,
-            );
-        }
+        let result = unsafe { user_lib::syscall6(221, [path.as_ptr() as usize, pointer, 0, 0, 0, 0]) };
         assert_eq!(result, -14);
     }
 }
