@@ -28,6 +28,9 @@ pub(super) enum PreparedFault {
 #[derive(Clone)]
 pub enum VmaBacking {
     Anonymous,
+    /// Fixed image stack: demand-zero and private CoW like anonymous
+    /// memory, but not a movable or replaceable mmap allocation.
+    ImageStack,
     SharedAnonymous {
         pages: Arc<IrqSpinLock<BTreeMap<usize, Arc<FrameTracker>>>>,
         offset: usize,
@@ -67,7 +70,7 @@ impl VmaBacking {
         match self {
             Self::File { offset, .. } | Self::SharedAnonymous { offset, .. } => *offset += bytes,
             Self::Executable { address, .. } => *address += bytes,
-            Self::Anonymous => (),
+            Self::Anonymous | Self::ImageStack => (),
         }
     }
 
@@ -95,7 +98,7 @@ impl VmaBacking {
 
     pub(super) fn load(&self, bytes: usize) -> Result<ResidentPage, PageFault> {
         let (frame, copy_on_write) = match self {
-            Self::Anonymous => (alloc_page()?, false),
+            Self::Anonymous | Self::ImageStack => (alloc_page()?, false),
             Self::SharedAnonymous { pages, offset } => {
                 let mut pages = pages.lock();
                 let index = (offset + bytes) / PAGE_SIZE;
@@ -217,12 +220,12 @@ impl VmaSpace {
             .filter(|&end| range.start < end)
     }
 
-    pub(super) fn overlaps_executable(&self, range: &Range<VirtPageNum>) -> bool {
+    pub(super) fn overlaps_image(&self, range: &Range<VirtPageNum>) -> bool {
         self.areas
             .range(..range.end)
             .rev()
             .take_while(|(_, area)| range.start < area.end)
-            .any(|(_, area)| matches!(area.backing, VmaBacking::Executable { .. }))
+            .any(|(_, area)| matches!(area.backing, VmaBacking::Executable { .. } | VmaBacking::ImageStack))
     }
 
     pub(super) fn has_device_mapping(&self, dev: u64) -> bool {
@@ -457,7 +460,7 @@ impl VmaSpace {
         let locked = first_area.locked;
         let mut base_backing = first_area.backing.clone();
         base_backing.advance((old_range.start.0 - first_start.0) * PAGE_SIZE);
-        if matches!(base_backing, VmaBacking::Executable { .. }) {
+        if self.overlaps_image(&(old_range.start..check_end)) {
             return Err(Errno::EINVAL);
         }
         let mut cursor = first_area.end;
@@ -587,7 +590,7 @@ impl VmaSpace {
             let offset = match &area.backing {
                 VmaBacking::File { offset, .. } | VmaBacking::SharedAnonymous { offset, .. } => *offset,
                 VmaBacking::Executable { address, .. } => *address,
-                VmaBacking::Anonymous => 0,
+                VmaBacking::Anonymous | VmaBacking::ImageStack => 0,
             };
             let (dev, ino) = match &area.backing {
                 VmaBacking::File { file, .. } => fs::file_identity(file.as_ref()).unwrap_or((0, 0)),

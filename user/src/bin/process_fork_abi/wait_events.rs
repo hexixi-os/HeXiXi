@@ -1,5 +1,5 @@
-use super::{spawn_clone3, syscall};
-use core::{arch::asm, convert::TryInto};
+use super::{spawn_clone3, syscall, syscall6};
+use core::convert::TryInto;
 use core::sync::atomic::{AtomicI32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, getpid, pipe, read, thread_create, waittid, write, yield_};
 
@@ -24,19 +24,6 @@ pub(super) fn waitid(kind: usize, id: usize, info: &mut [u8; 128], options: usiz
 
 fn waitid_raw(kind: usize, id: usize, info: *mut u8, options: usize, usage: usize) -> isize {
     syscall6(95, [kind, id, info as usize, options, usage, 0])
-}
-
-fn syscall6(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
-    let ret;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!("ecall", in("a7") id, inlateout("a0") a => ret, in("a1") b,
-            in("a2") c, in("a3") d, in("a4") e, in("a5") f);
-        #[cfg(target_arch = "loongarch64")]
-        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => ret, in("$a1") b,
-            in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f);
-    }
-    ret
 }
 
 pub(super) fn check_info(info: &[u8; 128], pid: isize, code: i32, status: i32) {

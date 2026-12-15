@@ -8,7 +8,7 @@ use crate::trap::{trap_handler, TrapContext};
 use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
 
-/// Only for the freshly mapped, private and fully resident startup stack.
+/// Only for the freshly mapped, private and prefaulted startup argument range.
 /// No other task can see it or change the mappings during preparation.
 struct StackWriter<'a> {
     memory: &'a mut MemorySet,
@@ -98,7 +98,8 @@ impl ExecImage {
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
         let context =
-            TaskUserRes::map_user_res(&mut memory_set, elf.stack_base).ok_or(Errno::ENOMEM)?;
+            TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, fixed_bytes + string_bytes)
+                .ok_or(Errno::ENOMEM)?;
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
         let mut sp = elf.stack_base + USER_STACK_SIZE;

@@ -57,6 +57,19 @@ fn syscall(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
     ret
 }
 
+fn syscall6(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    let ret;
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => ret, in("a1") b,
+            in("a2") c, in("a3") d, in("a4") e, in("a5") f);
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => ret, in("$a1") b,
+            in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f);
+    }
+    ret
+}
+
 const STACK_SIZE: usize = 4 * 4096;
 #[repr(align(16))]
 struct Stacks([u8; 2 * STACK_SIZE]);
@@ -201,6 +214,40 @@ extern "C" fn worker(fd: usize) -> ! {
     exit(0);
 }
 
+fn check_sparse_stack() {
+    // Probe well below the current frame, still inside the 1 MiB image
+    // stack. A first read must fault in a zero page, then fork must COW it.
+    const PAGE: usize = 4096;
+    let mut resident = 0u8;
+    let addr = (&resident as *const u8 as usize & !(PAGE - 1)) - 128 * PAGE;
+    let vec = &mut resident as *mut u8 as usize;
+    assert_eq!(syscall(232, [addr, PAGE, vec, 0]), 0);
+    assert_eq!(resident, 0);
+    assert_eq!(syscall(215, [addr, PAGE, 0, 0]), -22); // munmap
+    assert_eq!(syscall6(222, [addr, PAGE, 3, 0x32, usize::MAX, 0]), -22); // MAP_FIXED
+    assert_eq!(syscall6(222, [addr, PAGE, 3, 0x100022, usize::MAX, 0]), -17); // NOREPLACE
+    assert_eq!(syscall6(216, [addr, PAGE, PAGE, 0, 0, 0]), -22); // mremap source
+    let other = syscall6(222, [0, PAGE, 3, 0x22, usize::MAX, 0]);
+    assert!(other > 0);
+    assert_eq!(syscall6(216, [other as usize, PAGE, PAGE, 3, addr, 0]), -22); // fixed target
+    assert_eq!(syscall(215, [other as usize, PAGE, 0, 0]), 0);
+    assert_eq!(syscall(226, [addr, PAGE, 1, 0]), 0);
+    assert_eq!(unsafe { ptr::read_volatile(addr as *const u8) }, 0);
+    assert_eq!(syscall(226, [addr, PAGE, 3, 0]), 0);
+    unsafe { ptr::write_volatile(addr as *mut u8, 42) };
+    assert_eq!(syscall(232, [addr, PAGE, vec, 0]), 0);
+    assert_eq!(resident, 1);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(unsafe { ptr::read_volatile(addr as *const u8) }, 42);
+        unsafe { ptr::write_volatile(addr as *mut u8, 99) };
+        exit(0);
+    }
+    check_child(child);
+    assert_eq!(unsafe { ptr::read_volatile(addr as *const u8) }, 42);
+    println!("image-stack-demand-cow-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     if getpid() == 0 {
@@ -208,11 +255,13 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         return 0;
     }
     if args.get(1) == Some(&"stack-pages") {
-        assert_eq!(args.len(), 5);
+        assert_eq!(args.len(), 9);
         assert_eq!(args[2], "");
-        assert_eq!(args[3].len(), 4094);
-        assert!(args[3].bytes().all(|c| c == b'x'));
-        assert_eq!(args[4], "last");
+        for arg in &args[3..8] {
+            assert_eq!(arg.len(), 4094);
+            assert!(arg.bytes().all(|c| c == b'x'));
+        }
+        assert_eq!(args[8], "last");
         return 0;
     }
     if args.get(1) == Some(&"fp-new-image") {
@@ -249,6 +298,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         exec_handoff::check_convergence(args);
         return 0;
     }
+    check_sparse_stack();
     fp::run();
     clone_exit::run();
     let fd = open("/dev/null\0", 0);

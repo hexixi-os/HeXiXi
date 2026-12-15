@@ -241,6 +241,39 @@ impl MemorySet {
         self.vmas.insert(range, permissions, backing);
     }
 
+    /// Only used during construction of an unpublished image. Keep the
+    /// entire stack address range reserved, including all nonresident pages.
+    /// Prefault the complete argument area before any sibling is retired.
+    pub(crate) fn prepare_image_stack(&mut self, bottom: usize, required: usize) -> bool {
+        if bottom % PAGE_SIZE != 0 || required > USER_STACK_SIZE {
+            return false;
+        }
+        let Some(top) = bottom.checked_add(USER_STACK_SIZE).filter(|top| *top <= USER_END) else {
+            return false;
+        };
+        let range = VirtPageNum(bottom / PAGE_SIZE)..VirtPageNum(top / PAGE_SIZE);
+        if !self.vacant(&range) {
+            return false;
+        }
+        self.insert_vma(
+            range,
+            MapPermission::R | MapPermission::W | MapPermission::U,
+            VmaBacking::ImageStack,
+        );
+        // A small initial working set avoids extra faults in libc startup.
+        let first = top - required.max(4 * PAGE_SIZE).min(USER_STACK_SIZE);
+        for page in first / PAGE_SIZE..top / PAGE_SIZE {
+            if !matches!(
+                self.prepare_page_fault(VirtPageNum(page), MapPermission::W),
+                PreparedFault::Done(PageFault::Resolved)
+            ) {
+                // Caller discards the entire unpublished image on failure.
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PreparedFault {
         if let Some(page) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
             return PreparedFault::Done(
@@ -323,7 +356,7 @@ impl MemorySet {
 
     pub fn munmap(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
         // ELF segments and task resources follow their existing allocation lifecycle.
-        if self.framed_overlap_end(&range).is_some() || self.vmas.overlaps_executable(&range) {
+        if self.framed_overlap_end(&range).is_some() || self.vmas.overlaps_image(&range) {
             return Err(Errno::EINVAL);
         }
         let mut tables = Vec::new();
@@ -344,7 +377,7 @@ impl MemorySet {
     ) -> SysResult<VirtPageNum> {
         if let Some(dest) = fixed_dest {
             let target = dest..VirtPageNum(dest.0 + new_pages);
-            if self.framed_overlap_end(&target).is_some() || self.vmas.overlaps_executable(&target) {
+            if self.framed_overlap_end(&target).is_some() || self.vmas.overlaps_image(&target) {
                 return Err(Errno::EINVAL);
             }
         }

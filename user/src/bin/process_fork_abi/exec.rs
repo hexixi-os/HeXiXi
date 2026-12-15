@@ -213,8 +213,10 @@ pub(super) fn run() {
     if child == 0 {
         let mut long = [b'x'; 4095];
         long[4094] = 0;
+        // Five long arguments exceed the four initially warm stack pages.
+        let arg = long.as_ptr();
         let argv = [ELF.as_ptr(), b"stack-pages\0".as_ptr(), b"\0".as_ptr(),
-                    long.as_ptr(), b"last\0".as_ptr(), ptr::null()];
+                    arg, arg, arg, arg, arg, b"last\0".as_ptr(), ptr::null()];
         panic!("cross-page exec returned {}", exec(ELF, &argv));
     }
     check_child(child);

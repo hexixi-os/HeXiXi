@@ -348,6 +348,11 @@ impl ProcessControlBlock {
     }
 
     fn initial_stack(token: usize, mut sp: usize, args: &[&str]) -> usize {
+        // Boot-only arguments are kernel supplied. TaskUserRes::new guarantees
+        // one resident page; there is no current user Mm to fault in more.
+        let word = core::mem::size_of::<usize>();
+        let strings = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+        assert!(strings + (args.len() + 5) * word <= PAGE_SIZE);
         let mut pointers = Vec::with_capacity(args.len());
         for arg in args {
             sp -= arg.len() + 1;
@@ -356,7 +361,6 @@ impl ProcessControlBlock {
             }
             pointers.push(sp);
         }
-        let word = core::mem::size_of::<usize>();
         // argc, argv, argv NULL, envp NULL, AT_NULL and its value.
         sp = (sp - (pointers.len() + 5) * word) & !15;
         for (index, pointer) in core::iter::once(args.len())

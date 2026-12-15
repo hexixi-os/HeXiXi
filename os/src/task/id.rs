@@ -191,7 +191,7 @@ pub struct TaskUserRes {
 impl TaskUserRes {
     pub(super) fn new(process: &Arc<ProcessControlBlock>, ustack_base: usize) -> Self {
         let mm = process.mm().unwrap();
-        let context = Self::map_user_res(&mut mm.lock().memory_set, ustack_base)
+        let context = Self::map_user_res(&mut mm.lock().memory_set, ustack_base, PAGE_SIZE)
             .expect("out of frames for initial user context");
         Self::for_fork(process, mm, ustack_base, context)
     }
@@ -233,12 +233,11 @@ impl TaskUserRes {
         Some(res)
     }
 
-    pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize) -> Option<UserContextLease> {
+    pub(super) fn map_user_res(
+        memory: &mut MemorySet, ustack_bottom: usize, required: usize,
+    ) -> Option<UserContextLease> {
         let context = memory.try_user_context()?;
-        if !memory.try_insert_framed_area(
-            ustack_bottom.into(), (ustack_bottom + USER_STACK_SIZE).into(),
-            MapPermission::R | MapPermission::W | MapPermission::U,
-        ) {
+        if !memory.prepare_image_stack(ustack_bottom, required) {
             memory.release_user_context(context);
             return None;
         }
