@@ -384,7 +384,7 @@ impl Files {
             table.occupy(
                 fd,
                 Slot::Open {
-                    file,
+                    file: crate::fs::open_description(file),
                     cloexec: false,
                 },
             );
@@ -619,6 +619,7 @@ pub(crate) struct Reservation<const N: usize> {
 
 impl<const N: usize> Reservation<N> {
     pub(crate) fn install(mut self, files: [Description; N]) -> SysResult<[usize; N]> {
+        let files = files.map(crate::fs::open_description);
         let mut table = self.files.0.lock();
         let keys = self.keys.unwrap();
         let mut flags = [false; N];

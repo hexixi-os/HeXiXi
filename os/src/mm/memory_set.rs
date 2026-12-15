@@ -780,6 +780,7 @@ pub(crate) fn fault_mm_page(
     };
     match prepared {
         PreparedFault::Done(fault) => fault,
+        PreparedFault::Load { .. } if try_lock => PageFault::Invalid,
         PreparedFault::Load { backing, offset } => {
             let page = match backing.load(offset) {
                 Ok(page) => page,

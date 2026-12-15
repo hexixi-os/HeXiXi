@@ -6,6 +6,8 @@ pub mod ext4;
 mod inode;
 pub mod mount;
 mod opened;
+mod description;
+pub(crate) use description::open_description;
 pub(crate) mod overlay;
 pub(crate) mod page_cache;
 mod persistent;

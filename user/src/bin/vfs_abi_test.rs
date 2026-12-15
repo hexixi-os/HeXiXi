@@ -194,6 +194,42 @@ fn test_shm_replacement() {
     }
 }
 
+static LOCK_ENTERED: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn lock_pin_worker(fd: usize) -> ! {
+    LOCK_ENTERED.store(1, Ordering::Release);
+    assert_eq!(syscall(32, [fd, 2, 0, 0]), 0); // blocked flock holds an open description
+    exit(0);
+}
+
+fn test_last_description_pin() {
+    let path = "/tmp/description-pin\0";
+    let holder = open_at(CWD, path, O_CREAT | O_RDWR);
+    let pinned = open_at(CWD, path, O_RDWR);
+    let probe = open_at(CWD, path, O_RDWR);
+    assert!(holder >= 0 && pinned >= 0 && probe >= 0);
+    let (holder, pinned, probe) = (holder as usize, pinned as usize, probe as usize);
+    assert_eq!(syscall(32, [holder, 2, 0, 0]), 0);
+    assert_eq!(record_lock(pinned, 37).0, 0); // F_OFD_SETLK
+    let tid = user_lib::thread_create(lock_pin_worker as *const () as usize, pinned);
+    assert!(tid > 0);
+    let end = get_monotonic_ms() + 3000;
+    while LOCK_ENTERED.load(Ordering::Acquire) == 0 {
+        assert!(get_monotonic_ms() < end);
+        user_lib::yield_();
+    }
+    sleep(30);
+    assert_eq!(close(pinned), 0);
+    assert_eq!(record_lock(probe, 37).0, -11, "OFD released before last syscall pin");
+    assert_eq!(close(holder), 0);
+    assert_eq!(user_lib::waittid(tid as usize), 0);
+    assert_eq!(record_lock(probe, 37).0, 0, "OFD leaked after last syscall pin");
+    assert_eq!(syscall(32, [probe, 2 | 4, 0, 0]), 0, "flock leaked after last syscall pin");
+    assert_eq!(close(probe), 0);
+    assert_eq!(unlink(CWD, path), 0);
+    println!("fd-final-description-pin-ok");
+}
+
 fn test_flock_release() {
     let name = "/tmp/flock-release\0";
     let fd = open_at(CWD, name, O_CREAT | O_RDWR);
@@ -1222,6 +1258,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_signalfd_poll();
     test_shm_replacement();
     test_flock_release();
+    test_last_description_pin();
     test_fd_table();
     test_concurrent_open();
     test_fd_reservation();

@@ -193,11 +193,16 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
     }
     if let Some(task) = crate::task::current_task() {
         let mm = task.mm();
+        // A sibling may be faulting a different page of this same Mm. A
+        // contended lock is not a bad user address. Retain the nonblocking
+        // probe for callers already inside a spin/IRQ critical section.
+        let probe = crate::sync::current_irq_depth() != 0;
         if mm.token() == table.token()
-            && crate::mm::fault_mm_page(&mm, vpn, access, true) == PageFault::Resolved
+            && crate::mm::fault_mm_page(&mm, vpn, access, probe) == PageFault::Resolved
         {
             crate::arch::local_flush_tlb_page(va);
-            return table.translate(vpn).map(|(ppn, _)| ppn);
+            let (ppn, flags) = table.translate(vpn)?;
+            return flags.contains(PTEFlags::U | access.to_pte_flags()).then_some(ppn);
         }
     }
     None

@@ -60,6 +60,7 @@ if [ "${REAP_INIT_ONLY:-0}" = 1 ]; then
 fi
 
 if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
+   ! grep -aqF 'mm-concurrent-cold-copyout-ok' "$log" ||
    ! grep -aqF 'clone-exec-wait-class-ok' "$log" ||
    ! grep -aqF 'clone-exit-signal-abi-ok' "$log" ||
    ! grep -aqF 'clone-exit-validation-abi-ok' "$log" ||

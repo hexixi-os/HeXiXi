@@ -1,6 +1,6 @@
 //! Advisory file locks (`flock` and `fcntl` POSIX/OFD record locks) and per-description owner/lease state.
 
-use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::sync::{park_registered, register_event, HxWaitQueue, PollEvents};
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, Flock, SeekFrom};
@@ -66,6 +66,7 @@ struct FlockEntry {
 
 #[derive(Clone, Copy)]
 struct FileExtraState {
+    lock_inode: Option<(u64, u64)>,
     owner_type: i32,
     owner_pid: i32,
     sig: i32,
@@ -75,6 +76,7 @@ struct FileExtraState {
 impl Default for FileExtraState {
     fn default() -> Self {
         Self {
+            lock_inode: None,
             owner_type: 0,
             owner_pid: 0,
             sig: 0,
@@ -133,6 +135,7 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
         }
         return Ok(0);
     }
+    FILE_EXTRA.lock().entry(me).or_default().lock_inode = Some(key);
     let want_ex = cmd == LOCK_EX;
     loop {
         let mut table = FLOCK_TABLE.lock();
@@ -155,9 +158,9 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
         if nonblock {
             return Err(Errno::EAGAIN); // EWOULDBLOCK / EAGAIN
         }
-        let wq = entry.waiters.clone();
+        let token = register_event(&entry.waiters);
         drop(table);
-        wait_for_event(wq, None)?;
+        park_registered(alloc::vec![token], None)?;
     }
 }
 
@@ -350,6 +353,9 @@ pub fn fcntl_setlk(fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, 
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::Posix(files_id) };
     let key = file_identity(file);
 
+    if ofd && l_type != F_UNLCK {
+        FILE_EXTRA.lock().entry(ofd_key(file)).or_default().lock_inode = Some(key);
+    }
     if l_type == F_UNLCK {
         let mut table = RECORD_LOCKS.lock();
         if !ofd && !current_files().contains_description(fd, file) {
@@ -358,7 +364,7 @@ pub fn fcntl_setlk(fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, 
         if let Some(state) = table.get_mut(&key) {
             apply_record_change(&mut state.records, owner, pid as i32, start, end, F_UNLCK);
             let wq = state.waiters.clone();
-            if state.records.is_empty() && state.waiters.is_none() {
+            if state.records.is_empty() {
                 table.remove(&key);
             }
             drop(table);
@@ -540,45 +546,50 @@ pub fn fcntl_owner_sig(file: &Arc<dyn OpenFile>, cmd: usize, arg: usize) -> SysR
     }
 }
 
-pub(crate) fn on_file_closed(files_id: FilesId, file: &Arc<dyn OpenFile>) {
-    let key = file_identity(file);
-    let ofd = ofd_key(file);
-    // POSIX rule: closing any descriptor for an inode drops the closing Files owner's POSIX locks on it.
-    {
+fn release_records(key: (u64, u64), owner: OwnerKey) {
+    let wake = {
         let mut table = RECORD_LOCKS.lock();
-        if let Some(state) = table.get_mut(&key) {
-            let before = state.records.len();
-            state.records.retain(|r| r.owner != OwnerKey::Posix(files_id));
-            if Arc::strong_count(file) <= 1 {
-                state.records.retain(|r| r.owner != OwnerKey::Ofd(ofd));
-            }
-            let changed = state.records.len() != before;
-            let wq = state.waiters.clone();
-            if state.records.is_empty() && state.waiters.is_none() {
-                table.remove(&key);
-            }
-            drop(table);
-            if changed {
-                if let Some(wq) = wq {
-                    wq.wake_all(PollEvents::all());
-                }
-            }
+        let Some(state) = table.get_mut(&key) else { return };
+        let before = state.records.len();
+        state.records.retain(|record| record.owner != owner);
+        if before == state.records.len() {
+            return;
         }
-    }
-    if Arc::strong_count(file) <= 1 {
-        FILE_EXTRA.lock().remove(&ofd);
-        let mut flocks = FLOCK_TABLE.lock();
-        if let Some(entry) = flocks.get_mut(&key) {
-            if entry.holders.remove(&ofd).is_some() {
-                let wq = entry.waiters.clone();
-                if entry.holders.is_empty() {
-                    flocks.remove(&key);
-                }
-                drop(flocks);
-                wq.wake_all(PollEvents::all());
-            }
+        let wake = state.waiters.clone();
+        if state.records.is_empty() {
+            table.remove(&key);
         }
+        wake
+    };
+    if let Some(queue) = wake {
+        queue.wake_all(PollEvents::all());
     }
+}
+
+/// Every actual fd close releases this table's POSIX locks on the inode.
+pub(crate) fn on_file_closed(files_id: FilesId, file: &Arc<dyn OpenFile>) {
+    release_records(file_identity(file), OwnerKey::Posix(files_id));
+}
+
+/// Runs once, after the last fd, snapshot and syscall pin has gone away.
+/// Use the identity saved by the lock operation to avoid VFS calls in Drop.
+pub(crate) fn release_description(ofd: usize) {
+    let key = FILE_EXTRA.lock().remove(&ofd).and_then(|state| state.lock_inode);
+    let Some(key) = key else { return };
+    release_records(key, OwnerKey::Ofd(ofd));
+    let wake = {
+        let mut table = FLOCK_TABLE.lock();
+        let Some(entry) = table.get_mut(&key) else { return };
+        if entry.holders.remove(&ofd).is_none() {
+            return;
+        }
+        let wake = entry.waiters.clone();
+        if entry.holders.is_empty() {
+            table.remove(&key);
+        }
+        wake
+    };
+    wake.wake_all(PollEvents::all());
 }
 
 pub(crate) fn clear_record_waiter(tid: usize) {
@@ -599,7 +610,7 @@ pub(crate) fn release_files_locks(files_id: FilesId) {
                     to_wake.push(wq.clone());
                 }
             }
-            if state.records.is_empty() && state.waiters.is_none() {
+            if state.records.is_empty() {
                 empty_keys.push(k);
             }
         }

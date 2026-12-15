@@ -67,6 +67,7 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fd-concurrent-open-ok' "$log" ||
    ! grep -aqF 'fd-unshare-abi-ok' "$log" ||
    ! grep -aqF 'fd-clone-files-abi-ok' "$log" ||
+   ! grep -aqF 'fd-final-description-pin-ok' "$log" ||
    ! grep -aqF 'fd-posix-handoff-ok' "$log" ||
    ! grep -aqF 'fd-leader-exit-abi-ok' "$log" ||
    ! grep -aqF 'fd-thread-private-abi-ok' "$log" ||

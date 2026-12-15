@@ -257,7 +257,38 @@ fn check_adoption() {
     println!("wait-orphan-adoption-ok");
 }
 
+const STRIDE: usize = 64 * 4096;
+static COLD_READY: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn fault_copyout(base: usize) -> ! {
+    COLD_READY.fetch_add(1, Ordering::Release);
+    while COLD_READY.load(Ordering::Acquire) < 4 {
+        yield_();
+    }
+    for offset in (0..STRIDE).step_by(4096) {
+        assert_eq!(syscall(113, [1, base + offset, 0, 0]), 0, "cold copyout under Mm contention");
+    }
+    exit(0);
+}
+
+fn check_cold_copyout() {
+    let base = syscall6(222, [0, 4 * STRIDE, 3, 0x22, usize::MAX, 0]);
+    assert!(base > 0);
+    let mut threads = [0; 4];
+    for (i, tid) in threads.iter_mut().enumerate() {
+        *tid = thread_create(fault_copyout as *const () as usize, base as usize + i * STRIDE);
+        assert!(*tid > 0);
+    }
+    for tid in threads {
+        assert_eq!(waittid(tid as usize), 0);
+    }
+    assert_eq!(syscall(215, [base as usize, 4 * STRIDE, 0, 0]), 0);
+    assert_eq!(syscall(113, [1, base as usize, 0, 0]), EFAULT);
+    println!("mm-concurrent-cold-copyout-ok");
+}
+
 pub(super) fn run() {
+    check_cold_copyout();
     check_mixed_waiters();
     check_observe_and_fault();
     check_job_events();

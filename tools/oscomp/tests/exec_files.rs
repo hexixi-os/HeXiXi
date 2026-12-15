@@ -14,7 +14,11 @@ use std::{
 mod files;
 
 mod fs {
-    use std::any::Any;
+    use std::{any::Any, sync::Arc};
+
+    pub(crate) fn open_description(file: Arc<dyn OpenFile>) -> Arc<dyn OpenFile> {
+        file
+    }
 
     pub(crate) trait OpenFile: Any + Send + Sync {
         fn as_any(&self) -> &dyn Any;

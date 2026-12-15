@@ -126,7 +126,7 @@ fn check_exec(mask: &u64) {
             let end = user_lib::get_monotonic_ms() + super::STATE_TIMEOUT_MS;
             while wait4(pid, &mut status, WNOHANG | WCLONE) == 0 {
                 assert!(user_lib::get_monotonic_ms() < end, "exec retained clone wait class");
-                user_lib::yield_();
+                sleep(2);
             }
         }
         assert_eq!(wait4(pid, &mut status, WCLONE), ECHILD);
