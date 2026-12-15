@@ -97,7 +97,21 @@ fn bad_flags() {
     println!("sighand-invalid-flags-ok");
 }
 
+fn cross_page_action() {
+    #[repr(align(4096))]
+    struct Pages([u8; 8192]);
+    static mut PAGES: Pages = Pages([0; 8192]);
+    // Only this isolated child writes the fixture, before creating peers.
+    let action_ptr = unsafe { ptr::addr_of_mut!(PAGES.0).cast::<u8>().add(4088).cast::<Action>() };
+    let value = caught(ONSTACK);
+    unsafe { action_ptr.write(value) };
+    assert_eq!(syscall(134, [USR1, action_ptr as usize, 0, 8]), 0);
+    assert_eq!(action(USR1, Some(&Action::default())), value);
+    println!("sighand-cross-page-ok");
+}
+
 fn inherit_private() {
+    cross_page_action();
     let original = caught(ONSTACK);
     let ignore = ignored(ONSTACK, MASK2);
     action(USR1, Some(&original));

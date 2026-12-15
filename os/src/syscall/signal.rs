@@ -4,7 +4,7 @@ use super::user_abi::{abi_bytes, read_abi, write_abi};
 use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
 use crate::mm::{
     translated_byte_buffer, try_read_user, try_write_user, MapPermission, MemorySet, UserBuffer,
-    UserValue, VirtAddr,
+    VirtAddr,
 };
 use crate::sync::IrqSpinLock;
 use crate::task::{
@@ -32,23 +32,6 @@ const SA_NODEFER: usize = 0x40000000;
 pub const SIGSTUB_VA: usize = 0x00FF_E000;
 /// Upper end of the signal VA reservation in the ELF loader.
 pub const SIGCTX_VA: usize = 0x00FF_F000;
-
-// The ABI is three aligned integer fields. A shared mapping may change between fields.
-unsafe impl UserValue for SignalAction {
-    unsafe fn load(src: *const Self) -> Self {
-        Self {
-            handler: usize::load(core::ptr::addr_of!((*src).handler)),
-            flags: usize::load(core::ptr::addr_of!((*src).flags)),
-            mask: u64::load(core::ptr::addr_of!((*src).mask)),
-        }
-    }
-
-    unsafe fn store(dst: *mut Self, value: Self) {
-        usize::store(core::ptr::addr_of_mut!((*dst).handler), value.handler);
-        usize::store(core::ptr::addr_of_mut!((*dst).flags), value.flags);
-        u64::store(core::ptr::addr_of_mut!((*dst).mask), value.mask);
-    }
-}
 
 fn signal_bit(signo: usize) -> u64 {
     1u64 << (signo - 1)
@@ -234,10 +217,8 @@ pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> Sy
     let action = if act == 0 {
         None
     } else {
-        match try_read_user(token, act as *const SignalAction) {
-            Some(action) => Some(action),
-            None => return Err(Errno::EFAULT),
-        }
+        // The three-word record may straddle two valid user pages.
+        Some(read_abi::<SignalAction>(token, act as *const u8)?)
     };
     // Validate and retain output pages before changing the disposition. No
     // faulting user access while the group or shared table is locked.
@@ -553,7 +534,7 @@ fn enqueue_process_signal(inner: &mut ProcessControlBlockInner, info: SignalInfo
         return;
     }
     let _ = enqueue(&mut inner.signal_pending, &mut inner.signal_info, info,
-                    Some((inner.uid, usize::MAX)));
+                    Some((inner.leader_cred.uid, usize::MAX)));
     wake_signal_fd_readers(inner, info.signo);
     if interrupts_for_action(action, info.signo) {
         let bit = signal_bit(info.signo);
@@ -645,7 +626,7 @@ fn generate(process: &ProcessControlBlock, target: Option<(&Arc<TaskControlBlock
             return Ok(());
         }
         let limit = if signo >= 32 { inner.resource_limits[RLIMIT_SIGPENDING][0] } else { usize::MAX };
-        let uid = inner.uid;
+        let uid = task.credentials().uid;
         let interrupt = {
             let mut inner = task.inner_exclusive_access();
             let thread = &mut *inner;
@@ -690,14 +671,14 @@ pub fn sys_thread_kill(tgid: Option<i32>, tid: i32, signo: u32) -> SysResult {
     }
     let caller = current_process();
     let (uid, euid, sid, can_kill) = {
-        let cred = caller.inner_exclusive_access();
-        (cred.uid, cred.euid, cred.sid.0, cred.caps[0][0] & (1 << 5) != 0)
+        let cred = crate::task::current_credentials();
+        (cred.uid, cred.euid, caller.inner_exclusive_access().sid.0, cred.caps[0][0] & (1 << 5) != 0)
     };
     if !can_kill && !Arc::ptr_eq(&caller, &process) {
-        let target = process.inner_exclusive_access();
+        let target = task.credentials();
         let matches_uid = [target.uid, target.suid].contains(&uid)
             || [target.uid, target.suid].contains(&euid);
-        if !matches_uid && !(signo == 18 && target.sid.0 == sid) {
+        if !matches_uid && !(signo == 18 && process.inner_exclusive_access().sid.0 == sid) {
             return Err(Errno::EPERM);
         }
     }

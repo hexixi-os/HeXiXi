@@ -128,8 +128,7 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
     }
     let caller = current_process();
     let (caller_pid, caller_euid) = {
-        let inner = caller.inner_exclusive_access();
-        (caller.getpid(), inner.euid)
+        (caller.getpid(), crate::task::current_credentials().euid)
     };
     let task = if pid == 0 {
         current_task().unwrap()
@@ -148,7 +147,7 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
         return Err(Errno::ESRCH);
     };
     if let Some(target_proc) = task.process.upgrade() {
-        let target_inner = target_proc.inner_exclusive_access();
+        let target_inner = task.credentials();
         if caller_euid != 0
             && target_proc.getpid() != caller_pid
             && caller_euid != target_inner.uid

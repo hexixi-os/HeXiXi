@@ -520,8 +520,7 @@ fn check_mode_bits(
 }
 
 fn current_fs_cred() -> (u32, u32, Vec<u32>) {
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
+    let inner = crate::task::current_credentials();
     if inner.fsuid == 0 {
         (0, inner.fsgid, Vec::new())
     } else {
@@ -701,8 +700,7 @@ pub fn sys_chroot(path: *const u8) -> SysResult {
     check_path_search(&directory)?;
     fs::require_directory(&directory)?;
     check_dentry_access(fs::metadata(&directory)?, 1)?;
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
+    let inner = crate::task::current_credentials();
     if inner.euid != 0 && (inner.caps[0][0] & (1 << 18)) == 0 {
         return Err(Errno::EPERM);
     }
@@ -942,8 +940,7 @@ pub fn sys_faccessat(dirfd: isize, path: *const u8, mode: usize, flags: usize) -
         return Err(Errno::EINVAL);
     }
     let credentials = {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         if flags.contains(AtFlags::EACCESS) {
             (inner.euid, inner.egid, inner.groups.clone())
         } else {
@@ -1087,7 +1084,7 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
             Ok(file) => {
                 // O_NOATIME(0o1000000) change requires owner or root
                 if (arg as u32 ^ file.flags().bits()) & 0o1000000 != 0 && (arg as u32 & 0o1000000) != 0 {
-                    let euid = current_process().inner_exclusive_access().euid;
+                    let euid = crate::task::current_credentials().euid;
                     let fuid = file.metadata()?.uid;
                     if euid != 0 && euid != fuid {
                         return Err(Errno::EPERM);
@@ -1119,7 +1116,7 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_SETPIPE_SZ => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
             Ok(file) => {
-                let privileged = current_process().inner_exclusive_access().euid == 0;
+                let privileged = crate::task::current_credentials().euid == 0;
                 let pipe = fs::as_pipe(file.as_ref()).ok_or(Errno::EINVAL)?;
                 pipe.set_pipe_size(arg, privileged)
             }
@@ -1721,8 +1718,7 @@ pub fn sys_fchmod(fd: usize, mode: u32) -> SysResult {
         return Err(Errno::EBADF);
     }
     let (euid, egid, groups) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         (inner.euid, inner.egid, inner.groups.clone())
     };
     let meta = file.metadata()?;
@@ -1748,8 +1744,7 @@ pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> S
             fs::require_directory(&resolved)?;
         }
         let (euid, egid, groups) = {
-            let p = current_process();
-            let inner = p.inner_exclusive_access();
+            let inner = crate::task::current_credentials();
             (inner.euid, inner.egid, inner.groups.clone())
         };
         let inode = fs::inode_at(&resolved)?;
@@ -1766,8 +1761,7 @@ fn chown_inode(inode: Arc<dyn Inode>, filesystem: Option<Arc<dyn hx_vfs_core::Fi
         return Err(Errno::EROFS);
     }
     let (euid, egid, groups) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         (inner.euid, inner.egid, inner.groups.clone())
     };
     let meta = inode.metadata()?;
@@ -1855,8 +1849,7 @@ pub fn sys_mknodat(dirfd: isize, path: *const u8, mode: u32, dev: usize) -> SysR
         return Err(Errno::EINVAL);
     }
     if matches!(ftype, 0o020000 | 0o060000) {
-        let proc = current_process();
-        let inner = proc.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         // Require root or CAP_MKNOD (bit 27 in word 0)
         if inner.euid != 0 && (inner.caps[0][0] & (1 << 27)) == 0 {
             return Err(Errno::EPERM); // EPERM
@@ -2282,7 +2275,7 @@ fn check_xattr_name(name: &str, write: bool) -> SysResult<()> {
         if rest.is_empty() {
             return Err(Errno::EINVAL);
         }
-        if write && current_process().inner_exclusive_access().euid != 0 {
+        if write && crate::task::current_credentials().euid != 0 {
             return Err(Errno::EPERM); // EPERM
         }
         Ok(())

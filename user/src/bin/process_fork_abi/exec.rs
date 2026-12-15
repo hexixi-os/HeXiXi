@@ -51,6 +51,23 @@ fn decimal(mut n: usize, buf: &mut [u8; 21]) -> *const u8 {
     }
 }
 
+fn check_status(path: &str, uid_line: &[u8]) {
+    let fd = open(path, 0);
+    assert!(fd >= 0, "open {}: {}", path, fd);
+    let mut buf = [0; 512];
+    let n = read(fd as usize, &mut buf);
+    assert!(n > 0);
+    assert!(buf[..n as usize].windows(uid_line.len()).any(|line| line == uid_line));
+    assert_eq!(close(fd as usize), 0);
+}
+
+fn check_caller_credentials() {
+    assert_eq!(syscall(174, [0; 4]), 42);
+    assert_eq!(syscall(175, [0; 4]), 0);
+    assert_eq!(syscall(176, [0; 4]), 43);
+    check_status("/proc/thread-self/status\0", b"Uid:\t42\t0\t0\t0\n");
+}
+
 extern "C" fn worker(mode: usize) -> ! {
     let pid = getpid() as usize;
     let old_tid = syscall(178, [0; 4]) as usize;
@@ -79,9 +96,28 @@ extern "C" fn worker(mode: usize) -> ! {
     assert_eq!(syscall(178, [0; 4]), old_tid as isize);
     assert_eq!(syscall(131, [pid, old_tid, 0, 0]), 0);
     assert_eq!(fd_flags(CLOEXEC), 1, "failed exec closed the caller's fd");
+    // Raw Linux set*id changes only this thread, not the live leader.
+    // Retain euid 0 for the subsequent exact-TID clone3 check.
+    assert_eq!(syscall(145, [42, 0, 0, 0]), 0);
+    assert_eq!(syscall(144, [43, 0, 0, 0]), 0);
+    check_caller_credentials();
+    check_status("/proc/self/status\0", b"Uid:\t0\t0\t0\t0\n");
+    let child = fork();
+    if child == 0 {
+        check_caller_credentials();
+        assert_eq!(syscall(146, [44, 0, 0, 0]), 0);
+        assert_eq!(syscall(146, [0; 4]), -1);
+        exit(0);
+    }
+    check_child(child);
+    check_caller_credentials();
     READY.store(true, Ordering::Release);
     if mode == 0 {
         wait_until(|| syscall(131, [pid, pid, 0, 0]) == -3);
+        assert_eq!(open("/proc/self/fd/61\0", 0), -2);
+        let local = open("/proc/thread-self/fd/61\0", 0);
+        assert!(local >= 0);
+        assert_eq!(close(local as usize), 0);
     } else {
         wait_until(|| GO.load(Ordering::Acquire));
     }
@@ -184,6 +220,8 @@ pub(super) fn run() {
             );
             assert!(spawn(THREAD, 0, worker, mode) > 0);
             wait_until(|| READY.load(Ordering::Acquire));
+            assert_eq!(syscall(174, [0; 4]), 0);
+            assert_eq!(syscall(176, [0; 4]), 0);
             assert_eq!(fd_flags(LEADER_FD), 0);
             assert_eq!(fd_flags(SURVIVES), -9);
             if mode == 0 {
@@ -350,6 +388,8 @@ pub(super) fn check_convergence(args: &[&str]) {
 }
 
 pub(super) fn check_new_image(args: &[&str]) {
+    check_caller_credentials();
+    check_status("/proc/self/status\0", b"Uid:\t42\t0\t0\t0\n");
     let tgid = args[2].parse::<usize>().unwrap();
     let old_tid = args[3].parse::<usize>().unwrap();
     assert_ne!(tgid, old_tid);
@@ -383,5 +423,6 @@ pub(super) fn check_new_image(args: &[&str]) {
     }
     assert_eq!(child, old_tid as isize);
     check_child(child);
+    println!("exec-credentials-abi-ok");
     println!("exec-new-leader-abi-ok");
 }

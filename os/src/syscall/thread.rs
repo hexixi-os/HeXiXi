@@ -188,8 +188,7 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         if !(1..32768).contains(&tid) {
             return Err(Errno::EINVAL);
         }
-        let process = crate::task::current_process();
-        let cred = process.inner_exclusive_access();
+        let cred = crate::task::current_credentials();
         // CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE in the initial namespace.
         if cred.caps[0][0] & (1 << 21) == 0 && cred.caps[1][0] & (1 << 8) == 0 {
             return Err(Errno::EPERM);

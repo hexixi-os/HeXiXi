@@ -1,6 +1,8 @@
 mod context;
 pub(crate) mod cpu_usage;
 mod exec;
+mod credentials;
+pub(crate) use credentials::{current_credentials, update_credentials};
 pub(crate) mod family;
 pub(crate) mod files;
 mod fs_context;
@@ -230,7 +232,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
         let pdeath_targets = family::reparent_children(&process, &INITPROC);
         let mut process_inner = process.inner_exclusive_access();
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);
-        let exit_uid = process_inner.uid;
+        let exit_uid = process_inner.leader_cred.uid;
 
         // Retire the collected thread resources before releasing the group Mm.
         let mut recycle_res = Vec::<TaskUserRes>::new();

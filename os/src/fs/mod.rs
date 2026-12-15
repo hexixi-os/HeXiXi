@@ -123,9 +123,8 @@ pub(crate) fn working_directory(name: &str) -> SysResult<Arc<Dentry>> {
 pub(crate) fn create_spec(parent: &Dentry, kind: FileType, mut mode: u16, rdev: (u32, u32)) -> SysResult<CreateSpec> {
     let meta = metadata(parent)?;
     let (uid, gid, keep_setgid) = crate::task::current_task()
-        .and_then(|task| task.process.upgrade())
-        .map_or((0, 0, true), |process| {
-            let inner = process.inner_exclusive_access();
+        .map_or((0, 0, true), |task| {
+            let inner = task.credentials();
             (inner.fsuid, inner.fsgid, inner.euid == 0 || inner.egid == meta.gid || inner.groups.contains(&meta.gid))
         });
     let gid = if meta.mode & 0o2000 != 0 {

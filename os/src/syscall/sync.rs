@@ -223,7 +223,7 @@ pub fn sys_clock_settime(clockid: i32, tp: *const u8) -> SysResult {
         Ok(ns) => ns,
         Err(err) => return Err(err),
     };
-    if current_process().inner_exclusive_access().euid != 0 {
+    if crate::task::current_credentials().euid != 0 {
         return Err(Errno::EPERM); // EPERM
     }
     crate::timer::set_realtime_ns(target_ns);

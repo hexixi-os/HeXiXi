@@ -75,6 +75,7 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'sighand-invalid-flags-ok' "$log" ||
    ! grep -aqF 'sighand-cross-group-clone-ok' "$log" ||
    ! grep -aqF 'sighand-cross-group-clone3-ok' "$log" ||
+   ! grep -aqF 'sighand-cross-page-ok' "$log" ||
    ! grep -aqF 'sighand-private-copy-clear-ok' "$log" ||
    ! grep -aqF 'sighand-exec-detaches-ok' "$log" ||
    ! grep -aqF 'sighand-atomic-swaps-ok' "$log" ||
@@ -87,6 +88,7 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'vfork-fast-exit-abi-ok' "$log" ||
    ! grep -aqF 'vfork-kill-caller-abi-ok' "$log" ||
    [ "$(grep -acF 'exec-prepare-rollback-abi-ok' "$log")" -ne 2 ] ||
+   [ "$(grep -acF 'exec-credentials-abi-ok' "$log")" -ne 2 ] ||
    [ "$(grep -acF 'exec-new-leader-abi-ok' "$log")" -ne 2 ] ||
    ! grep -aqF 'exec-tgid-handoff-abi-ok' "$log" ||
    ! grep -aqF 'exec-blocked-siblings-abi-ok' "$log" ||

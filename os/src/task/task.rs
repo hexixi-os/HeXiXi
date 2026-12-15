@@ -181,6 +181,7 @@ impl SchedAttr {
 pub struct TaskControlBlockInner {
     // Copy the binding before acquiring the FsContext lock or calling VFS.
     fs_context: Option<Arc<FsContext>>,
+    pub(super) credentials: Arc<super::credentials::Credentials>,
     pub res: Option<TaskUserRes>,
     tid_handle: Option<PidHandle>,
     pub task_cx: TaskContext,
@@ -278,6 +279,11 @@ impl TaskControlBlock {
         fs_context: Arc<FsContext>,
     ) -> Self {
         let kstack_top = kstack.get_top();
+        let credentials = if linux_tid.is_some() {
+            super::current_credentials()
+        } else {
+            process.inner_exclusive_access().leader_cred.clone()
+        };
         Self {
             process: Arc::downgrade(&process),
             kstack,
@@ -290,6 +296,7 @@ impl TaskControlBlock {
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     fs_context: Some(fs_context),
+                    credentials,
                     res: Some(res),
                     tid_handle: linux_tid,
                     task_cx: TaskContext::goto_trap_return(kstack_top),

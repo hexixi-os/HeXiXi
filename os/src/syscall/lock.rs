@@ -530,7 +530,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn OpenFile>, cmd: usize, arg: usize) -> SysR
             if !matches!(l, F_RDLCK | F_WRLCK | F_UNLCK) {
                 return Err(Errno::EINVAL);
             }
-            let euid = current_process().inner_exclusive_access().euid;
+            let euid = crate::task::current_credentials().euid;
             let fuid = file.metadata().map_or(0, |meta| meta.uid);
             if euid != 0 && euid != fuid {
                 return Err(Errno::EPERM); // EPERM

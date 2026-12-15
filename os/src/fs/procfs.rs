@@ -605,7 +605,12 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         'S'
     };
     let text = if entry == "status" {
-        let groups = inner
+        let cred = if tid == pid {
+            inner.leader_cred.clone()
+        } else {
+            inner.tasks.iter().flatten().find(|t| t.linux_tid() == tid)?.credentials()
+        };
+        let groups = cred
             .groups
             .iter()
             .map(|g| format!("{}", g))
@@ -618,14 +623,14 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             pid,
             tid,
             parent,
-            inner.uid,
-            inner.euid,
-            inner.suid,
-            inner.fsuid,
-            inner.gid,
-            inner.egid,
-            inner.sgid,
-            inner.fsgid,
+            cred.uid,
+            cred.euid,
+            cred.suid,
+            cred.fsuid,
+            cred.gid,
+            cred.egid,
+            cred.sgid,
+            cred.fsgid,
             groups,
             threads
         )

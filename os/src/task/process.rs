@@ -84,15 +84,8 @@ pub struct ProcessControlBlockInner {
     pub(super) retired_cpu: CpuUsage,
     /// Frozen usage of children whose exit events this group consumed.
     pub(crate) waited_children_cpu: CpuUsage,
-    pub(crate) uid: u32,
-    pub(crate) euid: u32,
-    pub(crate) suid: u32,
-    pub(crate) fsuid: u32,
-    pub(crate) gid: u32,
-    pub(crate) egid: u32,
-    pub(crate) sgid: u32,
-    pub(crate) fsgid: u32,
-    pub(crate) groups: Vec<u32>,
+    // Leader snapshot survives leader exit for wait and process-level queries.
+    pub(crate) leader_cred: Arc<super::credentials::Credentials>,
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
@@ -104,11 +97,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) pdeathsig: u8,
     pub(crate) exit_signal: usize,
     pub(crate) dumpable: u8,
-    pub(crate) keepcaps: bool,
-    pub(crate) no_new_privs: bool,
     pub(crate) timerslack_ns: u64,
-    pub(crate) caps: [[u32; 3]; 2],
-    pub(crate) cap_bounding: [u32; 2],
     /// Interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF): [interval_us, deadline_us]
     pub(crate) itimers: [[u64; 2]; 3],
     /// RLIMIT_CPU soft/hard deadlines in us (0 = unarmed)
@@ -147,25 +136,6 @@ impl ProcessControlBlockInner {
 
     pub(crate) fn signal_action(&self, signo: usize) -> hx_abi::SignalAction {
         self.sighand().map_or_else(Default::default, |table| table.action(signo))
-    }
-
-    pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
-        let lost_root = [self.uid, self.euid, self.suid].contains(&0)
-            && ![uid, euid, suid].contains(&0);
-        for [effective, permitted, _] in &mut self.caps {
-            if lost_root && !self.keepcaps {
-                *permitted = 0;
-                *effective = 0;
-            } else if self.euid == 0 && euid != 0 {
-                *effective = 0;
-            } else if self.euid != 0 && euid == 0 {
-                *effective = *permitted;
-            }
-        }
-        self.uid = uid;
-        self.euid = euid;
-        self.suid = suid;
-        self.fsuid = euid;
     }
 
     pub fn get_user_token(&self) -> usize {
@@ -308,15 +278,7 @@ impl ProcessControlBlock {
                     child_events: ChildEvents::default(),
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
-                    uid: 0,
-                    euid: 0,
-                    suid: 0,
-                    fsuid: 0,
-                    gid: 0,
-                    egid: 0,
-                    sgid: 0,
-                    fsgid: 0,
-                    groups: Vec::new(),
+                    leader_cred: super::credentials::Credentials::initial(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -328,11 +290,7 @@ impl ProcessControlBlock {
                     pdeathsig: 0,
                     exit_signal: 17,
                     dumpable: 1,
-                    keepcaps: false,
-                    no_new_privs: false,
                     timerslack_ns: 50_000,
-                    caps: [[u32::MAX, u32::MAX, 0], [0x1ff, 0x1ff, 0]],
-                    cap_bounding: [u32::MAX, 0x1ff],
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
@@ -437,6 +395,7 @@ impl ProcessControlBlock {
         let members = alloc::vec![Some(task.clone())];
         let mut exec_files = task.prepare_exec_files()?;
         // Allocate before requesting sibling retirement; sample only at commit.
+        let exec_cred = task.credentials().for_exec();
         let mut exec_sighand = Sighand::empty();
         let mm = Mm::new(memory, heap_base);
         let owner = task.linux_tid();
@@ -460,28 +419,27 @@ impl ProcessControlBlock {
 
         // A TCB with an exit code can still be running on its kernel stack.
         // Test and register under the lock used by PostSwitch::Recycle.
-        let ids = loop {
+        loop {
             let token = {
                 let group = self.inner_exclusive_access();
                 if group.group_exit.is_some() {
                     return Err(Errno::EINTR);
                 }
                 if group.siblings_quiescent(&task) {
-                    break [group.uid, group.euid, group.gid, group.egid];
+                    break;
                 }
                 register_event(&group.exec_owner.as_ref().unwrap().waiters)
             };
             park_until_termination(token)?;
         };
-        // Credential changes by siblings during ELF preparation must be visible
-        // to the new image, just like descriptor changes before convergence.
+        let ids = [exec_cred.uid, exec_cred.euid, exec_cred.gid, exec_cred.egid];
         for (i, value) in ids.into_iter().enumerate() {
             let addr = identity_auxv + i * 2 * core::mem::size_of::<usize>();
             write_user(mm.token(), addr as *mut usize, value as usize);
         }
 
         let mut reclassify_parent = None;
-        let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files, old_sighand) = loop {
+        let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files, old_sighand, old_creds) = loop {
             let mut group = self.inner_exclusive_access();
             if group.group_exit.is_some() {
                 return Err(Errno::EINTR);
@@ -531,18 +489,11 @@ impl ProcessControlBlock {
             thread.alt_stack = Default::default();
             thread.comm = comm;
             let old_mm = group.mm.replace(mm).unwrap();
-            group.suid = group.euid;
-            group.sgid = group.egid;
-            group.fsuid = group.euid;
-            group.fsgid = group.egid;
+            let old_creds = (
+                core::mem::replace(&mut group.leader_cred, exec_cred.clone()),
+                core::mem::replace(&mut thread.credentials, exec_cred),
+            );
             group.dumpable = 1;
-            group.keepcaps = false;
-            if group.uid != 0 && group.euid != 0 {
-                for [effective, permitted, _] in &mut group.caps {
-                    *effective = 0;
-                    *permitted = 0;
-                }
-            }
             group.executable = Some(executable);
             group.cmdline = Some(cmdline);
             group.legacy_thread_exit = true;
@@ -555,7 +506,7 @@ impl ProcessControlBlock {
             group.execed = true;
             group.exec_owner = None;
             break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(),
-                   files_id, old_files, old_sighand);
+                   files_id, old_files, old_sighand, old_creds);
         };
         #[cfg(feature = "process_probe")]
         super::probe::record("exec", self.getpid(), 0, 0);
@@ -568,6 +519,7 @@ impl ProcessControlBlock {
         drop(old_mm);
         drop(old_files);
         drop(old_sighand);
+        drop(old_creds);
         crate::syscall::fs::notify_file_closes(self, files_id, exec_files.into_closed(), false);
         if let Some(completion) = vfork {
             completion.complete();
@@ -637,15 +589,7 @@ impl ProcessControlBlock {
                     child_events: ChildEvents::default(),
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
-                    uid: parent.uid,
-                    euid: parent.euid,
-                    suid: parent.suid,
-                    fsuid: parent.fsuid,
-                    gid: parent.gid,
-                    egid: parent.egid,
-                    sgid: parent.sgid,
-                    fsgid: parent.fsgid,
-                    groups: parent.groups.clone(),
+                    leader_cred: caller.credentials(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -657,11 +601,7 @@ impl ProcessControlBlock {
                     pdeathsig: 0,
                     exit_signal,
                     dumpable: parent.dumpable,
-                    keepcaps: parent.keepcaps,
-                    no_new_privs: parent.no_new_privs,
                     timerslack_ns: parent.timerslack_ns,
-                    caps: parent.caps,
-                    cap_bounding: parent.cap_bounding,
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,

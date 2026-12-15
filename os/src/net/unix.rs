@@ -79,7 +79,7 @@ pub struct UnixCred {
 fn current_cred() -> UnixCred {
     let process = current_process();
     let (uid, gid) = {
-        let inner = process.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         (inner.euid, inner.egid)
     };
     UnixCred {

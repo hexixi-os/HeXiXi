@@ -86,8 +86,7 @@ struct IpcCredentials {
 
 impl IpcCredentials {
     fn current() -> Self {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
+        let inner = crate::task::current_credentials();
         Self { euid: inner.euid, egid: inner.egid, groups: inner.groups.clone() }
     }
 }

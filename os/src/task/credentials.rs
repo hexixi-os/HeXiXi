@@ -1,0 +1,102 @@
+//! Only a running task may replace its own credential snapshot. No other
+//! task writes it, including during group teardown. Prepare changes outside
+//! locks, then publish the complete immutable value under group -> task.
+use alloc::{sync::Arc, vec::Vec};
+use hx_abi::SysResult;
+
+#[derive(Clone)]
+pub(crate) struct Credentials {
+    pub(crate) uid: u32,
+    pub(crate) euid: u32,
+    pub(crate) suid: u32,
+    pub(crate) fsuid: u32,
+    pub(crate) gid: u32,
+    pub(crate) egid: u32,
+    pub(crate) sgid: u32,
+    pub(crate) fsgid: u32,
+    pub(crate) groups: Vec<u32>,
+    pub(crate) keepcaps: bool,
+    pub(crate) no_new_privs: bool,
+    pub(crate) caps: [[u32; 3]; 2],
+    pub(crate) cap_bounding: [u32; 2],
+}
+
+impl Credentials {
+    pub(super) fn initial() -> Arc<Self> {
+        Arc::new(Self {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            groups: Vec::new(),
+            keepcaps: false,
+            no_new_privs: false,
+            caps: [[u32::MAX, u32::MAX, 0], [0x1ff, 0x1ff, 0]],
+            cap_bounding: [u32::MAX, 0x1ff],
+        })
+    }
+
+    pub(super) fn for_exec(&self) -> Arc<Self> {
+        let mut next = self.clone();
+        next.suid = next.euid;
+        next.sgid = next.egid;
+        next.fsuid = next.euid;
+        next.fsgid = next.egid;
+        next.keepcaps = false;
+        if next.uid != 0 && next.euid != 0 {
+            for [effective, permitted, _] in &mut next.caps {
+                *effective = 0;
+                *permitted = 0;
+            }
+        }
+        Arc::new(next)
+    }
+
+    pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
+        let lost_root =
+            [self.uid, self.euid, self.suid].contains(&0) && ![uid, euid, suid].contains(&0);
+        for [effective, permitted, _] in &mut self.caps {
+            if lost_root && !self.keepcaps {
+                *permitted = 0;
+                *effective = 0;
+            } else if self.euid == 0 && euid != 0 {
+                *effective = 0;
+            } else if self.euid != 0 && euid == 0 {
+                *effective = *permitted;
+            }
+        }
+        self.uid = uid;
+        self.euid = euid;
+        self.suid = suid;
+        self.fsuid = euid;
+    }
+}
+
+impl super::TaskControlBlock {
+    pub(crate) fn credentials(&self) -> Arc<Credentials> {
+        self.inner_exclusive_access().credentials.clone()
+    }
+}
+
+pub(crate) fn current_credentials() -> Arc<Credentials> {
+    super::current_task().unwrap().credentials()
+}
+
+pub(crate) fn update_credentials(change: impl FnOnce(&mut Credentials) -> SysResult) -> SysResult {
+    let task = super::current_task().unwrap();
+    let process = task.process.upgrade().unwrap();
+    let mut next = (*task.credentials()).clone();
+    let result = change(&mut next)?;
+    let next = Arc::new(next);
+    let mut group = process.inner_exclusive_access();
+    let leader = task.linux_tid() == process.getpid();
+    let old_leader = leader.then(|| core::mem::replace(&mut group.leader_cred, next.clone()));
+    let old = core::mem::replace(&mut task.inner_exclusive_access().credentials, next);
+    drop(group);
+    drop((old, old_leader));
+    Ok(result)
+}
