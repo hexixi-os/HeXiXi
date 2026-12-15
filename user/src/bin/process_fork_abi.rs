@@ -207,6 +207,14 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         wait_reap::run_as_init();
         return 0;
     }
+    if args.get(1) == Some(&"stack-pages") {
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[2], "");
+        assert_eq!(args[3].len(), 4094);
+        assert!(args[3].bytes().all(|c| c == b'x'));
+        assert_eq!(args[4], "last");
+        return 0;
+    }
     if args.get(1) == Some(&"fp-new-image") {
         fp::new_image();
         return 0;

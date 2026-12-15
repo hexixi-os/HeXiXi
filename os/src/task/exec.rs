@@ -3,17 +3,54 @@ use super::id::TaskUserRes;
 use crate::arch::TrapFrameOps;
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::Executable;
-use crate::mm::{write_user, MemorySet, PhysPageNumExt, UserContextLease, KERNEL_SPACE};
+use crate::mm::{MemorySet, PhysPageNumExt, UserContextLease, VirtAddr, KERNEL_SPACE};
 use crate::trap::{trap_handler, TrapContext};
 use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
+
+/// Only for the freshly mapped, private and fully resident startup stack.
+/// No other task can see it or change the mappings during preparation.
+struct StackWriter<'a> {
+    memory: &'a mut MemorySet,
+    bottom: usize,
+    page: usize,
+    bytes: &'a mut [u8],
+}
+
+impl StackWriter<'_> {
+    fn write(&mut self, mut addr: usize, mut data: &[u8]) -> SysResult<()> {
+        let top = self.bottom + USER_STACK_SIZE;
+        if addr < self.bottom || addr > top || data.len() > top - addr {
+            return Err(Errno::E2BIG);
+        }
+        while !data.is_empty() {
+            let offset = addr % PAGE_SIZE;
+            if self.page != addr - offset {
+                let ppn = self.memory.translate(VirtAddr::from(addr).floor()).ok_or(Errno::EFAULT)?;
+                self.bytes = ppn.get_bytes_array();
+                self.page = addr - offset;
+            }
+            let n = (PAGE_SIZE - offset).min(data.len());
+            self.bytes[offset..offset + n].copy_from_slice(&data[..n]);
+            data = &data[n..];
+            addr += n;
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, sp: &mut usize, bytes: &[u8]) -> SysResult<usize> {
+        *sp -= bytes.len() + 1;
+        self.write(*sp, bytes)?;
+        self.write(*sp + bytes.len(), &[0])?;
+        Ok(*sp)
+    }
+}
 
 pub(super) struct ExecImage {
     pub(super) memory: MemorySet,
     pub(super) context: UserContextLease,
     pub(super) stack_base: usize,
     pub(super) heap_base: usize,
-    pub(super) identity_auxv: usize,
 }
 
 impl ExecImage {
@@ -24,10 +61,10 @@ impl ExecImage {
         args: &[Vec<u8>],
         envs: &[Vec<u8>],
         kernel_stack_top: usize,
+        ids: [u32; 4],
     ) -> SysResult<Self> {
         const AUXV_ENTRIES: usize = 16;
         let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
-        let new_token = memory_set.token();
         let heap_start = 0x2000_0000.max(elf.stack_base + USER_STACK_SIZE + PAGE_SIZE);
         // A fixed-address interpreter can already occupy the usual heap start.
         let heap_base = memory_set
@@ -65,60 +102,40 @@ impl ExecImage {
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
         let mut sp = elf.stack_base + USER_STACK_SIZE;
-        let argc = args.len();
-
-        // 环境变量字符串（和参数字符串一样放高地址）
-        let mut env_ptrs: Vec<usize> = Vec::with_capacity(envs.len());
-        for env in envs.iter().rev() {
-            sp -= env.len() + 1;
-            let mut ep = sp;
-            for c in env {
-                write_user(new_token, ep as *mut u8, *c);
-                ep += 1;
-            }
-            write_user(new_token, ep as *mut u8, 0);
-            env_ptrs.push(sp);
+        let mut stack = StackWriter {
+            memory: &mut memory_set, bottom: elf.stack_base,
+            page: usize::MAX, bytes: &mut [],
+        };
+        // Build the pointer vectors in their final order in one allocation.
+        let mut words = Vec::new();
+        words.try_reserve_exact(stack_words).map_err(|_| Errno::ENOMEM)?;
+        words.resize(3 + args.len() + envs.len(), 0usize);
+        words[0] = args.len();
+        for (i, env) in envs.iter().enumerate().rev() {
+            words[2 + args.len() + i] = stack.string(&mut sp, env)?;
         }
-        env_ptrs.reverse();
-
-        // 1. 参数字符串（先放到高地址区）
-        let mut arg_ptrs: Vec<usize> = Vec::with_capacity(argc);
-        for arg in args.iter().rev() {
-            sp -= arg.len() + 1;
-            let mut p = sp;
-            for c in arg {
-                write_user(new_token, p as *mut u8, *c);
-                p += 1;
-            }
-            write_user(new_token, p as *mut u8, 0);
-            arg_ptrs.push(sp);
+        for (i, arg) in args.iter().enumerate().rev() {
+            words[1 + i] = stack.string(&mut sp, arg)?;
         }
-        arg_ptrs.reverse();
-
-        sp -= exec_name.len() + 1;
-        let execfn_addr = sp;
-        for (i, byte) in exec_name.bytes().chain(core::iter::once(0)).enumerate() {
-            write_user(new_token, (execfn_addr + i) as *mut u8, byte);
-        }
+        let execfn_addr = stack.string(&mut sp, exec_name.as_bytes())?;
         // ld.so derives the main executable's load bias from its mapped program table.
         let phdr_addr = if let Some(address) = elf.program_addr {
             address
         } else {
             sp -= elf.programs.len();
             sp -= sp % 8;
-            for (i, &byte) in elf.programs.iter().enumerate() {
-                write_user(new_token, (sp + i) as *mut u8, byte);
-            }
+            stack.write(sp, &elf.programs)?;
             sp
         };
 
         // 3. AT_RANDOM 的 16 字节
         sp -= 16;
         let random_addr = sp;
-        for i in 0..16usize {
-            let byte = (i as u8).wrapping_mul(37).wrapping_add(11);
-            write_user(new_token, (random_addr + i) as *mut u8, byte);
+        let mut random = [0u8; 16];
+        for (i, byte) in random.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).wrapping_add(11);
         }
+        stack.write(random_addr, &random)?;
 
         // 4. 数组区：argc / argv / envp / auxv 必须连续
         let auxv: [(usize, usize); AUXV_ENTRIES] = [
@@ -128,10 +145,10 @@ impl ExecImage {
             (6, PAGE_SIZE),
             (7, elf.interpreter_base),
             (9, elf.entry),
-            (11, 0), // Filled after the sibling barrier, before publication.
-            (12, 0),
-            (13, 0),
-            (14, 0),
+            (11, ids[0] as usize),
+            (12, ids[1] as usize),
+            (13, ids[2] as usize),
+            (14, ids[3] as usize),
             (23, 0),
             (25, random_addr),
             (31, execfn_addr),
@@ -142,32 +159,13 @@ impl ExecImage {
         sp -= stack_words * core::mem::size_of::<usize>();
         sp -= sp % 16;
         let base = sp;
-        let mut identity_auxv = 0;
-        let sz = core::mem::size_of::<usize>();
-        write_user(new_token, base as *mut usize, argc);
-        for i in 0..argc {
-            write_user(new_token, (base + (1 + i) * sz) as *mut usize, arg_ptrs[i]);
+        for (tag, value) in auxv {
+            words.push(tag);
+            words.push(value);
         }
-        write_user(new_token, (base + (1 + argc) * sz) as *mut usize, 0);
-        for (i, p) in env_ptrs.iter().enumerate() {
-            write_user(new_token, (base + (2 + argc + i) * sz) as *mut usize, *p);
-        }
-        let envc = env_ptrs.len();
-        write_user(new_token, (base + (2 + argc + envc) * sz) as *mut usize, 0);
-        for (i, (t, v)) in auxv.iter().enumerate() {
-            if *t == 11 { // First of the four consecutive identity entries.
-                identity_auxv = base + (3 + argc + envc + i * 2 + 1) * sz;
-            }
-            write_user(
-                new_token,
-                (base + (3 + argc + envc + i * 2) * sz) as *mut usize,
-                *t,
-            );
-            write_user(
-                new_token,
-                (base + (4 + argc + envc + i * 2) * sz) as *mut usize,
-                *v,
-            );
+        debug_assert_eq!(words.len(), stack_words);
+        for (i, word) in words.into_iter().enumerate() {
+            stack.write(base + i * core::mem::size_of::<usize>(), &word.to_ne_bytes())?;
         }
         let trap_cx = TrapContext::new_user(
             elf.start_entry,
@@ -182,7 +180,6 @@ impl ExecImage {
             context,
             stack_base: elf.stack_base,
             heap_base,
-            identity_auxv,
         })
     }
 }

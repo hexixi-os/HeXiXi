@@ -383,8 +383,12 @@ impl ProcessControlBlock {
         if !self.inner_exclusive_access().accepts_new_tasks() {
             return Err(Errno::EBUSY);
         }
-        let super::exec::ExecImage { memory, context, stack_base, heap_base, identity_auxv } =
-            super::exec::ExecImage::prepare(source, path, exec_name, &args, &envs, task.kstack.get_top())?;
+        // Only the caller can replace its immutable credentials. Build auxv
+        // from the exact snapshot that will be published at image commit.
+        let exec_cred = task.credentials().for_exec();
+        let ids = [exec_cred.uid, exec_cred.euid, exec_cred.gid, exec_cred.egid];
+        let super::exec::ExecImage { memory, context, stack_base, heap_base } =
+            super::exec::ExecImage::prepare(source, path, exec_name, &args, &envs, task.kstack.get_top(), ids)?;
         let executable = String::from(path);
         let cmdline = args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
             .take(PAGE_SIZE).collect::<Vec<_>>().into();
@@ -395,7 +399,6 @@ impl ProcessControlBlock {
         let members = alloc::vec![Some(task.clone())];
         let mut exec_files = task.prepare_exec_files()?;
         // Allocate before requesting sibling retirement; sample only at commit.
-        let exec_cred = task.credentials().for_exec();
         let mut exec_sighand = Sighand::empty();
         let mm = Mm::new(memory, heap_base);
         let owner = task.linux_tid();
@@ -433,12 +436,6 @@ impl ProcessControlBlock {
             };
             park_until_termination(token)?;
         };
-        let ids = [exec_cred.uid, exec_cred.euid, exec_cred.gid, exec_cred.egid];
-        for (i, value) in ids.into_iter().enumerate() {
-            let addr = identity_auxv + i * 2 * core::mem::size_of::<usize>();
-            write_user(mm.token(), addr as *mut usize, value as usize);
-        }
-
         let mut reclassify_parent = None;
         let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files, old_sighand, old_creds) = loop {
             let mut group = self.inner_exclusive_access();

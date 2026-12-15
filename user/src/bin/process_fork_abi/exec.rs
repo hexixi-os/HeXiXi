@@ -209,6 +209,15 @@ extern "C" fn files_peer(gate: usize) -> ! {
 }
 
 pub(super) fn run() {
+    let child = fork();
+    if child == 0 {
+        let mut long = [b'x'; 4095];
+        long[4094] = 0;
+        let argv = [ELF.as_ptr(), b"stack-pages\0".as_ptr(), b"\0".as_ptr(),
+                    long.as_ptr(), b"last\0".as_ptr(), ptr::null()];
+        panic!("cross-page exec returned {}", exec(ELF, &argv));
+    }
+    check_child(child);
     for mode in 0..2 {
         let pid = fork();
         if pid == 0 {

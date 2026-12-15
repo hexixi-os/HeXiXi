@@ -592,26 +592,30 @@ pub fn sys_openat(dirfd: isize, path: *const u8, flags: u32, mode: u32) -> SysRe
     let (cwd, root) = path_base(dirfd, &raw)?;
     let lookup = hx_vfs_core::resolve_lookup(&root, &cwd, &raw, follow_final)?;
     with_reserved_fd(flags.contains(OpenFlags::CLOEXEC), || {
-        let permissions = creation_permissions(mode);
+        let mut permissions = 0;
         let dentry = match lookup {
             PathLookup::Existing(dentry) => {
-                check_path_search(&dentry)?;
+                let cred = crate::task::current_credentials();
+                let (uid, gid) = (cred.fsuid, cred.fsgid);
+                if uid != 0 {
+                    check_search_from(dentry.logical_parent(), uid, gid, &cred.groups)?;
+                }
                 if exclusive {
                     return Err(Errno::EEXIST);
                 }
                 let meta = fs::metadata(&dentry)?;
                 if flags.contains(OpenFlags::TMPFILE) {
                     fs::require_directory(&dentry)?;
-                    check_dentry_access(meta, 3)?;
+                    check_mode_bits(uid, gid, &cred.groups, meta.mode, meta.uid, meta.gid, 3)?;
+                    permissions = creation_permissions(mode);
                 } else if !path_only {
-                    let (uid, gid, groups) = current_fs_cred();
                     if flags.contains(OpenFlags::NOATIME) && uid != 0 && uid != meta.uid {
                         return Err(Errno::EPERM);
                     }
                     let want = u16::from(readable) * 4
                         | u16::from(writable || flags.contains(OpenFlags::TRUNC)) * 2;
                     if meta.kind != FileType::Directory || want & 2 == 0 {
-                        check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)?;
+                        check_mode_bits(uid, gid, &cred.groups, meta.mode, meta.uid, meta.gid, want)?;
                     }
                 }
                 dentry
@@ -619,6 +623,7 @@ pub fn sys_openat(dirfd: isize, path: *const u8, flags: u32, mode: u32) -> SysRe
             PathLookup::Missing { parent, name }
                 if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::DIRECTORY) => {
                 check_parent_write(&parent)?;
+                permissions = creation_permissions(mode);
                 let spec = fs::create_spec(&parent, FileType::Regular, permissions, (0, 0))?;
                 parent.create_child(&name, spec)?
             }
