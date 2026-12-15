@@ -21,6 +21,17 @@ const _: () = assert!(core::mem::size_of::<TrapContext>() == 71 * 8);
 impl TrapFrameOps for TrapContext {
     impl_trap_frame_ops!(sp: 2, ra: 1, tp: 4, fp: 8, a0: 10, syscall: 17);
 
+    fn retry_disabled_extension(&mut self) -> bool {
+        // RV64 reports disabled FP as IllegalInstruction. Retry at the
+        // original PC once with the initialized register image. A genuine
+        // illegal instruction will trap again with FS enabled and get SIGILL.
+        if self.status & (3 << 13) != 0 {
+            return false;
+        }
+        self.status |= 1 << 13;
+        true
+    }
+
     fn new_user(
         entry: usize,
         sp: usize,

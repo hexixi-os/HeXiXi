@@ -112,7 +112,9 @@ pub fn trap_handler() -> ! {
             handle_user_fault(cause, address, 11, 1);
         }
         TrapCause::IllegalInstruction => {
-            handle_user_fault(cause, pc, 4, 1);
+            if !current_trap_cx().retry_disabled_extension() {
+                handle_user_fault(cause, pc, 4, 1);
+            }
         }
         TrapCause::Breakpoint => handle_user_fault(cause, pc, 5, 1),
         TrapCause::FloatingPoint => handle_user_fault(cause, pc, 8, 1),

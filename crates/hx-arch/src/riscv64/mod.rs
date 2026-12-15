@@ -293,7 +293,10 @@ impl ArchSignalFrame for CurrentArch {
     }
 
     fn decode_mcontext(src: &[u8], tf: &mut Self::Context) -> SysResult<()> {
-        rv64_decode_mcontext(src, &mut tf.sepc, &mut tf.x, &mut tf.f, &mut tf.fcsr)
+        rv64_decode_mcontext(src, &mut tf.sepc, &mut tf.x, &mut tf.f, &mut tf.fcsr)?;
+        // The restored signal frame may introduce nonzero FP registers.
+        tf.status |= 3 << 13;
+        Ok(())
     }
 }
 
@@ -388,8 +391,8 @@ pub fn enable_timer_interrupt() {
 }
 
 fn user_status() -> usize {
-    // SPP=User, FS=Initial. The trampoline restores a full RV64D image.
-    (sstatus::read().bits() & !((1 << 8) | (3 << 13))) | (1 << 13)
+    // SPP=User, FS=Off until the first FP instruction of this image.
+    sstatus::read().bits() & !((1 << 8) | (3 << 13))
 }
 
 pub fn install_kernel_trap(handler: usize) {

@@ -77,6 +77,8 @@ pub struct KernelSectionBounds {
 
 /// Architecture-independent accessor over a saved user trap frame.
 pub trait TrapFrameOps: Sized {
+    /// Enable a lazy extension for this frame before retrying a trapped instruction.
+    fn retry_disabled_extension(&mut self) -> bool { false }
     fn pc(&self) -> usize;
     fn set_pc(&mut self, pc: usize);
     fn sp(&self) -> usize;

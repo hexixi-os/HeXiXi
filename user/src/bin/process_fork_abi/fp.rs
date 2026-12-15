@@ -36,14 +36,61 @@ fn trap(id: usize, arg: usize, second: usize, pattern: usize) -> isize {
     result
 }
 
+// Only the first yield follows an FP write. The other yields exercise
+// unchanged FP state across context switches and check fcsr as well as ft0.
+#[cfg(target_arch = "riscv64")]
+fn clean_switch(pattern: usize, flags: usize) {
+    let observed: usize;
+    let observed_flags: usize;
+    unsafe {
+        asm!(
+            "fmv.d.x ft0, {value}",
+            "csrrw t0, fcsr, {flags}",
+            "li t1, 64",
+            "2:",
+            "ecall",
+            "addi t1, t1, -1",
+            "bnez t1, 2b",
+            "csrrw {observed_flags}, fcsr, t0",
+            "fmv.x.d {observed}, ft0",
+            value = in(reg) pattern, flags = in(reg) flags,
+            observed = lateout(reg) observed, observed_flags = lateout(reg) observed_flags,
+            in("a7") 124usize, inlateout("a0") 0usize => _,
+            out("t0") _, out("t1") _, out("ft0") _,
+        );
+    }
+    assert_eq!((observed, observed_flags), (pattern, flags));
+}
+
 extern "C" fn overwrite(_: usize) {
     assert_eq!(trap(124, 0, 0, CHILD), 0);
     HANDLED.store(true, Ordering::Release);
 }
 
+#[cfg(target_arch = "riscv64")]
+fn check_illegal_instruction() {
+    extern "C" fn caught(signo: usize) {
+        exit(if signo == 4 { 0 } else { 99 });
+    }
+    let pid = user_lib::fork();
+    if pid == 0 {
+        let action = [caught as *const () as usize, 0, 0];
+        assert_eq!(syscall(134, [4, action.as_ptr() as usize, 0, 8]), 0);
+        // A genuine illegal instruction before first FP use must still
+        // raise SIGILL, not loop forever or advance the PC.
+        unsafe { asm!(".word 0"); }
+        exit(97);
+    }
+    check_child(pid);
+}
+
 pub(super) fn run() {
+    #[cfg(target_arch = "riscv64")]
+    check_illegal_instruction();
     let child = trap(220, 17, 0, PARENT);
     let pattern = if child == 0 { CHILD } else { PARENT };
+    #[cfg(target_arch = "riscv64")]
+    clean_switch(pattern, if child == 0 { 1 } else { 2 });
     for i in 0..64 {
         assert_eq!(trap(124, 0, 0, pattern + i), 0);
     }

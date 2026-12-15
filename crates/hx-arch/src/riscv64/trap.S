@@ -41,7 +41,10 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
-    # RV64GC: save before scheduling, not just on syscalls that fork.
+    # FS=Off: this image has not used FP. Its frame is still zero.
+    li t1, 0x6000
+    and t1, t0, t1
+    beqz t1, .Lfp_saved
     .set n, 0
     .rept 32
         SAVE_FP %n
@@ -49,6 +52,7 @@ __alltraps:
     .endr
     csrr t2, 0x003
     sd t2, 70*8(sp)
+.Lfp_saved:
     # load kernel_satp into t0
     ld t0, 34*8(sp)
     # load trap_handler into t1
@@ -76,7 +80,11 @@ __restore:
     ld t1, 33*8(sp)
     csrw sstatus, t0
     csrw sepc, t1
-    # sstatus now enables FP. Never expose a previous task's registers.
+    # When FS=Off, hardware forbids any access to the previous task's
+    # registers. The first access traps and retries after a full reload.
+    li t2, 0x6000
+    and t2, t0, t2
+    beqz t2, .Lfp_restored
     .set n, 0
     .rept 32
         LOAD_FP %n
@@ -84,6 +92,7 @@ __restore:
     .endr
     ld t2, 70*8(sp)
     csrw 0x003, t2
+.Lfp_restored:
     # restore general purpose registers except x0/sp/tp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)
