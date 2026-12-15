@@ -20,6 +20,8 @@ GROUPS = (
     "unixbench", "iozone", "cyclictest", "ltp", "iperf", "netperf",
 )
 LIBCS = ("musl", "glibc")
+IPERF_CASES = {f"{kind}_{proto}" for kind in ("BASIC", "PARALLEL", "REVERSE")
+               for proto in ("UDP", "TCP")}
 BASIC_JUDGE = Path("basic/user/src/oscomp/test_runner.py")
 COOPERATION_JUDGES = {"busybox", "lua", "libctest", "iozone"}
 SHUTDOWN = "[kernel] Idle process exit with exit_code 0 "
@@ -54,6 +56,11 @@ def matrix_failed(results, strict):
             judge["status"] == "scored" and judge.get("score") == judge.get("maximum") == 102
         ):
             return True
+        if row["group"].startswith("iperf-"):
+            cases = row["case_results"]
+            passed = {case["name"] for case in cases if case.get("result") == "success"}
+            if len(cases) != len(IPERF_CASES) or passed != IPERF_CASES:
+                return True
     return False
 
 
@@ -93,7 +100,8 @@ def inspect_serial(serial, name, qemu_exit, timed_out):
     else:
         status = "incomplete"
 
-    cases = [{"name": case, "result": result} for _, case, result in CASE_RESULT.findall(body)]
+    cases = [{"name": case, "result": result} for suite, case, result in CASE_RESULT.findall(body)
+             if suite == name.rsplit("-", 1)[0]]
     cases.extend({"name": case, "exit": int(code)} for case, code in LTP_EXIT.findall(body))
     return {
         "status": status,
@@ -234,7 +242,7 @@ def main():
     parser.add_argument("--smp", type=int, choices=range(1, 9), default=os.getenv("QEMU_SMP", "1"))
     parser.add_argument("--timeout", type=float, default=os.getenv("QEMU_TIMEOUT", "200"))
     parser.add_argument("--legacy-image", action="store_true", help="显式启用旧评测镜像兼容")
-    parser.add_argument("--strict", action="store_true", help="要求各组正常完成，且 basic 为 102/102")
+    parser.add_argument("--strict", action="store_true", help="要求各组正常完成，且 basic 为 102/102、iperf 六项全部成功")
     args = parser.parse_intermixed_args()
     args.qemu = args.qemu or f"qemu-system-{args.arch}"
     if not 1 <= args.smp <= 8:
@@ -296,6 +304,8 @@ def main():
         score = judge.get("score", "")
         if judge.get("maximum") is not None:
             score = f"{score}/{judge['maximum']}"
+        if name.startswith("iperf-"):
+            score = " ".join(f"{c['name']}={c.get('result', 'unknown')}" for c in result["case_results"])
         print(f"{name:20} {result['status']:15} {result['elapsed_seconds']:7.2f}s  {score}", flush=True)
     return int(matrix_failed(results, args.strict))
 

@@ -365,7 +365,11 @@ int main(void)
     unsigned long online = 0;
     check(syscall(SYS_sched_getaffinity, 0, sizeof(online), &online) == sizeof(online),
           "sched_getaffinity");
-    unsigned count = (unsigned)__builtin_popcountl(online);
+    // Keep this scalar on LA64: some libgcc builds use LSX in __popcountdi2
+    // even when the test itself was compiled with -mno-lsx.
+    unsigned count = 0;
+    for (unsigned long mask = online; mask; mask >>= 1)
+        count += mask & 1;
     check(count == 2 || count == 4 || count == 8, "expected CPU count");
     unsigned long expected = (1ul << count) - 1;
     check(online == expected, "online CPU mask");
