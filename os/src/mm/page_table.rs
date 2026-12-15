@@ -247,13 +247,18 @@ pub(crate) fn translated_byte_prefix(
 
 /// Require a NUL terminator before returning a path to a filesystem operation.
 pub fn translated_path(token: usize, ptr: *const u8) -> SysResult<String> {
-    String::from_utf8(translated_c_bytes(token, ptr)?).map_err(|_| Errno::EILSEQ)
+    // Cover short paths in one allocation, without reserving space for
+    // every individual exec argument or changing the user-copy boundary.
+    String::from_utf8(copy_c_bytes(token, ptr, Vec::with_capacity(32))?).map_err(|_| Errno::EILSEQ)
 }
 
 pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> SysResult<Vec<u8>> {
+    copy_c_bytes(token, ptr, Vec::new())
+}
+
+fn copy_c_bytes(token: usize, ptr: *const u8, mut string: Vec<u8>) -> SysResult<Vec<u8>> {
     const PATH_MAX: usize = 4096;
     let page_table = PageTable::from_token(token);
-    let mut string = Vec::new();
     let mut va = ptr as usize;
     let mut page_base = 0;
     for _ in 0..PATH_MAX {

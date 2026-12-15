@@ -1,6 +1,7 @@
-use alloc::collections::VecDeque;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
 
 use crate::{Dentry, FileType, MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX};
@@ -49,15 +50,20 @@ pub fn resolve_lookup(
         cwd.effective_dentry()
     };
 
-    let mut remaining: VecDeque<String> = path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(String::from)
-        .collect();
-
+    // Borrow the original path. Only symlink expansions need owned
+    // components; consume them before resuming the untouched suffix.
+    let mut original = path.split('/').filter(|part| !part.is_empty()).peekable();
+    let mut expanded = Vec::<String>::new();
     let mut followed = 0usize;
 
-    while let Some(part) = remaining.pop_front() {
+    loop {
+        let part = match expanded.pop() {
+            Some(target) => Cow::Owned(target),
+            None => match original.next() {
+                Some(name) => Cow::Borrowed(name),
+                None => break,
+            },
+        };
         if part == "." {
             continue;
         }
@@ -73,11 +79,11 @@ pub fn resolve_lookup(
             return Err(Errno::ENAMETOOLONG);
         }
 
-        let is_final = remaining.is_empty();
+        let is_final = expanded.is_empty() && original.peek().is_none();
         let next = match current.lookup_child(&part) {
             Ok(next) => next,
             Err(Errno::ENOENT) if is_final => {
-                return Ok(PathLookup::Missing { parent: current, name: part });
+                return Ok(PathLookup::Missing { parent: current, name: part.into_owned() });
             }
             Err(err) => return Err(err),
         };
@@ -99,10 +105,10 @@ pub fn resolve_lookup(
                     current = Arc::clone(&root);
                 }
                 if target.ends_with('/') {
-                    remaining.push_front(String::from("."));
+                    expanded.push(String::from("."));
                 }
                 for comp in target.rsplit('/').filter(|c| !c.is_empty()) {
-                    remaining.push_front(String::from(comp));
+                    expanded.push(String::from(comp));
                 }
                 continue;
             }

@@ -848,6 +848,25 @@ fn path_resolution_symlinks_and_eloop_detection() {
     let n = d_chain.inode().unwrap().read_at(0, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"mode=fast");
 
+    // Nested expansions take precedence over the borrowed suffix. A missing
+    // component is a creation target only when both sources are exhausted.
+    root.symlink_child("alias", "etc/dir_abs/").unwrap();
+    let leaf = resolve_path(&root, &root, "/alias//chain", false).unwrap();
+    assert_eq!(leaf.inode().unwrap().readlink().unwrap(), "dir_abs/app.conf");
+    let via_alias = resolve_path(&root, &root, "/alias//chain", true).unwrap();
+    assert_eq!(via_alias.inode().unwrap().ino(), cfg.inode().unwrap().ino());
+    root.symlink_child("dangling", "alias/new").unwrap();
+    for path in ["/alias/new", "/dangling"] {
+        match crate::resolve_lookup(&root, &root, path, true).unwrap() {
+            crate::PathLookup::Missing { parent, name } => {
+                assert_eq!(parent.full_path(), "/etc");
+                assert_eq!(name, "new");
+            }
+            crate::PathLookup::Existing(_) => panic!("unexpected existing target"),
+        }
+    }
+    assert_eq!(crate::resolve_lookup(&root, &root, "/dangling/child", true).err(), Some(Errno::ENOENT));
+
     // Trailing slash on regular file fails with ENOTDIR
     assert_eq!(resolve_path(&root, &root, "/etc/app.conf/", true).err(), Some(Errno::ENOTDIR));
     assert_eq!(
