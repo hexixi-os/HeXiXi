@@ -480,6 +480,7 @@ impl ProcessControlBlock {
             write_user(mm.token(), addr as *mut usize, value as usize);
         }
 
+        let mut reclassify_parent = None;
         let (old_mm, old_mapping, old_tid, retired, vfork, files_id, old_files, old_sighand) = loop {
             let mut group = self.inner_exclusive_access();
             if group.group_exit.is_some() {
@@ -545,11 +546,18 @@ impl ProcessControlBlock {
             group.executable = Some(executable);
             group.cmdline = Some(cmdline);
             group.legacy_thread_exit = true;
+            // Only successful exec changes the wait class. A parent in
+            // __WCLONE may now have no matching child, even before we exit.
+            if group.exit_signal != crate::syscall::signal::SIGCHLD {
+                group.exit_signal = crate::syscall::signal::SIGCHLD;
+                reclassify_parent = group.parent.as_ref().and_then(Weak::upgrade);
+            }
             group.execed = true;
             group.exec_owner = None;
             break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(),
                    files_id, old_files, old_sighand);
         };
+        super::family::wake_parent(reclassify_parent);
         // Release leases, TID reservations and stack owners only after publication.
         drop(retired);
         drop(old_tid);

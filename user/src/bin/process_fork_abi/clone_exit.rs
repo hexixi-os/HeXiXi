@@ -1,6 +1,6 @@
 //! Check the exit notification and wait class, not just the child return value.
 use super::{clone3, spawn, spawn_clone3, syscall, wait_events::waitid};
-use user_lib::{exit, fork};
+use user_lib::{close, exec, exit, fork, pipe, read, sleep, write};
 
 const CLONE_VM: usize = 0x100;
 const CLONE_FILES: usize = 0x400;
@@ -85,6 +85,60 @@ fn check_validation() {
     println!("clone-exit-validation-abi-ok");
 }
 
+const ELF: &str = "/process_fork_abi\0";
+const GATE: usize = 57;
+
+pub(super) fn new_image() -> ! {
+    // The parent releases us only after its clone-class wait has returned.
+    assert_eq!(read(GATE, &mut [0]), 1);
+    exit(42);
+}
+
+fn check_exec(mask: &u64) {
+    let failed = clone3(&args(0, SIGUSR1 as u64));
+    if failed == 0 {
+        assert_eq!(exec("/bad-exec-image\0", &[ELF.as_ptr(), core::ptr::null()]), -8);
+        exit(42);
+    }
+    check_child(failed, SIGUSR1, mask);
+
+    for signal in [0, SIGUSR1] {
+        let mut fds = [-1; 2];
+        assert_eq!(pipe(&mut fds), 0);
+        let [input, output] = [fds[0] as usize, fds[1] as usize];
+        let pid = if signal == 0 { syscall(220, [0; 4]) } else { clone3(&args(0, signal as u64)) };
+        if pid == 0 {
+            assert_eq!(close(output), 0);
+            assert_eq!(syscall(24, [input, GATE, 0, 0]), GATE as isize);
+            assert_eq!(read(input, &mut [0]), 1);
+            sleep(30);
+            let argv = [ELF.as_ptr(), b"clone-new-image\0".as_ptr(), core::ptr::null()];
+            panic!("exec returned {}", exec(ELF, &argv));
+        }
+        assert!(pid > 0);
+        assert_eq!(close(input), 0);
+        let mut status = -1;
+        assert_eq!(wait4(pid, &mut status, WNOHANG), ECHILD);
+        assert_eq!(wait4(pid, &mut status, WNOHANG | WCLONE), 0);
+        assert_eq!(write(output, &[1]), 1);
+        if signal == 0 {
+            // Bounded negative control on kernels that retain the old class.
+            let end = user_lib::get_monotonic_ms() + super::STATE_TIMEOUT_MS;
+            while wait4(pid, &mut status, WNOHANG | WCLONE) == 0 {
+                assert!(user_lib::get_monotonic_ms() < end, "exec retained clone wait class");
+                user_lib::yield_();
+            }
+        }
+        assert_eq!(wait4(pid, &mut status, WCLONE), ECHILD);
+        assert_eq!(wait4(pid, &mut status, WNOHANG), 0);
+        assert_eq!(status, -1);
+        assert_eq!(write(output, &[2]), 1);
+        assert_eq!(close(output), 0);
+        check_child(pid, SIGCHLD, mask);
+    }
+    println!("clone-exec-wait-class-ok");
+}
+
 pub(super) fn run() {
     let mask = (1u64 << (SIGUSR1 - 1)) | (1u64 << (SIGCHLD - 1)) | (1u64 << (SIGRTMAX - 1));
     let previous = set_mask(&mask);
@@ -95,6 +149,7 @@ pub(super) fn run() {
             check_child(clone3(&args(flags, signal as u64)), signal, &mask);
         }
     }
+    check_exec(&mask);
     set_mask(&previous);
     println!("clone-exit-signal-abi-ok");
     check_validation();

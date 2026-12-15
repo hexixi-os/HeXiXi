@@ -204,6 +204,9 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         wait_reap::run_as_init();
         return 0;
     }
+    if args.get(1) == Some(&"clone-new-image") {
+        clone_exit::new_image();
+    }
     if args.get(1) == Some(&"wait-usage-exec") {
         wait_usage::check_new_image();
     }
