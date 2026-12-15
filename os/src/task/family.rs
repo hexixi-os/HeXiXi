@@ -3,7 +3,7 @@
 //! PID registry unlink and wait-queue broadcasts happen outside PCB locks.
 
 use super::cpu_usage::CpuUsage;
-use super::{current_process, current_task, manager, ProcessControlBlock, TaskControlBlock};
+use super::{current_task, manager, ProcessControlBlock, TaskControlBlock};
 use crate::syscall::signal::{notify_child_exit, SIGCHLD};
 use alloc::{sync::{Arc, Weak}, vec, vec::Vec};
 use hx_abi::{Errno, SysResult};
@@ -150,8 +150,8 @@ pub(crate) fn wait_for_child(
     let mut interrupted = false;
     let mut prepared = None;
     loop {
-        let parent = current_process();
         let owner = current_task().unwrap();
+        let parent = owner.process.upgrade().unwrap();
         let mut inner = parent.inner_exclusive_access();
         let pgid = inner.pgid.0;
         let mut has_child = false;

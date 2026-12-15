@@ -939,21 +939,17 @@ pub(crate) fn with_signal_mask<T>(
     result
 }
 
+/// The return path checks this while it already holds group -> task.
+/// A temporary mask must be restored even if no signal is pending.
+pub(crate) fn needs_delivery(
+    group: &crate::task::ProcessControlBlockInner,
+    thread: &crate::task::TaskControlBlockInner,
+) -> bool {
+    group.job_stopped || group.signal_pending != 0
+        || thread.pending_signals != 0 || thread.saved_signal_mask.is_some()
+}
+
 pub(crate) fn deliver_signal(restart: Option<Restart>) -> bool {
-    if restart.is_none() {
-        let task = current_task().unwrap();
-        let process = task.process.upgrade().unwrap();
-        let process_inner = process.inner_exclusive_access();
-        let thread = task.inner_exclusive_access();
-        if process_inner.group_exit.is_none() && !process_inner.exec_retires(&task)
-            && !process_inner.job_stopped
-            && process_inner.signal_pending == 0
-            && thread.pending_signals == 0
-            && thread.saved_signal_mask.is_none()
-        {
-            return !process_inner.signals.is_empty();
-        }
-    }
     loop {
         park_while_stopped();
         check_fatal_current();

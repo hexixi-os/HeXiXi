@@ -154,44 +154,72 @@ pub fn trap_handler() -> ! {
     if matches!(cause, TrapCause::TimerInterrupt) {
         crate::syscall::signal::check_alarm();
     }
-    if crate::syscall::signal::deliver_signal(restart) {
-        if let Some((errno, msg)) = check_signals_of_current() {
-            println!("[kernel] {}", msg);
-            crate::task::exit_current_by_signal(-errno);
-        }
-    }
-    trap_return();
+    finish_user_return(true, restart)
 }
 
 #[no_mangle]
 pub fn trap_return() -> ! {
+    // Initial dispatch and resolved page faults do not deliver a signal here.
+    finish_user_return(false, None)
+}
+
+fn finish_user_return(mut check_delivery: bool, restart: Option<crate::syscall::signal::Restart>) -> ! {
+    enum SlowPath {
+        Signals { deliver: bool },
+        Exit,
+        Migrate,
+        ChildTid(usize),
+    }
     let (user_token, trap_cx, trap_cx_user_va) = loop {
         let task = crate::task::current_task().unwrap();
-        let dying = {
+        let slow = {
+            // One snapshot for the no-signal fast path, group exit, affinity
+            // and return registers. Never call a slow path under either lock.
             let process = task.process.upgrade().unwrap();
             let group = process.inner_exclusive_access();
-            group.group_exit.is_some() || group.exec_retires(&task)
+            let mut inner = task.inner_exclusive_access();
+            let dying = group.group_exit.is_some() || group.exec_retires(&task);
+            let deliver = check_delivery && (dying || restart.is_some()
+                || crate::syscall::signal::needs_delivery(&group, &inner));
+            if deliver || (check_delivery && !group.signals.is_empty()) {
+                SlowPath::Signals { deliver }
+            } else if dying {
+                SlowPath::Exit
+            } else if inner.cpu_affinity & (1 << arch::hart_id()) == 0 {
+                SlowPath::Migrate
+            } else if let Some(address) = inner.set_child_tid.take() {
+                SlowPath::ChildTid(address)
+            } else {
+                inner.cpu_usage.return_to_user(arch::read_ticks() as u64);
+                break (inner.user_token(), inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
+            }
         };
-        if dying {
-            drop(task);
-            crate::syscall::signal::check_fatal_current();
-            unreachable!("exited task resumed");
+        // Recheck exit and affinity after any slow path. Signal delivery is
+        // one-shot: do not install a second handler on the same return.
+        check_delivery = false;
+        match slow {
+            SlowPath::Signals { deliver } => {
+                drop(task);
+                if !deliver || crate::syscall::signal::deliver_signal(restart) {
+                    if let Some((errno, msg)) = check_signals_of_current() {
+                        println!("[kernel] {}", msg);
+                        crate::task::exit_current_by_signal(-errno);
+                    }
+                }
+            }
+            SlowPath::Exit => {
+                drop(task);
+                crate::syscall::signal::check_fatal_current();
+                unreachable!("exited task resumed");
+            }
+            SlowPath::Migrate => {
+                drop(task);
+                crate::task::suspend_current_and_run_next();
+            }
+            SlowPath::ChildTid(address) => {
+                let _ = crate::mm::write_tid_word(&task.mm(), address, task.linux_tid() as i32);
+            }
         }
-        let mut inner = task.inner_exclusive_access();
-        if inner.cpu_affinity & (1 << arch::hart_id()) == 0 {
-            drop(inner);
-            drop(task);
-            crate::task::suspend_current_and_run_next();
-            continue;
-        }
-        if let Some(address) = inner.set_child_tid.take() {
-            drop(inner);
-            let _ = crate::mm::write_tid_word(&task.mm(), address, task.linux_tid() as i32);
-            // Faulting in the word may sleep. Recheck affinity and group exit.
-            continue;
-        }
-        inner.cpu_usage.return_to_user(arch::read_ticks() as u64);
-        break (inner.user_token(), inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
     };
     unsafe {
         arch::return_to_user(
