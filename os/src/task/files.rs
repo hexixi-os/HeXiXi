@@ -182,6 +182,8 @@ impl Table {
 
     fn cancel(&mut self, key: Key) {
         if self.reserved_flags(key).is_some() {
+            #[cfg(feature = "process_probe")]
+            super::probe::record("cancel", key.fd, key.generation, 0);
             let reserved = self.free(key.fd);
             debug_assert!(matches!(reserved, Slot::Reserved { .. }));
         }
@@ -407,6 +409,9 @@ impl Files {
         self.0.lock().opened(fd).cloned()
     }
 
+    #[cfg(feature = "process_probe")]
+    pub(super) fn occupied(&self) -> usize { self.0.lock().used }
+
     pub(crate) fn open_fds(&self) -> Vec<usize> {
         self.0
             .lock()
@@ -465,6 +470,11 @@ impl Files {
     ) -> SysResult<Reservation<2>> {
         let mut table = self.0.lock();
         let first = table.reserve(limit, cloexec)?;
+        #[cfg(feature = "process_probe")]
+        if super::probe::fail(super::probe::PAIR) {
+            table.cancel(first);
+            return Err(Errno::ENOMEM);
+        }
         let second = match table.reserve(limit, cloexec) {
             Ok(key) => key,
             Err(error) => {
@@ -619,6 +629,10 @@ pub(crate) struct Reservation<const N: usize> {
 
 impl<const N: usize> Reservation<N> {
     pub(crate) fn install(mut self, files: [Description; N]) -> SysResult<[usize; N]> {
+        #[cfg(feature = "process_probe")]
+        if super::probe::fail(super::probe::INSTALL) {
+            return Err(Errno::ENOMEM);
+        }
         let files = files.map(crate::fs::open_description);
         let mut table = self.files.0.lock();
         let keys = self.keys.unwrap();
@@ -631,6 +645,10 @@ impl<const N: usize> Reservation<N> {
         }
         drop(table);
         self.keys = None;
+        #[cfg(feature = "process_probe")]
+        for key in &keys {
+            super::probe::record("install", key.fd, key.generation, 0);
+        }
         Ok(keys.map(|key| key.fd))
     }
 }

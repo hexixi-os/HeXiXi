@@ -140,6 +140,10 @@ impl MemorySet {
         self.page_table.token()
     }
     pub(crate) fn try_user_context(&mut self) -> Option<UserContextLease> {
+        #[cfg(feature = "process_probe")]
+        if crate::task::probe::fail(crate::task::probe::CONTEXT) {
+            return None;
+        }
         let slot = (self.next_context..).find(|slot| !self.contexts.contains_key(slot))?;
         let va = TRAP_CONTEXT_BASE.checked_sub(slot.checked_mul(PAGE_SIZE)?)?;
         // Keep the supervisor context within the upper canonical half on RV64.
@@ -173,6 +177,9 @@ impl MemorySet {
         self.unmap_framed_area(area);
         self.next_context = self.next_context.min(lease.slot);
     }
+
+    #[cfg(feature = "process_probe")]
+    pub(crate) fn context_count(&self) -> usize { self.contexts.len() }
 
     pub(super) fn has_user_contexts(&self) -> bool {
         !self.contexts.is_empty()

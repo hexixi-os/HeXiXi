@@ -31,6 +31,8 @@ pub struct TaskControlBlock {
     // The live Linux identity can change at exec. TID lookup holds the group
     // lock; direct reads of a pinned task need not take a second TCB lock.
     published_tid: AtomicUsize,
+    #[cfg(feature = "process_probe")]
+    pub(super) probe: super::probe::TaskProbe,
     pub(super) linux_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
@@ -279,6 +281,8 @@ impl TaskControlBlock {
         Self {
             process: Arc::downgrade(&process),
             kstack,
+            #[cfg(feature = "process_probe")]
+            probe: super::probe::TaskProbe::new(),
             published_tid: AtomicUsize::new(linux_tid.as_ref().map_or_else(|| process.getpid(), |tid| tid.0)),
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),

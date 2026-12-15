@@ -9,6 +9,8 @@ mod id;
 mod manager;
 mod process;
 mod processor;
+#[cfg(feature = "process_probe")]
+pub(crate) mod probe;
 mod signal;
 mod switch;
 mod vfork;
@@ -175,6 +177,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, scope: ExitScope) 
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
+    #[cfg(feature = "process_probe")]
+    probe::record("exit", task.linux_tid(), 0, wait_status as isize);
     let files = task.take_files_binding();
     crate::syscall::lock::clear_record_waiter(task.linux_tid());
     // Close outside task/PCB locks and before removing the CPU's current task.

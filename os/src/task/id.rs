@@ -56,6 +56,19 @@ lazy_static! {
 
 pub const IDLE_PID: usize = 0;
 
+#[cfg(feature = "process_probe")]
+pub(super) fn live_ids() -> usize {
+    let ids = PID_ALLOCATOR.lock();
+    ids.sequential.current - ids.sequential.recycled.len()
+        + ids.reserved.range(ids.sequential.current..).count()
+}
+
+#[cfg(feature = "process_probe")]
+pub(super) fn live_stacks() -> usize {
+    let stacks = KSTACK_ALLOCATOR.lock();
+    stacks.current - stacks.recycled.len()
+}
+
 pub struct PidHandle(pub usize);
 
 pub fn pid_alloc() -> PidHandle {
@@ -108,6 +121,11 @@ pub fn kstack_alloc() -> KernelStack {
 pub(super) fn try_kstack_alloc() -> Option<KernelStack> {
     let kstack_id = KSTACK_ALLOCATOR.lock().alloc();
     let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
+    #[cfg(feature = "process_probe")]
+    if super::probe::fail(super::probe::STACK) {
+        KSTACK_ALLOCATOR.lock().dealloc(kstack_id);
+        return None;
+    }
     let mapped = KERNEL_SPACE.lock().try_insert_framed_area(
         kstack_bottom.into(),
         kstack_top.into(),

@@ -557,6 +557,8 @@ impl ProcessControlBlock {
             break (old_mm, old_mapping, old_tid, retired, group.vfork_completion.take(),
                    files_id, old_files, old_sighand);
         };
+        #[cfg(feature = "process_probe")]
+        super::probe::record("exec", self.getpid(), 0, 0);
         super::family::wake_parent(reclassify_parent);
         // Release leases, TID reservations and stack owners only after publication.
         drop(retired);
@@ -706,6 +708,10 @@ impl ProcessControlBlock {
         trap_cx.set_return_value(0);
         drop(task_inner);
         let commit = (|| {
+            #[cfg(feature = "process_probe")]
+            if super::probe::fail(super::probe::PUBLISH) {
+                return Err(Errno::ENOMEM);
+            }
             // For private CoW this write must not leak into the child's snapshot.
             if let Some(va) = set_parent_tid {
                 if !crate::mm::prepare_tid_word(&parent_mm, va) {
@@ -733,6 +739,8 @@ impl ProcessControlBlock {
             crate::syscall::signal::arm_cpu_limit(&child, parent_cpu_limit[0], parent_cpu_limit[1]);
         }
         // Publish to the scheduler only after family and PID registry are linked.
+        #[cfg(feature = "process_probe")]
+        super::probe::record("spawn", child.getpid(), 0, 0);
         add_task(task);
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::prepared(child.getpid());
