@@ -520,7 +520,7 @@ impl ProcessControlBlock {
         drop(old_files);
         drop(old_sighand);
         drop(old_creds);
-        crate::syscall::fs::notify_file_closes(self, files_id, exec_files.into_closed(), false);
+        crate::syscall::fs::notify_file_closes(files_id, exec_files.into_closed(), false);
         if let Some(completion) = vfork {
             completion.complete();
         }

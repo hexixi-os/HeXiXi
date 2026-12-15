@@ -146,7 +146,7 @@ impl TaskControlBlock {
             .expect("running task without an address space").clone()
     }
 
-    pub fn get_user_token(&self) -> usize { self.mm().token() }
+    pub fn get_user_token(&self) -> usize { self.inner_exclusive_access().user_token() }
 }
 
 /// Linux scheduling attributes associated with one thread.
@@ -217,6 +217,11 @@ pub struct TaskControlBlockInner {
 }
 
 impl TaskControlBlockInner {
+    pub(crate) fn user_token(&self) -> usize {
+        self.res.as_ref().and_then(TaskUserRes::mm)
+            .expect("running task without an address space").token()
+    }
+
     pub fn get_trap_cx(&self) -> &'static mut TrapContext {
         self.res.as_ref().unwrap().trap_cx_ppn().get_mut()
     }

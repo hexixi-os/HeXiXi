@@ -571,6 +571,10 @@ fn test_fd_table() {
     let dup = dup as usize;
     assert_eq!(fd_flags(fd), 1);
     assert_eq!(fd_flags(dup), 0);
+    assert_eq!(syscall(24, [fd, fd, 0, 0]), -22);
+    assert_eq!(fd_flags(fd), 1, "self-dup3 must leave CLOEXEC alone");
+    assert_eq!(syscall(24, [fd, dup, O_CLOEXEC | 1, 0]), -22);
+    assert_eq!(fd_flags(dup), 0, "invalid flags changed target");
     assert_eq!(syscall(24, [usize::MAX, dup, O_CLOEXEC, 0]), -9);
     assert_eq!(fd_flags(dup), 0, "invalid dup3 source changed its target");
     assert_eq!(syscall(62, [fd, 0, 0, 0]), 0);

@@ -568,6 +568,12 @@ fn release_records(key: (u64, u64), owner: OwnerKey) {
 
 /// Every actual fd close releases this table's POSIX locks on the inode.
 pub(crate) fn on_file_closed(files_id: FilesId, file: &Arc<dyn OpenFile>) {
+    // The fd has already been detached. If no records exist at this
+    // point, a later grant on another fd is ordered after this close.
+    // Do not call into VFS just to look up a key in an empty table.
+    if RECORD_LOCKS.lock().is_empty() {
+        return;
+    }
     release_records(file_identity(file), OwnerKey::Posix(files_id));
 }
 

@@ -44,20 +44,26 @@ pub fn trap_handler() -> ! {
     let entered = arch::read_ticks() as u64;
     arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
-    crate::task::current_task().unwrap().inner_exclusive_access().cpu_usage.trap(entered);
+    let (cause, address, pc) = arch::trap_info();
+    // Batch accounting and argument capture. Only copied register values
+    // survive this block; neither a task pin nor a guard crosses dispatch.
+    let call = {
+        let task = crate::task::current_task().unwrap();
+        let mut inner = task.inner_exclusive_access();
+        inner.cpu_usage.trap(entered);
+        matches!(cause, TrapCause::Syscall).then(|| {
+            let cx = inner.get_trap_cx();
+            let syscall_pc = cx.pc();
+            cx.set_pc(syscall_pc + 4);
+            (cx.syscall_id(), cx.syscall_args(), syscall_pc)
+        })
+    };
     // 在别人的内核栈上析构已退出线程（不能在自己的栈上析构）
     crate::task::drain_recycled_tasks();
-    let (cause, address, pc) = arch::trap_info();
     let mut restart = None;
     match cause {
         TrapCause::Syscall => {
-            // jump to next instruction anyway
-            let (id, args, syscall_pc) = {
-                let cx = current_trap_cx();
-                let syscall_pc = cx.pc();
-                cx.set_pc(syscall_pc + 4);
-                (cx.syscall_id(), cx.syscall_args(), syscall_pc)
-            };
+            let (id, args, syscall_pc) = call.unwrap();
             let result = syscall(id, args);
             // cx is changed during sys_exec, so we have to fetch it again
             let (cx, pinned_file) = {
@@ -160,18 +166,17 @@ pub fn trap_handler() -> ! {
 #[no_mangle]
 pub fn trap_return() -> ! {
     let (user_token, trap_cx, trap_cx_user_va) = loop {
+        let task = crate::task::current_task().unwrap();
         let dying = {
-            let task = crate::task::current_task().unwrap();
             let process = task.process.upgrade().unwrap();
             let group = process.inner_exclusive_access();
             group.group_exit.is_some() || group.exec_retires(&task)
         };
         if dying {
+            drop(task);
             crate::syscall::signal::check_fatal_current();
             unreachable!("exited task resumed");
         }
-        let task = crate::task::current_task().unwrap();
-        let user_token = task.get_user_token();
         let mut inner = task.inner_exclusive_access();
         if inner.cpu_affinity & (1 << arch::hart_id()) == 0 {
             drop(inner);
@@ -186,7 +191,7 @@ pub fn trap_return() -> ! {
             continue;
         }
         inner.cpu_usage.return_to_user(arch::read_ticks() as u64);
-        break (user_token, inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
+        break (inner.user_token(), inner.get_trap_cx(), inner.res.as_ref().unwrap().trap_cx_user_va());
     };
     unsafe {
         arch::return_to_user(
