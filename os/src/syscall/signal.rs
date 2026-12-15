@@ -1,4 +1,4 @@
-use crate::sync::{wait_for_event, PollEvents};
+use crate::sync::wait_for_event;
 use hx_abi::SysResult;
 use super::user_abi::{abi_bytes, read_abi, write_abi};
 use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
@@ -577,7 +577,7 @@ fn report_job_state(pid: usize, parent: Option<Arc<ProcessControlBlock>>, stoppe
             }
             inner.child_waiters.clone()
         };
-        waiters.wake_all(PollEvents::all());
+        crate::task::family::wake_child_waiters(waiters);
     }
 }
 

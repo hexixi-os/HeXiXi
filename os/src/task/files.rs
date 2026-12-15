@@ -57,9 +57,10 @@ impl Drop for FileBinding {
         let files = self.table();
         let closed = files.retire();
         crate::syscall::lock::release_files_locks(files.id());
-        for file in closed {
-            crate::syscall::lock::on_file_closed(files.id(), &file);
-        }
+        // The owner sweep already removed every POSIX lock. No new
+        // grant can validate a retired slot. Drop descriptions unlocked;
+        // OFD and flock cleanup still runs on the last reference.
+        drop(closed);
     }
 }
 
@@ -603,18 +604,12 @@ impl Files {
     }
 
     /// The last task binding retires the table, even with transient work references.
-    fn retire(&self) -> impl Iterator<Item = Description> {
-        let slots = {
-            let mut table = self.0.lock();
-            table.retired = true;
-            table.hint = 0;
-            table.used = 0;
-            core::mem::take(&mut table.slots)
-        };
-        slots.into_iter().filter_map(|slot| match slot {
-            Slot::Open { file, .. } => Some(file),
-            _ => None,
-        })
+    fn retire(&self) -> Vec<Slot> {
+        let mut table = self.0.lock();
+        table.retired = true;
+        table.hint = 0;
+        table.used = 0;
+        core::mem::take(&mut table.slots)
     }
 }
 

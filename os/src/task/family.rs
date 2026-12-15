@@ -7,6 +7,7 @@ use super::{current_task, manager, ProcessControlBlock, TaskControlBlock};
 use crate::syscall::signal::{notify_child_exit, SIGCHLD};
 use alloc::{sync::{Arc, Weak}, vec, vec::Vec};
 use hx_abi::{Errno, SysResult};
+use crate::sync::HxWaitQueue;
 use hx_sync::PollEvents;
 
 pub(crate) const WNOHANG: usize = 1;
@@ -84,7 +85,7 @@ pub(super) fn publish_child_exit(process: &Arc<ProcessControlBlock>, status: i32
     if let Some(retired) = retired {
         manager::retire_process(&retired.process);
     }
-    waiters.wake_all(PollEvents::all());
+    wake_child_waiters(waiters);
 }
 
 /// The last thread has exited, so no child can be added and no wait claim
@@ -132,7 +133,7 @@ pub(super) fn reparent_children(
     for relation in retired {
         manager::retire_process(&relation.process);
     }
-    waiters.wake_all(PollEvents::all());
+    wake_child_waiters(waiters);
     pdeath_targets
 }
 
@@ -213,7 +214,10 @@ pub(crate) fn wait_for_child(
         if interrupted {
             return Err(Errno::EINTR);
         }
-        let token = crate::sync::register_event(&inner.child_waiters);
+        // Most children never wait themselves. Allocate a queue only
+        // on the first blocking wait, still under the predicate lock.
+        let queue = inner.child_waiters.get_or_insert_with(HxWaitQueue::new);
+        let token = crate::sync::register_event(queue);
         drop(inner);
         drop(owner);
         drop(parent);
@@ -268,7 +272,13 @@ fn finish_claim(
     }
     // A waiter may now need to return ECHILD, or consume an event that was
     // hidden by the in-flight claim (including after a failed copyout).
-    waiters.wake_all(PollEvents::all());
+    wake_child_waiters(waiters);
+}
+
+pub(crate) fn wake_child_waiters(queue: Option<HxWaitQueue>) {
+    if let Some(queue) = queue {
+        queue.wake_all(PollEvents::all());
+    }
 }
 
 /// Publish a change to the parent's selection predicate (e.g. a changed PGID).
@@ -276,6 +286,6 @@ fn finish_claim(
 pub(crate) fn wake_parent(parent: Option<Arc<ProcessControlBlock>>) {
     if let Some(parent) = parent {
         let waiters = parent.inner_exclusive_access().child_waiters.clone();
-        waiters.wake_all(PollEvents::all());
+        wake_child_waiters(waiters);
     }
 }

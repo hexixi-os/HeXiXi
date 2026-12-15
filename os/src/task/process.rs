@@ -60,7 +60,7 @@ pub struct ProcessControlBlock {
 
 struct ExecOwner {
     tid: usize,
-    waiters: HxWaitQueue,
+    waiters: Option<HxWaitQueue>,
 }
 
 pub struct ProcessControlBlockInner {
@@ -73,7 +73,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) mm: Option<Arc<Mm>>,
     pub parent: Option<Weak<ProcessControlBlock>>,
     pub(super) children: Vec<ChildRef>,
-    pub(crate) child_waiters: HxWaitQueue,
+    pub(crate) child_waiters: Option<HxWaitQueue>,
     // Keep IDs reserved after the original group or session leader has exited.
     pub(crate) pgid: Arc<PidHandle>,
     pub(crate) sid: Arc<PidHandle>,
@@ -180,7 +180,7 @@ impl ProcessControlBlockInner {
     }
 
     pub(super) fn exec_waiters(&self) -> Option<HxWaitQueue> {
-        self.exec_owner.as_ref().map(|owner| owner.waiters.clone())
+        self.exec_owner.as_ref().and_then(|owner| owner.waiters.clone())
     }
 
     fn siblings_quiescent(&self, caller: &Arc<TaskControlBlock>) -> bool {
@@ -270,7 +270,7 @@ impl ProcessControlBlock {
                     mm: Some(Mm::new(memory_set, 0)),
                     parent: None,
                     children: Vec::new(),
-                    child_waiters: HxWaitQueue::new(),
+                    child_waiters: None,
                     pgid: group_handle.clone(),
                     sid: group_handle,
                     execed: false,
@@ -399,7 +399,7 @@ impl ProcessControlBlock {
         let mut exec_sighand = Sighand::empty();
         let mm = Mm::new(memory, heap_base);
         let owner = task.linux_tid();
-        let exec_owner = ExecOwner { tid: owner, waiters: HxWaitQueue::new() };
+        let exec_owner = ExecOwner { tid: owner, waiters: None };
         self.flush_tty();
         let retired_live_siblings = {
             let mut group = self.inner_exclusive_access();
@@ -421,14 +421,15 @@ impl ProcessControlBlock {
         // Test and register under the lock used by PostSwitch::Recycle.
         loop {
             let token = {
-                let group = self.inner_exclusive_access();
+                let mut group = self.inner_exclusive_access();
                 if group.group_exit.is_some() {
                     return Err(Errno::EINTR);
                 }
                 if group.siblings_quiescent(&task) {
                     break;
                 }
-                register_event(&group.exec_owner.as_ref().unwrap().waiters)
+                let owner = group.exec_owner.as_mut().unwrap();
+                register_event(owner.waiters.get_or_insert_with(HxWaitQueue::new))
             };
             park_until_termination(token)?;
         };
@@ -538,7 +539,6 @@ impl ProcessControlBlock {
         crate::fork_stats::begin();
         self.flush_tty();
         let caller = super::current_task().unwrap();
-        let parent_mm = caller.mm();
         // Take the caller's filesystem snapshot without holding the group lock.
         let fs_context = caller.inherit_fs_context(share_fs);
         let source_sighand = self.inner_exclusive_access().sighand.clone().ok_or(Errno::EAGAIN)?;
@@ -547,9 +547,11 @@ impl ProcessControlBlock {
         if !parent.accepts_new_tasks() {
             return Err(Errno::EAGAIN);
         }
-        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
+        let (parent_mm, leader_cred, ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
             let thread = caller.inner_exclusive_access();
-            (thread.res.as_ref().unwrap().ustack_base, *thread.get_trap_cx(), thread.signal_mask,
+            let res = thread.res.as_ref().unwrap();
+            (res.mm().unwrap().clone(), thread.credentials.clone(), res.ustack_base,
+             *thread.get_trap_cx(), thread.signal_mask,
              if share_mm { Default::default() } else { thread.alt_stack },
              thread.cpu_affinity, thread.sched.for_fork())
         };
@@ -581,7 +583,7 @@ impl ProcessControlBlock {
                     mm: Some(child_mm.clone()),
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
-                    child_waiters: HxWaitQueue::new(),
+                    child_waiters: None,
                     pgid: parent.pgid.clone(),
                     sid: parent.sid.clone(),
                     execed: false,
@@ -589,7 +591,7 @@ impl ProcessControlBlock {
                     child_events: ChildEvents::default(),
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
-                    leader_cred: caller.credentials(),
+                    leader_cred,
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),

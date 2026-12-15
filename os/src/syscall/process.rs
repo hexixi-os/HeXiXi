@@ -18,7 +18,7 @@ use crate::task::{
 };
 use crate::task::cpu_usage::{scale_ticks, CpuUsage};
 use crate::task::family::{
-    wait_for_child, wake_parent, ChildEventKind, ChildSelector, WALL, WCLONE, WCONTINUED,
+    wait_for_child, wake_child_waiters, wake_parent, ChildEventKind, ChildSelector, WALL, WCLONE, WCONTINUED,
     WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSTOPPED,
 };
 use alloc::sync::Arc;
@@ -375,7 +375,7 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> SysResult {
         inner.pgid = group;
         (inner.parent.as_ref().and_then(|parent| parent.upgrade()), inner.child_waiters.clone())
     };
-    waiters.wake_all(crate::sync::PollEvents::all());
+    wake_child_waiters(waiters);
     wake_parent(parent);
     Ok(0)
 }
@@ -398,7 +398,7 @@ pub fn sys_setsid() -> SysResult {
     let parent = inner.parent.as_ref().and_then(|parent| parent.upgrade());
     let waiters = inner.child_waiters.clone();
     drop(inner);
-    waiters.wake_all(crate::sync::PollEvents::all());
+    wake_child_waiters(waiters);
     wake_parent(parent);
     Ok(caller.getpid() as usize)
 }

@@ -40,14 +40,23 @@ impl Credentials {
         })
     }
 
-    pub(super) fn for_exec(&self) -> Arc<Self> {
-        let mut next = self.clone();
+    pub(super) fn for_exec(self: Arc<Self>) -> Arc<Self> {
+        // The common case already has the exact post-exec IDs and caps.
+        // Reuse the immutable snapshot (including supplementary groups).
+        let clear_caps = self.uid != 0 && self.euid != 0;
+        if !self.keepcaps && self.suid == self.euid && self.fsuid == self.euid
+            && self.sgid == self.egid && self.fsgid == self.egid
+            && (!clear_caps || self.caps.iter().all(|cap| cap[0] == 0 && cap[1] == 0))
+        {
+            return self;
+        }
+        let mut next = (*self).clone();
         next.suid = next.euid;
         next.sgid = next.egid;
         next.fsuid = next.euid;
         next.fsgid = next.egid;
         next.keepcaps = false;
-        if next.uid != 0 && next.euid != 0 {
+        if clear_caps {
             for [effective, permitted, _] in &mut next.caps {
                 *effective = 0;
                 *permitted = 0;
