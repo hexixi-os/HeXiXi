@@ -71,6 +71,29 @@ extern "C" fn unexpected(_: usize) -> ! {
 }
 
 fn check_validation() {
+    const EOPNOTSUPP: isize = -95;
+    const NEWNS: usize = 0x20000;
+    const NEWIPC: usize = 0x0800_0000;
+    const NEWUSER: usize = 0x1000_0000;
+    const NEWPID: usize = 0x2000_0000;
+    const PIDFD: usize = 0x1000;
+    const PARENT: usize = 0x8000;
+    const FS: usize = 0x200;
+    const SYSVSEM: usize = 0x40000;
+    for flag in [NEWNS, NEWIPC, NEWUSER, NEWPID, PARENT, SYSVSEM] {
+        assert_eq!(syscall(220, [flag, 0, 0, 0]), EOPNOTSUPP);
+        assert_eq!(clone3(&args(flag, 0)), EOPNOTSUPP);
+    }
+    for flags in [NEWNS | FS, NEWUSER | FS, NEWIPC | SYSVSEM, NEWPID | PARENT, 1 << 40] {
+        assert_eq!(syscall(220, [flags, 0, 0, 0]), EINVAL);
+        assert_eq!(clone3(&args(flags, 0)), EINVAL);
+    }
+    assert_eq!(syscall(220, [PIDFD | 0x100000, 0, 0, 0]), EINVAL);
+    assert_eq!(clone3(&args(PIDFD, 0)), -14);
+    assert_eq!(syscall(220, [SIGCHLD, usize::MAX, 0, 0]), EINVAL);
+    let mut bad_tid = args(0x1000000, SIGCHLD as u64);
+    bad_tid[2] = 1;
+    assert_eq!(clone3(&bad_tid), -14);
     for invalid in [65, 255] {
         assert_eq!(syscall(220, [invalid, 0, 0, 0]), EINVAL);
         assert_eq!(clone3(&args(0, invalid as u64)), EINVAL);

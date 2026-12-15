@@ -103,6 +103,13 @@ const CLONE_DETACHED: usize = 0x400000;
 const CLONE_CHILD_SETTID: usize = 0x1000000;
 const CLONE_THREAD: usize = 0x10000;
 const CLONE_VFORK: usize = 0x4000;
+const CLONE_NEWUSER: usize = 0x10000000;
+const CLONE_PIDFD: usize = 0x1000;
+const CLONE_NEWPID: usize = 0x20000000;
+const CLONE_NEWNS: usize = 0x20000;
+const CLONE_PARENT: usize = 0x8000;
+const CLONE_SYSVSEM: usize = 0x40000;
+const CLONE_NEWIPC: usize = 0x0800_0000;
 const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
 
 /// ABI-neutral request. Legacy clone encodes the exit signal in its low
@@ -119,6 +126,11 @@ struct SpawnSpec {
 
 fn validate_spawn_flags(flags: usize, exit_signal: usize) -> SysResult<()> {
     if exit_signal > 64
+        || flags & CLONE_THREAD != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0
+        || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
+        || flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM != 0
+        || flags & CLONE_NEWPID != 0 && flags & CLONE_PARENT != 0
+        || flags & CLONE_PIDFD != 0 && flags & CLONE_DETACHED != 0
         || flags & CLONE_THREAD != 0 && (exit_signal != 0 || flags & CLONE_SIGHAND == 0)
         || flags & CLONE_SIGHAND != 0 && flags & (CLONE_VM | CLONE_CLEAR_SIGHAND) != CLONE_VM
     {
@@ -147,12 +159,7 @@ unsafe impl super::user_abi::AbiValue for CloneArgs {}
 
 pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
     const CLONE_INTO_CGROUP: usize = 1 << 33;
-    const CLONE_PARENT: usize = 0x8000;
     const CLONE_NEWTIME: usize = 0x80;
-    const CLONE_PIDFD: usize = 0x1000;
-    const CLONE_NEWNS: usize = 0x20000;
-    const CLONE_NEWUSER: usize = 0x10000000;
-    const CLONE_NEWPID: usize = 0x20000000;
     if size < 64 {
         return Err(Errno::EINVAL);
     }
@@ -164,9 +171,6 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
     let flags = args.flags as usize;
     if flags & !(0xffff_ff00 | CLONE_NEWTIME | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) != 0
         || flags & CLONE_DETACHED != 0
-        || flags & CLONE_THREAD != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0
-        || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
-        || flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0
         || flags & CLONE_PARENT != 0 && args.exit_signal != 0
         || args.set_tid_size > 1
         || (args.set_tid == 0) != (args.set_tid_size == 0)
@@ -204,10 +208,6 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         crate::mm::prepare_user_write(token, args.pidfd as *mut i32).ok_or(Errno::EFAULT)?;
         return Err(Errno::EOPNOTSUPP);
     }
-    if flags & (CLONE_INTO_CGROUP | CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID) != 0
-    {
-        return Err(Errno::EOPNOTSUPP);
-    }
     spawn_task(SpawnSpec {
         flags,
         stack,
@@ -225,6 +225,12 @@ pub fn sys_clone(flags: usize, stack: usize, parent_tid: usize, tls: usize, chil
     const CSIGNAL: usize = 0xff;
     let exit_signal = flags & CSIGNAL;
     let flags = flags & !CSIGNAL;
+    // The legacy ABI multiplexes pidfd and parent_tid in the same argument.
+    if flags & !(0xffff_ff00 | CLONE_CLEAR_SIGHAND) != 0
+        || flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0
+    {
+        return Err(Errno::EINVAL);
+    }
     validate_spawn_flags(flags, exit_signal)?;
     spawn_task(SpawnSpec {
         flags, stack, parent_tid, child_tid, tls, exit_signal, requested_tid: None,
@@ -234,7 +240,6 @@ pub fn sys_clone(flags: usize, stack: usize, parent_tid: usize, tls: usize, chil
 fn spawn_task(spec: SpawnSpec) -> SysResult {
     let SpawnSpec { flags, stack, parent_tid, child_tid, tls, exit_signal, requested_tid } = spec;
     const CLONE_FILES: usize = 0x400;
-    const CLONE_SYSVSEM: usize = 0x40000;
     const GROUP: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
     const THREAD_FLAGS: usize = GROUP
         | CLONE_FS
@@ -245,25 +250,35 @@ fn spawn_task(spec: SpawnSpec) -> SysResult {
         | CLONE_CHILD_CLEARTID
         | CLONE_DETACHED
         | CLONE_CHILD_SETTID;
-    if flags & CLONE_THREAD == 0 {
-        const FORK_ALLOWED: usize = CLONE_VM
-            | CLONE_FS
-            | CLONE_FILES
-            | CLONE_SIGHAND
-            | CLONE_CLEAR_SIGHAND
-            | CLONE_SETTLS
-            | CLONE_VFORK
-            | CLONE_PARENT_SETTID
-            | CLONE_CHILD_SETTID
-            | CLONE_CHILD_CLEARTID;
-        if flags & !FORK_ALLOWED != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let vfork = flags & CLONE_VFORK != 0;
-        let share_mm = flags & CLONE_VM != 0;
-        if share_mm && (stack >= crate::mm::USER_END || stack == 0 && !vfork) {
-            return Err(Errno::EINVAL);
-        }
+    const FORK_ALLOWED: usize = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_CLEAR_SIGHAND
+        | CLONE_SETTLS
+        | CLONE_VFORK
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_SETTID
+        | CLONE_CHILD_CLEARTID;
+    // Both decoders have already rejected unknown bits and conflicts.
+    let thread = flags & CLONE_THREAD != 0;
+    let allowed = if thread { THREAD_FLAGS } else { FORK_ALLOWED };
+    if flags & !allowed != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let vfork = flags & CLONE_VFORK != 0;
+    let share_mm = flags & CLONE_VM != 0;
+    if stack >= crate::mm::USER_END || share_mm && stack == 0 && !vfork {
+        return Err(Errno::EINVAL);
+    }
+    // Validate before allocating an identity. The child still rechecks the
+    // mapping on return to userspace and writes in its own (possibly CoW) Mm.
+    if flags & CLONE_CHILD_SETTID != 0
+        && !crate::mm::prepare_tid_word(&current_task().unwrap().mm(), child_tid)
+    {
+        return Err(Errno::EFAULT);
+    }
+    if !thread {
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
         let (vfork_completion, vfork_wait) = if vfork {
             let (completion, wait) = crate::task::VforkCompletion::register();
@@ -295,13 +310,6 @@ fn spawn_task(spec: SpawnSpec) -> SysResult {
             }
         }
         return Ok(child_pid);
-    }
-    if flags & GROUP != GROUP
-        || flags & !THREAD_FLAGS != 0
-        || stack == 0
-        || stack >= crate::mm::USER_END
-    {
-        return Err(Errno::EINVAL);
     }
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
