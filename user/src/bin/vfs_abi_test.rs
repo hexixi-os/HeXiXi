@@ -243,7 +243,21 @@ fn test_flock_release() {
     let independent = open_at(CWD, name, O_RDWR);
     assert!(independent >= 0);
     assert_eq!(syscall(32, [independent as usize, 2 | 4, 0, 0]), 0);
+    let alias = syscall(23, [independent as usize, 0, 0, 0]);
+    let other = open_at(CWD, name, O_RDWR);
+    assert!(alias >= 0 && other >= 0);
+    let flock = |fd: isize, mode: usize| syscall(32, [fd as usize, mode | 4, 0, 0]);
+    assert_eq!(flock(other, 1), -11);
+    assert_eq!(flock(other, 8), 0); // nonholder unlock must not remove the owner
+    assert_eq!(flock(other, 1), -11);
+    assert_eq!(flock(alias, 1), 0); // downgrade via dup
+    assert_eq!(flock(other, 1), 0);
+    assert_eq!(flock(alias, 2), -11);
+    assert_eq!(flock(other, 2), -11); // unsuccessful conversion kept both readers
+    assert_eq!(close(other as usize), 0);
+    assert_eq!(flock(alias, 2), 0);
     assert_eq!(close(independent as usize), 0);
+    assert_eq!(close(alias as usize), 0);
     let child = fork();
     assert!(child >= 0);
     if child == 0 {

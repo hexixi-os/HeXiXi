@@ -9,7 +9,7 @@ use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use crate::sync::IrqSpinLock;
 use crate::task::files::FilesId;
 use crate::task::{current_files, current_process, current_task, current_user_token};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use lazy_static::lazy_static;
@@ -59,9 +59,50 @@ impl InodeLockState {
     }
 }
 
+#[derive(Default)]
 struct FlockEntry {
-    holders: BTreeMap<usize, bool>, // ofd_key -> exclusive
-    waiters: HxWaitQueue,
+    // At most one exclusive holder. Only shared mode needs a collection.
+    exclusive: Option<usize>,
+    shared: BTreeSet<usize>,
+    waiters: Option<HxWaitQueue>,
+}
+
+impl FlockEntry {
+    fn try_grant(&mut self, me: usize, exclusive: bool) -> bool {
+        if matches!(self.exclusive, Some(owner) if owner != me) {
+            return false;
+        }
+        if exclusive {
+            if !self.shared.is_empty() && (self.shared.len() != 1 || !self.shared.remove(&me)) {
+                return false;
+            }
+            self.exclusive = Some(me);
+        } else {
+            self.exclusive = None;
+            self.shared.insert(me);
+        }
+        true
+    }
+}
+
+fn unlock_flock(key: (u64, u64), me: usize) {
+    let wake = {
+        let mut table = FLOCK_TABLE.lock();
+        let Some(entry) = table.get_mut(&key) else { return };
+        if entry.exclusive == Some(me) {
+            entry.exclusive = None;
+        } else if !entry.shared.remove(&me) {
+            return;
+        }
+        let wake = entry.waiters.take();
+        if entry.shared.is_empty() {
+            table.remove(&key);
+        }
+        wake
+    };
+    if let Some(queue) = wake {
+        queue.wake_all(PollEvents::all());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +147,17 @@ fn file_identity(file: &Arc<dyn OpenFile>) -> (u64, u64) {
     crate::fs::file_identity(file.as_ref()).unwrap_or((u64::MAX, ofd_key(file) as u64))
 }
 
+// An open description pins its inode. Resolve the identity once, outside
+// the map lock; concurrent first users and final drop must agree on the key.
+fn description_inode(file: &Arc<dyn OpenFile>) -> (u64, u64) {
+    let me = ofd_key(file);
+    if let Some(key) = FILE_EXTRA.lock().get(&me).and_then(|ex| ex.lock_inode) {
+        return key;
+    }
+    let key = file_identity(file);
+    *FILE_EXTRA.lock().entry(me).or_default().lock_inode.get_or_insert(key)
+}
+
 pub fn sys_flock(fd: usize, op: usize) -> SysResult {
     let file = match super::fs::file_by_fd(fd) {
         Ok(f) => f,
@@ -119,46 +171,32 @@ pub fn sys_flock(fd: usize, op: usize) -> SysResult {
     if !matches!(cmd, LOCK_SH | LOCK_EX | LOCK_UN) {
         return Err(Errno::EINVAL);
     }
-    let key = file_identity(&file);
+    let key = description_inode(&file);
     let me = ofd_key(&file);
     if cmd == LOCK_UN {
-        let mut table = FLOCK_TABLE.lock();
-        if let Some(entry) = table.get_mut(&key) {
-            if entry.holders.remove(&me).is_some() {
-                let wq = entry.waiters.clone();
-                if entry.holders.is_empty() {
-                    table.remove(&key);
-                }
-                drop(table);
-                wq.wake_all(PollEvents::all());
-            }
-        }
+        unlock_flock(key, me);
         return Ok(0);
     }
-    FILE_EXTRA.lock().entry(me).or_default().lock_inode = Some(key);
     let want_ex = cmd == LOCK_EX;
     loop {
         let mut table = FLOCK_TABLE.lock();
-        let entry = table.entry(key).or_insert_with(|| FlockEntry {
-            holders: BTreeMap::new(),
-            waiters: HxWaitQueue::new(),
-        });
-        let conflict = entry.holders.iter().any(|(&holder, &is_ex)| {
-            holder != me && (want_ex || is_ex)
-        });
-        if !conflict {
-            entry.holders.insert(me, want_ex);
-            let wq = entry.waiters.clone();
-            drop(table);
+        let entry = table.entry(key).or_default();
+        if entry.try_grant(me, want_ex) {
+            // Downgrading can admit other readers. All registrations are
+            // one-shot: detach this batch before letting new waiters in.
             if !want_ex {
-                wq.wake_all(PollEvents::all());
+                let wake = entry.waiters.take();
+                drop(table);
+                if let Some(queue) = wake {
+                    queue.wake_all(PollEvents::all());
+                }
             }
             return Ok(0);
         }
         if nonblock {
-            return Err(Errno::EAGAIN); // EWOULDBLOCK / EAGAIN
+            return Err(Errno::EAGAIN);
         }
-        let token = register_event(&entry.waiters);
+        let token = register_event(entry.waiters.get_or_insert_with(HxWaitQueue::new));
         drop(table);
         park_registered(alloc::vec![token], None)?;
     }
@@ -229,7 +267,7 @@ pub fn fcntl_getlk(_fd: usize, file: &Arc<dyn OpenFile>, arg: usize, ofd: bool) 
         Err(e) => return Err(e),
     };
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::Posix(current_files().id()) };
-    let key = file_identity(file);
+    let key = if ofd { description_inode(file) } else { file_identity(file) };
     let found = {
         let table = RECORD_LOCKS.lock();
         table.get(&key).and_then(|state| {
@@ -351,11 +389,7 @@ pub fn fcntl_setlk(fd: usize, file: &Arc<dyn OpenFile>, arg: usize, wait: bool, 
     let tid = current_task().unwrap().linux_tid();
     let files_id = current_files().id();
     let owner = if ofd { OwnerKey::Ofd(ofd_key(file)) } else { OwnerKey::Posix(files_id) };
-    let key = file_identity(file);
-
-    if ofd && l_type != F_UNLCK {
-        FILE_EXTRA.lock().entry(ofd_key(file)).or_default().lock_inode = Some(key);
-    }
+    let key = if ofd { description_inode(file) } else { file_identity(file) };
     if l_type == F_UNLCK {
         let mut table = RECORD_LOCKS.lock();
         if !ofd && !current_files().contains_description(fd, file) {
@@ -583,19 +617,7 @@ pub(crate) fn release_description(ofd: usize) {
     let key = FILE_EXTRA.lock().remove(&ofd).and_then(|state| state.lock_inode);
     let Some(key) = key else { return };
     release_records(key, OwnerKey::Ofd(ofd));
-    let wake = {
-        let mut table = FLOCK_TABLE.lock();
-        let Some(entry) = table.get_mut(&key) else { return };
-        if entry.holders.remove(&ofd).is_none() {
-            return;
-        }
-        let wake = entry.waiters.clone();
-        if entry.holders.is_empty() {
-            table.remove(&key);
-        }
-        wake
-    };
-    wake.wake_all(PollEvents::all());
+    unlock_flock(key, ofd);
 }
 
 pub(crate) fn clear_record_waiter(tid: usize) {
