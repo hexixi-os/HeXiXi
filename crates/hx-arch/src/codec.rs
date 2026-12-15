@@ -196,15 +196,25 @@ fn write_word(bytes: &mut [u8], offset: usize, value: usize) {
     bytes[offset..offset + core::mem::size_of::<usize>()].copy_from_slice(&value.to_ne_bytes());
 }
 
-pub fn rv64_encode_mcontext(pc: usize, x: &[usize; 32], dst: &mut [u8]) {
+pub fn rv64_encode_mcontext(
+    pc: usize, x: &[usize; 32], f: &[usize; 32], fcsr: usize, dst: &mut [u8],
+) {
     assert!(dst.len() >= RV64_MCONTEXT_SIZE);
     write_word(dst, 0, pc);
     for i in 1..32 {
         write_word(dst, i * 8, x[i]);
     }
+    // Linux __riscv_d_ext_state starts after pc and x1..x31.
+    dst[256..RV64_MCONTEXT_SIZE].fill(0);
+    for i in 0..32 {
+        write_word(dst, 256 + i * 8, f[i]);
+    }
+    write_word(dst, 512, fcsr & 0xff);
 }
 
-pub fn rv64_decode_mcontext(src: &[u8], pc: &mut usize, x: &mut [usize; 32]) -> SysResult<()> {
+pub fn rv64_decode_mcontext(
+    src: &[u8], pc: &mut usize, x: &mut [usize; 32], f: &mut [usize; 32], fcsr: &mut usize,
+) -> SysResult<()> {
     if src.len() < RV64_MCONTEXT_SIZE {
         return Err(Errno::EINVAL);
     }
@@ -212,6 +222,10 @@ pub fn rv64_decode_mcontext(src: &[u8], pc: &mut usize, x: &mut [usize; 32]) -> 
     for i in 1..32 {
         x[i] = read_word(src, i * 8);
     }
+    for i in 0..32 {
+        f[i] = read_word(src, 256 + i * 8);
+    }
+    *fcsr = read_word(src, 512) & 0xff;
     Ok(())
 }
 
@@ -375,18 +389,24 @@ mod tests {
         for i in 1..32 {
             gprs[i] = 0x1000 + i;
         }
-        let mut rv_buf = [0u8; RV64_MCONTEXT_SIZE];
-        rv64_encode_mcontext(0xdead_beef, &gprs, &mut rv_buf);
-        let mut rv_pc = 0;
-        let mut rv_x = [0usize; 32];
-        rv64_decode_mcontext(&rv_buf, &mut rv_pc, &mut rv_x).unwrap();
-        assert_eq!(rv_pc, 0xdead_beef);
-        assert_eq!(rv_x, gprs);
-
         let mut fprs = [0usize; 32];
         for i in 0..32 {
             fprs[i] = 0x2000 + i;
         }
+        let mut rv_buf = [0u8; RV64_MCONTEXT_SIZE];
+        rv64_encode_mcontext(0xdead_beef, &gprs, &fprs, 0x43, &mut rv_buf);
+        let mut rv_pc = 0;
+        let mut rv_x = [0usize; 32];
+        let mut rv_f = [0; 32];
+        let mut rv_fcsr = 0;
+        assert_eq!(rv_buf[512], 0x43);
+        rv_buf[513] = 0xff;
+        rv64_decode_mcontext(&rv_buf, &mut rv_pc, &mut rv_x, &mut rv_f, &mut rv_fcsr).unwrap();
+        assert_eq!(rv_f, fprs);
+        assert_eq!(rv_fcsr, 0x43);
+        assert_eq!(rv_pc, 0xdead_beef);
+        assert_eq!(rv_x, gprs);
+
         let mut la_buf = [0u8; LA64_MCONTEXT_SIZE];
         la64_encode_mcontext(0xcafe_babe, &gprs, &fprs, 0x5a, 0x1234_5678, &mut la_buf);
         let mut la_pc = 0;

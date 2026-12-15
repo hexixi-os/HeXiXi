@@ -75,6 +75,8 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'sighand-invalid-flags-ok' "$log" ||
    ! grep -aqF 'sighand-cross-group-clone-ok' "$log" ||
    ! grep -aqF 'sighand-cross-group-clone3-ok' "$log" ||
+   ! grep -aqF 'fp-fork-switch-signal-ok' "$log" ||
+   ! grep -aqF 'fp-exec-reset-ok' "$log" ||
    ! grep -aqF 'sighand-cross-page-ok' "$log" ||
    ! grep -aqF 'sighand-private-copy-clear-ok' "$log" ||
    ! grep -aqF 'sighand-exec-detaches-ok' "$log" ||

@@ -5,6 +5,9 @@
 extern crate user_lib;
 extern crate alloc;
 
+#[path = "process_fork_abi/fp.rs"]
+mod fp;
+
 #[path = "process_fork_abi/shared_vm.rs"]
 mod shared_vm;
 
@@ -204,6 +207,10 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         wait_reap::run_as_init();
         return 0;
     }
+    if args.get(1) == Some(&"fp-new-image") {
+        fp::new_image();
+        return 0;
+    }
     if args.get(1) == Some(&"clone-new-image") {
         clone_exit::new_image();
     }
@@ -234,6 +241,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
         exec_handoff::check_convergence(args);
         return 0;
     }
+    fp::run();
     clone_exit::run();
     let fd = open("/dev/null\0", 0);
     assert!(fd >= 0);

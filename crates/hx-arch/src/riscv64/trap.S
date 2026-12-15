@@ -5,6 +5,15 @@
 .macro LOAD_GP n
     ld x\n, \n*8(sp)
 .endm
+.macro SAVE_FP n
+    # Pinned LLVM loses +d when assembling global_asm under release LTO.
+    # fsd fN, offset(sp), S-type STORE-FP, funct3=011
+    .insn s 0x27, 3, f\n, (38+\n)*8(sp)
+.endm
+.macro LOAD_FP n
+    # fld fN, offset(sp), I-type LOAD-FP, funct3=011
+    .insn i 0x07, 3, f\n, sp, (38+\n)*8
+.endm
     .section .text.trampoline
     .globl __alltraps
     .globl __restore
@@ -32,6 +41,14 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
+    # RV64GC: save before scheduling, not just on syscalls that fork.
+    .set n, 0
+    .rept 32
+        SAVE_FP %n
+        .set n, n+1
+    .endr
+    csrr t2, 0x003
+    sd t2, 70*8(sp)
     # load kernel_satp into t0
     ld t0, 34*8(sp)
     # load trap_handler into t1
@@ -59,6 +76,14 @@ __restore:
     ld t1, 33*8(sp)
     csrw sstatus, t0
     csrw sepc, t1
+    # sstatus now enables FP. Never expose a previous task's registers.
+    .set n, 0
+    .rept 32
+        LOAD_FP %n
+        .set n, n+1
+    .endr
+    ld t2, 70*8(sp)
+    csrw 0x003, t2
     # restore general purpose registers except x0/sp/tp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

@@ -11,7 +11,12 @@ pub struct TrapContext {
     pub kernel_sp: usize,
     pub trap_handler: usize,
     pub kernel_hart: usize,
+    pub f: [usize; 32],
+    pub fcsr: usize,
 }
+
+// trap.S uses slots 38..=69 for f0..f31 and slot 70 for fcsr.
+const _: () = assert!(core::mem::size_of::<TrapContext>() == 71 * 8);
 
 impl TrapFrameOps for TrapContext {
     impl_trap_frame_ops!(sp: 2, ra: 1, tp: 4, fp: 8, a0: 10, syscall: 17);
@@ -31,6 +36,8 @@ impl TrapFrameOps for TrapContext {
             kernel_sp,
             trap_handler: trap_entry,
             kernel_hart: 0,
+            f: [0; 32],
+            fcsr: 0,
         };
         cx.set_sp(sp);
         cx
