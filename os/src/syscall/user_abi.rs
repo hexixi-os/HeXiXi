@@ -1,8 +1,8 @@
 use crate::mm::{translated_byte_buffer, MapPermission, UserBuffer};
 use core::{mem::size_of, slice};
 use hx_abi::{
-    EpollEvent, Errno, Flock, ITimerSpec, ITimerVal, IoVec, Rusage, Stat, StatFs, Statx, SysInfo,
-    SysResult, Timespec, Timeval, UtsName,
+    EpollEvent, Errno, Flock, ITimerSpec, ITimerVal, IoVec, Rusage, SignalAction, Stat, StatFs,
+    Statx, SysInfo, SysResult, Timespec, Timeval, UtsName,
 };
 
 /// A native-endian ABI value containing only initialized integer bytes.
@@ -17,8 +17,8 @@ macro_rules! abi_values {
 }
 
 abi_values!(
-    EpollEvent, Flock, IoVec, ITimerSpec, ITimerVal, Rusage, Stat, StatFs, Statx, SysInfo,
-    Timespec, Timeval, UtsName,
+    EpollEvent, Flock, IoVec, ITimerSpec, ITimerVal, Rusage, SignalAction, Stat, StatFs, Statx,
+    SysInfo, Timespec, Timeval, UtsName,
 );
 
 pub(super) fn read_abi<T: AbiValue>(token: usize, ptr: *const u8) -> SysResult<T> {

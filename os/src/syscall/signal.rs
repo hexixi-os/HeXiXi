@@ -1,9 +1,10 @@
 use crate::sync::{wait_for_event, PollEvents};
 use hx_abi::SysResult;
-use super::user_abi::{read_abi, write_abi};
+use super::user_abi::{abi_bytes, read_abi, write_abi};
 use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
 use crate::mm::{
-    try_read_user, try_write_user, MapPermission, MemorySet, UserValue, VirtAddr,
+    translated_byte_buffer, try_read_user, try_write_user, MapPermission, MemorySet, UserBuffer,
+    VirtAddr,
 };
 use crate::sync::IrqSpinLock;
 use crate::task::{
@@ -29,23 +30,6 @@ const SA_RESETHAND: usize = 0x80000000;
 pub const SIGSTUB_VA: usize = 0x00FF_E000;
 /// Upper end of the signal VA reservation in the ELF loader.
 pub const SIGCTX_VA: usize = 0x00FF_F000;
-
-// The ABI is three aligned integer fields. A shared mapping may change between fields.
-unsafe impl UserValue for SignalAction {
-    unsafe fn load(src: *const Self) -> Self {
-        Self {
-            handler: usize::load(core::ptr::addr_of!((*src).handler)),
-            flags: usize::load(core::ptr::addr_of!((*src).flags)),
-            mask: u64::load(core::ptr::addr_of!((*src).mask)),
-        }
-    }
-
-    unsafe fn store(dst: *mut Self, value: Self) {
-        usize::store(core::ptr::addr_of_mut!((*dst).handler), value.handler);
-        usize::store(core::ptr::addr_of_mut!((*dst).flags), value.flags);
-        u64::store(core::ptr::addr_of_mut!((*dst).mask), value.mask);
-    }
-}
 
 fn signal_bit(signo: usize) -> u64 {
     1u64 << (signo - 1)
@@ -231,22 +215,31 @@ pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> Sy
     let action = if act == 0 {
         None
     } else {
-        match try_read_user(token, act as *const SignalAction) {
-            Some(action) => Some(action),
-            None => return Err(Errno::EFAULT),
-        }
+        // The three-word record may straddle two valid user pages.
+        Some(read_abi::<SignalAction>(token, act as *const u8)?)
+    };
+    // Validate and retain output pages before changing the disposition. No
+    // faulting user access while the process lock is held.
+    let output = if old == 0 {
+        None
+    } else {
+        let bytes = translated_byte_buffer(
+            token, old as *const u8, core::mem::size_of::<SignalAction>(), MapPermission::W,
+        )
+        .ok_or(Errno::EFAULT)?;
+        Some(UserBuffer::new(bytes))
     };
     let process = current_process();
     let previous = process.inner_exclusive_access().signal_actions[signo - 1];
-    if old != 0 && try_write_user(token, old as *mut SignalAction, previous).is_none() {
-        return Err(Errno::EFAULT);
-    }
     if let Some(action) = action {
         let mut inner = process.inner_exclusive_access();
         inner.signal_actions[signo - 1] = action;
         if action.handler == 1 || (action.handler == 0 && matches!(signo, 17 | 23 | 28)) {
             discard_pending(&mut inner, signo);
         }
+    }
+    if let Some(output) = output {
+        output.copy_from(abi_bytes(&previous));
     }
     Ok(0)
 }
