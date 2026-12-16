@@ -20,6 +20,9 @@ pub(crate) enum IoClass {
     Background,
 }
 
+pub(crate) const FOREGROUND_MAX_REQUEST: usize = 64 * 1024;
+pub(crate) const BACKGROUND_MAX_REQUEST: usize = 16 * 1024;
+
 impl IoClass {
     pub(crate) const fn from_sched_policy(policy: u32) -> Self {
         if matches!(policy, SCHED_BATCH | SCHED_IDLE) {
@@ -34,12 +37,29 @@ impl IoClass {
     }
 }
 
+/// Largest single device request for a class. Large requests are split
+/// by the block layer so a bulk background transfer cannot monopolize a
+/// hardware descriptor or delay a short foreground request.
+pub(crate) const fn max_request_bytes(class: IoClass) -> usize {
+    if class.is_background() {
+        BACKGROUND_MAX_REQUEST
+    } else {
+        FOREGROUND_MAX_REQUEST
+    }
+}
+
 /// Reads the current task's scheduling policy; boot/kernel contexts without a
 /// task are treated as foreground so bring-up I/O is never throttled.
+#[cfg(target_os = "none")]
 pub(crate) fn current_io_class() -> IoClass {
     crate::task::current_task()
         .map(|task| IoClass::from_sched_policy(task.inner_exclusive_access().sched.policy))
         .unwrap_or(IoClass::Normal)
+}
+
+#[cfg(not(target_os = "none"))]
+pub(crate) fn current_io_class() -> IoClass {
+    IoClass::Normal
 }
 
 static FOREGROUND_REQUESTS: AtomicUsize = AtomicUsize::new(0);

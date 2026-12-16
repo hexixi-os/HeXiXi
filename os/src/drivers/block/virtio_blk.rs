@@ -2,7 +2,7 @@
 
 use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
 use crate::drivers::virtio_hal::{direct_dma_address, VirtioHal};
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ptr::NonNull,
@@ -23,6 +23,7 @@ use virtio_drivers::transport::pci::PciTransport as BlockTransport;
 use virtio_drivers::transport::{mmio::MmioTransport, DeviceStatus};
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+const FRONT_PER_BACK: usize = 4;
 type Driver = VirtIOBlk<VirtioHal, BlockTransport>;
 
 #[cfg(target_arch = "riscv64")]
@@ -113,6 +114,16 @@ struct InFlight {
     background: bool,
 }
 
+// A request waiting in the software scheduler. Its caller remains blocked
+// with the buffer borrowed, so the direct-mapped DmaData stays valid.
+struct Pending {
+    request: Arc<Request>,
+    sector: usize,
+    data: DmaData,
+    class: IoClass,
+    throttled: bool,
+}
+
 struct Queue {
     driver: Option<Driver>,
     in_flight: Vec<Option<InFlight>>,
@@ -122,11 +133,96 @@ struct Queue {
     // rest for foreground requests.
     background_limit: usize,
     background_in_flight: usize,
+    pending_front: VecDeque<Pending>,
+    pending_back: VecDeque<Pending>,
+    front_streak: usize,
 }
 
 // The driver owns global DMA rings. Software either holds the queue lock or
 // owns the empty driver during FLUSH. submit_and_wait pins all token buffers.
 unsafe impl Send for Queue {}
+
+/// Submit queued requests according to class priority. The hardware ring is a
+/// FIFO, so class ordering must happen here, before `*_blocks_nb`. Front
+/// requests take priority while at least one background request per
+/// FRONT_PER_BACK is admitted when a background slot is available.
+fn pump_locked(queue: &mut Queue) {
+    if queue.flushing || queue.driver.is_none() {
+        return;
+    }
+    loop {
+        let background_limited = queue.background_in_flight >= queue.background_limit;
+        if background_limited {
+            if let Some(pending) = queue.pending_back.front_mut() {
+                if !pending.throttled {
+                    pending.throttled = true;
+                    qos::record_background_throttled();
+                }
+            }
+        }
+        let front_ready = !queue.pending_front.is_empty();
+        let back_ready = !queue.pending_back.is_empty() && !background_limited;
+        if !front_ready && !back_ready {
+            break;
+        }
+        let choose_back = if !front_ready {
+            true
+        } else if !back_ready {
+            false
+        } else {
+            queue.front_streak >= FRONT_PER_BACK
+        };
+        let pending = if choose_back {
+            queue.pending_back.pop_front().unwrap()
+        } else {
+            queue.pending_front.pop_front().unwrap()
+        };
+        let background = pending.class.is_background();
+        let class = pending.class;
+        let result = unsafe {
+            let driver = queue.driver.as_mut().unwrap();
+            let req = &mut *pending.request.req.get();
+            let resp = &mut *pending.request.resp.get();
+            match pending.data {
+                DmaData::Read(mut buf) => {
+                    driver.read_blocks_nb(pending.sector, req, buf.as_mut(), resp)
+                }
+                DmaData::Write(buf) => {
+                    driver.write_blocks_nb(pending.sector, req, buf.as_ref(), resp)
+                }
+            }
+        };
+        match result {
+            Ok(token) => {
+                queue.in_flight[usize::from(token)] = Some(InFlight {
+                    request: pending.request,
+                    data: pending.data,
+                    background,
+                });
+                queue.pending += 1;
+                if background {
+                    queue.background_in_flight += 1;
+                    queue.front_streak = 0;
+                } else {
+                    queue.front_streak = queue.front_streak.saturating_add(1);
+                }
+                qos::record_block_request(class);
+            }
+            Err(Error::QueueFull) => {
+                if background {
+                    queue.pending_back.push_front(pending);
+                } else {
+                    queue.pending_front.push_front(pending);
+                }
+                break;
+            }
+            Err(err) => {
+                *pending.request.result.lock() = Some(Err(err));
+                pending.request.waiters.wake_one(PollEvents::IN);
+            }
+        }
+    }
+}
 
 pub struct VirtIOBlock {
     queue: IrqSpinLock<Queue>, // Level 5
@@ -161,6 +257,9 @@ impl VirtIOBlock {
                 flushing: false,
                 background_limit,
                 background_in_flight: 0,
+                pending_front: VecDeque::with_capacity(queue_size),
+                pending_back: VecDeque::with_capacity(queue_size),
+                front_streak: 0,
             }, 5, "VirtIO block queue"),
             progress: AtomicUsize::new(0),
             queue_waiters: WaitQueue::new(),
@@ -182,14 +281,7 @@ impl VirtIOBlock {
 
     fn service_queue(&self, interrupt: bool) {
         let mut queue = self.queue.lock();
-        let Queue {
-            driver,
-            in_flight,
-            pending,
-            background_in_flight,
-            ..
-        } = &mut *queue;
-        let Some(driver) = driver else {
+        if queue.driver.is_none() {
             // virtio-drivers 0.7 only offers synchronous FLUSH. Its owner has taken
             // the empty queue out of the lock, so just acknowledge its MMIO IRQ.
             #[cfg(target_arch = "riscv64")]
@@ -203,40 +295,57 @@ impl VirtIOBlock {
                 }
             }
             return;
-        };
-        if !interrupt && driver.peek_used().is_none() {
+        }
+        let has_used = queue.driver.as_mut().unwrap().peek_used().is_some();
+        if !interrupt && !has_used {
+            if !queue.flushing {
+                pump_locked(&mut queue);
+            }
             return;
         }
-        driver.ack_interrupt();
-        let before = *pending;
-        while let Some(token) = driver.peek_used() {
-            let InFlight { request, data, background } = in_flight[usize::from(token)]
-                .take()
-                .expect("VirtIO used an unsubmitted block token");
-            // The used ring transfers ownership back to the driver. The buffers are
-            // identical to submission and directly mapped, so unshare cannot copy.
-            let result = unsafe {
-                let req = &*request.req.get();
-                let resp = &mut *request.resp.get();
-                match data {
-                    DmaData::Read(mut buf) => {
-                        driver.complete_read_blocks(token, req, buf.as_mut(), resp)
+        let mut completed = 0usize;
+        {
+            let Queue {
+                driver,
+                in_flight,
+                pending,
+                background_in_flight,
+                ..
+            } = &mut *queue;
+            let driver = driver.as_mut().unwrap();
+            driver.ack_interrupt();
+            while let Some(token) = driver.peek_used() {
+                let InFlight { request, data, background } = in_flight[usize::from(token)]
+                    .take()
+                    .expect("VirtIO used an unsubmitted block token");
+                // The used ring transfers ownership back to the driver. The buffers are
+                // identical to submission and directly mapped, so unshare cannot copy.
+                let result = unsafe {
+                    let req = &*request.req.get();
+                    let resp = &mut *request.resp.get();
+                    match data {
+                        DmaData::Read(mut buf) => {
+                            driver.complete_read_blocks(token, req, buf.as_mut(), resp)
+                        }
+                        DmaData::Write(buf) => {
+                            driver.complete_write_blocks(token, req, buf.as_ref(), resp)
+                        }
                     }
-                    DmaData::Write(buf) => {
-                        driver.complete_write_blocks(token, req, buf.as_ref(), resp)
-                    }
+                };
+                *pending -= 1;
+                if background {
+                    *background_in_flight = (*background_in_flight).saturating_sub(1);
                 }
-            };
-            *pending -= 1;
-            if background {
-                *background_in_flight = (*background_in_flight).saturating_sub(1);
+                *request.result.lock() = Some(result);
+                request.waiters.wake_one(PollEvents::IN);
+                completed += 1;
             }
-            *request.result.lock() = Some(result);
-            request.waiters.wake_one(PollEvents::IN);
         }
-        let freed = before != *pending;
+        if !queue.flushing {
+            pump_locked(&mut queue);
+        }
         drop(queue);
-        if freed {
+        if completed > 0 {
             self.notify_progress();
         }
     }
@@ -275,62 +384,78 @@ impl VirtIOBlock {
             result: IrqSpinLock::new_leveled(None, 5, "VirtIO block request"),
             waiters: WaitQueue::new(),
         });
-        let background = class.is_background();
+        let mut enqueued = false;
         loop {
             let generation = self.progress.load(Ordering::Acquire);
-            let mut class_throttled = false;
-            let result = {
+            {
                 let mut queue = self.queue.lock();
-                if queue.flushing {
-                    Err(Error::QueueFull)
-                } else if background
-                    && queue.background_in_flight >= queue.background_limit
-                {
-                    class_throttled = true;
-                    Err(Error::QueueFull)
-                } else {
-                    let driver = queue.driver.as_mut().unwrap();
-                    let req = &mut *request.req.get();
-                    let resp = &mut *request.resp.get();
-                    match data {
-                        DmaData::Read(mut buf) => {
-                            driver.read_blocks_nb(sector, req, buf.as_mut(), resp)
-                        }
-                        DmaData::Write(buf) => {
-                            driver.write_blocks_nb(sector, req, buf.as_ref(), resp)
-                        }
+                if !enqueued {
+                    if queue.flushing {
+                        drop(queue);
+                        self.wait_for_progress(generation);
+                        continue;
                     }
-                    .map(|token| {
-                        queue.in_flight[usize::from(token)] = Some(InFlight {
-                            request: request.clone(),
-                            data,
-                            background,
-                        });
-                        queue.pending += 1;
-                        if background {
-                            queue.background_in_flight += 1;
-                        }
-                    })
+                    let pending = Pending {
+                        request: Arc::clone(&request),
+                        sector,
+                        data,
+                        class,
+                        throttled: false,
+                    };
+                    if class.is_background() {
+                        queue.pending_back.push_back(pending);
+                    } else {
+                        queue.pending_front.push_back(pending);
+                    }
+                    enqueued = true;
                 }
-            };
-            if class_throttled {
-                qos::record_background_throttled();
+                pump_locked(&mut queue);
             }
-            match result {
-                Ok(()) => {
-                    qos::record_block_request(class);
-                    break;
-                }
-                Err(Error::QueueFull) => self.wait_for_progress(generation),
-                Err(err) => return Err(block_errno(err)),
+            if request.result.lock().is_some() {
+                break;
+            }
+            self.wait_for(&request.waiters, || request.result.lock().is_some());
+            if request.result.lock().is_some() {
+                break;
             }
         }
-
-        // Even a fatal signal cannot release the buffer while the device owns it.
-        self.wait_for(&request.waiters, || request.result.lock().is_some());
         let result = request.result.lock().take().unwrap();
         result.map_err(block_errno)
     }
+
+    fn read_chunk(&self, sector: usize, buf: &mut [u8], class: IoClass) -> SysResult<()> {
+        let ptr = NonNull::from(&mut *buf);
+        if direct_dma_address(ptr).is_some() {
+            return unsafe { self.submit_and_wait(sector, DmaData::Read(ptr), class) };
+        }
+        // Stage non-linear buffers in task context so IRQ completion stays bounded.
+        let mut bounce = vec![0; buf.len()];
+        unsafe {
+            self.submit_and_wait(
+                sector,
+                DmaData::Read(NonNull::from(bounce.as_mut_slice())),
+                class,
+            )?;
+        }
+        buf.copy_from_slice(&bounce);
+        Ok(())
+    }
+
+    fn write_chunk(&self, sector: usize, buf: &[u8], class: IoClass) -> SysResult<()> {
+        let ptr = NonNull::from(buf);
+        if direct_dma_address(ptr).is_some() {
+            return unsafe { self.submit_and_wait(sector, DmaData::Write(ptr), class) };
+        }
+        let bounce = buf.to_vec();
+        unsafe {
+            self.submit_and_wait(
+                sector,
+                DmaData::Write(NonNull::from(bounce.as_slice())),
+                class,
+            )
+        }
+    }
+
 }
 
 impl BlockDevice for VirtIOBlock {
@@ -349,20 +474,14 @@ impl BlockDevice for VirtIOBlock {
     fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()> {
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
         let class = qos::current_io_class();
-        let ptr = NonNull::from(&mut *buf);
-        if direct_dma_address(ptr).is_some() {
-            return unsafe { self.submit_and_wait(start_block as usize, DmaData::Read(ptr), class) };
+        let max_bytes = qos::max_request_bytes(class);
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let len = (buf.len() - offset).min(max_bytes);
+            let sector = (start_block + (offset / SECTOR_SIZE) as u64) as usize;
+            self.read_chunk(sector, &mut buf[offset..offset + len], class)?;
+            offset += len;
         }
-        // Stage non-linear buffers in task context so IRQ completion stays bounded.
-        let mut bounce = vec![0; buf.len()];
-        unsafe {
-            self.submit_and_wait(
-                start_block as usize,
-                DmaData::Read(NonNull::from(bounce.as_mut_slice())),
-                class,
-            )?;
-        }
-        buf.copy_from_slice(&bounce);
         Ok(())
     }
 
@@ -372,18 +491,15 @@ impl BlockDevice for VirtIOBlock {
         }
         validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity)?;
         let class = qos::current_io_class();
-        let ptr = NonNull::from(buf);
-        if direct_dma_address(ptr).is_some() {
-            return unsafe { self.submit_and_wait(start_block as usize, DmaData::Write(ptr), class) };
+        let max_bytes = qos::max_request_bytes(class);
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let len = (buf.len() - offset).min(max_bytes);
+            let sector = (start_block + (offset / SECTOR_SIZE) as u64) as usize;
+            self.write_chunk(sector, &buf[offset..offset + len], class)?;
+            offset += len;
         }
-        let bounce = buf.to_vec();
-        unsafe {
-            self.submit_and_wait(
-                start_block as usize,
-                DmaData::Write(NonNull::from(bounce.as_slice())),
-                class,
-            )
-        }
+        Ok(())
     }
 
     fn flush(&self) -> SysResult<()> {
@@ -420,6 +536,7 @@ impl BlockDevice for VirtIOBlock {
             driver.ack_interrupt();
             queue.driver = Some(driver);
             queue.flushing = false;
+            pump_locked(&mut queue);
         }
         self.notify_progress();
         result.map_err(block_errno)
