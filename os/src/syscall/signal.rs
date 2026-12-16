@@ -24,7 +24,6 @@ const SA_SIGINFO: usize = 4;
 const SA_ONSTACK: usize = 0x08000000;
 const SA_RESTART: usize = 0x10000000;
 const SA_NODEFER: usize = 0x40000000;
-const SA_RESETHAND: usize = 0x80000000;
 
 /// 可执行的信号返回 stub 页（li a7,139; ecall; j .）
 pub const SIGSTUB_VA: usize = 0x00FF_E000;
@@ -230,14 +229,22 @@ pub fn sys_rt_sigaction(signo: usize, act: usize, old: usize, size: usize) -> Sy
         Some(UserBuffer::new(bytes))
     };
     let process = current_process();
-    let previous = process.inner_exclusive_access().signal_actions[signo - 1];
-    if let Some(action) = action {
+    let previous = {
         let mut inner = process.inner_exclusive_access();
-        inner.signal_actions[signo - 1] = action;
-        if action.handler == 1 || (action.handler == 0 && matches!(signo, 17 | 23 | 28)) {
-            discard_pending(&mut inner, signo);
+        let table = inner.sighand().unwrap();
+        match action {
+            None => table.action(signo),
+            Some(action) => {
+                let previous = table.replace(signo, action);
+                // Only this group's pending queues are affected; the table
+                // does not own (or walk) the pending queues of other groups.
+                if action.handler == 1 || (action.handler == 0 && matches!(signo, 17 | 23 | 28)) {
+                    discard_pending(&mut inner, signo);
+                }
+                previous
+            }
         }
-    }
+    };
     if let Some(output) = output {
         output.copy_from(abi_bytes(&previous));
     }
@@ -477,8 +484,12 @@ fn wake_signal_fd_readers(inner: &ProcessControlBlockInner, signo: usize) {
 }
 
 pub(crate) fn queue_process_signal(inner: &mut ProcessControlBlockInner, info: SignalInfo) {
-    let action = inner.signal_actions[info.signo - 1];
-    if action.handler == 1 {
+    let action = inner.signal_action(info.signo);
+    enqueue_process_signal(inner, info, action);
+}
+
+fn enqueue_process_signal(inner: &mut ProcessControlBlockInner, info: SignalInfo, action: SignalAction) {
+    if inner.is_zombie || action.handler == 1 {
         return;
     }
     let _ = enqueue(&mut inner.signal_pending, &mut inner.signal_info, info,
@@ -518,9 +529,12 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
     if let Some(parent) = parent {
         let waiters = {
             let mut inner = parent.inner_exclusive_access();
-            if inner.signal_actions[16].flags & SA_NOCLDSTOP == 0 {
+            let action = inner.signal_action(17);
+            if action.flags & SA_NOCLDSTOP == 0 {
                 let code = if stopped { 5 } else { 6 }; // CLD_STOPPED / CLD_CONTINUED
-                queue_process_signal(&mut inner, SignalInfo::child(process.getpid(), code, signo as i32));
+                // A peer in another group can write this table at any time.
+                // Use one disposition for both the flags and handler decision.
+                enqueue_process_signal(&mut inner, SignalInfo::child(process.getpid(), code, signo as i32), action);
             }
             inner.child_waiters.clone()
         };
@@ -530,7 +544,7 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
 
 fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>>, info: SignalInfo) -> SysResult<()> {
     let signo = info.signo;
-    if signo == 0 {
+    if signo == 0 || process.inner_exclusive_access().is_zombie {
         return Ok(());
     }
     match signo {
@@ -554,7 +568,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
     }
     let mut inner = process.inner_exclusive_access();
     if let Some(task) = target.filter(|_| signo != 9) {
-        let action = inner.signal_actions[signo - 1];
+        let action = inner.signal_action(signo);
         if action.handler == 1 {
             return Ok(());
         }
@@ -582,7 +596,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
 
 pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, pid: usize, uid: u32) {
     if process.getpid() == crate::task::IDLE_PID && signo > 0 && signo <= 64 {
-        if process.inner_exclusive_access().signal_actions[signo - 1].handler == 0 {
+        if process.inner_exclusive_access().signal_action(signo).handler == 0 {
             return;
         }
     }
@@ -711,12 +725,13 @@ pub(crate) fn queue_current(signo: usize) {
 pub(crate) fn queue_fault(signo: usize, code: i32, address: usize) {
     let process = current_process();
     let task = current_task().unwrap();
-    let mut process_inner = process.inner_exclusive_access();
+    let process_inner = process.inner_exclusive_access();
+    let bit = signal_bit(signo);
+    let blocked = task.inner_exclusive_access().signal_mask & bit != 0;
+    let force_default = process_inner.sighand().unwrap().force_default(signo, blocked);
     let mut inner = task.inner_exclusive_access();
     let thread = &mut *inner;
-    let bit = signal_bit(signo);
-    if process_inner.signal_actions[signo - 1].handler == 1 || thread.signal_mask & bit != 0 {
-        process_inner.signal_actions[signo - 1] = SignalAction::default();
+    if force_default {
         thread.signal_mask &= !bit;
     }
     let _ = enqueue(
@@ -748,15 +763,9 @@ pub(crate) fn interrupts_wait(task: &Arc<TaskControlBlock>, now_ms: usize) -> bo
     if process_inner.cpu_hard_deadline_us != 0 && process_inner.cpu_hard_deadline_us <= now_us {
         pending |= signal_bit(9);
     }
-    let mut ready = pending & !inner.signal_mask;
-    while ready != 0 {
-        let index = ready.trailing_zeros() as usize;
-        ready &= ready - 1;
-        if interrupts_for_action(process_inner.signal_actions[index], index + 1) {
-            return true;
-        }
-    }
-    false
+    let ready = pending & !inner.signal_mask;
+    drop(inner);
+    process_inner.sighand().and_then(|table| table.first_matching(ready, interrupts_for_action)).is_some()
 }
 
 fn interrupts_for_action(action: SignalAction, signo: usize) -> bool {
@@ -769,17 +778,13 @@ pub(crate) fn check_fatal_current() {
         let task = current_task().unwrap();
         let inner = process.inner_exclusive_access();
         let thread = task.inner_exclusive_access();
-        let mut pending = (thread.pending_signals | inner.signal_pending) & !thread.signal_mask;
-        let mut fatal = inner.group_exit.map(|_| 9);
-        while pending != 0 {
-            let index = pending.trailing_zeros() as usize;
-            pending &= pending - 1;
-            if inner.signal_actions[index].handler == 0 && terminating_default(index + 1) {
-                fatal = Some(index + 1);
-                break;
-            }
-        }
-        fatal
+        let pending = (thread.pending_signals | inner.signal_pending) & !thread.signal_mask;
+        drop(thread);
+        inner.group_exit.map(|_| 9).or_else(|| {
+            inner.sighand().and_then(|table| table.first_matching(pending, |action, signo| {
+                action.handler == 0 && terminating_default(signo)
+            }))
+        })
     };
     if let Some(signo) = fatal {
         crate::task::exit_current_by_signal(signo as i32);
@@ -897,19 +902,17 @@ pub(crate) fn deliver_signal(restart: Option<Restart>) -> bool {
             if let Some(restart) = restart { restart.apply(); }
             return !process_inner.signals.is_empty();
         };
-        let action = process_inner.signal_actions[info.signo - 1];
+        drop(thread);
+        let action = process_inner.sighand().unwrap().take_for_delivery(info.signo);
         let restore_mask = if action.handler > 1 {
+            let mut thread = task.inner_exclusive_access();
             let base_mask = thread.saved_signal_mask.take().unwrap_or(active_mask);
             let self_mask = if action.flags & SA_NODEFER == 0 { signal_bit(info.signo) } else { 0 };
             thread.signal_mask = (active_mask | action.mask | self_mask) & !UNBLOCKABLE;
-            if action.flags & SA_RESETHAND != 0 {
-                process_inner.signal_actions[info.signo - 1].handler = 0;
-            }
             base_mask
         } else {
             active_mask
         };
-        drop(thread);
         drop(process_inner);
         drop(task);
         if action.handler == 0 && matches!(info.signo, 19..=22) {

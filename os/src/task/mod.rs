@@ -1,6 +1,7 @@
 mod context;
 pub(crate) mod files;
 mod fs_context;
+mod sighand;
 mod id;
 mod manager;
 mod process;
@@ -201,12 +202,14 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.is_zombie = true;
         process_inner.signal_pending = 0;
         process_inner.signal_info.clear();
+        let sighand = process_inner.sighand.take();
         // record exit code of main process
         process_inner.wait_status = wait_status;
         // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
         let exit_signal = process_inner.exit_signal;
         let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
         drop(process_inner);
+        drop(sighand);
 
         if let Some(parent) = parent_proc {
             let (code, status) = if wait_status & 0x7f == 0 {
@@ -371,11 +374,8 @@ pub fn check_kill_current() {
 
 /// 当前进程是否给 signo 注册了真的用户 handler（不是 SIG_DFL/SIG_IGN）
 pub fn current_has_handler(signo: usize) -> bool {
-    current_process()
-        .inner_exclusive_access()
-        .signal_actions
-        .get(signo.wrapping_sub(1))
-        .map_or(false, |action| action.handler > 1)
+    (1..=64).contains(&signo)
+        && current_process().inner_exclusive_access().signal_action(signo).handler > 1
 }
 
 pub fn check_signals_of_current() -> Option<(i32, &'static str)> {

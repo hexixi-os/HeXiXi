@@ -2,6 +2,7 @@ use crate::sync::HxWaitQueue;
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::files::Files;
+use super::sighand::Sighand;
 use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
@@ -97,8 +98,9 @@ pub struct ProcessControlBlockInner {
     /// RLIMIT_CPU soft/hard deadlines in us (0 = unarmed)
     pub(crate) cpu_soft_deadline_us: u64,
     pub(crate) cpu_hard_deadline_us: u64,
-    /// 每个信号号的用户 handler（0 = SIG_DFL，1 = SIG_IGN）
-    pub signal_actions: [hx_abi::SignalAction; 64],
+    // Common binding for all members. Kept separate from this group's pending
+    // state, and dropped when the group becomes a zombie.
+    pub(super) sighand: Option<Arc<Sighand>>,
     /// 待投递信号位图（bit = signo）
     pub signal_pending: u64,
     pub(crate) signal_info: crate::syscall::signal::PendingInfo,
@@ -129,6 +131,14 @@ impl ProcessMemory {
 }
 
 impl ProcessControlBlockInner {
+    pub(crate) fn sighand(&self) -> Option<&Sighand> {
+        self.sighand.as_deref()
+    }
+
+    pub(crate) fn signal_action(&self, signo: usize) -> hx_abi::SignalAction {
+        self.sighand().map_or_else(Default::default, |table| table.action(signo))
+    }
+
     pub(crate) fn memlock_limit(&self) -> Option<usize> {
         const CAP_IPC_LOCK: u32 = 1 << 14;
         const RLIMIT_MEMLOCK: usize = 8;
@@ -333,7 +343,7 @@ impl ProcessControlBlock {
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
-                    signal_actions: [Default::default(); 64],
+                    sighand: Some(Sighand::empty()),
                     signal_pending: 0,
                     signal_info: Default::default(),
                     legacy_thread_exit: true,
@@ -488,7 +498,8 @@ impl ProcessControlBlock {
             task_inner.trap_cx_ppn = trap_cx_ppn;
         }
         drop(task_inner);
-        let (uid, euid, gid, egid) = {
+        let mut exec_sighand = Sighand::empty();
+        let (uid, euid, gid, egid, old_sighand) = {
             let mut pinner = self.inner_exclusive_access();
             pinner.suid = pinner.euid;
             pinner.sgid = pinner.egid;
@@ -507,13 +518,11 @@ impl ProcessControlBlock {
                 .take(PAGE_SIZE).collect::<Vec<_>>().into());
             pinner.legacy_thread_exit = true;
             pinner.execed = true;
-            for action in &mut pinner.signal_actions {
-                if action.handler != 1 {
-                    *action = Default::default();
-                }
-            }
-            (pinner.uid, pinner.euid, pinner.gid, pinner.egid)
+            Arc::get_mut(&mut exec_sighand).unwrap().reset_from(pinner.sighand().unwrap());
+            let old_sighand = pinner.sighand.replace(exec_sighand);
+            (pinner.uid, pinner.euid, pinner.gid, pinner.egid, old_sighand)
         };
+        drop(old_sighand);
         crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
@@ -628,6 +637,7 @@ impl ProcessControlBlock {
         tls: Option<usize>,
         exit_signal: usize,
         clear_sighand: bool,
+        share_sighand: bool,
         share_files: bool,
         share_fs: bool,
         set_child_tid: Option<usize>,
@@ -638,6 +648,8 @@ impl ProcessControlBlock {
         crate::fork_stats::begin();
         self.flush_tty();
         let fs_context = super::current_task().unwrap().inherit_fs_context(share_fs);
+        let source_sighand = self.inner_exclusive_access().sighand.clone().ok_or(Errno::EAGAIN)?;
+        let sighand = Sighand::inherit(&source_sighand, share_sighand, clear_sighand);
         let parent = self.inner_exclusive_access();
         if parent.tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
@@ -661,14 +673,6 @@ impl ProcessControlBlock {
         let pid = Arc::new(pid.unwrap_or_else(pid_alloc));
         for attachment in &memory.shm_attachments {
             crate::syscall::sysvipc::shm_attach_id(attachment.id);
-        }
-        let mut signal_actions = parent.signal_actions;
-        if clear_sighand {
-            for action in &mut signal_actions {
-                if action.handler != 1 {
-                    *action = Default::default();
-                }
-            }
         }
         // create child process pcb
         let child = Arc::new(Self {
@@ -716,7 +720,7 @@ impl ProcessControlBlock {
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
-                    signal_actions,
+                    sighand: Some(sighand),
                     signal_pending: 0,
                     signal_info: Default::default(),
                     legacy_thread_exit: parent.legacy_thread_exit,

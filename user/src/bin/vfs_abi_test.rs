@@ -1170,6 +1170,56 @@ fn test_fs_context() {
     println!("fs-context-abi-ok");
 }
 
+
+fn test_sighand_copy() {
+    const SYS_RT_SIGACTION: usize = 134;
+    const SIGUSR1: usize = 10;
+    const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
+    const SIGCHLD: usize = 17;
+    let mut original = [0usize; 3];
+    let ignored = [1usize, 0, 0];
+    let default = [0usize; 3];
+
+    // Install SIG_IGN, then verify plain fork copies the disposition.
+    assert_eq!(
+        syscall(SYS_RT_SIGACTION, [SIGUSR1, ignored.as_ptr() as usize, original.as_mut_ptr() as usize, 8]),
+        0
+    );
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        let mut got = [0usize; 3];
+        assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, 0, got.as_mut_ptr() as usize, 8]), 0);
+        assert_eq!(got[0], 1);
+        assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, default.as_ptr() as usize, 0, 8]), 0);
+        exit(0);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    let mut got = [0usize; 3];
+    assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, 0, got.as_mut_ptr() as usize, 8]), 0);
+    assert_eq!(got[0], 1, "child disposition change leaked to parent");
+
+    // CLONE_CLEAR_SIGHAND resets caught handlers but preserves SIG_IGN.
+    let caught = [2usize, 0, 0];
+    assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, caught.as_ptr() as usize, 0, 8]), 0);
+    let child = syscall6(220, [CLONE_CLEAR_SIGHAND | SIGCHLD, 0, 0, 0, 0, 0]);
+    assert!(child >= 0);
+    if child == 0 {
+        let mut cleared = [0usize; 3];
+        assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, 0, cleared.as_mut_ptr() as usize, 8]), 0);
+        assert_eq!(cleared[0], 0, "CLONE_CLEAR_SIGHAND kept a caught disposition");
+        exit(0);
+    }
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, 0, got.as_mut_ptr() as usize, 8]), 0);
+    assert_eq!(got[0], 2, "CLONE_CLEAR_SIGHAND changed the parent");
+    assert_eq!(syscall(SYS_RT_SIGACTION, [SIGUSR1, original.as_ptr() as usize, 0, 8]), 0);
+    println!("sighand-copy-abi-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     test_madvise_remove();
@@ -1332,6 +1382,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_clone_thread_files(false);
     test_clone_thread_files(true);
     test_fs_context();
+    test_sighand_copy();
 
     println!("vfs-abi-test-ok");
     0
