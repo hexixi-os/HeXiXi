@@ -1284,6 +1284,42 @@ fn test_wait_events() {
     println!("waitid-nohang-ok");
 }
 
+
+fn test_cpu_usage() {
+    const SYS_GETPID: usize = 172;
+    const SYS_GETRUSAGE: usize = 165;
+    const SYS_WAIT4: usize = 260;
+    // Charge some kernel time, then read this thread's rusage.
+    for _ in 0..1000 {
+        assert!(syscall(SYS_GETPID, [0, 0, 0, 0]) > 0);
+    }
+    let mut usage = [0u8; 144];
+    assert_eq!(syscall(SYS_GETRUSAGE, [0, usage.as_mut_ptr() as usize, 0, 0]), 0);
+    assert!(usage[..32].iter().any(|&byte| byte != 0), "getrusage reported zero CPU time");
+
+    // A child's exit snapshot carries its CPU time into wait4's rusage.
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        for _ in 0..1000 {
+            let _ = syscall(SYS_GETPID, [0, 0, 0, 0]);
+        }
+        exit(0);
+    }
+    let mut status = -1i32;
+    let mut child_usage = [0u8; 144];
+    let rc = syscall(SYS_WAIT4, [
+        child as usize,
+        &mut status as *mut i32 as usize,
+        0,
+        child_usage.as_mut_ptr() as usize,
+    ]);
+    assert_eq!(rc, child);
+    assert_eq!(status, 0);
+    assert!(child_usage[..32].iter().any(|&byte| byte != 0), "wait4 rusage was zero");
+    println!("cpu-usage-abi-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     test_madvise_remove();
@@ -1448,6 +1484,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_fs_context();
     test_sighand_copy();
     test_wait_events();
+    test_cpu_usage();
 
     println!("vfs-abi-test-ok");
     0

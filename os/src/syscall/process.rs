@@ -1,5 +1,5 @@
 use hx_abi::SysResult;
-use super::user_abi::{read_abi, write_abi};
+use super::user_abi::{abi_bytes, read_abi, write_abi};
 use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_LOCKED, MAP_NONBLOCK, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::mm::{LockMode, MapPermission, VirtPageNum, VmaBacking, USER_END};
@@ -9,6 +9,7 @@ use crate::mm::{
     read_user, translated_byte_buffer, translated_c_bytes, translated_path, try_read_user,
     try_write_user, write_user, UserBuffer,
 };
+use crate::task::cpu_usage::{scale_ticks, CpuUsage};
 use crate::task::family::{
     wait_for_child, wake_parent, ChildEventKind, ChildSelector, WALL, WCLONE, WCONTINUED,
     WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSTOPPED,
@@ -233,10 +234,22 @@ pub fn sys_execveat(
     }
 }
 
+const RUSAGE_SIZE: usize = core::mem::size_of::<Rusage>();
+
+fn cpu_rusage(usage: CpuUsage) -> Rusage {
+    let hz = crate::arch::timer_frequency() as u64;
+    let timeval = |ticks| Timeval::from_micros(scale_ticks(ticks, hz, 1_000_000));
+    Rusage {
+        ru_utime: timeval(usage.user),
+        ru_stime: timeval(usage.system),
+        // RSS, fault/I/O, IPC, signal and context-switch counters are untracked.
+        ..Rusage::default()
+    }
+}
+
 pub fn sys_waitid(idtype: usize, id: usize, infop: usize, options: usize, rusage: usize) -> SysResult {
     const EVENT_FLAGS: usize = WEXITED | WSTOPPED | WCONTINUED;
     const SIGINFO_SIZE: usize = 128;
-    const RUSAGE_SIZE: usize = core::mem::size_of::<Rusage>();
     if options & EVENT_FLAGS == 0
         || options & !(EVENT_FLAGS | WNOHANG | WNOWAIT | WNOTHREAD | WALL | WCLONE) != 0
     {
@@ -281,19 +294,22 @@ pub fn sys_waitid(idtype: usize, id: usize, infop: usize, options: usize, rusage
                 si[20..24].copy_from_slice(&event.uid.to_ne_bytes());
                 si[24..28].copy_from_slice(&status.to_ne_bytes());
             }
-            // Keep the existing waitid placeholder ABI until child accounting is wired up.
-            let usage = [0u8; RUSAGE_SIZE];
+            let usage = if rusage != 0 {
+                event.map_or_else(Rusage::default, |event| cpu_rusage(event.usage))
+            } else {
+                Rusage::default()
+            };
             let process = current_process();
             crate::mm::copyout_resident(&process, &[
                 (infop, if infop != 0 { &si[..] } else { &[] }),
-                (rusage, if rusage != 0 { &usage[..] } else { &[] }),
+                (rusage, if rusage != 0 { abi_bytes(&usage) } else { &[] }),
             ])
         },
     )
     .map(|_| 0)
 }
 
-pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysResult {
+pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize, rusage: usize) -> SysResult {
     if options & !(WNOHANG | WSTOPPED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -309,21 +325,30 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         selector,
         options | WEXITED,
         |has_event| {
-            if !has_event || addr == 0 {
+            if !has_event || (addr == 0 && rusage == 0) {
                 return Ok(());
             }
             if addr % core::mem::align_of::<i32>() != 0 {
                 return Err(Errno::EFAULT);
             }
             let process = current_process();
-            crate::mm::prepare_copyout(&process, &[(addr, core::mem::size_of::<i32>())])
+            crate::mm::prepare_copyout(&process, &[
+                (addr, if addr != 0 { core::mem::size_of::<i32>() } else { 0 }),
+                (rusage, if rusage != 0 { RUSAGE_SIZE } else { 0 }),
+            ])
         },
-        |event| match event {
-            Some(event) if addr != 0 => {
-                let process = current_process();
-                crate::mm::copyout_resident(&process, &[(addr, &event.status.to_ne_bytes())])
+        |event| {
+            let Some(event) = event else { return Ok(()); };
+            if addr == 0 && rusage == 0 {
+                return Ok(());
             }
-            _ => Ok(()),
+            let status = event.status.to_ne_bytes();
+            let usage = if rusage != 0 { cpu_rusage(event.usage) } else { Rusage::default() };
+            let process = current_process();
+            crate::mm::copyout_resident(&process, &[
+                (addr, if addr != 0 { &status[..] } else { &[] }),
+                (rusage, if rusage != 0 { abi_bytes(&usage) } else { &[] }),
+            ])
         },
     )
     .map(|event| event.map_or(0, |event| event.pid))
@@ -527,10 +552,18 @@ pub fn sys_setdomainname(name: *const u8, len: usize) -> SysResult {
 /// times(153)：返回 100Hz 的时钟滴答数；buf == NULL 合法，非法非空指针返回 EFAULT
 pub fn sys_times(buf: *mut u8) -> SysResult {
     if !buf.is_null() {
-        let Some(buffers) = translated_byte_buffer(current_user_token(), buf, 32, MapPermission::W) else {
-            return Err(Errno::EFAULT);
+        let (own, children) = {
+            let process = current_process();
+            let inner = process.inner_exclusive_access();
+            (inner.self_cpu_usage(), inner.waited_children_cpu)
         };
-        UserBuffer::new(buffers).fill_zero();
+        let hz = crate::arch::timer_frequency() as u64;
+        let mut bytes = [0u8; 32];
+        for (word, ticks) in bytes.chunks_exact_mut(8).zip([own.user, own.system, children.user, children.system]) {
+            let value = scale_ticks(ticks, hz, 100).min(i64::MAX as u64) as i64;
+            word.copy_from_slice(&value.to_ne_bytes());
+        }
+        super::user_abi::write_user_bytes(current_user_token(), buf, &bytes)?;
     }
     Ok((crate::timer::get_time_ms() / 10).max(1) as usize)
 }
@@ -1414,12 +1447,21 @@ pub fn sys_pselect6(
 /// getrusage(165)：返回全 0 的 struct rusage（144 字节）。
 pub fn sys_getrusage(who: i32, buf: *mut u8) -> SysResult {
     if !matches!(who, 0 | -1 | 1) {
-        return Err(Errno::EINVAL); // EINVAL
+        return Err(Errno::EINVAL);
     }
     if buf.is_null() {
         return Err(Errno::EFAULT);
     }
-    write_abi(current_user_token(), buf, &Rusage::default()).map(|()| 0)
+    let usage = match who {
+        0 => current_process().inner_exclusive_access().self_cpu_usage(),
+        -1 => current_process().inner_exclusive_access().waited_children_cpu,
+        _ => {
+            let task = current_task().unwrap();
+            let inner = task.inner_exclusive_access();
+            inner.cpu_usage.snapshot(crate::arch::read_ticks() as u64)
+        }
+    };
+    write_abi(current_user_token(), buf, &cpu_rusage(usage)).map(|()| 0)
 }
 
 /// getrandom(278)：校验标志位与用户缓冲区，输出与 /dev/{random,urandom} 同源的随机流

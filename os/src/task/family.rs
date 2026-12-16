@@ -2,6 +2,7 @@
 //! Event publication is protected by the child's PCB lock. Wait takes them in
 //! parent -> child order; publishers release the child before notifying its parent.
 
+use super::cpu_usage::CpuUsage;
 use super::{current_process, current_task, manager, ProcessControlBlock, TaskControlBlock};
 use alloc::{sync::{Arc, Weak}, vec};
 use hx_abi::{Errno, SysResult};
@@ -118,7 +119,7 @@ pub(crate) fn wait_for_child(
             drop(inner);
             let result = copyout(event);
             if let Some((child, claim)) = delivery {
-                finish_claim(&parent, &child, claim, event.unwrap().kind, result.is_ok());
+                finish_claim(&parent, &child, claim, event.unwrap(), result.is_ok());
             }
             return result.map(|()| event);
         }
@@ -143,7 +144,7 @@ fn finish_claim(
     parent: &ProcessControlBlock,
     child: &Arc<ProcessControlBlock>,
     claim: Claim,
-    kind: ChildEventKind,
+    event: ChildEvent,
     commit: bool,
 ) {
     let (retired, waiters) = {
@@ -151,7 +152,10 @@ fn finish_claim(
         let idx = inner.children.iter().position(|entry| {
             Arc::ptr_eq(&entry.process, child) && entry.claim == Some(claim)
         }).expect("the running waiter still owns the same child relation and event");
-        let retired = if commit && kind == ChildEventKind::Exit {
+        let retired = if commit && event.kind == ChildEventKind::Exit {
+            // Membership removal and accounting are the same commit. Failed
+            // copyout and WNOWAIT never fold this snapshot into the parent.
+            inner.waited_children_cpu += event.usage;
             Some(inner.children.remove(idx))
         } else {
             if commit {

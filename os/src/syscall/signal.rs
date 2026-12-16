@@ -523,7 +523,8 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
         if signo == 9 {
             return; // SIGKILL wakes the group; its exit is the reportable transition.
         }
-        inner.child_events.publish_job(if stopped { (signo as i32) << 8 | 0x7f } else { 0xffff });
+        let usage = inner.self_cpu_usage() + inner.waited_children_cpu;
+        inner.child_events.publish_job(if stopped { (signo as i32) << 8 | 0x7f } else { 0xffff }, usage);
         inner.parent.as_ref().and_then(Weak::upgrade)
     };
     if let Some(parent) = parent {

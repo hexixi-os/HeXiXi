@@ -42,8 +42,10 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
+    let entered = arch::read_ticks() as u64;
     arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
+    crate::task::current_task().unwrap().inner_exclusive_access().cpu_usage.trap(entered);
     let (cause, address, pc) = arch::trap_info();
     let mut restart = None;
     match cause {
@@ -172,6 +174,7 @@ pub fn trap_return() -> ! {
             crate::task::suspend_current_and_run_next();
             continue;
         }
+        inner.cpu_usage.return_to_user(arch::read_ticks() as u64);
         let trap_cx = inner.get_trap_cx();
         #[cfg(target_arch = "riscv64")]
         let trap_cx_user_va = trap_cx as *mut TrapContext as usize;
