@@ -2,6 +2,7 @@ use super::mount::PROC_MAGIC;
 use super::{default_statfs, open_directory_dentry, open_regular, page_cache};
 use crate::config::PAGE_SIZE;
 use crate::mm::{VirtPageNum, USER_END};
+use crate::task::files::Files;
 use crate::task::{pid2process, ProcessControlBlock, TaskControlBlock, TaskStatus};
 use alloc::{
     format,
@@ -96,6 +97,15 @@ struct ProcScope {
 }
 
 impl ProcScope {
+    fn files(&self, process: &ProcessControlBlock) -> Option<Arc<Files>> {
+        if let Some((_, thread)) = &self.thread {
+            thread.upgrade()?.files()
+        } else {
+            // /proc/<tgid>/fd is the leader view, not an arbitrary survivor.
+            process.inner_exclusive_access().tasks.first()?.as_ref()?.files()
+        }
+    }
+
     fn live_process(&self) -> Option<Arc<ProcessControlBlock>> {
         let process = self.process.upgrade()?;
         pid2process(self.pid).filter(|current| Arc::ptr_eq(current, &process))?;
@@ -162,7 +172,13 @@ impl ProcInode {
         if self.kind != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
-        let _process = self.live_process()?;
+        let process = self.live_process()?;
+        if let (Some(scope), Some(process)) = (&self.scope, process) {
+            if self.path.ends_with("/fd") {
+                let files = scope.files(&process).ok_or(Errno::ENOENT)?;
+                return Ok(fd_entries(scope.pid, &files));
+            }
+        }
         entries(&self.path).ok_or(Errno::ENOENT)
     }
 
@@ -321,7 +337,7 @@ impl Inode for ProcInode {
             }
             if self.path.ends_with("/fd") {
                 let fd = parse_decimal(name).ok_or(Errno::ENOENT)?;
-                if !process.files().contains(fd) {
+                if !scope.files(&process).map_or(false, |files| files.contains(fd)) {
                     return Err(Errno::ENOENT);
                 }
                 return Ok(Arc::new(self.child(
@@ -367,7 +383,16 @@ impl Inode for ProcInode {
         if self.kind != FileType::Symlink {
             return Err(Errno::EINVAL);
         }
-        let _process = self.live_process()?;
+        let process = self.live_process()?;
+        if let (Some(scope), Some(process), Some((parent, name))) =
+            (&self.scope, process, self.path.rsplit_once('/'))
+        {
+            if parent.ends_with("/fd") {
+                let files = scope.files(&process).ok_or(Errno::ENOENT)?;
+                let fd = parse_decimal(name).ok_or(Errno::ENOENT)?;
+                return fd_target(&files, fd).ok_or(Errno::ENOENT);
+            }
+        }
         symlink_target(&self.path).ok_or(Errno::ENOENT)
     }
 
@@ -521,6 +546,40 @@ fn sysctl_value(path: &str) -> Option<&'static str> {
     }
 }
 
+fn fd_target(files: &Files, fd: usize) -> Option<Vec<u8>> {
+    let file = files.lookup(fd)?;
+    if let Some(dentry) = file.dentry() {
+        let mut path = dentry.full_path();
+        if !dentry.is_connected() {
+            path.push_str(" (deleted)");
+        }
+        return Some(path.into_bytes());
+    }
+    if super::is_terminal(file.as_ref()) {
+        return Some(Vec::from(&b"/dev/console"[..]));
+    }
+    if let Some((dev, ino)) = super::file_identity(file.as_ref()) {
+        if dev == super::DEV_DEVICE {
+            let dev_name = match ino {
+                301 => Some("/dev/null"),
+                302 => Some("/dev/zero"),
+                303 => Some("/dev/tty"),
+                304 => Some("/dev/console"),
+                306 => Some("/dev/random"),
+                307 => Some("/dev/urandom"),
+                _ => None,
+            };
+            if let Some(name) = dev_name {
+                return Some(Vec::from(name.as_bytes()));
+            }
+        }
+    }
+    if file.metadata().map_or(false, |meta| meta.kind == FileType::Socket) {
+        return Some(format!("socket:[{}]", fd).into_bytes());
+    }
+    return Some(format!("anon_inode:[fd-{}]", fd).into_bytes());
+}
+
 pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
     if path == "proc/self" {
         let task = crate::task::current_task()?;
@@ -532,44 +591,13 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
         return Some(format!("{}/task/{}", pid, task.linux_tid()).into_bytes());
     }
     let (pid, raw_entry) = pid_path(path)?;
-    let (_, entry) = resolve_task_entry(pid, raw_entry)?;
+    let (tid, entry) = resolve_task_entry(pid, raw_entry)?;
     let process = crate::task::pid2process(pid)?;
     let inner = process.inner_exclusive_access();
     if let Some(fd_str) = entry.strip_prefix("fd/") {
-        let fd = parse_decimal(fd_str)?;
-        let files = inner.files.clone();
+        let files = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?.files()?;
         drop(inner);
-        let file = files.lookup(fd)?;
-        if let Some(dentry) = file.dentry() {
-            let mut path = dentry.full_path();
-            if !dentry.is_connected() {
-                path.push_str(" (deleted)");
-            }
-            return Some(path.into_bytes());
-        }
-        if super::is_terminal(file.as_ref()) {
-            return Some(Vec::from(&b"/dev/console"[..]));
-        }
-        if let Some((dev, ino)) = super::file_identity(file.as_ref()) {
-            if dev == super::DEV_DEVICE {
-                let dev_name = match ino {
-                    301 => Some("/dev/null"),
-                    302 => Some("/dev/zero"),
-                    303 => Some("/dev/tty"),
-                    304 => Some("/dev/console"),
-                    306 => Some("/dev/random"),
-                    307 => Some("/dev/urandom"),
-                    _ => None,
-                };
-                if let Some(name) = dev_name {
-                    return Some(Vec::from(name.as_bytes()));
-                }
-            }
-        }
-        if file.metadata().map_or(false, |meta| meta.kind == FileType::Socket) {
-            return Some(format!("socket:[{}]", fd).into_bytes());
-        }
-        return Some(format!("anon_inode:[fd-{}]", fd).into_bytes());
+        return fd_target(&files, parse_decimal(fd_str)?);
     }
     match entry {
         "cwd" => {
@@ -688,6 +716,17 @@ fn root_entries() -> impl Iterator<Item = (&'static str, u32, u8)> {
         ])
 }
 
+fn fd_entries(pid: usize, files: &Files) -> Vec<(String, u32, u8)> {
+    let mut list = alloc::vec![
+        (String::from("."), 1400, 2),
+        (String::from(".."), 1000 + pid as u32, 2),
+    ];
+    for fd in files.open_fds() {
+        list.push((format!("{}", fd), 2000 + fd as u32, 7));
+    }
+    list
+}
+
 pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
     match path {
         "proc" => {
@@ -752,7 +791,7 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
         _ => {}
     }
     let (pid, raw_entry) = pid_path(path)?;
-    let (_, entry) = resolve_task_entry(pid, raw_entry)?;
+    let (tid, entry) = resolve_task_entry(pid, raw_entry)?;
     let process = crate::task::pid2process(pid)?;
     let inner = process.inner_exclusive_access();
     if raw_entry == "task" {
@@ -769,14 +808,9 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
         return Some(list);
     }
     if entry == "fd" {
-        let mut list = alloc::vec![
-            (String::from("."), 1400, 2),
-            (String::from(".."), 1000 + pid as u32, 2),
-        ];
-        for fd in inner.files.open_fds() {
-            list.push((format!("{}", fd), 2000 + fd as u32, 7));
-        }
-        return Some(list);
+        let files = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?.files()?;
+        drop(inner);
+        return Some(fd_entries(pid, &files));
     }
     if !entry.is_empty() {
         return None;

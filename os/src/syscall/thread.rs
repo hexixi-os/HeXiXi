@@ -16,7 +16,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
         (inner.res.as_ref().unwrap().ustack_base, inner.cpu_affinity)
     };
     let new_task = match TaskControlBlock::try_thread(
-        Arc::clone(&process), Some(ustack_base), cpu_affinity, None,
+        Arc::clone(&process), Some(ustack_base), cpu_affinity, None, task.inherit_files(true)?,
     ) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
@@ -213,8 +213,9 @@ fn clone_task(
     const CLONE_FS: usize = 0x200;
     const CLONE_SIGHAND: usize = 0x800;
     const CLONE_SYSVSEM: usize = 0x40000;
-    const GROUP: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    const GROUP: usize = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
     const THREAD_FLAGS: usize = GROUP
+        | CLONE_FILES
         | CLONE_SYSVSEM
         | CLONE_SETTLS
         | CLONE_PARENT_SETTID
@@ -223,6 +224,7 @@ fn clone_task(
         | CLONE_CHILD_SETTID;
     if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
         const FORK_ALLOWED: usize = CLONE_VM
+            | CLONE_FILES
             | CLONE_CLEAR_SIGHAND
             | CLONE_SETTLS
             | CLONE_VFORK
@@ -231,6 +233,10 @@ fn clone_task(
             | CLONE_CHILD_CLEARTID;
         if flags & !FORK_ALLOWED != 0 {
             return Err(Errno::EINVAL);
+        }
+        // Do not extend the legacy vfork fallback to new sharing combinations.
+        if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
+            return Err(Errno::EOPNOTSUPP);
         }
         let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
             let token = current_task().unwrap().get_user_token();
@@ -247,6 +253,7 @@ fn clone_task(
             (flags & CLONE_SETTLS != 0).then_some(tls),
             exit_signal,
             flags & CLONE_CLEAR_SIGHAND != 0,
+            flags & CLONE_FILES != 0,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,
@@ -285,7 +292,8 @@ fn clone_task(
         (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity, parent_inner.sched.for_fork())
     };
     let tid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
-    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity, tid) {
+    let files = task.inherit_files(flags & CLONE_FILES != 0)?;
+    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity, tid, files) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };

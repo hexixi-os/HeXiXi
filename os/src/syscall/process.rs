@@ -10,6 +10,7 @@ use crate::mm::{
     try_write_user, write_user, UserBuffer,
 };
 use crate::task::{
+    current_files,
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
     migrate_current_if_disallowed, process_ids, remove_from_pid2process, set_task_affinity,
     suspend_current_and_run_next, task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
@@ -179,13 +180,13 @@ pub fn sys_execveat(
         }
         let (file, close_on_exec, root) = {
             let process = current_process();
-            let inner = process.inner_exclusive_access();
-            let file = inner.files.lookup(dirfd as usize).ok_or(Errno::EBADF)?;
-            let close_on_exec = inner
-                .files
+            let files = crate::task::current_files();
+            let file = files.lookup(dirfd as usize).ok_or(Errno::EBADF)?;
+            let close_on_exec = files
                 .fd_flags(dirfd as usize, None, false)
                 .map_or(false, |flags| flags != 0);
-            (file, close_on_exec, inner.root.clone())
+            let root = process.inner_exclusive_access().root.clone();
+            (file, close_on_exec, root)
         };
         let inode = file.inode().ok_or(Errno::EACCES)?;
         let meta = inode.metadata()?;
@@ -852,12 +853,7 @@ pub fn sys_mmap(
         };
         (VmaBacking::anonymous(shared), memory, limit)
     } else {
-        let inner = process.inner_exclusive_access();
-        let file = match inner.files.lookup(fd) {
-            Some(file) => file,
-            None => return Err(Errno::EBADF),
-        };
-        drop(inner);
+        let file = current_files().lookup(fd).ok_or(Errno::EBADF)?;
         if !file.readable() {
             return Err(Errno::EACCES);
         }
@@ -872,10 +868,10 @@ pub fn sys_mmap(
         if !backing.allows(permissions) {
             return Err(Errno::EACCES);
         }
-        let inner = process.inner_exclusive_access();
-        if !inner.files.contains_description(fd, &file) {
+        if !current_files().contains_description(fd, &file) {
             return Err(Errno::EBADF);
         }
+        let inner = process.inner_exclusive_access();
         (backing, process.memory_exclusive_access(), inner.memlock_limit())
     };
     let mut advance_top = false;
@@ -1493,7 +1489,7 @@ pub fn sys_pselect6(
             final_w.fill(0);
             final_e.fill(0);
             let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::OpenFile>>> = {
-                current_process().files().select_files(nfds, |fd| {
+                current_files().select_files(nfds, |fd| {
                     req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
                         || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
                         || req_e.as_ref().map_or(false, |e| fdset_get(e, fd))

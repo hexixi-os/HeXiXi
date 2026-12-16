@@ -9,7 +9,7 @@ use crate::mm::{
 use crate::net::{
     Kind, SocketFile, UnixAddress, UnixKind, UnixSocket, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC,
 };
-use crate::task::{current_process, current_user_token};
+use crate::task::{current_files_and_limit, current_user_token};
 use alloc::{sync::Arc, vec::Vec};
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
@@ -152,7 +152,7 @@ pub(super) fn install(
     file: Arc<dyn OpenFile>,
     close_on_exec: bool,
 ) -> SysResult<usize> {
-    let (files, limit) = current_process().files_and_limit();
+    let (files, limit) = current_files_and_limit();
     let [fd] = files.reserve(limit, close_on_exec)?.install([file])?;
     Ok(fd)
 }
@@ -200,7 +200,7 @@ pub(super) fn socketpair([family, flags, protocol, sv_ptr, ..]: [usize; 6]) -> S
         }
         let kind = parse_unix_kind(flags, protocol)?;
         let output = fd_pair_output(sv_ptr)?;
-        let (files, limit) = current_process().files_and_limit();
+        let (files, limit) = current_files_and_limit();
         let pair = files.reserve_pair(limit, flags & SOCK_CLOEXEC != 0)?;
         let (a, b) = UnixSocket::pair(kind, flags & SOCK_NONBLOCK != 0);
         write_fd_pair(output, pair.install([a, b])?);
