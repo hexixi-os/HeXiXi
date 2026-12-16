@@ -536,6 +536,13 @@ fn check_background_writeback_persists(image_path: &std::ffi::OsStr) {
     assert_eq!(file_inode.write_at(0, &payload).unwrap(), payload.len());
     let dirty = page_cache::dirty_total_pages();
     assert!(dirty > 0, "write did not leave dirty cached pages");
+    assert_eq!(
+        page_cache::dirty_foreground_pages(),
+        dirty,
+        "host writer did not produce Normal-class dirty pages"
+    );
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
     let flushed = page_cache::background_writeback_step(64);
     assert!(flushed >= 4, "background step flushed only {flushed} pages");
     assert_eq!(page_cache::dirty_total_pages(), 0, "background step left dirty pages");
@@ -596,23 +603,57 @@ fn check_dirty_qos() {
     );
     page_cache::register_inode_cache(&cache);
 
-    // A foreground write upgrades the page; a later background write never downgrades it.
+    let budget = page_cache::dirty_budget();
+    let reserve = page_cache::critical_dirty_reserve();
+    let limit = page_cache::background_dirty_limit();
+    let noncritical_limit = budget - reserve;
+    assert_eq!(reserve, budget / 8);
+    assert_eq!(limit, budget / 4);
+    assert_eq!(reserve * 8, budget);
+
+    // Class upgrades are monotonic (Background < Normal < Critical): a
+    // Critical write upgrades any page and lower-class writes never downgrade
+    // a page that is already Critical.
     cache.write_cached_page_class(0, 0, &[1], true, IoClass::Background).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 1);
     assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
     cache.write_cached_page_class(0, 0, &[2], true, IoClass::Normal).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 0);
     assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
     cache.write_cached_page_class(0, 0, &[3], true, IoClass::Background).unwrap();
     assert_eq!(page_cache::dirty_foreground_pages(), 1);
     assert_eq!(page_cache::dirty_background_pages(), 0);
+    cache.write_cached_page_class(0, 0, &[4], true, IoClass::Critical).unwrap();
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
+    cache.write_cached_page_class(0, 0, &[5], true, IoClass::Normal).unwrap();
+    assert_eq!(page_cache::dirty_critical_pages(), 1, "Normal downgraded Critical");
+    cache.write_cached_page_class(0, 0, &[6], true, IoClass::Background).unwrap();
+    assert_eq!(page_cache::dirty_critical_pages(), 1, "Background downgraded Critical");
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_background_pages(), 0);
 
-    // Background writes self-throttle at the background cap and never flush the foreground page.
-    let limit = page_cache::background_dirty_limit();
-    assert!(limit > 0);
-    for index in 1..=(limit as u64 + 2) {
+    cache.write_cached_page_class(1, 0, &[7], true, IoClass::Background).unwrap();
+    assert_eq!(page_cache::dirty_background_pages(), 1);
+    cache.write_cached_page_class(1, 0, &[8], true, IoClass::Normal).unwrap();
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    cache.write_cached_page_class(1, 0, &[9], true, IoClass::Background).unwrap();
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // Background writes self-throttle at the background cap and never flush a
+    // Critical or Normal dirty page.
+    cache.write_cached_page_class(1000, 0, &[10], true, IoClass::Critical).unwrap();
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
+    for index in 0..(limit as u64 + 2) {
         cache
-            .write_cached_page_class(index, 0, &[index as u8], true, IoClass::Background)
+            .write_cached_page_class(2000 + index, 0, &[index as u8], true, IoClass::Background)
             .unwrap();
     }
     assert!(
@@ -620,45 +661,167 @@ fn check_dirty_qos() {
         "background dirty {} exceeded cap {limit}",
         page_cache::dirty_background_pages()
     );
-    assert_eq!(page_cache::dirty_foreground_pages(), 1, "background throttle flushed foreground");
-
-    // Exceeding the global budget evicts background pages before foreground pages.
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(
+        page_cache::dirty_critical_pages(),
+        1,
+        "background throttle flushed the Critical page"
+    );
     cache.flush_range(0, u64::MAX).unwrap();
     assert_eq!(page_cache::dirty_total_pages(), 0);
-    let base = 100u64;
+
+    // A Normal writer at the non-critical limit evicts Background pages first
+    // and never flushes Critical pages.
     for i in 0..limit as u64 {
-        cache.write_cached_page_class(base + i, 0, &[1], true, IoClass::Background).unwrap();
+        cache
+            .write_cached_page_class(100 + i, 0, &[1], true, IoClass::Background)
+            .unwrap();
     }
     assert_eq!(page_cache::dirty_background_pages(), limit);
-    let budget = page_cache::dirty_budget();
-    let normal_needed = budget.saturating_sub(limit) + 1;
-    for i in 0..normal_needed as u64 {
-        cache.write_cached_page_class(base + limit as u64 + i, 0, &[2], true, IoClass::Normal).unwrap();
+    cache.write_cached_page_class(900, 0, &[3], true, IoClass::Critical).unwrap();
+    let normal_fill = noncritical_limit - limit;
+    for i in 0..normal_fill as u64 {
+        cache
+            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .unwrap();
     }
     assert_eq!(
+        page_cache::dirty_background_pages(),
+        limit,
+        "Normal writer evicted Background below the fill level"
+    );
+    assert_eq!(page_cache::dirty_foreground_pages(), normal_fill);
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
+    cache.write_cached_page_class(400, 0, &[4], true, IoClass::Normal).unwrap();
+    assert_eq!(
+        page_cache::dirty_background_pages(),
+        limit - 1,
+        "Normal writer did not evict a Background page first"
+    );
+    assert_eq!(
         page_cache::dirty_foreground_pages(),
-        normal_needed,
-        "foreground quota flushed foreground instead of background"
+        normal_fill + 1,
+        "Normal writer flushed a Normal page while Background was available"
     );
-    assert!(
-        page_cache::dirty_background_pages() < limit,
-        "foreground quota did not evict a background page"
+    assert_eq!(
+        page_cache::dirty_critical_pages(),
+        1,
+        "Normal writer flushed a Critical page"
     );
-    assert!(page_cache::dirty_total_pages() <= budget);
-
-    // The background worker pass drains background-owned pages first.
+    assert_eq!(page_cache::dirty_total_pages(), noncritical_limit + 1);
     cache.flush_range(0, u64::MAX).unwrap();
     assert_eq!(page_cache::dirty_total_pages(), 0);
-    for i in 0..3u64 {
-        cache.write_cached_page_class(500 + i, 0, &[3], true, IoClass::Background).unwrap();
+
+    // A Critical writer may fill the full budget (including the reserve) and
+    // evicts Background pages before Normal pages.
+    for i in 0..limit as u64 {
+        cache
+            .write_cached_page_class(100 + i, 0, &[1], true, IoClass::Background)
+            .unwrap();
     }
+    for i in 0..normal_fill as u64 {
+        cache
+            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .unwrap();
+    }
+    for i in 0..reserve as u64 {
+        cache
+            .write_cached_page_class(500 + i, 0, &[5], true, IoClass::Critical)
+            .unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), limit);
+    assert_eq!(page_cache::dirty_foreground_pages(), normal_fill);
+    assert_eq!(page_cache::dirty_critical_pages(), reserve);
+    assert_eq!(page_cache::dirty_total_pages(), budget);
+    // Drop the global LRU copy; the dirty pages stay pinned by the inode
+    // tracker, so the overflow below exercises the class quota itself.
+    page_cache::discard_fs(fs_id);
+    cache.write_cached_page_class(600, 0, &[6], true, IoClass::Critical).unwrap();
+    assert_eq!(
+        page_cache::dirty_background_pages(),
+        limit - 1,
+        "Critical writer did not evict a Background page first"
+    );
+    assert_eq!(page_cache::dirty_foreground_pages(), normal_fill);
+    assert_eq!(page_cache::dirty_critical_pages(), reserve + 1);
+    assert_eq!(page_cache::dirty_total_pages(), budget);
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // With no Background pages, a Critical writer evicts Normal pages before
+    // its own Critical pages.
+    for i in 0..noncritical_limit as u64 {
+        cache
+            .write_cached_page_class(700 + i, 0, &[7], true, IoClass::Normal)
+            .unwrap();
+    }
+    for i in 0..reserve as u64 {
+        cache
+            .write_cached_page_class(500 + i, 0, &[5], true, IoClass::Critical)
+            .unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), noncritical_limit);
+    assert_eq!(page_cache::dirty_critical_pages(), reserve);
+    assert_eq!(page_cache::dirty_total_pages(), budget);
+    page_cache::discard_fs(fs_id);
+    cache.write_cached_page_class(600, 0, &[6], true, IoClass::Critical).unwrap();
+    assert_eq!(page_cache::dirty_foreground_pages(), noncritical_limit - 1);
+    assert_eq!(
+        page_cache::dirty_critical_pages(),
+        reserve + 1,
+        "Critical writer flushed its own class before Normal"
+    );
+    assert_eq!(page_cache::dirty_total_pages(), budget);
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // Critical pages are evicted last: overflowing a Critical-only cache
+    // stays within the full budget by evicting Critical pages only.
+    for i in 0..(budget + 1) as u64 {
+        if i as usize == budget {
+            page_cache::discard_fs(fs_id);
+        }
+        cache
+            .write_cached_page_class(700 + i, 0, &[8], true, IoClass::Critical)
+            .unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_critical_pages(), budget);
+    assert_eq!(page_cache::dirty_total_pages(), budget);
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // The background worker pass drains Background, then Normal, then Critical.
+    let flushes_before = flushes.load(Ordering::Relaxed);
+    for i in 0..3u64 {
+        cache
+            .write_cached_page_class(500 + i, 0, &[3], true, IoClass::Background)
+            .unwrap();
+    }
+    for i in 0..2u64 {
+        cache
+            .write_cached_page_class(600 + i, 0, &[4], true, IoClass::Normal)
+            .unwrap();
+    }
+    cache.write_cached_page_class(700, 0, &[5], true, IoClass::Critical).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 3);
+    assert_eq!(page_cache::dirty_foreground_pages(), 2);
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
     assert_eq!(page_cache::background_writeback_step(3), 3);
     assert_eq!(page_cache::dirty_background_pages(), 0);
-    assert!(flushes.load(Ordering::Relaxed) >= 3);
+    assert_eq!(page_cache::dirty_foreground_pages(), 2);
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
+    assert_eq!(page_cache::background_writeback_step(2), 2);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_critical_pages(), 1);
+    assert_eq!(page_cache::background_writeback_step(1), 1);
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    assert_eq!(flushes.load(Ordering::Relaxed) - flushes_before, 6);
     page_cache::discard_fs(fs_id);
     drop(cache);
-    println!("Page-cache dirty class, quotas and background writeback passed");
+    println!("Page-cache dirty classes, quotas and background writeback passed");
 }
 
 #[test]

@@ -78,10 +78,15 @@ fn shard_capacity() -> usize {
 
 static DIRTY_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_BACKGROUND: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_CRITICAL: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn dirty_counter(class: IoClass) -> &'static AtomicUsize {
-    if class.is_background() { &DIRTY_BACKGROUND } else { &DIRTY_FOREGROUND }
+    match class {
+        IoClass::Background => &DIRTY_BACKGROUND,
+        IoClass::Normal => &DIRTY_FOREGROUND,
+        IoClass::Critical => &DIRTY_CRITICAL,
+    }
 }
 
 #[inline]
@@ -107,14 +112,25 @@ fn dirty_remove(class: IoClass) {
 }
 
 /// Global dirty budget in 4 KiB pages. The background share is capped so
-/// foreground writes always retain a reserved portion; a future Critical
-/// class will get its own sub-reservation from the foreground share.
+/// foreground writes always retain a reserved portion; Critical writes may
+/// consume the full budget, including the reserve.
 pub(crate) fn dirty_budget() -> usize {
     dynamic_capacity().max(64)
 }
 
 pub(crate) fn background_dirty_limit() -> usize {
     (dirty_budget() / 4).max(1)
+}
+
+/// Dirty pages a Critical-class writer may use beyond the non-critical limit.
+pub(crate) fn critical_dirty_reserve() -> usize {
+    dirty_budget() / 8
+}
+
+/// Non-critical (Background + Normal) dirty pages must stay within this cap
+/// so the Critical class keeps its reservation available.
+fn noncritical_dirty_limit() -> usize {
+    dirty_budget().saturating_sub(critical_dirty_reserve())
 }
 
 pub(crate) fn dirty_foreground_pages() -> usize {
@@ -125,8 +141,14 @@ pub(crate) fn dirty_background_pages() -> usize {
     DIRTY_BACKGROUND.load(Ordering::Relaxed)
 }
 
+pub(crate) fn dirty_critical_pages() -> usize {
+    DIRTY_CRITICAL.load(Ordering::Relaxed)
+}
+
 pub(crate) fn dirty_total_pages() -> usize {
-    dirty_foreground_pages().saturating_add(dirty_background_pages())
+    dirty_background_pages()
+        .saturating_add(dirty_foreground_pages())
+        .saturating_add(dirty_critical_pages())
 }
 
 #[cfg(all(feature = "page_cache_none", feature = "page_cache_adaptive"))]
@@ -308,8 +330,8 @@ fn registered_inode_caches() -> Vec<Arc<InodePageCache>> {
 }
 
 /// Flush dirty pages of one owner class across registered inode caches.
-/// `foreground_priority` uses the blocking reservation path (used by a
-/// foreground writer that must free room); background work only tries once.
+/// `foreground_priority` uses the blocking reservation path (used by Normal
+/// and Critical writers that must free room); background work only tries once.
 fn writeback_class_some(class: IoClass, mut budget: usize, foreground_priority: bool) -> usize {
     if budget == 0 {
         return 0;
@@ -326,11 +348,12 @@ fn writeback_class_some(class: IoClass, mut budget: usize, foreground_priority: 
     flushed
 }
 
-/// Flushes up to `budget` dirty pages across registered inode caches without holding `CACHE`.
+/// Flushes up to `budget` dirty pages across registered inode caches without
+/// holding `CACHE`, lowest class first: Background, then Normal, then Critical.
 pub(super) fn writeback_some(budget: usize) -> usize {
     let mut remaining = budget;
     let mut flushed = 0usize;
-    for class in [IoClass::Background, IoClass::Normal] {
+    for class in [IoClass::Background, IoClass::Normal, IoClass::Critical] {
         if remaining == 0 {
             break;
         }
@@ -342,7 +365,8 @@ pub(super) fn writeback_some(budget: usize) -> usize {
 }
 
 /// One bounded background-writeback round. Background-owned dirty pages are
-/// drained first so a saturated background writer throttles its own class.
+/// drained first, then Normal, then Critical, so a saturated background writer
+/// throttles its own class before touching foreground or reserved pages.
 pub(crate) fn background_writeback_step(budget: usize) -> usize {
     writeback_some(budget)
 }
@@ -707,13 +731,10 @@ impl InodePages {
     fn mark_dirty(&mut self, page_idx: u64, class: IoClass) {
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
         let previous = self.dirty.get(&page_idx).map(|entry| entry.class);
-        // A foreground write upgrades a background page, but background
-        // writes never downgrade pages already owned by a foreground task.
-        let effective = if previous == Some(IoClass::Normal) {
-            IoClass::Normal
-        } else {
-            class
-        };
+        // The page keeps the highest class ever seen (Background < Normal <
+        // Critical): a Critical write upgrades any page, and neither a Normal
+        // nor a Background write can downgrade it.
+        let effective = previous.map_or(class, |previous| previous.max(class));
         if previous != Some(effective) {
             if let Some(previous) = previous {
                 dirty_remove(previous);
@@ -1019,47 +1040,99 @@ impl InodePageCache {
         Ok(true)
     }
 
-    /// Enforce the class dirty budget. Background-capable writers throttle
-    /// themselves; foreground writers first evict background pages, then
-    /// their own, so background saturation never consumes the foreground
-    /// reservation.
+    /// Enforce the class dirty budget. Background writers self-throttle only
+    /// their own pages. Normal writers keep non-critical dirty pages within
+    /// `budget - critical_dirty_reserve()` by evicting Background pages and
+    /// then Normal pages, never Critical pages. Critical writers may use the
+    /// full budget and evict Background, then Normal, and finally Critical
+    /// pages only if still over budget.
     fn throttle_dirty(&self, class: IoClass) {
-        if class.is_background() {
-            let limit = background_dirty_limit();
-            for _ in 0..8 {
-                let over = dirty_background_pages().saturating_sub(limit);
-                if over == 0 {
-                    break;
-                }
-                let done = writeback_class_some(IoClass::Background, over.min(16), false);
-                if done == 0 {
-                    break;
+        match class {
+            IoClass::Background => {
+                let limit = background_dirty_limit();
+                for _ in 0..8 {
+                    let over = dirty_background_pages().saturating_sub(limit);
+                    if over == 0 {
+                        break;
+                    }
+                    let done = writeback_class_some(IoClass::Background, over.min(16), false);
+                    if done == 0 {
+                        break;
+                    }
                 }
             }
-        } else {
-            let budget = dirty_budget();
-            for _ in 0..16 {
-                let total = dirty_total_pages();
-                if total <= budget {
-                    break;
+            IoClass::Normal => {
+                let limit = noncritical_dirty_limit();
+                for _ in 0..16 {
+                    let noncritical =
+                        dirty_background_pages().saturating_add(dirty_foreground_pages());
+                    if noncritical <= limit {
+                        break;
+                    }
+                    let excess = (noncritical - limit).min(16);
+                    let background = dirty_background_pages();
+                    let mut done = 0usize;
+                    if background > 0 {
+                        done += writeback_class_some(
+                            IoClass::Background,
+                            excess.min(background),
+                            true,
+                        );
+                    }
+                    let noncritical =
+                        dirty_background_pages().saturating_add(dirty_foreground_pages());
+                    if noncritical <= limit {
+                        break;
+                    }
+                    let excess = (noncritical - limit).min(16);
+                    let normal = dirty_foreground_pages();
+                    if normal > 0 {
+                        done += writeback_class_some(IoClass::Normal, excess.min(normal), true);
+                    }
+                    if done == 0 {
+                        break;
+                    }
                 }
-                let excess = total - budget;
-                let background = dirty_background_pages();
-                let done = if background > 0 {
-                    writeback_class_some(IoClass::Background, excess.min(background).min(16), true)
-                } else {
-                    0
-                };
-                if dirty_total_pages() <= budget {
-                    break;
-                }
-                let normal_done = writeback_class_some(
-                    IoClass::Normal,
-                    dirty_total_pages().saturating_sub(budget).min(16),
-                    true,
-                );
-                if done == 0 && normal_done == 0 {
-                    break;
+            }
+            IoClass::Critical => {
+                let budget = dirty_budget();
+                for _ in 0..16 {
+                    let total = dirty_total_pages();
+                    if total <= budget {
+                        break;
+                    }
+                    let excess = (total - budget).min(16);
+                    let background = dirty_background_pages();
+                    let mut done = 0usize;
+                    if background > 0 {
+                        done += writeback_class_some(
+                            IoClass::Background,
+                            excess.min(background),
+                            true,
+                        );
+                    }
+                    let total = dirty_total_pages();
+                    if total <= budget {
+                        break;
+                    }
+                    let excess = (total - budget).min(16);
+                    let normal = dirty_foreground_pages();
+                    if normal > 0 {
+                        done += writeback_class_some(IoClass::Normal, excess.min(normal), true);
+                    }
+                    let total = dirty_total_pages();
+                    if total <= budget {
+                        break;
+                    }
+                    let excess = (total - budget).min(16);
+                    let critical = dirty_critical_pages();
+                    if critical > 0 {
+                        done +=
+                            writeback_class_some(IoClass::Critical, excess.min(critical), true);
+                    }
+                    if done == 0 {
+                        break;
+                    }
                 }
             }
         }

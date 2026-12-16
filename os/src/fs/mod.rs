@@ -334,6 +334,7 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
                     "direct_reclaims={}\ndirty_writebacks={}\n",
                     "dirty_foreground={}\ndirty_background={}\n",
                     "dirty_budget={}\ndirty_background_limit={}\n",
+                    "dirty_critical={}\ndirty_critical_reserve={}\n",
                     "free_frames={}\nwmark_min={}\nwmark_low={}\nwmark_high={}\n"
                 ),
                 page_cache::policy_name(),
@@ -356,6 +357,8 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
                 page_cache::dirty_background_pages(),
                 page_cache::dirty_budget(),
                 page_cache::background_dirty_limit(),
+                page_cache::dirty_critical_pages(),
+                page_cache::critical_dirty_reserve(),
                 crate::mm::free_frame_count(),
                 wmark.min,
                 wmark.low,

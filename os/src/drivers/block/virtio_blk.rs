@@ -24,6 +24,7 @@ use virtio_drivers::transport::{mmio::MmioTransport, DeviceStatus};
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const FRONT_PER_BACK: usize = 4;
+const MAX_CRITICAL_STREAK: usize = 8;
 type Driver = VirtIOBlk<VirtioHal, BlockTransport>;
 
 #[cfg(target_arch = "riscv64")]
@@ -130,11 +131,14 @@ struct Queue {
     pending: usize,
     flushing: bool,
     // Background submissions may occupy only this many slots, leaving the
-    // rest for foreground requests.
+    // rest for Normal and Critical requests.
     background_limit: usize,
     background_in_flight: usize,
+    pending_critical: VecDeque<Pending>,
+    // Normal (foreground) and Background software queues.
     pending_front: VecDeque<Pending>,
     pending_back: VecDeque<Pending>,
+    critical_streak: usize,
     front_streak: usize,
 }
 
@@ -143,9 +147,11 @@ struct Queue {
 unsafe impl Send for Queue {}
 
 /// Submit queued requests according to class priority. The hardware ring is a
-/// FIFO, so class ordering must happen here, before `*_blocks_nb`. Front
-/// requests take priority while at least one background request per
-/// FRONT_PER_BACK is admitted when a background slot is available.
+/// FIFO, so class ordering must happen here, before `*_blocks_nb`. Critical
+/// requests are preferred, capped at MAX_CRITICAL_STREAK consecutive
+/// dispatches while Normal or Background work is waiting. Among non-critical
+/// requests Normal gets FRONT_PER_BACK dispatches per admitted Background
+/// request while a background slot is available.
 fn pump_locked(queue: &mut Queue) {
     if queue.flushing || queue.driver.is_none() {
         return;
@@ -160,24 +166,35 @@ fn pump_locked(queue: &mut Queue) {
                 }
             }
         }
+        let critical_ready = !queue.pending_critical.is_empty();
         let front_ready = !queue.pending_front.is_empty();
         let back_ready = !queue.pending_back.is_empty() && !background_limited;
-        if !front_ready && !back_ready {
+        if !critical_ready && !front_ready && !back_ready {
             break;
         }
-        let choose_back = if !front_ready {
-            true
-        } else if !back_ready {
+        // A Critical burst yields as soon as lower-class work is waiting.
+        // The yielded slot follows the existing Normal:Background share so
+        // neither Normal nor Background can be starved by sustained Critical I/O.
+        let critical_yield = critical_ready
+            && queue.critical_streak >= MAX_CRITICAL_STREAK
+            && (front_ready || back_ready);
+        let choose_critical = critical_ready && !critical_yield;
+        let choose_background = if choose_critical {
             false
-        } else {
+        } else if front_ready && back_ready {
             queue.front_streak >= FRONT_PER_BACK
+        } else {
+            !front_ready
         };
-        let pending = if choose_back {
+        let pending = if choose_critical {
+            queue.pending_critical.pop_front().unwrap()
+        } else if choose_background {
             queue.pending_back.pop_front().unwrap()
         } else {
             queue.pending_front.pop_front().unwrap()
         };
         let background = pending.class.is_background();
+        let critical = pending.class.is_critical();
         let class = pending.class;
         let result = unsafe {
             let driver = queue.driver.as_mut().unwrap();
@@ -202,14 +219,20 @@ fn pump_locked(queue: &mut Queue) {
                 queue.pending += 1;
                 if background {
                     queue.background_in_flight += 1;
+                    queue.critical_streak = 0;
                     queue.front_streak = 0;
+                } else if critical {
+                    queue.critical_streak = queue.critical_streak.saturating_add(1);
                 } else {
+                    queue.critical_streak = 0;
                     queue.front_streak = queue.front_streak.saturating_add(1);
                 }
                 qos::record_block_request(class);
             }
             Err(Error::QueueFull) => {
-                if background {
+                if critical {
+                    queue.pending_critical.push_front(pending);
+                } else if background {
                     queue.pending_back.push_front(pending);
                 } else {
                     queue.pending_front.push_front(pending);
@@ -257,8 +280,10 @@ impl VirtIOBlock {
                 flushing: false,
                 background_limit,
                 background_in_flight: 0,
+                pending_critical: VecDeque::with_capacity(queue_size),
                 pending_front: VecDeque::with_capacity(queue_size),
                 pending_back: VecDeque::with_capacity(queue_size),
+                critical_streak: 0,
                 front_streak: 0,
             }, 5, "VirtIO block queue"),
             progress: AtomicUsize::new(0),
@@ -402,7 +427,9 @@ impl VirtIOBlock {
                         class,
                         throttled: false,
                     };
-                    if class.is_background() {
+                    if class.is_critical() {
+                        queue.pending_critical.push_back(pending);
+                    } else if class.is_background() {
                         queue.pending_back.push_back(pending);
                     } else {
                         queue.pending_front.push_back(pending);
@@ -507,8 +534,11 @@ impl BlockDevice for VirtIOBlock {
             return Ok(());
         }
 
-        // Exclude new submissions, drain previous requests, then take exclusive
-        // ownership for the synchronous FLUSH API without holding a spinlock.
+        // Exclude new submissions and stop pumping software queues: an explicit
+        // FLUSH drains only requests already submitted to the hardware ring. It
+        // never waits for requests still queued in software. Then take
+        // exclusive ownership for the synchronous FLUSH API without holding a
+        // spinlock.
         loop {
             let generation = self.progress.load(Ordering::Acquire);
             {
