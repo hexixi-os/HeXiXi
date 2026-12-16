@@ -11,6 +11,7 @@ pub(crate) mod page_cache;
 mod persistent;
 mod pipe;
 mod procfs;
+pub(crate) mod qos;
 pub mod random;
 mod stdio;
 mod symlink;
@@ -348,6 +349,7 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
         );
     }
     let text: &str = match proc_path {
+        "proc/io_qos" => return Some(qos::snapshot()),
         "proc/schedstat" => return Some(crate::task::schedstat()),
         "proc/meminfo" => return Some(procfs::memory_info()),
         "proc/loadavg" => "0.00 0.00 0.00 1/1 1\n",
@@ -380,4 +382,5 @@ pub const PROC_FILES: &[&str] = &[
     "mounts",
     "page_cache",
     "schedstat",
+    "io_qos",
 ];
