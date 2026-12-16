@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
-use super::vma::{PageFault, VmaBacking, VmaSpace, USER_END};
+use super::vma::{prefetch_hint_pages, PageFault, PrefetchHint, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
@@ -118,6 +118,43 @@ impl MemorySet {
             return page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access);
         }
         self.vmas.fault(&mut self.page_table, vpn, access)
+    }
+
+    /// 不修改地址空间，只返回这一缺页可能需要加载的后备页描述。
+    pub(crate) fn prefetch_hint(
+        &self,
+        vpn: VirtPageNum,
+        access: MapPermission,
+    ) -> Option<PrefetchHint> {
+        if self.areas.iter().any(|area| area.data_frames.contains_key(&vpn)) {
+            return None;
+        }
+        self.vmas.prefetch_hint(vpn, access)
+    }
+
+    /// 收集 populate_range（mlock）在锁内会触发的文件/可执行页预取需求。
+    pub(crate) fn prefetch_populate_hints(&self, range: Range<VirtPageNum>) -> Vec<PrefetchHint> {
+        let mut hints = Vec::new();
+        for raw in range.start.0..range.end.0 {
+            let vpn = VirtPageNum(raw);
+            if self.translate(vpn).is_some() {
+                continue;
+            }
+            let Some(perms) = self.vmas.permissions_at(vpn) else {
+                continue;
+            };
+            let access = if perms.contains(MapPermission::R) {
+                MapPermission::R
+            } else if perms.contains(MapPermission::X) {
+                MapPermission::X
+            } else {
+                continue;
+            };
+            if let Some(hint) = self.prefetch_hint(vpn, access) {
+                hints.push(hint);
+            }
+        }
+        hints
     }
 
     pub(crate) fn pin_user_page(&self, vpn: VirtPageNum) -> Option<Arc<FrameTracker>> {
@@ -629,14 +666,43 @@ pub enum MapType {
 }
 
 /// 用户态缺页入口：找到当前进程，交给它的 MemorySet 处理。
+///
+/// 文件/可执行页的加载可能阻塞在（现已改为可睡眠的）块设备上，因此必须先在
+/// 进程 `inner` 的 `IrqSpinLock` 之外把后备页预取到页缓存，再在锁内做映射。
+/// 预取返回的帧在映射完成前保持强引用，确保页缓存条目不会被并发淘汰。
 pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault {
     if stval >= USER_END {
         return PageFault::Invalid;
     }
     let vpn = VirtPageNum(stval / PAGE_SIZE);
     let process = crate::task::current_process();
-    let mut inner = process.inner_exclusive_access();
-    inner.memory_set.handle_page_fault(vpn, access)
+    let mut attempts = 0usize;
+    loop {
+        let hint = {
+            let inner = process.inner_exclusive_access();
+            inner.memory_set.prefetch_hint(vpn, access)
+        };
+        let pinned = match &hint {
+            Some(hint) => prefetch_hint_pages(hint),
+            None => Vec::new(),
+        };
+        let mut inner = process.inner_exclusive_access();
+        let changed = match (&hint, &inner.memory_set.prefetch_hint(vpn, access)) {
+            (None, None) | (Some(_), None) => false,
+            (Some(a), Some(b)) => !a.same_as(b),
+            (None, Some(_)) => true,
+        };
+        if changed && attempts < 4 {
+            drop(inner);
+            drop(pinned);
+            attempts += 1;
+            continue;
+        }
+        let result = inner.memory_set.handle_page_fault(vpn, access);
+        drop(inner);
+        drop(pinned);
+        return result;
+    }
 }
 
 pub fn remap_test() {

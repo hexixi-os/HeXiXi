@@ -108,6 +108,7 @@ impl BlockDevice for ImageDevice {
 
     fn read_blocks(&self, block: u64, buf: &mut [u8]) -> SysResult<()> {
         SECTORS_READ.fetch_add(buf.len() / self.block_size(), Ordering::Relaxed);
+        DEVICE_READS.fetch_add(1, Ordering::Relaxed);
         DISK.get()
             .unwrap()
             .read_exact_at(buf, block * self.block_size() as u64)
@@ -121,6 +122,8 @@ impl BlockDevice for ImageDevice {
 
 struct RwFileDevice(HostFile);
 
+static DEVICE_READS: AtomicUsize = AtomicUsize::new(0);
+
 impl BlockDevice for RwFileDevice {
     fn num_blocks(&self) -> u64 {
         self.0.metadata().unwrap().len() / self.block_size() as u64
@@ -131,6 +134,7 @@ impl BlockDevice for RwFileDevice {
     }
 
     fn read_blocks(&self, block: u64, buf: &mut [u8]) -> SysResult<()> {
+        DEVICE_READS.fetch_add(1, Ordering::Relaxed);
         self.0
             .read_exact_at(buf, block * self.block_size() as u64)
             .map_err(|_| Errno::EIO)
@@ -186,7 +190,10 @@ fn check_sequential_reads(file: &Arc<dyn OpenFile>, expected: &[u8]) {
         "/dense: {} KiB read in {REQUESTS} requests, {sectors} sector reads",
         REQUEST_SIZE * REQUESTS / 1024
     );
-    assert_eq!(sectors, REQUEST_SIZE * REQUESTS / 512);
+    // The 8th sequential read triggers a bounded readahead window.
+    let expected_sectors = REQUEST_SIZE * REQUESTS / 512
+        + page_cache::READAHEAD_PAGES * config::PAGE_SIZE / 512;
+    assert_eq!(sectors, expected_sectors);
 
     assert_eq!(file.seek(SeekFrom::Start(0)).unwrap(), 0);
     let before = SECTORS_READ.load(Ordering::Relaxed);
@@ -243,7 +250,7 @@ fn check_cache_sharing(fs: &Arc<ext4::Ext4Fs>, file: &Arc<dyn OpenFile>, expecte
         "read -> mmap"
     );
 
-    let offset = 8 * PAGE;
+    let offset = (8 + page_cache::READAHEAD_PAGES) * PAGE;
     let before = SECTORS_READ.load(Ordering::Relaxed);
     let warmed_by_mmap = mapping_frame(&other, offset);
     assert_eq!(SECTORS_READ.load(Ordering::Relaxed) - before, PAGE / 512);
@@ -394,6 +401,63 @@ fn check_writable_roundtrip(image_path: &std::ffi::OsStr) {
     println!("Writable EXT4 persistence roundtrip passed ({} bytes)", payload.len());
 }
 
+/// 回归：fsync/fdatasync 走 `sync_range(0, usize::MAX)`，必须把脏页真正写回。
+/// 刻意不 drop 第一份 inode（Ext4Inode::drop 会额外 sync_dirty_pages），
+/// 而是用第二个挂载实例验证磁盘上确实已有数据。
+fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
+    let rw_path = format!("{}.fsync.img", image_path.to_str().unwrap());
+    std::fs::copy(image_path, &rw_path).unwrap();
+    let host_file = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file));
+    let fs = ext4::Ext4Fs::mount_device_rw(Arc::clone(&dev), false).unwrap();
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    let file_inode = root_inode
+        .create("fsync_probe", CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
+        .unwrap();
+    let payload: Vec<u8> = (0..(8 * 1024 + 37)).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+    assert_eq!(file_inode.write_at(0, &payload).unwrap(), payload.len());
+
+    // 等价于 sys_fsync 的非 filesystem 分支。
+    file_inode.sync_range(0, usize::MAX).unwrap();
+
+    // 不 drop file_inode / fs；用新的挂载实例从磁盘读。
+    let host_file2 = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev2: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file2));
+    let fs2 = ext4::Ext4Fs::mount_device_rw(dev2, true).unwrap();
+    let root2 = fs2.root_dentry();
+    let dentry2 = hx_vfs_core::resolve_path(&root2, &root2, "/fsync_probe", true).unwrap();
+    let inode2 = dentry2.inode().unwrap();
+    assert_eq!(inode2.metadata().unwrap().size, payload.len() as u64);
+    let mut readback = vec![0u8; payload.len()];
+    assert_eq!(inode2.read_at(0, &mut readback).unwrap(), payload.len());
+    assert_eq!(readback, payload);
+
+    drop(inode2);
+    drop(dentry2);
+    drop(root2);
+    drop(fs2);
+    drop(file_inode);
+    drop(root_inode);
+    drop(root);
+    drop(fs);
+    let _ = std::fs::remove_file(&rw_path);
+    println!("fsync full-range persistence passed ({} bytes)", payload.len());
+}
+
+/// 回归：连续物理块的大读必须合并为较大的块设备请求，而不是逐块 4 KiB 提交。
+fn check_io_coalescing(fs: &ext4::Ext4Fs, inode: &ext4::Inode) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let before = DEVICE_READS.load(Ordering::Relaxed);
+    assert_eq!(fs.read_file_at(inode, 0, &mut buf), buf.len());
+    let requests = DEVICE_READS.load(Ordering::Relaxed) - before;
+    assert!(
+        requests == 1,
+        "expected one coalesced 64 KiB read request, got {requests}"
+    );
+    println!("/dense: 64 KiB coalesced into {requests} device request");
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if page_cache::policy_name() == "none" {
@@ -422,7 +486,7 @@ fn main() {
     assert_eq!(mismatch, None, "{path}: first mismatching byte");
     println!("{path}: inode {}, {} bytes match", inode.ino, actual.len());
 
-    let file = open_ro(&ext4, inode);
+    let file = open_ro(&ext4, inode.clone());
     if path == "/dense" {
         check_sequential_reads(&file, &expected);
         check_cache_sharing(&ext4, &file, &expected);
@@ -433,8 +497,10 @@ fn main() {
     }
     if path == "/dense" {
         check_native(&ext4, &expected);
+        check_io_coalescing(&ext4, &inode);
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
+            check_fsync_full_range_persists(image);
         }
     }
     drop(file);

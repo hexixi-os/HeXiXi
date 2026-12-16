@@ -50,7 +50,8 @@ Path("tree.expected").write_bytes(
     b"".join(bytes([letter]) * 4096 + b"\0" * 4096 for letter in b"ABCDEF")
 )
 with Path("dense.expected").open("wb") as dense:
-    for block in range(1, 2049):
+    # 至少覆盖 CAPACITY(4096) 页，供 cache bound 测试映射到 cap 页之后的数据。
+    for block in range(1, 5121):
         dense.write(block.to_bytes(4, "little") * 1024)
 PY
 debugfs -w -R 'write expected sparse' fixture.img

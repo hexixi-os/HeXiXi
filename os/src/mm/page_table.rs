@@ -193,13 +193,34 @@ fn resolve_user_page(table: &PageTable, va: usize, access: MapPermission) -> Opt
     }
     if let Some(task) = crate::task::current_task() {
         if let Some(process) = task.process.upgrade() {
-            if let Some(mut inner) = process.try_inner_exclusive_access() {
-                if inner.memory_set.token() == table.token()
-                    && inner.memory_set.handle_page_fault(vpn, access) == PageFault::Resolved
-                {
-                    crate::arch::local_flush_tlb_page(va);
-                    return table.translate(vpn).map(|(ppn, _)| ppn);
+            // Prefetch file/executable backing pages outside the process inner spinlock;
+            // loading them may sleep on the (now sleepable) block device.
+            let hint = match process.try_inner_exclusive_access() {
+                Some(inner) if inner.memory_set.token() == table.token() => {
+                    inner.memory_set.prefetch_hint(vpn, access)
                 }
+                _ => None,
+            };
+            let pinned = match &hint {
+                Some(hint) => super::vma::prefetch_hint_pages(hint),
+                None => alloc::vec::Vec::new(),
+            };
+            let resolved = match process.try_inner_exclusive_access() {
+                Some(mut inner) => {
+                    if inner.memory_set.token() == table.token()
+                        && inner.memory_set.handle_page_fault(vpn, access) == PageFault::Resolved
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            drop(pinned);
+            if resolved {
+                crate::arch::local_flush_tlb_page(va);
+                return table.translate(vpn).map(|(ppn, _)| ppn);
             }
         }
     }

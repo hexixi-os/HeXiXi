@@ -30,6 +30,8 @@ pub const EXT4_MAGIC: u16 = 0xEF53;
 pub(super) const EXTENT_MAGIC: u16 = 0xF30A;
 pub(super) const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const SECTOR_SIZE: usize = 512;
+/// 单次块设备读/写请求的最大字节数（多次多扇区传输合并上限）。
+const MAX_IO_BYTES: usize = 64 * 1024;
 const LOOKUP_CACHE_CAPACITY: usize = 512;
 const DIRECTORY_CACHE_CAPACITY: usize = 16;
 const DIRECTORY_CACHE_MAX_BYTES: u64 = 512 * 1024;
@@ -82,13 +84,13 @@ pub(super) fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// 从磁盘字节偏移读入缓冲区，优先使用多扇区批量读（最大 4 KiB），只访问覆盖请求范围的扇区。
+/// 从磁盘字节偏移读入缓冲区，优先使用多扇区批量读（最大 64 KiB），只访问覆盖请求范围的扇区。
 pub(super) fn read_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &mut [u8]) -> SysResult<()> {
     let mut sector = SectorBuffer([0; SECTOR_SIZE]);
     while !buf.is_empty() {
         let start = (offset % SECTOR_SIZE as u64) as usize;
         if start == 0 && buf.len() >= SECTOR_SIZE {
-            let max_bytes = buf.len().min(PAGE_SIZE);
+            let max_bytes = buf.len().min(MAX_IO_BYTES);
             let sectors = max_bytes / SECTOR_SIZE;
             let aligned_len = sectors * SECTOR_SIZE;
             dev.read_blocks(offset / SECTOR_SIZE as u64, &mut buf[..aligned_len])?;
@@ -113,7 +115,7 @@ pub(super) fn write_at(dev: &dyn BlockDevice, mut offset: u64, mut buf: &[u8]) -
     while !buf.is_empty() {
         let start = (offset % SECTOR_SIZE as u64) as usize;
         if start == 0 && buf.len() >= SECTOR_SIZE {
-            let max_bytes = buf.len().min(PAGE_SIZE);
+            let max_bytes = buf.len().min(MAX_IO_BYTES);
             let sectors = max_bytes / SECTOR_SIZE;
             let aligned_len = sectors * SECTOR_SIZE;
             dev.write_blocks(offset / SECTOR_SIZE as u64, &buf[..aligned_len])?;
@@ -507,27 +509,73 @@ impl Ext4Storage {
     /// 从文件偏移读取，返回实际写入的字节数。跨过 EOF 时保留输出缓冲区的剩余内容。
     pub fn read_file_at(&self, inode: &Inode, mut offset: u64, buf: &mut [u8]) -> usize {
         let len = inode.size.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let block_size = self.block_size as u64;
+        let block_size = self.block_size;
+        let mut done = 0usize;
         let mut remaining = &mut buf[..len];
         while !remaining.is_empty() {
-            let in_block = (offset % block_size) as usize;
-            let count = remaining.len().min(self.block_size - in_block);
+            let in_block = (offset % block_size as u64) as usize;
+            let logical = offset / block_size as u64;
+            if in_block == 0 && remaining.len() >= block_size {
+                match self.map_block(inode, logical) {
+                    BlockMapping::Physical(first) => {
+                        let limit = (MAX_IO_BYTES / block_size)
+                            .max(1)
+                            .min(remaining.len() / block_size);
+                        let mut blocks = 1usize;
+                        while blocks < limit {
+                            match self.map_block(inode, logical + blocks as u64) {
+                                BlockMapping::Physical(next)
+                                    if next == first + blocks as u64 =>
+                                {
+                                    blocks += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let count = blocks * block_size;
+                        let (chunk, rest) = remaining.split_at_mut(count);
+                        if read_at(
+                            self.device.as_ref(),
+                            first * block_size as u64,
+                            chunk,
+                        )
+                        .is_err()
+                        {
+                            return done;
+                        }
+                        offset += count as u64;
+                        done += count;
+                        remaining = rest;
+                        continue;
+                    }
+                    BlockMapping::Hole | BlockMapping::Unwritten => {
+                        let (chunk, rest) = remaining.split_at_mut(block_size);
+                        chunk.fill(0);
+                        offset += block_size as u64;
+                        done += block_size;
+                        remaining = rest;
+                        continue;
+                    }
+                }
+            }
+            let count = remaining.len().min(block_size - in_block);
             let (chunk, rest) = remaining.split_at_mut(count);
-            match self.map_block(inode, offset / block_size) {
+            match self.map_block(inode, logical) {
                 BlockMapping::Physical(block) => {
                     if read_at(
                         self.device.as_ref(),
-                        block * block_size + in_block as u64,
+                        block * block_size as u64 + in_block as u64,
                         chunk,
                     )
                     .is_err()
                     {
-                        return len - count - rest.len();
+                        return done;
                     }
                 }
                 BlockMapping::Hole | BlockMapping::Unwritten => chunk.fill(0),
             }
             offset += count as u64;
+            done += count;
             remaining = rest;
         }
         len

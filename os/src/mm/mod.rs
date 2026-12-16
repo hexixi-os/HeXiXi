@@ -20,6 +20,7 @@ pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};
 pub use hx_mm_types::MapPermission;
 pub use vma::{PageFault, VmaBacking, USER_END};
+pub(crate) use vma::prefetch_hint_pages;
 use page_table::PTEFlags;
 pub(crate) use page_table::{
     futex_phys_addr, prepare_user_write, read_user, translated_c_bytes, try_read_user,

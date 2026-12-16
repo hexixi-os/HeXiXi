@@ -6,7 +6,7 @@
 use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
 use crate::drivers::virtio_hal::VirtioHal;
 use hx_abi::{Errno, SysResult};
-use hx_sync::IrqSpinLock;
+use hx_sync::SleepMutex;
 use virtio_drivers::{
     device::blk::VirtIOBlk,
     transport::Transport,
@@ -20,19 +20,23 @@ use virtio_drivers::transport::pci::PciTransport as BlockTransport;
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 
-/// Level 5 `IrqSpinLock`-protected primary VirtIO block device supporting native multi-sector I/O.
+/// Level 5 sleeping-mutex protected primary VirtIO block device supporting native multi-sector I/O.
+///
+/// `read_blocks`/`write_blocks` busy-wait inside virtio-drivers, so holding an
+/// IRQ-disabling spinlock across the wait would block timer/scheduler progress on this
+/// CPU. A sleepable mutex lets other tasks run (and lets waiters park) during the I/O.
 ///
 /// `VirtioHal::share` copies arbitrary buffers into physically contiguous heap DMA bounce buffers,
 /// so `read_blocks` / `write_blocks` forward 4 KiB and larger multi-sector transfers directly.
 pub struct VirtIOBlock {
-    inner: IrqSpinLock<VirtIOBlk<VirtioHal, BlockTransport>>,
+    inner: SleepMutex<VirtIOBlk<VirtioHal, BlockTransport>>,
     capacity: u64,
     readonly: bool,
     supports_flush: bool,
 }
 
 // The transport refers to global MMIO/PCI and the driver owns its DMA rings;
-// all access is serialized through a Level 5 `IrqSpinLock`.
+// all access is serialized through a Level 5 `SleepMutex` so I/O waiters do not spin with IRQs disabled.
 unsafe impl Send for VirtIOBlock {}
 unsafe impl Sync for VirtIOBlock {}
 
@@ -44,7 +48,7 @@ impl VirtIOBlock {
         let capacity = blk.capacity();
         let readonly = blk.readonly();
         Self {
-            inner: IrqSpinLock::new(blk),
+            inner: SleepMutex::new(blk),
             capacity,
             readonly,
             supports_flush,

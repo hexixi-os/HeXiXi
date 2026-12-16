@@ -1873,22 +1873,35 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
         return Err(Errno::ENOMEM);
     }
     let proc = current_process();
-    let mut inner = proc.inner_exclusive_access();
-    if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 {
-        let limit = inner.resource_limits[8][0]; // RLIMIT_MEMLOCK
-        if limit == 0 {
-            return Err(Errno::EPERM); // EPERM
+    let range;
+    let hints;
+    {
+        let inner = proc.inner_exclusive_access();
+        if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 {
+            let limit = inner.resource_limits[8][0]; // RLIMIT_MEMLOCK
+            if limit == 0 {
+                return Err(Errno::EPERM); // EPERM
+            }
+            if end - start > limit {
+                return Err(Errno::ENOMEM); // ENOMEM
+            }
         }
-        if end - start > limit {
-            return Err(Errno::ENOMEM); // ENOMEM
+        range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
+        if flags & 1 != 0 {
+            return inner.memory_set.check_user_range(&range, MapPermission::empty()).map(|_| 0);
         }
+        hints = inner.memory_set.prefetch_populate_hints(range.clone());
     }
-    let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
-    let res = if flags & 1 != 0 {
-        inner.memory_set.check_user_range(&range, MapPermission::empty())
-    } else {
+    // 文件/可执行页的加载可能阻塞在块设备上；在进程 inner 锁外预取，锁内只做映射。
+    let pinned: Vec<_> = hints
+        .iter()
+        .map(crate::mm::prefetch_hint_pages)
+        .collect();
+    let res = {
+        let mut inner = proc.inner_exclusive_access();
         inner.memory_set.populate_range(range)
     };
+    drop(pinned);
     res.map(|_| 0)
 }
 

@@ -114,6 +114,27 @@ impl VmaBacking {
     }
 }
 
+pub(super) fn prefetch_elf_pages(image: &ElfImage, address: usize) -> Vec<Arc<FrameTracker>> {
+    let mut frames = Vec::new();
+    for (_, offset, len) in image.page_parts(address) {
+        frames.extend(image.source().prefetch_pages(offset, len));
+    }
+    frames
+}
+
+pub(crate) fn prefetch_hint_pages(hint: &PrefetchHint) -> Vec<Arc<FrameTracker>> {
+    match hint {
+        PrefetchHint::File { file, offset, shared } => {
+            crate::fs::mapping_page(file.as_ref(), *offset, *shared)
+                .into_iter()
+                .collect()
+        }
+        PrefetchHint::Executable { image, address } => {
+            prefetch_elf_pages(image.as_ref(), *address)
+        }
+    }
+}
+
 fn load_elf_page(image: &ElfImage, address: usize) -> Result<ResidentPage, PageFault> {
     let mut parts = image.page_parts(address).peekable();
     // A complete file page can be shared. Leave its writable mappings protected until a store.
@@ -140,6 +161,37 @@ struct Vma {
     backing: VmaBacking,
 }
 
+/// A page that a user page fault would need to load from backing storage.
+/// Computed while holding the process lock, but consumed outside it because loading a
+/// file/executable page can enter the (now sleeping) block-device path.
+pub(crate) enum PrefetchHint {
+    File {
+        file: Arc<dyn OpenFile>,
+        offset: usize,
+        shared: bool,
+    },
+    Executable {
+        image: Arc<ElfImage>,
+        address: usize,
+    },
+}
+
+impl PrefetchHint {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::File { file: a, offset: ao, shared: as_ },
+                Self::File { file: b, offset: bo, shared: bs },
+            ) => Arc::ptr_eq(a, b) && ao == bo && as_ == bs,
+            (
+                Self::Executable { image: ai, address: aa },
+                Self::Executable { image: bi, address: ba },
+            ) => Arc::ptr_eq(ai, bi) && aa == ba,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct VmaSpace {
     areas: BTreeMap<VirtPageNum, Vma>,
@@ -149,6 +201,31 @@ pub(super) struct VmaSpace {
 impl VmaSpace {
     pub(super) fn pin(&self, vpn: VirtPageNum) -> Option<Arc<FrameTracker>> {
         self.pages.get(&vpn).map(|page| page.frame.clone())
+    }
+
+    /// Describes a backing page that would be loaded on a fault, if it is not resident yet.
+    pub(super) fn prefetch_hint(
+        &self,
+        vpn: VirtPageNum,
+        access: MapPermission,
+    ) -> Option<PrefetchHint> {
+        let (start, area) = Self::covering(&self.areas, vpn)?;
+        if !area.permissions.contains(access) || self.pages.contains_key(&vpn) {
+            return None;
+        }
+        let bytes = (vpn.0 - start.0) * PAGE_SIZE;
+        match &area.backing {
+            VmaBacking::File { file, offset, shared } => Some(PrefetchHint::File {
+                file: Arc::clone(file),
+                offset: offset + bytes,
+                shared: *shared,
+            }),
+            VmaBacking::Executable { image, address } => Some(PrefetchHint::Executable {
+                image: Arc::clone(image),
+                address: address + bytes,
+            }),
+            _ => None,
+        }
     }
 
     pub(super) fn insert(

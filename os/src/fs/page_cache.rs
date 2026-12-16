@@ -17,10 +17,11 @@ pub(super) fn new_fs_id() -> usize {
     NEXT_FS_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) const CAPACITY: usize = 256;
+pub(super) const CAPACITY: usize = 4096;
 const DIRTY_WATERMARK: usize = CAPACITY / 2;
 const HISTORY_LIMIT: usize = CAPACITY * 2;
 const SCAN_PAGES: usize = 8;
+pub(super) const READAHEAD_PAGES: usize = 4;
 
 #[cfg(all(feature = "page_cache_none", feature = "page_cache_adaptive"))]
 compile_error!("select at most one optional page cache policy");
@@ -71,9 +72,6 @@ pub(super) struct ReadStream {
 
 impl ReadStream {
     pub(super) fn access(&mut self, offset: u64, length: usize) -> CacheAccess {
-        if POLICY != Policy::Adaptive {
-            return CacheAccess::read();
-        }
         let page = offset / PAGE_SIZE as u64;
         let continuing_page = match self.last {
             Some((prior, end)) if end == offset => {
@@ -148,6 +146,9 @@ impl History {
 #[derive(Default)]
 struct PageCache {
     entries: BTreeMap<FilePageKey, Entry>,
+    /// `(used_at, key)` 有序索引，用于 O(log n) 取最久未使用页，
+    /// 避免淘汰时对全部常驻页做线性扫描。
+    lru: alloc::collections::BTreeSet<(u64, FilePageKey)>,
     history: History,
     stats: PageCacheStats,
     clock: u64,
@@ -189,9 +190,13 @@ pub(super) fn writeback_some(mut budget: usize) -> usize {
 impl PageCache {
     fn touch(&mut self, key: FilePageKey) -> Option<Arc<FrameTracker>> {
         let entry = self.entries.get_mut(&key)?;
+        let old_stamp = entry.used_at;
         self.clock = self.clock.saturating_add(1);
         entry.used_at = self.clock;
-        Some(entry.frame.clone())
+        let frame = entry.frame.clone();
+        self.lru.remove(&(old_stamp, key));
+        self.lru.insert((self.clock, key));
+        Some(frame)
     }
 
     fn remember(&mut self, key: FilePageKey, reason: Departure) {
@@ -207,14 +212,21 @@ impl PageCache {
     }
 
     fn evict_one(&mut self) -> bool {
+        // 按 (used_at, key) 升序扫描，第一个仍未被外部持有的帧即为淘汰对象。
+        // 通常只需检查队首一到两个条目；被映射持有的帧会被跳过而不移除，
+        // 因此这里用不可变遍历 + 记录候选键，最后再做一次删除。
         let victim = self
-            .entries
+            .lru
             .iter()
-            .filter(|(_, entry)| Arc::strong_count(&entry.frame) == 1)
-            .min_by_key(|(_, entry)| entry.used_at)
-            .map(|(key, _)| *key);
+            .find(|(_, key)| {
+                self.entries
+                    .get(key)
+                    .map_or(false, |entry| Arc::strong_count(&entry.frame) == 1)
+            })
+            .copied();
         match victim {
-            Some(key) => {
+            Some((stamp, key)) => {
+                self.lru.remove(&(stamp, key));
                 self.entries.remove(&key);
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
                 self.remember(key, Departure::Evicted);
@@ -230,13 +242,15 @@ impl PageCache {
         }
         if self.entries.len() < CAPACITY || self.evict_one() {
             self.clock = self.clock.saturating_add(1);
+            let stamp = self.clock;
             self.entries.insert(
                 key,
                 Entry {
                     frame: frame.clone(),
-                    used_at: self.clock,
+                    used_at: stamp,
                 },
             );
+            self.lru.insert((stamp, key));
         } else {
             // All resident frames can be held by active mappings.
             self.bypass(key);
@@ -327,6 +341,16 @@ pub(super) fn get_or_load(
     }
 }
 
+/// Admits a clean page that the caller has already filled. Returns the resident frame.
+pub(super) fn insert_clean_page(key: FilePageKey, frame: Arc<FrameTracker>) -> Option<Arc<FrameTracker>> {
+    let mut state = CACHE.lock();
+    let cache = state.get_or_insert_with(PageCache::default);
+    if let Some(existing) = cache.touch(key) {
+        return Some(existing);
+    }
+    Some(cache.admit(key, frame))
+}
+
 pub(super) fn existing(key: FilePageKey) -> Option<Arc<FrameTracker>> {
     CACHE.lock().as_ref()?.entries.get(&key).map(|entry| entry.frame.clone())
 }
@@ -345,6 +369,7 @@ pub(super) fn discard_inode_pages(fs: usize, inode: u32, first: u64) {
     if let Some(cache) = CACHE.lock().as_mut() {
         let retained = |key: &FilePageKey| key.fs != fs || key.inode != inode || key.index < first;
         cache.entries.retain(|key, _| retained(key));
+        cache.lru.retain(|(_, key)| retained(key));
         cache.history.entries.retain(|key, _| retained(key));
         cache.history.order.retain(|(key, _)| retained(key));
     }
@@ -359,6 +384,7 @@ pub(crate) fn reclaim_one() -> bool {
 pub(super) fn discard_fs(fs: usize) {
     if let Some(cache) = CACHE.lock().as_mut() {
         cache.entries.retain(|key, _| key.fs != fs);
+        cache.lru.retain(|(_, key)| key.fs != fs);
         cache.history.discard_fs(fs);
     }
 }
@@ -430,6 +456,7 @@ pub struct InodePageCache {
     fs_id: usize,
     inode_id: u32,
     loader: Box<dyn Fn(u64, &mut [u8]) + Send + Sync>,
+    readahead_loader: Option<Box<dyn Fn(u64, &mut [u8]) + Send + Sync>>,
     flusher: Option<Box<dyn Fn(u64, &[u8]) -> SysResult<()> + Send + Sync>>,
     dirty_pages: IrqSpinLock<BTreeSet<u64>>,
     tracked: IrqSpinLock<BTreeMap<u64, TrackedPage>>,
@@ -445,6 +472,7 @@ impl InodePageCache {
             fs_id,
             inode_id,
             loader: Box::new(loader),
+            readahead_loader: None,
             flusher: None,
             dirty_pages: IrqSpinLock::new(BTreeSet::new()),
             tracked: IrqSpinLock::new(BTreeMap::new()),
@@ -457,6 +485,52 @@ impl InodePageCache {
     ) -> Self {
         self.flusher = Some(Box::new(flusher));
         self
+    }
+
+    /// Installs a batch loader for sequential readahead. It receives the first page
+    /// index and a buffer of `pages * PAGE_SIZE` bytes.
+    pub fn with_readahead_loader(
+        mut self,
+        loader: impl Fn(u64, &mut [u8]) + Send + Sync + 'static,
+    ) -> Self {
+        self.readahead_loader = Some(Box::new(loader));
+        self
+    }
+
+    /// Reads `pages` consecutive pages ahead of the demand stream and admits them cleanly.
+    /// Returns the number of newly admitted pages.
+    pub(super) fn prefetch_pages(&self, start_page: u64, pages: usize) -> usize {
+        if pages == 0 || POLICY == Policy::None {
+            return 0;
+        }
+        let Some(loader) = &self.readahead_loader else {
+            return 0;
+        };
+        let pages = pages.min(8);
+        let mut buf = alloc::vec![0u8; pages * PAGE_SIZE];
+        loader(start_page, &mut buf);
+        let mut loaded = 0usize;
+        for i in 0..pages {
+            let key = self.key(start_page + i as u64);
+            if existing(key).is_some() {
+                continue;
+            }
+            let Some(frame) = frame_alloc().map(Arc::new) else {
+                break;
+            };
+            // SAFETY: the frame is freshly allocated and exclusively owned here.
+            unsafe {
+                copy_live_bytes(
+                    buf[i * PAGE_SIZE..].as_ptr(),
+                    frame.ppn.bytes_ptr(),
+                    PAGE_SIZE,
+                );
+            }
+            if insert_clean_page(key, frame).is_some() {
+                loaded += 1;
+            }
+        }
+        loaded
     }
 
     fn key(&self, page_idx: u64) -> FilePageKey {
