@@ -19,6 +19,7 @@ pub(crate) use devfs::{is_zero_device, DEV_DEVICE};
 pub(crate) use opened::DirectoryOpenFile;
 pub(crate) use stdio::is_terminal;
 pub use executable::{open_executable, open_dentry_executable, Executable};
+pub(crate) use executable::open_inode_executable;
 pub use inode::list_apps;
 pub use hx_abi::OpenFlags;
 pub use hx_vfs_core::OpenFile;
@@ -309,16 +310,21 @@ fn default_statfs(magic: u64) -> StatFs {
 
 pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
     if proc_path == PAGE_CACHE_PATH {
-        let stats = page_cache::statistics();
+        let ext = page_cache::extended_statistics();
+        let stats = ext.base;
+        let wmark = crate::mm::watermarks();
         return Some(
             alloc::format!(
                 concat!(
                     "policy={}\ncapacity={}\nhits={}\nmisses={}\nevictions={}\n",
                     "bypasses={}\nrefaults={}\nresident_pages={}\npinned_pages={}\n",
-                    "history_entries={}\next4_sectors_read={}\n"
+                    "history_entries={}\next4_sectors_read={}\n",
+                    "shards={}\nactive_pages={}\ninactive_pages={}\n",
+                    "direct_reclaims={}\ndirty_writebacks={}\n",
+                    "free_frames={}\nwmark_min={}\nwmark_low={}\nwmark_high={}\n"
                 ),
                 page_cache::policy_name(),
-                page_cache::CAPACITY,
+                page_cache::dynamic_capacity(),
                 stats.hits,
                 stats.misses,
                 stats.evictions,
@@ -328,11 +334,21 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
                 stats.pinned_pages,
                 stats.history_entries,
                 ext4::sectors_read(),
+                page_cache::NUM_SHARDS,
+                ext.active_pages,
+                ext.inactive_pages,
+                ext.direct_reclaims,
+                ext.dirty_writebacks,
+                crate::mm::free_frame_count(),
+                wmark.min,
+                wmark.low,
+                wmark.high,
             )
             .into_bytes(),
         );
     }
     let text: &str = match proc_path {
+        "proc/schedstat" => return Some(crate::task::schedstat()),
         "proc/meminfo" => return Some(procfs::memory_info()),
         "proc/loadavg" => "0.00 0.00 0.00 1/1 1\n",
         "proc/uptime" => {
@@ -363,4 +379,5 @@ pub const PROC_FILES: &[&str] = &[
     "filesystems",
     "mounts",
     "page_cache",
+    "schedstat",
 ];

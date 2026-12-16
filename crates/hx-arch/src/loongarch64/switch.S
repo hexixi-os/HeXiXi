@@ -12,5 +12,9 @@ __switch:
     .irp n,22,23,24,25,26,27,28,29,30,31
         ld.d $r\n, $a1, (\n - 20) * 8
     .endr
+    # A reclaimed stack slot may have a cached translation on this hart.
+    dbar 0
+    invtlb 0, $zero, $zero
+    ibar 0
     ld.d $sp, $a1, 8
     ret

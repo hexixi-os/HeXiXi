@@ -85,6 +85,11 @@ mod target {
     }
 
     #[inline]
+    pub fn on_user_trap() {
+        CurrentArch::on_user_trap();
+    }
+
+    #[inline]
     pub fn shutdown() -> ! {
         CurrentArch::shutdown()
     }
@@ -119,6 +124,19 @@ mod target {
         CurrentArch::flush_tlb_all(None);
     }
 
+    /// Invalidate translations on the selected CPUs. `None` invalidates the whole TLB.
+    #[inline]
+    pub fn flush_tlb_mask(cpu_mask: usize, va: Option<VirtAddr>) {
+        let local = 1 << hart_id();
+        if cpu_mask & local != 0 {
+            CurrentArch::flush_tlb_local(va);
+        }
+        #[cfg(feature = "smp")]
+        if cpu_mask & !local != 0 {
+            imp::flush_remote(cpu_mask & !local, va);
+        }
+    }
+
     #[inline]
     pub fn local_flush_tlb() {
         CurrentArch::flush_tlb_local(None);
@@ -137,6 +155,12 @@ mod target {
     #[inline]
     pub fn wait_for_interrupt() {
         CurrentArch::wait_for_interrupt();
+    }
+
+    #[cfg(feature = "smp")]
+    #[inline]
+    pub fn send_ipi(cpu_mask: usize) {
+        CurrentArch::send_ipi(cpu_mask);
     }
 
     #[inline]

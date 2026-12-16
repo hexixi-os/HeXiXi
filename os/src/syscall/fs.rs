@@ -1,5 +1,5 @@
 use hx_sync::{PollEvents, WaitToken, WakeCallback};
-use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, MetaPatch, PathLookup, RENAME_NOREPLACE};
+use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, MetaPatch, PathLookup, RENAME_EXCHANGE, RENAME_NOREPLACE};
 use hx_abi::SysResult;
 use crate::fs::{self, make_pipe_with_flags, OpenFlags};
 use crate::mm::{
@@ -456,6 +456,16 @@ fn resolve_parent_at(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, String
     hx_vfs_core::resolve_parent(&root, &cwd, path)
 }
 
+fn resolve_create_parent_at(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, String)> {
+    resolve_parent_at(dirfd, path).map_err(|err| {
+        if err == Errno::EBUSY {
+            Errno::EEXIST
+        } else {
+            err
+        }
+    })
+}
+
 fn path_base(dirfd: isize, path: &str) -> SysResult<(Arc<Dentry>, Arc<Dentry>)> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
@@ -557,7 +567,7 @@ fn check_sticky_delete(parent: &InodeMeta, target: &Dentry) -> SysResult<()> {
     Ok(())
 }
 
-fn check_dentry_access(meta: InodeMeta, want: u16) -> SysResult<()> {
+pub(super) fn check_dentry_access(meta: InodeMeta, want: u16) -> SysResult<()> {
     let (uid, gid, groups) = current_fs_cred();
     check_mode_bits(uid, gid, &groups, meta.mode, meta.uid, meta.gid, want)
 }
@@ -646,7 +656,7 @@ pub fn sys_symlinkat(target: *const u8, dirfd: isize, link: *const u8) -> SysRes
     let token = current_user_token();
     let target = crate::mm::translated_c_bytes(token, target)?;
     let raw = translated_path(token, link)?;
-    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
     check_parent_write(&parent)?;
     if raw.ends_with('/') {
         parent.lookup_child(&name)?;
@@ -741,7 +751,7 @@ fn creation_permissions(mode: u32) -> u16 {
 
 pub fn sys_mkdirat(dirfd: isize, path: *const u8, mode: u32) -> SysResult {
     let raw = translated_path(current_user_token(), path)?;
-    let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+    let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
     check_parent_write(&parent)?;
     let spec = fs::create_spec(&parent, FileType::Directory, creation_permissions(mode), (0, 0))?;
     parent.create_child(&name, spec).map(|_| 0)
@@ -1028,28 +1038,39 @@ pub fn sys_statx(dirfd: isize, path: *const u8, flags: usize, mask: u32, st: *mu
 }
 
 pub fn sys_renameat(oldfd: isize, oldpath: *const u8, newfd: isize, newpath: *const u8, flags: usize) -> SysResult {
-    if flags & !(RENAME_NOREPLACE as usize) != 0 {
+    if flags != 0 && flags != RENAME_NOREPLACE as usize && flags != RENAME_EXCHANGE as usize {
         return Err(Errno::EINVAL);
     }
+    let exchange = flags == RENAME_EXCHANGE as usize;
     let token = current_user_token();
     let old = translated_path(token, oldpath)?;
     let new = translated_path(token, newpath)?;
     let (old_parent, old_name) = resolve_parent_at(oldfd, &old)?;
     let (new_parent, new_name) = resolve_parent_at(newfd, &new)?;
+    if old_parent.fs().map(|fs| fs.fs_id()) != new_parent.fs().map(|fs| fs.fs_id()) {
+        return Err(Errno::EXDEV);
+    }
     if fs::mount::is_virtual(&old_parent) || fs::mount::is_virtual(&new_parent) {
         return Err(Errno::EROFS);
     }
     let source = old_parent.lookup_child(&old_name)?;
-    if old.ends_with('/') || new.ends_with('/') {
+    if old.ends_with('/') || !exchange && new.ends_with('/') {
         fs::require_directory(&source)?;
     }
     check_sticky_delete(&check_parent_write(&old_parent)?, &source)?;
     let parent_meta = check_parent_write(&new_parent)?;
-    if let Ok(target) = new_parent.lookup_child(&new_name) {
-        check_sticky_delete(&parent_meta, &target)?;
-        if fs::mount::has_descendant_mount(&target) {
-            return Err(Errno::EBUSY);
+    match new_parent.lookup_child(&new_name) {
+        Ok(target) => {
+            if exchange && new.ends_with('/') {
+                fs::require_directory(&target)?;
+            }
+            check_sticky_delete(&parent_meta, &target)?;
+            if fs::mount::has_descendant_mount(&target) {
+                return Err(Errno::EBUSY);
+            }
         }
+        Err(Errno::ENOENT) if !exchange => {}
+        Err(err) => return Err(err),
     }
     if fs::mount::has_descendant_mount(&source) {
         return Err(Errno::EBUSY);
@@ -1146,7 +1167,9 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_SETPIPE_SZ => match file_by_fd(fd) {
             Ok(file) if file.path_only() => Err(Errno::EBADF),
             Ok(file) => {
-                let privileged = current_process().inner_exclusive_access().euid == 0;
+                const CAP_SYS_RESOURCE: u32 = 1 << 24;
+                let privileged = current_process().inner_exclusive_access().caps[0][0]
+                    & CAP_SYS_RESOURCE != 0;
                 let pipe = fs::as_pipe(file.as_ref()).ok_or(Errno::EINVAL)?;
                 pipe.set_pipe_size(arg, privileged)
             }
@@ -1688,20 +1711,28 @@ pub fn sys_fallocate(fd: usize, mode: u32, offset: isize, len: isize) -> SysResu
     let Some(end) = offset.checked_add(len) else {
         return Err(Errno::EFBIG); // EFBIG
     };
+    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
+        punch_file_hole(file.as_ref(), offset as usize, len as usize)?;
+        return Ok(0);
+    }
     if file.filesystem().map_or(false, |fs| fs.is_read_only()) {
         return Err(Errno::EROFS); // EROFS
     }
     let inode = file.inode().ok_or(Errno::EOPNOTSUPP)?;
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        inode.fallocate(mode, offset as usize, len as usize)?;
-        return Ok(0);
-    }
     if mode & FALLOC_FL_KEEP_SIZE == 0 && (end as u64) > inode.metadata()?.size {
         inode.truncate(end as usize)?;
     }
     Ok(0)
 }
 
+pub(super) fn punch_file_hole(file: &dyn fs::OpenFile, offset: usize, length: usize) -> SysResult<()> {
+    const FALLOC_FL_PUNCH_HOLE_KEEP_SIZE: u32 = 0x03;
+    if file.filesystem().map_or(false, |fs| fs.is_read_only()) {
+        return Err(Errno::EROFS);
+    }
+    file.inode().ok_or(Errno::EOPNOTSUPP)?
+        .fallocate(FALLOC_FL_PUNCH_HOLE_KEEP_SIZE, offset, length)
+}
 fn sanitize_chmod(caller_euid: u32, caller_egid: u32, groups: &[u32], file_uid: u32, file_gid: u32, mode: u32) -> SysResult<u16> {
     if caller_euid != 0 && caller_euid != file_uid {
         return Err(Errno::EPERM); // EPERM
@@ -1787,25 +1818,28 @@ pub fn sys_fchmodat(dirfd: isize, path: *const u8, mode: u32, flags: usize) -> S
     result.map(|_| 0)
 }
 
-pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> SysResult {
-    let file = match file_by_fd(fd) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
-    };
-    if file.path_only() {
-        return Err(Errno::EBADF);
+fn chown_inode(inode: Arc<dyn Inode>, filesystem: Option<Arc<dyn hx_vfs_core::FileSystem>>,
+               uid: u32, gid: u32) -> SysResult {
+    if filesystem.map_or(false, |fs| fs.is_read_only()) {
+        return Err(Errno::EROFS);
     }
     let (euid, egid, groups) = {
         let p = current_process();
         let inner = p.inner_exclusive_access();
         (inner.euid, inner.egid, inner.groups.clone())
     };
-    let meta = file.metadata()?;
-    let (nu, ng) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
-    file.inode()
-        .ok_or(Errno::EROFS)?
-        .set_metadata(MetaPatch { uid: nu, gid: ng, ..MetaPatch::default() })
+    let meta = inode.metadata()?;
+    let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
+    inode.set_metadata(MetaPatch { uid, gid, clear_setid: true, ..MetaPatch::default() })
         .map(|()| 0)
+}
+
+pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> SysResult {
+    let file = file_by_fd(fd)?;
+    if file.path_only() {
+        return Err(Errno::EBADF);
+    }
+    chown_inode(file.inode().ok_or(Errno::EROFS)?, file.filesystem(), uid, gid)
 }
 
 pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: usize) -> SysResult {
@@ -1813,28 +1847,22 @@ pub fn sys_fchownat(dirfd: isize, path: *const u8, uid: u32, gid: u32, flags: us
     let Some(flags) = AtFlags::from_user_bits(flags, allowed) else {
         return Err(Errno::EINVAL);
     };
-    let result = (|| {
-        let raw = translated_path(current_user_token(), path)?;
-        if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
-            return sys_fchown(dirfd as usize, uid, gid).map(|_| ());
+    let raw = translated_path(current_user_token(), path)?;
+    if raw.is_empty() && flags.contains(AtFlags::EMPTY_PATH) {
+        if dirfd == AT_FDCWD {
+            let cwd = current_process().inner_exclusive_access().cwd.clone();
+            return chown_inode(fs::inode_at(&cwd)?, cwd.fs(), uid, gid);
         }
-        let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
-        let resolved = resolve_at_with(dirfd, &raw, follow)?;
-        check_path_search(&resolved)?;
-        if raw.ends_with('/') {
-            fs::require_directory(&resolved)?;
-        }
-        let (euid, egid, groups) = {
-            let p = current_process();
-            let inner = p.inner_exclusive_access();
-            (inner.euid, inner.egid, inner.groups.clone())
-        };
-        let inode = fs::inode_at(&resolved)?;
-        let meta = inode.metadata()?;
-        let (uid, gid) = validate_chown(euid, egid, &groups, meta.uid, meta.gid, uid, gid)?;
-        inode.set_metadata(MetaPatch { uid, gid, ..MetaPatch::default() })
-    })();
-    result.map(|_| 0)
+        let file = file_by_fd(dirfd as usize)?;
+        return chown_inode(file.inode().ok_or(Errno::EROFS)?, file.filesystem(), uid, gid);
+    }
+    let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW) || raw.ends_with('/');
+    let resolved = resolve_at_with(dirfd, &raw, follow)?;
+    check_path_search(&resolved)?;
+    if raw.ends_with('/') {
+        fs::require_directory(&resolved)?;
+    }
+    chown_inode(fs::inode_at(&resolved)?, resolved.fs(), uid, gid)
 }
 
 pub fn sys_linkat(
@@ -1867,7 +1895,7 @@ pub fn sys_linkat(
             }
             p
         };
-        let (parent, name) = resolve_parent_at(newdirfd, &new_raw)?;
+        let (parent, name) = resolve_create_parent_at(newdirfd, &new_raw)?;
         check_parent_write(&parent)?;
         if new_raw.ends_with('/') {
             parent.lookup_child(&name)?;
@@ -1894,7 +1922,7 @@ pub fn sys_mknodat(dirfd: isize, path: *const u8, mode: u32, dev: usize) -> SysR
     }
     let result = (|| {
         let raw = translated_path(current_user_token(), path)?;
-        let (parent, name) = resolve_parent_at(dirfd, &raw)?;
+        let (parent, name) = resolve_create_parent_at(dirfd, &raw)?;
         check_parent_write(&parent)?;
         if raw.ends_with('/') {
             parent.lookup_child(&name)?;

@@ -11,6 +11,8 @@ pub struct TrapContext {
     pub kernel_sp: usize,
     pub trap_handler: usize,
     pub kernel_hart: usize,
+    pub f: [usize; 32],
+    pub fcsr: usize,
 }
 
 impl TrapFrameOps for TrapContext {
@@ -31,6 +33,8 @@ impl TrapFrameOps for TrapContext {
             kernel_sp,
             trap_handler: trap_entry,
             kernel_hart: 0,
+            f: [0; 32],
+            fcsr: 0,
         };
         cx.set_sp(sp);
         cx

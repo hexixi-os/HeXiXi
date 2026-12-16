@@ -1,3 +1,6 @@
+#[cfg(feature = "lockdep")]
+use crate::lockdep::{self, Class, Kind};
+
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -12,6 +15,8 @@ use crate::IrqGuard;
 /// guard on the current CPU drops.
 pub struct IrqSpinLock<T: ?Sized> {
     locked: AtomicBool,
+    #[cfg(feature = "lockdep")]
+    class: Class,
     data: UnsafeCell<T>,
 }
 
@@ -23,6 +28,8 @@ unsafe impl<T: ?Sized + Send> Sync for IrqSpinLock<T> {}
 /// `!Send` because holding a local-IRQ-disabling spinlock across CPU migration is illegal.
 pub struct IrqSpinGuard<'a, T: ?Sized> {
     lock: &'a IrqSpinLock<T>,
+    #[cfg(feature = "lockdep")]
+    tracked: bool,
     _irq: IrqGuard,
 }
 
@@ -34,7 +41,25 @@ impl<T> IrqSpinLock<T> {
     pub const fn new(val: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            #[cfg(feature = "lockdep")]
+            class: Class::unlevelled("IrqSpinLock"),
             data: UnsafeCell::new(val),
+        }
+    }
+
+    /// Creates a lock annotated with its architectural level and diagnostic name.
+    #[inline]
+    pub const fn new_leveled(val: T, level: u8, name: &'static str) -> Self {
+        #[cfg(feature = "lockdep")]
+        {
+            let mut lock = Self::new(val);
+            lock.class = Class::new(level, name);
+            lock
+        }
+        #[cfg(not(feature = "lockdep"))]
+        {
+            let _ = (level, name);
+            Self::new(val)
         }
     }
 
@@ -46,21 +71,33 @@ impl<T> IrqSpinLock<T> {
 }
 
 impl<T: ?Sized> IrqSpinLock<T> {
+    #[cfg(feature = "lockdep")]
+    fn lock_id(&self) -> usize {
+        self as *const Self as *const () as usize
+    }
+
     /// Masks local interrupts and spins until the lock is acquired.
     ///
     /// When contended, temporarily drops `IrqGuard` during the read-only backoff spin
     /// so pending IPIs / timer interrupts can be serviced if interrupts were enabled
     /// prior to this call, preventing cross-CPU shootdown livelock.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         loop {
             let irq = IrqGuard::new();
+            #[cfg(feature = "lockdep")]
+            lockdep::check(self.lock_id(), self.class, Kind::IrqSpin, true);
             if self
                 .locked
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                #[cfg(feature = "lockdep")]
+                lockdep::acquired(self.lock_id(), self.class, Kind::IrqSpin);
                 return IrqSpinGuard {
+                    #[cfg(feature = "lockdep")]
+                    tracked: true,
                     lock: self,
                     _irq: irq,
                 };
@@ -74,6 +111,7 @@ impl<T: ?Sized> IrqSpinLock<T> {
 
     /// Attempts to acquire the lock without spinning.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq = IrqGuard::new();
         if self
@@ -81,10 +119,20 @@ impl<T: ?Sized> IrqSpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            Some(IrqSpinGuard {
+            #[allow(unused_mut)]
+            let mut guard = IrqSpinGuard {
+                #[cfg(feature = "lockdep")]
+                tracked: false,
                 lock: self,
                 _irq: irq,
-            })
+            };
+            #[cfg(feature = "lockdep")]
+            {
+                lockdep::check(self.lock_id(), self.class, Kind::IrqSpin, false);
+                lockdep::acquired(self.lock_id(), self.class, Kind::IrqSpin);
+                guard.tracked = true;
+            }
+            Some(guard)
         } else {
             None
         }
@@ -138,6 +186,10 @@ impl<T: ?Sized> DerefMut for IrqSpinGuard<'_, T> {
 impl<T: ?Sized> Drop for IrqSpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        if self.tracked {
+            lockdep::released(self.lock.lock_id());
+        }
         // Unlock BEFORE `_irq` field drops so the lock is released prior to re-enabling IRQs.
         self.lock.locked.store(false, Ordering::Release);
     }

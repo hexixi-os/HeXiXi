@@ -2,6 +2,7 @@ use super::{
     copy_live_bytes, frame_alloc, FrameTracker, MapPermission, PTEFlags, PageFault, PageTable,
     PhysPageNumExt, VirtPageNum,
 };
+use super::memory_set::AddressSpaceTlb;
 use crate::config::PAGE_SIZE;
 use alloc::sync::Arc;
 
@@ -39,13 +40,15 @@ impl ResidentPage {
         table: &mut PageTable,
         vpn: VirtPageNum,
         permissions: MapPermission,
-    ) {
+    ) -> bool {
         if !self.copy_on_write {
             self.copy_on_write = true;
             if permissions.contains(MapPermission::W) {
                 table.set_flags(vpn, self.flags(permissions));
+                return true;
             }
         }
+        false
     }
 
     pub(super) fn private_copy(&self) -> Result<Self, PageFault> {
@@ -76,6 +79,7 @@ impl ResidentPage {
         vpn: VirtPageNum,
         permissions: MapPermission,
         access: MapPermission,
+        tlb: &AddressSpaceTlb,
     ) -> PageFault {
         if !self.copy_on_write
             || access != MapPermission::W
@@ -96,7 +100,7 @@ impl ResidentPage {
             Err(fault) => return fault,
         };
         table.remap(vpn, self.frame.ppn, self.flags(permissions));
-        crate::arch::flush_tlb();
+        tlb.flush_page(vpn);
         drop(retired);
         PageFault::Resolved
     }

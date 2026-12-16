@@ -1,8 +1,39 @@
+#[cfg(not(feature = "lockdep"))]
 use buddy_system_allocator::LockedHeap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "lockdep")]
+use buddy_system_allocator::Heap;
+#[cfg(feature = "lockdep")]
+use core::alloc::{GlobalAlloc, Layout};
+#[cfg(feature = "lockdep")]
+use core::ptr::{null_mut, NonNull};
+#[cfg(feature = "lockdep")]
+use crate::sync::IrqSpinLock;
+
+#[cfg(not(feature = "lockdep"))]
 #[global_allocator]
 static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
+
+#[cfg(feature = "lockdep")]
+struct CheckedHeap(IrqSpinLock<Heap>);
+
+#[cfg(feature = "lockdep")]
+#[global_allocator]
+static HEAP_ALLOCATOR: CheckedHeap =
+    CheckedHeap(IrqSpinLock::new_leveled(Heap::empty(), 7, "Heap"));
+
+#[cfg(feature = "lockdep")]
+unsafe impl GlobalAlloc for CheckedHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.0.lock().alloc(layout).map_or(null_mut(), NonNull::as_ptr)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // GlobalAlloc requires a live pointer returned by this allocator.
+        self.0.lock().dealloc(NonNull::new_unchecked(ptr), layout);
+    }
+}
 
 #[alloc_error_handler]
 pub fn handle_alloc_error(layout: core::alloc::Layout) -> ! {
@@ -29,7 +60,10 @@ pub fn init_heap() {
     unsafe {
         let address = crate::arch::phys_to_virt(start);
         core::ptr::write_bytes(address as *mut u8, 0, size);
+        #[cfg(not(feature = "lockdep"))]
         HEAP_ALLOCATOR.lock().init(address, size);
+        #[cfg(feature = "lockdep")]
+        HEAP_ALLOCATOR.0.lock().init(address, size);
     }
     HEAP_END.store(start + size, Ordering::Relaxed);
     println!(

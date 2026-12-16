@@ -218,6 +218,7 @@ pub trait ArchCpu {
     fn irq_disable() -> bool;
     fn irq_restore(was_enabled: bool);
     fn wait_for_interrupt();
+    fn on_user_trap() {}
     fn send_ipi(_cpu_mask: usize) {}
     fn boot_secondary_cpus(
         _hart_mask: usize,

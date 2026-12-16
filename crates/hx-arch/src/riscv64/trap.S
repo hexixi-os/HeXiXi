@@ -1,9 +1,16 @@
+.attribute arch, "rv64imafdc"
 .altmacro
 .macro SAVE_GP n
     sd x\n, \n*8(sp)
 .endm
 .macro LOAD_GP n
     ld x\n, \n*8(sp)
+.endm
+.macro SAVE_FP n
+    fsd f\n, (38+\n)*8(sp)
+.endm
+.macro LOAD_FP n
+    fld f\n, (38+\n)*8(sp)
 .endm
     .section .text.trampoline
     .globl __alltraps
@@ -29,6 +36,14 @@ __alltraps:
     csrr t1, sepc
     sd t0, 32*8(sp)
     sd t1, 33*8(sp)
+    # Preserve user FP state before the kernel can schedule another thread.
+    .set n, 0
+    .rept 32
+        SAVE_FP %n
+        .set n, n+1
+    .endr
+    csrr t0, fcsr
+    sd t0, 70*8(sp)
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
@@ -59,6 +74,13 @@ __restore:
     ld t1, 33*8(sp)
     csrw sstatus, t0
     csrw sepc, t1
+    .set n, 0
+    .rept 32
+        LOAD_FP %n
+        .set n, n+1
+    .endr
+    ld t0, 70*8(sp)
+    csrw fcsr, t0
     # restore general purpose registers except x0/sp/tp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

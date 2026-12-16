@@ -1,6 +1,7 @@
 use super::{read_ticks, sbi, timer_frequency};
 use crate::traits::MAX_CPUS;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use hx_mm_types::{VirtAddr, PAGE_SIZE};
 
 pub const MAX_HARTS: usize = MAX_CPUS;
 const SUPPORTED_HARTS: usize = (1 << MAX_HARTS) - 1;
@@ -8,6 +9,7 @@ const SUPPORTED_HARTS: usize = (1 << MAX_HARTS) - 1;
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_HART: AtomicUsize = AtomicUsize::new(0);
 static SECONDARY_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static RFENCE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 pub fn online_hart_mask() -> usize {
     ONLINE.load(Ordering::Acquire)
@@ -66,13 +68,24 @@ pub fn next_hart() -> usize {
     mask.trailing_zeros() as usize
 }
 
-pub(super) fn flush_remote(va: Option<usize>) {
-    let remote = ONLINE.load(Ordering::Acquire) & !(1 << super::hart_id());
+pub(crate) fn flush_remote(cpu_mask: usize, va: Option<VirtAddr>) {
+    let remote = ONLINE.load(Ordering::Acquire) & cpu_mask;
     if remote != 0 {
+        // Keep only one synchronous RFENCE in the firmware at a time. Other
+        // harts stay in S-mode and can still receive the M-mode fence interrupt.
+        while RFENCE_IN_PROGRESS
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // Publish the PTE writes even for a remote-only request.
+        fence(Ordering::SeqCst);
         let res = match va {
-            Some(addr) => sbi::remote_sfence_vma_page(remote, addr),
+            Some(addr) => sbi::remote_sfence_vma_page(remote, addr.as_raw() & !(PAGE_SIZE - 1)),
             None => sbi::remote_sfence_vma(remote),
         };
+        RFENCE_IN_PROGRESS.store(false, Ordering::Release);
         res.unwrap_or_else(|error| panic!("SBI remote_sfence_vma returned {}", error));
     }
 }

@@ -7,7 +7,11 @@ use crate::{
 };
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use hx_sched::QueueEntry;
 use hx_sync::IrqSpinGuard;
+
+pub(super) type ReadyNode = QueueEntry<Option<Arc<TaskControlBlock>>>;
 
 pub(crate) struct BufferedIo {
     pub user: crate::mm::UserBuffer,
@@ -24,6 +28,8 @@ pub struct TaskControlBlock {
     linux_tid: Option<PidHandle>,
     pub(super) linux_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
+    /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
+    pub(super) ready_affinity: AtomicUsize,
     // mutable
     inner: IrqSpinLock<TaskControlBlockInner>,
 }
@@ -35,8 +41,14 @@ impl TaskControlBlock {
             .map_or_else(|| self.process.upgrade().unwrap().getpid(), |tid| tid.0)
     }
 
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, TaskControlBlockInner> {
         self.inner.lock()
+    }
+
+    pub(super) fn publish_affinity(&self, inner: &mut TaskControlBlockInner, mask: usize) {
+        inner.cpu_affinity = mask;
+        self.ready_affinity.store(mask, Ordering::Relaxed);
     }
 
     pub fn get_user_token(&self) -> usize {
@@ -46,12 +58,45 @@ impl TaskControlBlock {
     }
 }
 
+/// Linux scheduling attributes associated with one thread.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SchedAttr {
+    pub size: u32,
+    pub policy: u32,
+    pub flags: u64,
+    pub nice: i32,
+    pub priority: u32,
+    pub runtime: u64,
+    pub deadline: u64,
+    pub period: u64,
+    pub util_min: u32,
+    pub util_max: u32,
+}
+
+impl SchedAttr {
+    pub(crate) fn for_fork(self) -> Self {
+        if self.flags & 1 == 0 {
+            return self;
+        }
+        Self {
+            policy: if matches!(self.policy, 1 | 2 | 6) { 0 } else { self.policy },
+            nice: self.nice.max(0),
+            ..Self::default()
+        }
+    }
+}
+
 pub struct TaskControlBlockInner {
     pub res: Option<TaskUserRes>,
     pub trap_cx_ppn: PhysPageNum,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
     pub(crate) on_cpu: bool,
+    pub(crate) cpu_affinity: usize,
+    pub(super) last_cpu: usize,
+    pub(super) queued_cpu: Option<usize>,
+    pub(super) ready_node: Option<ReadyNode>,
     pub(crate) pending_wakeup: bool,
     pub(crate) wait_interruptible: bool,
     pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
@@ -60,7 +105,7 @@ pub struct TaskControlBlockInner {
     pub clear_child_tid: usize,
     pub(crate) set_child_tid: Option<usize>,
     pub(crate) robust_list: usize,
-    pub(crate) futex_result: hx_abi::SysResult<()>,
+    pub(crate) futex_result: Option<hx_abi::SysResult<()>>,
     pub(crate) signal_mask: u64,
     pub(crate) saved_signal_mask: Option<u64>,
     pub(crate) pending_signals: u64,
@@ -71,6 +116,7 @@ pub struct TaskControlBlockInner {
     pub(crate) user_io_file: Option<Arc<dyn crate::fs::OpenFile>>,
     pub(crate) buffered_io: Option<alloc::boxed::Box<BufferedIo>>,
     pub(crate) comm: [u8; 16],
+    pub(crate) sched: SchedAttr,
 }
 
 impl TaskControlBlockInner {
@@ -89,22 +135,25 @@ impl TaskControlBlock {
         alloc_user_res: bool,
     ) -> Self {
         let res = TaskUserRes::new(Arc::clone(&process), ustack_base, alloc_user_res);
-        Self::with_resources(process, res, kstack_alloc(), None, false)
+        Self::with_resources(process, res, kstack_alloc(), None, false, crate::arch::online_hart_mask())
     }
 
     pub(super) fn for_fork(
         process: Arc<ProcessControlBlock>,
         ustack_base: usize,
         kstack: KernelStack,
+        cpu_affinity: usize,
     ) -> Self {
         let res = TaskUserRes::new(Arc::clone(&process), ustack_base, false);
-        Self::with_resources(process, res, kstack, None, false)
+        Self::with_resources(process, res, kstack, None, false, cpu_affinity)
     }
 
     /// Linux clone supplies its own stack. Teaching threads pass a stack hint.
     pub fn try_thread(
         process: Arc<ProcessControlBlock>,
         stack_hint: Option<usize>,
+        cpu_affinity: usize,
+        tid: Option<PidHandle>,
     ) -> Option<Self> {
         let kstack = try_kstack_alloc()?;
         let res = TaskUserRes::try_for_thread(&process, stack_hint)?;
@@ -112,8 +161,9 @@ impl TaskControlBlock {
             process,
             res,
             kstack,
-            Some(pid_alloc()),
+            Some(tid.unwrap_or_else(pid_alloc)),
             stack_hint.is_none(),
+            cpu_affinity,
         ))
     }
 
@@ -123,6 +173,7 @@ impl TaskControlBlock {
         kstack: KernelStack,
         linux_tid: Option<PidHandle>,
         linux_thread: bool,
+        cpu_affinity: usize,
     ) -> Self {
         let trap_cx_ppn = res.trap_cx_ppn();
         let kstack_top = kstack.get_top();
@@ -132,12 +183,17 @@ impl TaskControlBlock {
             linux_tid,
             linux_thread,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
-            inner: IrqSpinLock::new(TaskControlBlockInner {
+            ready_affinity: AtomicUsize::new(cpu_affinity),
+            inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     res: Some(res),
                     trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     on_cpu: false,
+                    cpu_affinity,
+                    last_cpu: usize::MAX,
+                    queued_cpu: None,
+                    ready_node: Some(QueueEntry::new(None)),
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
@@ -145,7 +201,7 @@ impl TaskControlBlock {
                     clear_child_tid: 0,
                     set_child_tid: None,
                     robust_list: 0,
-                    futex_result: Ok(()),
+                    futex_result: None,
                     signal_mask: 0,
                     saved_signal_mask: None,
                     pending_signals: 0,
@@ -156,7 +212,8 @@ impl TaskControlBlock {
                     user_io_file: None,
                     buffered_io: None,
                     comm: [0; 16],
-                }),
+                    sched: SchedAttr::default(),
+                }, 6, "Task scheduler and signal state"),
         }
     }
 }

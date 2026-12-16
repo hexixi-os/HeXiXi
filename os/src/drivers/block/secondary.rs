@@ -2,7 +2,7 @@ use super::{validate_block_range, BlockDevice, SECTOR_SIZE};
 use crate::drivers::virtio_hal::VirtioHal;
 use alloc::sync::Arc;
 use hx_abi::{Errno, SysResult};
-use hx_sync::SleepMutex;
+use hx_sync::IrqSpinLock;
 use lazy_static::lazy_static;
 use virtio_drivers::{
     device::blk::VirtIOBlk,
@@ -18,14 +18,14 @@ use virtio_drivers::transport::pci::PciTransport as BlockTransport;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 
 pub struct SecondaryDisk {
-    block: SleepMutex<VirtIOBlk<VirtioHal, BlockTransport>>,
+    block: IrqSpinLock<VirtIOBlk<VirtioHal, BlockTransport>>,
     capacity: u64,
     readonly: bool,
     supports_flush: bool,
 }
 
 // The transport refers to global MMIO/PCI and the driver owns its DMA memory.
-// All access is serialized through a Level 5 `SleepMutex` (blocking wait is sleepable).
+// All access is serialized through a Level 5 `IrqSpinLock`.
 unsafe impl Send for SecondaryDisk {}
 unsafe impl Sync for SecondaryDisk {}
 
@@ -47,7 +47,7 @@ impl SecondaryDisk {
                 let capacity = block.capacity();
                 let readonly = block.readonly();
                 Some(Self {
-                    block: SleepMutex::new(block),
+                    block: IrqSpinLock::new(block),
                     capacity,
                     readonly,
                     supports_flush,

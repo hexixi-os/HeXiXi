@@ -234,7 +234,7 @@ pub(super) fn create([flags, ..]: [usize; 6]) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let epoll = Arc::new(Epoll {
-        watches: IrqSpinLock::new(VecDeque::new()),
+        watches: IrqSpinLock::new_leveled(VecDeque::new(), 5, "Epoll watches"),
     });
     install(epoll, flags != 0)
 }

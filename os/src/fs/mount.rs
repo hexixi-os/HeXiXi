@@ -93,7 +93,7 @@ fn boot_mounts() -> Vec<Mount> {
 
 lazy_static! {
     pub static ref FS_REGISTRY: FileSystemRegistry = build_registry();
-    static ref MOUNTS: RwSpinLock<Vec<Mount>> = RwSpinLock::new(boot_mounts());
+    static ref MOUNTS: RwSpinLock<Vec<Mount>> = RwSpinLock::new_leveled(boot_mounts(), 0, "Mount table");
 }
 
 pub(super) fn root_dentry() -> Arc<Dentry> {

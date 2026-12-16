@@ -1,3 +1,6 @@
+#[cfg(feature = "lockdep")]
+use crate::lockdep::{self, Class, Kind};
+
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -14,6 +17,8 @@ const WRITER_BIT: usize = 1 << (usize::BITS - 1);
 pub struct RwSpinLock<T: ?Sized> {
     state: AtomicUsize,
     writers_waiting: AtomicUsize,
+    #[cfg(feature = "lockdep")]
+    class: Class,
     data: UnsafeCell<T>,
 }
 
@@ -22,6 +27,8 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwSpinLock<T> {}
 
 pub struct RwSpinReadGuard<'a, T: ?Sized> {
     lock: &'a RwSpinLock<T>,
+    #[cfg(feature = "lockdep")]
+    tracked: bool,
     _irq: IrqGuard,
 }
 
@@ -29,6 +36,8 @@ unsafe impl<T: ?Sized + Sync> Sync for RwSpinReadGuard<'_, T> {}
 
 pub struct RwSpinWriteGuard<'a, T: ?Sized> {
     lock: &'a RwSpinLock<T>,
+    #[cfg(feature = "lockdep")]
+    tracked: bool,
     _irq: IrqGuard,
 }
 
@@ -49,7 +58,25 @@ impl<T> RwSpinLock<T> {
         Self {
             state: AtomicUsize::new(0),
             writers_waiting: AtomicUsize::new(0),
+            #[cfg(feature = "lockdep")]
+            class: Class::unlevelled("RwSpinLock"),
             data: UnsafeCell::new(val),
+        }
+    }
+
+    /// Creates a lock annotated with its architectural level and diagnostic name.
+    #[inline]
+    pub const fn new_leveled(val: T, level: u8, name: &'static str) -> Self {
+        #[cfg(feature = "lockdep")]
+        {
+            let mut lock = Self::new(val);
+            lock.class = Class::new(level, name);
+            lock
+        }
+        #[cfg(not(feature = "lockdep"))]
+        {
+            let _ = (level, name);
+            Self::new(val)
         }
     }
 
@@ -60,11 +87,17 @@ impl<T> RwSpinLock<T> {
 }
 
 impl<T: ?Sized> RwSpinLock<T> {
+    #[cfg(feature = "lockdep")]
+    fn lock_id(&self) -> usize {
+        self as *const Self as *const () as usize
+    }
+
     /// Acquires a shared read guard, yielding priority to any waiting writer.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn read(&self) -> RwSpinReadGuard<'_, T> {
         loop {
-            if let Some(guard) = self.try_read() {
+            if let Some(guard) = self.read_once(true) {
                 return guard;
             }
             while (self.state.load(Ordering::Relaxed) & WRITER_BIT) != 0
@@ -77,8 +110,21 @@ impl<T: ?Sized> RwSpinLock<T> {
 
     /// Attempts to acquire a shared read guard without spinning.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn try_read(&self) -> Option<RwSpinReadGuard<'_, T>> {
+        self.read_once(false)
+    }
+
+    #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    fn read_once(&self, blocking: bool) -> Option<RwSpinReadGuard<'_, T>> {
         let irq = IrqGuard::new();
+        #[cfg(feature = "lockdep")]
+        if blocking {
+            lockdep::check(self.lock_id(), self.class, Kind::RwSpin, true);
+        }
+        #[cfg(not(feature = "lockdep"))]
+        let _ = blocking;
         let mut cur = self.state.load(Ordering::Relaxed);
         loop {
             if (cur & WRITER_BIT) != 0 || self.writers_waiting.load(Ordering::Acquire) != 0 {
@@ -92,10 +138,22 @@ impl<T: ?Sized> RwSpinLock<T> {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    return Some(RwSpinReadGuard {
+                    #[allow(unused_mut)]
+                    let mut guard = RwSpinReadGuard {
+                        #[cfg(feature = "lockdep")]
+                        tracked: false,
                         lock: self,
                         _irq: irq,
-                    });
+                    };
+                    #[cfg(feature = "lockdep")]
+                    {
+                        if !blocking {
+                            lockdep::check(self.lock_id(), self.class, Kind::RwSpin, false);
+                        }
+                        lockdep::acquired(self.lock_id(), self.class, Kind::RwSpin);
+                        guard.tracked = true;
+                    }
+                    return Some(guard);
                 }
                 Err(actual) => cur = actual,
             }
@@ -104,17 +162,24 @@ impl<T: ?Sized> RwSpinLock<T> {
 
     /// Acquires an exclusive write guard.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn write(&self) -> RwSpinWriteGuard<'_, T> {
         self.writers_waiting.fetch_add(1, Ordering::Release);
         let _wait_guard = WaitingWriterGuard(&self.writers_waiting);
         loop {
             let irq = IrqGuard::new();
+            #[cfg(feature = "lockdep")]
+            lockdep::check(self.lock_id(), self.class, Kind::RwSpin, true);
             if self
                 .state
                 .compare_exchange_weak(0, WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                #[cfg(feature = "lockdep")]
+                lockdep::acquired(self.lock_id(), self.class, Kind::RwSpin);
                 return RwSpinWriteGuard {
+                    #[cfg(feature = "lockdep")]
+                    tracked: true,
                     lock: self,
                     _irq: irq,
                 };
@@ -128,6 +193,7 @@ impl<T: ?Sized> RwSpinLock<T> {
 
     /// Attempts to acquire an exclusive write guard without spinning.
     #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn try_write(&self) -> Option<RwSpinWriteGuard<'_, T>> {
         let irq = IrqGuard::new();
         if self
@@ -135,10 +201,20 @@ impl<T: ?Sized> RwSpinLock<T> {
             .compare_exchange(0, WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            Some(RwSpinWriteGuard {
+            #[allow(unused_mut)]
+            let mut guard = RwSpinWriteGuard {
+                #[cfg(feature = "lockdep")]
+                tracked: false,
                 lock: self,
                 _irq: irq,
-            })
+            };
+            #[cfg(feature = "lockdep")]
+            {
+                lockdep::check(self.lock_id(), self.class, Kind::RwSpin, false);
+                lockdep::acquired(self.lock_id(), self.class, Kind::RwSpin);
+                guard.tracked = true;
+            }
+            Some(guard)
         } else {
             None
         }
@@ -178,6 +254,10 @@ impl<T: ?Sized> Deref for RwSpinReadGuard<'_, T> {
 impl<T: ?Sized> Drop for RwSpinReadGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        if self.tracked {
+            lockdep::released(self.lock.lock_id());
+        }
         self.lock.state.fetch_sub(1, Ordering::Release);
     }
 }
@@ -206,6 +286,10 @@ impl<T: ?Sized> DerefMut for RwSpinWriteGuard<'_, T> {
 impl<T: ?Sized> Drop for RwSpinWriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "lockdep")]
+        if self.tracked {
+            lockdep::released(self.lock.lock_id());
+        }
         self.lock.state.store(0, Ordering::Release);
     }
 }
@@ -232,6 +316,11 @@ mod tests {
         let rw = RwSpinLock::new(vec![1, 2, 3]);
 
         let r1 = rw.read();
+        #[cfg(feature = "lockdep")]
+        let other = RwSpinLock::new(vec![1, 2, 3]);
+        #[cfg(feature = "lockdep")]
+        let r2 = other.read();
+        #[cfg(not(feature = "lockdep"))]
         let r2 = rw.read();
         assert_eq!(r1.len(), 3);
         assert_eq!(r2[1], 2);

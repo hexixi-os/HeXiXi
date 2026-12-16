@@ -14,8 +14,21 @@ fn queue_layout(pages: usize) -> Layout {
     Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap()
 }
 
+/// Only RAM's linear mapping guarantees physical continuity across page boundaries.
+/// Framed kernel stacks and other aliases must use a bounce buffer.
+pub(super) fn direct_dma_address(buffer: NonNull<[u8]>) -> Option<usize> {
+    let start = buffer.as_ptr() as *mut u8 as usize;
+    let end = start.checked_add(buffer.len().checked_sub(1)?)?;
+    let first_pa = kernel_virt_to_phys(start).0;
+    let last_pa = first_pa.checked_add(buffer.len() - 1)?;
+    (first_pa >= crate::arch::RAM_BASE
+        && last_pa < crate::mm::ram_end()
+        && phys_to_virt(first_pa) == start
+        && phys_to_virt(last_pa) == end)
+        .then_some(first_pa)
+}
+
 // The kernel heap is physically contiguous and directly mapped on both architectures.
-// Request buffers can also live on framed stacks, so use heap-backed bounce buffers.
 unsafe impl Hal for VirtioHal {
     fn dma_alloc(pages: usize, _: BufferDirection) -> (usize, NonNull<u8>) {
         let buffer = dma_buffer(queue_layout(pages));
@@ -32,6 +45,9 @@ unsafe impl Hal for VirtioHal {
     }
 
     unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> usize {
+        if let Some(paddr) = direct_dma_address(buffer) {
+            return paddr;
+        }
         let layout = Layout::array::<u8>(buffer.len()).unwrap();
         let bounce = dma_buffer(layout);
         if direction != BufferDirection::DeviceToDriver {
@@ -41,6 +57,9 @@ unsafe impl Hal for VirtioHal {
     }
 
     unsafe fn unshare(paddr: usize, buffer: NonNull<[u8]>, direction: BufferDirection) {
+        if direct_dma_address(buffer) == Some(paddr) {
+            return;
+        }
         let bounce = phys_to_virt(paddr) as *mut u8;
         if direction != BufferDirection::DriverToDevice {
             copy_nonoverlapping(bounce, buffer.as_ptr() as *mut u8, buffer.len());

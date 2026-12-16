@@ -59,7 +59,7 @@ const CPU_LIMIT_HARD_TIMER: usize = 4;
 lazy_static! {
     // Keyed by (deadline_us, pid, timer_kind) so wakeups and periodic timers stay ordered.
     static ref ALARMS: IrqSpinLock<BTreeMap<(u64, usize, usize), Weak<ProcessControlBlock>>> =
-        IrqSpinLock::new(BTreeMap::new());
+        IrqSpinLock::new_leveled(BTreeMap::new(), 6, "Signal timer deadlines");
 }
 
 /// Install the user-mode rt_sigreturn trampoline and legacy signal-context VMA.
@@ -311,7 +311,32 @@ pub(super) fn sys_rt_sigsuspend(set: usize, size: usize) -> SysResult {
 }
 
 // Standard signals coalesce, while each real-time occurrence retains its own siginfo.
-pub(crate) type PendingInfo = BTreeMap<usize, VecDeque<SignalInfo>>;
+pub(crate) type PendingInfo = BTreeMap<usize, VecDeque<PendingSignal>>;
+
+const RLIMIT_SIGPENDING: usize = 11;
+
+lazy_static! {
+    static ref SIGPENDING_COUNTS: IrqSpinLock<BTreeMap<u32, usize>> =
+        IrqSpinLock::new(BTreeMap::new());
+}
+
+pub(crate) struct PendingSignal {
+    info: SignalInfo,
+    charged_uid: Option<u32>,
+}
+
+impl Drop for PendingSignal {
+    fn drop(&mut self) {
+        if let Some(uid) = self.charged_uid {
+            let mut counts = SIGPENDING_COUNTS.lock();
+            let count = counts.get_mut(&uid).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&uid);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum SignalSource {
@@ -338,7 +363,11 @@ impl SignalInfo {
     }
 
     pub(crate) fn child(pid: usize, code: i32, status: i32) -> Self {
-        Self { signo: 17, code, source: SignalSource::Child { pid: pid as u32, status } }
+        Self::child_exit(17, pid, code, status)
+    }
+
+    pub(crate) fn child_exit(signo: usize, pid: usize, code: i32, status: i32) -> Self {
+        Self { signo, code, source: SignalSource::Child { pid: pid as u32, status } }
     }
 
     pub(crate) fn code(self) -> i32 {
@@ -390,12 +419,29 @@ impl SignalInfo {
     }
 }
 
-fn enqueue(signals: &mut u64, details: &mut PendingInfo, info: SignalInfo) {
+fn enqueue(
+    signals: &mut u64,
+    details: &mut PendingInfo,
+    info: SignalInfo,
+    charge: Option<(u32, usize)>,
+) -> SysResult<()> {
     let bit = signal_bit(info.signo);
-    if *signals & bit == 0 || info.signo >= 32 {
-        details.entry(info.signo).or_default().push_back(info);
-        *signals |= bit;
+    if *signals & bit != 0 && info.signo < 32 {
+        return Ok(());
     }
+    if let Some((uid, limit)) = charge {
+        let mut counts = SIGPENDING_COUNTS.lock();
+        if counts.get(&uid).copied().unwrap_or(0) >= limit {
+            return Err(Errno::EAGAIN);
+        }
+        *counts.entry(uid).or_default() += 1;
+    }
+    details.entry(info.signo).or_default().push_back(PendingSignal {
+        info,
+        charged_uid: charge.map(|(uid, _)| uid),
+    });
+    *signals |= bit;
+    Ok(())
 }
 
 fn dequeue(signals: &mut u64, details: &mut PendingInfo, signo: usize) -> SignalInfo {
@@ -405,7 +451,7 @@ fn dequeue(signals: &mut u64, details: &mut PendingInfo, signo: usize) -> Signal
         details.remove(&signo);
         *signals &= !signal_bit(signo);
     }
-    info
+    info.info
 }
 
 fn discard_pending(inner: &mut ProcessControlBlockInner, signo: usize) {
@@ -439,7 +485,8 @@ pub(crate) fn queue_process_signal(inner: &mut ProcessControlBlockInner, info: S
     if action.handler == 1 {
         return;
     }
-    enqueue(&mut inner.signal_pending, &mut inner.signal_info, info);
+    let _ = enqueue(&mut inner.signal_pending, &mut inner.signal_info, info,
+                    Some((inner.uid, usize::MAX)));
     wake_signal_fd_readers(inner, info.signo);
     if interrupts_for_action(action, info.signo) {
         let bit = signal_bit(info.signo);
@@ -461,6 +508,7 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
         if !stopped {
             for task in inner.tasks.iter().flatten() {
                 if core::mem::take(&mut task.inner_exclusive_access().job_parked) {
+                    task.wake_permit.store(true, core::sync::atomic::Ordering::SeqCst);
                     crate::task::wake_blocked_task(Arc::clone(task));
                 }
             }
@@ -484,10 +532,10 @@ fn set_job_state(process: &ProcessControlBlock, stopped: bool, signo: usize) {
     }
 }
 
-fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>>, info: SignalInfo) {
+fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>>, info: SignalInfo) -> SysResult<()> {
     let signo = info.signo;
     if signo == 0 {
-        return;
+        return Ok(());
     }
     match signo {
         18 => {
@@ -502,7 +550,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
             discard_pending(&mut process.inner_exclusive_access(), 18);
             if signo == 19 {
                 set_job_state(process, true, signo);
-                return;
+                return Ok(());
             }
         }
         9 => set_job_state(process, false, signo),
@@ -512,12 +560,18 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
     if let Some(task) = target.filter(|_| signo != 9) {
         let action = inner.signal_actions[signo - 1];
         if action.handler == 1 {
-            return;
+            return Ok(());
         }
+        let limit = if signo >= 32 { inner.resource_limits[RLIMIT_SIGPENDING][0] } else { usize::MAX };
+        let uid = inner.uid;
         let interrupt = {
             let mut inner = task.inner_exclusive_access();
             let thread = &mut *inner;
-            enqueue(&mut thread.pending_signals, &mut thread.signal_info, info);
+            if thread.exit_code.is_some() {
+                return Ok(());
+            }
+            enqueue(&mut thread.pending_signals, &mut thread.signal_info, info,
+                    Some((uid, limit)))?;
             thread.signal_mask & signal_bit(signo) == 0 && interrupts_for_action(action, signo)
         };
         if interrupt {
@@ -527,6 +581,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
     } else {
         queue_process_signal(&mut inner, info);
     }
+    Ok(())
 }
 
 pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, pid: usize, uid: u32) {
@@ -535,19 +590,37 @@ pub(crate) fn send_process_signal(process: &ProcessControlBlock, signo: usize, p
             return;
         }
     }
-    generate(process, None, SignalInfo::sender(signo, 0, pid, uid));
+    let _ = generate(process, None, SignalInfo::sender(signo, 0, pid, uid));
 }
 
-pub fn sys_thread_kill(tgid: Option<usize>, tid: usize, signo: usize) -> SysResult {
-    if tid == 0 || tgid == Some(0) || signo > 64 {
+pub(crate) fn terminate_thread_group(process: &ProcessControlBlock) {
+    // SIGKILL stops each sibling at a trap boundary and wakes interruptible waits.
+    let _ = generate(process, None, SignalInfo::kernel(9));
+}
+
+pub fn sys_thread_kill(tgid: Option<i32>, tid: i32, signo: u32) -> SysResult {
+    if tid <= 0 || tgid.map_or(false, |id| id <= 0) || signo > 64 {
         return Err(Errno::EINVAL);
     }
-    let Some(task) = crate::task::tid2task(tid) else { return Err(Errno::ESRCH) };
+    let Some(task) = crate::task::tid2task(tid as usize) else { return Err(Errno::ESRCH) };
     let Some(process) = task.process.upgrade() else { return Err(Errno::ESRCH) };
-    if tgid.map_or(false, |pid| pid != process.getpid()) || task.inner_exclusive_access().exit_code.is_some() {
+    if tgid.map_or(false, |pid| pid as usize != process.getpid()) || task.inner_exclusive_access().exit_code.is_some() {
         return Err(Errno::ESRCH);
     }
-    generate(&process, Some(&task), SignalInfo::sender(signo, -6, current_process().getpid(), 0));
+    let caller = current_process();
+    let (uid, euid, sid, can_kill) = {
+        let cred = caller.inner_exclusive_access();
+        (cred.uid, cred.euid, cred.sid.0, cred.caps[0][0] & (1 << 5) != 0)
+    };
+    if !can_kill && !Arc::ptr_eq(&caller, &process) {
+        let target = process.inner_exclusive_access();
+        let matches_uid = [target.uid, target.suid].contains(&uid)
+            || [target.uid, target.suid].contains(&euid);
+        if !matches_uid && !(signo == 18 && target.sid.0 == sid) {
+            return Err(Errno::EPERM);
+        }
+    }
+    generate(&process, Some(&task), SignalInfo::sender(signo as usize, -6, caller.getpid(), uid))?;
     Ok(0)
 }
 
@@ -614,7 +687,7 @@ pub fn check_alarm() {
                 queue_process_signal(&mut inner, SignalInfo::kernel(24)); // SIGXCPU
             } else if which == CPU_LIMIT_HARD_TIMER {
                 process.inner_exclusive_access().cpu_hard_deadline_us = 0;
-                generate(&process, None, SignalInfo::kernel(9)); // SIGKILL
+                let _ = generate(&process, None, SignalInfo::kernel(9)); // SIGKILL
             }
             if let Some(ms) = rearm_ms {
                 crate::timer::arm_within_ms(ms);
@@ -632,7 +705,7 @@ fn queue_thread(info: SignalInfo) {
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();
     let thread = &mut *inner;
-    enqueue(&mut thread.pending_signals, &mut thread.signal_info, info);
+    let _ = enqueue(&mut thread.pending_signals, &mut thread.signal_info, info, None);
 }
 
 pub(crate) fn queue_current(signo: usize) {
@@ -650,17 +723,18 @@ pub(crate) fn queue_fault(signo: usize, code: i32, address: usize) {
         process_inner.signal_actions[signo - 1] = SignalAction::default();
         thread.signal_mask &= !bit;
     }
-    enqueue(
+    let _ = enqueue(
         &mut thread.pending_signals,
         &mut thread.signal_info,
         SignalInfo { signo, code, source: SignalSource::Fault(address) },
+        None,
     );
 }
 
 pub(crate) fn interrupts_wait(task: &Arc<TaskControlBlock>, now_ms: usize) -> bool {
     let Some(process) = task.process.upgrade() else { return true };
     let process_inner = process.inner_exclusive_access();
-    if process_inner.signals.check_error().is_some() {
+    if process_inner.group_exit.is_some() || process_inner.signals.check_error().is_some() {
         return true;
     }
     let inner = task.inner_exclusive_access();
@@ -700,7 +774,7 @@ pub(crate) fn check_fatal_current() {
         let inner = process.inner_exclusive_access();
         let thread = task.inner_exclusive_access();
         let mut pending = (thread.pending_signals | inner.signal_pending) & !thread.signal_mask;
-        let mut fatal = None;
+        let mut fatal = inner.group_exit.map(|_| 9);
         while pending != 0 {
             let index = pending.trailing_zeros() as usize;
             pending &= pending - 1;
@@ -726,7 +800,7 @@ pub(crate) fn check_stop_or_fatal_current() {
     let fast_clear = {
         let inner = process.inner_exclusive_access();
         let thread = task.inner_exclusive_access();
-        !inner.job_stopped
+        inner.group_exit.is_none() && !inner.job_stopped
             && ((thread.pending_signals | inner.signal_pending) & !thread.signal_mask) == 0
     };
     drop((process, task));
@@ -737,9 +811,18 @@ pub(crate) fn check_stop_or_fatal_current() {
 }
 
 pub(crate) fn park_while_stopped() {
-    while current_process().inner_exclusive_access().job_stopped {
-        current_task().unwrap().inner_exclusive_access().job_parked = true;
-        crate::task::block_current_and_run_next();
+    loop {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        if inner.group_exit.is_some() || !inner.job_stopped {
+            return;
+        }
+        let task = current_task().unwrap();
+        task.wake_permit.store(false, core::sync::atomic::Ordering::SeqCst);
+        task.inner_exclusive_access().job_parked = true;
+        drop(inner);
+        drop((process, task));
+        crate::task::park_current_unless_permitted();
     }
 }
 
@@ -794,7 +877,7 @@ pub(crate) fn deliver_signal(restart: Option<Restart>) -> bool {
         let process = task.process.upgrade().unwrap();
         let process_inner = process.inner_exclusive_access();
         let thread = task.inner_exclusive_access();
-        if !process_inner.job_stopped
+        if process_inner.group_exit.is_none() && !process_inner.job_stopped
             && process_inner.signal_pending == 0
             && thread.pending_signals == 0
             && thread.saved_signal_mask.is_none()
@@ -824,7 +907,7 @@ pub(crate) fn deliver_signal(restart: Option<Restart>) -> bool {
             let self_mask = if action.flags & SA_NODEFER == 0 { signal_bit(info.signo) } else { 0 };
             thread.signal_mask = (active_mask | action.mask | self_mask) & !UNBLOCKABLE;
             if action.flags & SA_RESETHAND != 0 {
-                process_inner.signal_actions[info.signo - 1] = SignalAction::default();
+                process_inner.signal_actions[info.signo - 1].handler = 0;
             }
             base_mask
         } else {
@@ -836,6 +919,11 @@ pub(crate) fn deliver_signal(restart: Option<Restart>) -> bool {
         if action.handler == 0 && matches!(info.signo, 19..=22) {
             set_job_state(&process, true, info.signo);
             continue;
+        }
+        if action.handler == 0 && terminating_default(info.signo) {
+            drop(process);
+            crate::task::exit_current_by_signal(info.signo as i32);
+            unreachable!("exited task resumed");
         }
         if action.handler <= 1 {
             continue;

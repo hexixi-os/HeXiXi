@@ -64,34 +64,6 @@ impl Executable {
         }
     }
 
-    /// Warms the page cache for `[offset, offset + len)` and returns the frames so the
-    /// caller can keep them pinned until a subsequent under-lock lookup hits the cache.
-    pub fn prefetch_pages(&self, offset: usize, len: usize) -> Vec<Arc<FrameTracker>> {
-        let Self::Inode { inode, .. } = self else {
-            return Vec::new();
-        };
-        if len == 0 {
-            return Vec::new();
-        }
-        let Some(cache) = inode.page_cache() else {
-            return Vec::new();
-        };
-        let first = offset / PAGE_SIZE;
-        let last = offset
-            .saturating_add(len)
-            .saturating_add(PAGE_SIZE - 1)
-            / PAGE_SIZE;
-        let mut frames = Vec::new();
-        for idx in first..last {
-            if let Ok(Some(page)) = cache.get_or_load_page(idx as u64, CacheAccess::Fault) {
-                if let Some(backing) = page.backing().as_any().downcast_ref::<FramePageBacking>() {
-                    frames.push(backing.frame().clone());
-                }
-            }
-        }
-        frames
-    }
-
     pub(crate) fn cached_page(&self, offset: usize) -> Option<Arc<FrameTracker>> {
         let Self::Inode { inode, .. } = self else {
             return None;
@@ -121,7 +93,10 @@ pub fn open_executable(name: &str) -> SysResult<Executable> {
 }
 
 pub fn open_dentry_executable(dentry: &Dentry) -> SysResult<Executable> {
-    let inode = super::inode_at(dentry)?;
+    open_inode_executable(super::inode_at(dentry)?)
+}
+
+pub(crate) fn open_inode_executable(inode: Arc<dyn Inode>) -> SysResult<Executable> {
     let meta = inode.metadata()?;
     if meta.kind != FileType::Regular {
         return Err(Errno::EACCES);

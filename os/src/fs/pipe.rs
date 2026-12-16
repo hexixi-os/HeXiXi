@@ -1,8 +1,8 @@
 use super::overlay::{self, FifoNode};
-use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::sync::{park_registered, register_event, HxWaitQueue, PollEvents};
 use crate::sync::IrqSpinLock;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use hx_abi::{Errno, OpenFlags, SysResult};
 use hx_vfs_core::{Dentry, FileType, Inode, InodeMeta, IoBuffering, OpenFile};
 
@@ -11,8 +11,14 @@ const O_DIRECT: u32 = 0o40000;
 const PIPE_BUF: usize = 4096;
 const DEFAULT_PIPE_SZ: usize = 16384;
 const MAX_PIPE_SZ: usize = 1_048_576;
+static NEXT_PIPE_INODE: AtomicU64 = AtomicU64::new(1);
+
+lazy_static::lazy_static! {
+    static ref PIPE_DEVICE: u64 = super::page_cache::new_fs_id() as u64;
+}
 
 pub struct Pipe {
+    ino: u64,
     readable: bool,
     writable: bool,
     flags: AtomicU32,
@@ -56,13 +62,14 @@ impl Pipe {
                 if peer_ready {
                     break;
                 }
-                let wq = if readable {
-                    ring.readers.clone()
+                let queue = if readable {
+                    &ring.readers
                 } else {
-                    ring.writers.clone()
+                    &ring.writers
                 };
+                let token = register_event(queue);
                 drop(ring);
-                if let Err(error) = wait_for_event(wq, None) {
+                if let Err(error) = park_registered(alloc::vec![token], None) {
                     let mut ring = buffer.lock();
                     if readable {
                         ring.readers_open -= 1;
@@ -76,6 +83,7 @@ impl Pipe {
         }
         let mask = pipe_status_mask(writable) | OpenFlags::NOATIME.bits();
         Ok(Arc::new(Self {
+            ino: 0, // NamedFifoFile reports the filesystem inode.
             readable,
             writable,
             flags: AtomicU32::new(status_flags & mask),
@@ -175,10 +183,10 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = waiters.clone();
+            let token = register_event(waiters);
             drop(output_ring);
             drop(input_ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -219,9 +227,9 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = ring.writers.clone();
+            let token = register_event(&ring.writers);
             drop(ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -249,9 +257,9 @@ impl Pipe {
             if nonblock {
                 return Errno::EAGAIN.as_neg_isize();
             }
-            let queue = ring.readers.clone();
+            let token = register_event(&ring.readers);
             drop(ring);
-            if let Err(error) = wait_for_event(queue, None) {
+            if let Err(error) = park_registered(alloc::vec![token], None) {
                 return error.as_neg_isize();
             }
         }
@@ -291,9 +299,9 @@ impl Pipe {
                 if nonblock {
                     return if written == 0 { Err(Errno::EAGAIN) } else { Ok(written) };
                 }
-                let queue = ring.writers.clone();
+                let token = register_event(&ring.writers);
                 drop(ring);
-                if let Err(error) = wait_for_event(queue, None) {
+                if let Err(error) = park_registered(alloc::vec![token], None) {
                     return if written == 0 { Err(error) } else { Ok(written) };
                 }
                 continue;
@@ -425,14 +433,17 @@ impl PipeRingBuffer {
 
 /// Return (read_end, write_end)
 pub fn make_pipe_with_flags(flags: u32) -> (Arc<Pipe>, Arc<Pipe>) {
-    let buffer = Arc::new(IrqSpinLock::new(PipeRingBuffer::new()));
+    let buffer = Arc::new(IrqSpinLock::new_leveled(PipeRingBuffer::new(), 5, "Pipe"));
+    let ino = NEXT_PIPE_INODE.fetch_add(1, Ordering::Relaxed);
     let read_end = Arc::new(Pipe {
+        ino,
         readable: true,
         writable: false,
         flags: AtomicU32::new(flags & O_NONBLOCK),
         buffer: buffer.clone(),
     });
     let write_end = Arc::new(Pipe {
+        ino,
         readable: false,
         writable: true,
         flags: AtomicU32::new(flags & (O_NONBLOCK | O_DIRECT)),
@@ -517,7 +528,7 @@ impl OpenFile for Pipe {
     }
 
     fn metadata(&self) -> SysResult<InodeMeta> {
-        Ok(InodeMeta::new(0, 0, FileType::Fifo, 0o600))
+        Ok(InodeMeta::new(self.ino, *PIPE_DEVICE, FileType::Fifo, 0o600))
     }
 
     fn io_buffering(&self) -> IoBuffering {
@@ -565,9 +576,9 @@ impl OpenFile for Pipe {
             if nonblock {
                 return Err(Errno::EAGAIN);
             }
-            let queue = ring.readers.clone();
+            let token = register_event(&ring.readers);
             drop(ring);
-            wait_for_event(queue, None)?;
+            park_registered(alloc::vec![token], None)?;
         }
     }
 

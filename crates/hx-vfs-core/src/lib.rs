@@ -37,5 +37,5 @@ pub use path::{resolve_lookup, resolve_parent, resolve_path, PathLookup};
 pub use registry::FileSystemRegistry;
 pub use types::{
     CacheAccess, CreateSpec, DirEntry, FileType, InodeMeta, MetaPatch, MountFlags, PageCacheStats,
-    MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX, RENAME_NOREPLACE,
+    MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX, RENAME_EXCHANGE, RENAME_NOREPLACE,
 };

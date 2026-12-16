@@ -228,6 +228,7 @@ impl EasyFsStorage {
                     Arc::new(
                         InodePageCache::new(self.id, inode.id(), move |page_idx, buf| {
                             read_inode.read_at(page_idx as usize * PAGE_SIZE, buf);
+                            Ok(())
                         })
                         .with_flusher(move |page_idx, buf| {
                             let start = page_idx as usize * PAGE_SIZE;
@@ -514,6 +515,9 @@ impl Inode for PersistentNode {
         new_name: &str,
         flags: u32,
     ) -> SysResult<()> {
+        if flags == hx_vfs_core::RENAME_EXCHANGE {
+            return Err(Errno::EOPNOTSUPP);
+        }
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }

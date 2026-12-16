@@ -11,7 +11,7 @@
 | Rust（RISC-V64 内核与用户态） | `nightly-2022-08-05` | 由 `rust-toolchain.toml` 自动锁定 |
 | Rust（LoongArch64） | `1.98.1` | 目标 `loongarch64-unknown-none-softfloat` |
 | Rust（宿主工具） | `stable` | 构建 `easy-fs-fuse` 与 `cargo-binutils 0.3.3` |
-| QEMU | 8.2.2 / 10.2.1 | 使用自带 OpenSBI（`-bios default`） |
+| QEMU | 8.2.2 / 10.2.1 / 11.1.3 | 使用自带 OpenSBI（`-bios default`） |
 | 交叉编译器 / 工具 | `gcc-riscv64-linux-gnu`、`musl.cc` GCC 11.2.1、CMake 3.31.6 | 本地模拟盘用 `tools/oscomp/setup.sh` 自动准备 |
 
 ### 系统包与 Rust
@@ -62,16 +62,20 @@ make -C os clean
 ```
 
 可选构建参数：
+- `SMP=1`（开启双架构多核支持）
+- `LOCKDEP=1`（开启基于 8 级锁序的运行时 Debug Lockdep 检查）
 - `PAGE_CACHE_POLICY=lru|adaptive|none`（默认 `lru`）
+- `PAGE_CACHE_FIXED_256=1`（固定 256 页页缓存基线，用于对照实验）
 - `ELF_STARTUP_STATS=1`（开启 ELF/fork 启动统计）
 - `KERNEL_OUT=<path>`（指定输出路径）
 
-### LoongArch64（单核）
+### LoongArch64（单核 / 多核）
 
 ```bash
 rustup toolchain install 1.98.1 --profile minimal
 rustup target add --toolchain 1.98.1 loongarch64-unknown-none-softfloat
-make kernel-la                   # 产出 ELF 格式 kernel-la
+make kernel-la                   # 单核评测内核（ELF 格式 kernel-la）
+make kernel-la SMP=1             # 多核评测内核（IOCSR Mailbox/IPI + EIOINTC）
 ```
 
 ## 3. 运行 easy-fs `usertests`

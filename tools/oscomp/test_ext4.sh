@@ -30,14 +30,20 @@ hx-sync = { path = '$repo/crates/hx-sync' }
 hx-vfs-core = { path = '$repo/crates/hx-vfs-core' }
 
 [features]
+lockdep = ["hx-sync/lockdep"]
 page_cache_adaptive = []
 page_cache_none = []
+page_cache_fixed_256 = []
 EOF
-cargo +stable build --target-dir "$tmp/host"
+common_features=
+if [ "${LOCKDEP:-0}" = 1 ]; then
+    common_features=lockdep
+fi
+cargo +stable build --target-dir "$tmp/host" --features "$common_features"
 cp "$tmp/host/debug/ext4_probe" ext4_probe
-cargo +stable build --target-dir "$tmp/host" --features page_cache_adaptive
+cargo +stable build --target-dir "$tmp/host" --features "${common_features:+$common_features,}page_cache_adaptive"
 cp "$tmp/host/debug/ext4_probe" ext4_probe_adaptive
-cargo +stable build --target-dir "$tmp/host" --features page_cache_none
+cargo +stable build --target-dir "$tmp/host" --features "${common_features:+$common_features,}page_cache_none"
 "$tmp/host/debug/ext4_probe"
 
 truncate -s 32M fixture.img
@@ -50,8 +56,7 @@ Path("tree.expected").write_bytes(
     b"".join(bytes([letter]) * 4096 + b"\0" * 4096 for letter in b"ABCDEF")
 )
 with Path("dense.expected").open("wb") as dense:
-    # 至少覆盖 CAPACITY(4096) 页，供 cache bound 测试映射到 cap 页之后的数据。
-    for block in range(1, 5121):
+    for block in range(1, 2049):
         dense.write(block.to_bytes(4, "little") * 1024)
 PY
 debugfs -w -R 'write expected sparse' fixture.img

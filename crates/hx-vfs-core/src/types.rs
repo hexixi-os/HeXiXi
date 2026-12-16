@@ -13,6 +13,7 @@ pub const NAME_MAX: usize = 255;
 pub const PATH_MAX: usize = 4096;
 
 pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
 
 bitflags::bitflags! {
     /// Linux `mount(2)` flags (`docs/ARCHITECTURE.md` §3.5).
@@ -173,6 +174,24 @@ pub struct MetaPatch {
     pub atime: Option<Timespec>,
     pub mtime: Option<Timespec>,
     pub size: Option<u64>,
+    /// Ownership changes strip executable set-ID privileges under the inode lock.
+    pub clear_setid: bool,
+}
+
+impl MetaPatch {
+    pub fn updated_mode(&self, old_mode: u16, kind: FileType) -> u16 {
+        const S_ISUID: u16 = 0o4000;
+        const S_ISGID: u16 = 0o2000;
+        const S_IXGRP: u16 = 0o0010;
+        let mut mode = self.mode.map_or(old_mode, |perm| (old_mode & !0o7777) | (perm & 0o7777));
+        if self.clear_setid && kind == FileType::Regular {
+            mode &= !S_ISUID;
+            if mode & S_IXGRP != 0 {
+                mode &= !S_ISGID;
+            }
+        }
+        mode
+    }
 }
 
 /// Single directory entry returned by [`crate::Inode::readdir`].

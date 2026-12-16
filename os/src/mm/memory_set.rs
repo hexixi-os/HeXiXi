@@ -2,7 +2,7 @@ use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::elf::{ElfHeaders, ElfImage};
 use super::resident::{alloc_page, ResidentPage};
-use super::vma::{prefetch_hint_pages, PageFault, PrefetchHint, VmaBacking, VmaSpace, USER_END};
+use super::vma::{PageFault, PreparedFault, VmaBacking, VmaSpace, USER_END};
 use super::{FrameTracker, MapPermission, PTEFlags, PageTable};
 use super::{PhysPageNum, PhysPageNumExt, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use crate::arch::{ArchMmu, CurrentArch};
@@ -13,11 +13,12 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use lazy_static::*;
 
 lazy_static! {
     pub static ref KERNEL_SPACE: Arc<IrqSpinLock<MemorySet>> =
-        Arc::new(IrqSpinLock::new(MemorySet::new_kernel()));
+        Arc::new(IrqSpinLock::new_leveled(MemorySet::new_kernel(), 2, "Kernel address space"));
 }
 
 pub fn kernel_token() -> usize {
@@ -28,6 +29,67 @@ pub struct MemorySet {
     page_table: PageTable,
     areas: Vec<MapArea>,
     vmas: VmaSpace,
+    tlb: AddressSpaceTlb,
+}
+
+#[derive(Default)]
+pub(super) struct AddressSpaceTlb {
+    // The scheduler keeps a handle so switch-out never needs the address-space lock.
+    active_cpus: Arc<AtomicUsize>,
+    shared_kernel: bool,
+}
+
+impl AddressSpaceTlb {
+    pub(super) fn flush_page(&self, vpn: VirtPageNum) {
+        let mask = self.active_cpus.load(Ordering::Acquire);
+        crate::arch::flush_tlb_mask(mask, Some(vpn.into()));
+    }
+}
+
+const TLB_BATCH_PAGES: usize = 16;
+
+pub(super) struct TlbBatch {
+    pages: [VirtPageNum; TLB_BATCH_PAGES],
+    len: usize,
+}
+
+impl TlbBatch {
+    pub(super) fn new() -> Self {
+        Self {
+            pages: [VirtPageNum(0); TLB_BATCH_PAGES],
+            len: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, vpn: VirtPageNum) {
+        if self.len < TLB_BATCH_PAGES {
+            self.pages[self.len] = vpn;
+        }
+        self.len = (self.len + 1).min(TLB_BATCH_PAGES + 1);
+    }
+
+    pub(super) fn flush(self, tlb: &AddressSpaceTlb, removed_tables: bool) {
+        if self.len == 0 && !removed_tables {
+            return;
+        }
+        if tlb.shared_kernel {
+            crate::arch::flush_tlb();
+            return;
+        }
+        let mask = tlb.active_cpus.load(Ordering::Acquire);
+        if mask == 0 {
+            return;
+        }
+        // RISC-V permits cached non-leaf PTEs. Unlinking a page-table page requires
+        // an all-address fence before the old table frame can be reused.
+        if removed_tables || self.len > TLB_BATCH_PAGES {
+            crate::arch::flush_tlb_mask(mask, None);
+        } else {
+            for &vpn in &self.pages[..self.len] {
+                crate::arch::flush_tlb_mask(mask, Some(vpn.into()));
+            }
+        }
+    }
 }
 
 impl MemorySet {
@@ -40,8 +102,13 @@ impl MemorySet {
             page_table: PageTable::try_new()?,
             areas: Vec::new(),
             vmas: VmaSpace::default(),
+            tlb: AddressSpaceTlb::default(),
         })
     }
+    pub(crate) fn active_cpus(&self) -> Arc<AtomicUsize> {
+        self.tlb.active_cpus.clone()
+    }
+
     pub fn token(&self) -> usize {
         self.page_table.token()
     }
@@ -67,7 +134,7 @@ impl MemorySet {
         let mut area = MapArea::new(start_va, end_va, MapType::Framed, permission);
         for vpn in area.vpn_range {
             if !area.try_map_one(&mut self.page_table, vpn) {
-                area.unmap_frames(&mut self.page_table);
+                self.unmap_framed_area(area);
                 return false;
             }
         }
@@ -109,52 +176,35 @@ impl MemorySet {
         self.vmas.mapped_file_ranges(range)
     }
 
+    pub(crate) fn check_remove_mappings(&self, range: &Range<VirtPageNum>) -> SysResult<()> {
+        self.vmas.check_remove_mappings(range)
+    }
+
     pub fn insert_vma(&mut self, range: Range<VirtPageNum>, permissions: MapPermission, backing: VmaBacking) {
         self.vmas.insert(range, permissions, backing);
     }
 
-    pub fn handle_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PageFault {
+    pub(super) fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission) -> PreparedFault {
         if let Some(page) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
-            return page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access);
+            return PreparedFault::Done(
+                page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access, &self.tlb),
+            );
         }
-        self.vmas.fault(&mut self.page_table, vpn, access)
+        self.vmas.prepare_fault(&mut self.page_table, vpn, access, &self.tlb)
     }
 
-    /// 不修改地址空间，只返回这一缺页可能需要加载的后备页描述。
-    pub(crate) fn prefetch_hint(
-        &self,
+    pub(super) fn finish_page_fault(
+        &mut self,
         vpn: VirtPageNum,
         access: MapPermission,
-    ) -> Option<PrefetchHint> {
-        if self.areas.iter().any(|area| area.data_frames.contains_key(&vpn)) {
-            return None;
+        page: ResidentPage,
+    ) -> PageFault {
+        if let Some(existing) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
+            return existing
+                .resident
+                .write_fault(&mut self.page_table, vpn, existing.permissions, access, &self.tlb);
         }
-        self.vmas.prefetch_hint(vpn, access)
-    }
-
-    /// 收集 populate_range（mlock）在锁内会触发的文件/可执行页预取需求。
-    pub(crate) fn prefetch_populate_hints(&self, range: Range<VirtPageNum>) -> Vec<PrefetchHint> {
-        let mut hints = Vec::new();
-        for raw in range.start.0..range.end.0 {
-            let vpn = VirtPageNum(raw);
-            if self.translate(vpn).is_some() {
-                continue;
-            }
-            let Some(perms) = self.vmas.permissions_at(vpn) else {
-                continue;
-            };
-            let access = if perms.contains(MapPermission::R) {
-                MapPermission::R
-            } else if perms.contains(MapPermission::X) {
-                MapPermission::X
-            } else {
-                continue;
-            };
-            if let Some(hint) = self.prefetch_hint(vpn, access) {
-                hints.push(hint);
-            }
-        }
-        hints
+        self.vmas.finish_fault(&mut self.page_table, vpn, access, page, &self.tlb)
     }
 
     pub(crate) fn pin_user_page(&self, vpn: VirtPageNum) -> Option<Arc<FrameTracker>> {
@@ -163,6 +213,17 @@ impl MemorySet {
                 area.data_frames.get(&vpn).map(|page| page.resident.frame.clone())
             })
         })
+    }
+
+    pub(crate) fn pin_present_readable_user_page(&self, va: usize) -> Option<Arc<FrameTracker>> {
+        if va >= USER_END {
+            return None;
+        }
+        let vpn = VirtAddr::from(va).floor();
+        let required = PTEFlags::U | PTEFlags::R;
+        let (ppn, flags) = self.page_table.translate(vpn)?;
+        let frame = self.pin_user_page(vpn)?;
+        (flags.contains(required) && frame.ppn == ppn).then_some(frame)
     }
 
     pub(crate) fn has_device_mapping(&self, dev: u64) -> bool {
@@ -185,27 +246,18 @@ impl MemorySet {
         Ok(out)
     }
 
-    pub(crate) fn populate_range(&mut self, range: Range<VirtPageNum>) -> SysResult<()> {
-        self.check_user_range(&range, MapPermission::empty())?;
-        for raw in range.start.0..range.end.0 {
-            let vpn = VirtPageNum(raw);
-            if self.translate(vpn).is_some() {
-                continue;
-            }
-            if let Some(perms) = self.vmas.permissions_at(vpn) {
-                let access = if perms.contains(MapPermission::R) {
-                    MapPermission::R
-                } else if perms.contains(MapPermission::X) {
-                    MapPermission::X
-                } else {
-                    continue;
-                };
-                if !matches!(self.vmas.fault(&mut self.page_table, vpn, access), PageFault::Resolved) {
-                    return Err(Errno::ENOMEM);
-                }
-            }
+    pub(crate) fn vma_populate_access(&self, vpn: VirtPageNum) -> Option<MapPermission> {
+        if self.translate(vpn).is_some() {
+            return None;
         }
-        Ok(())
+        let perms = self.vmas.permissions_at(vpn)?;
+        if perms.contains(MapPermission::R) {
+            Some(MapPermission::R)
+        } else if perms.contains(MapPermission::X) {
+            Some(MapPermission::X)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn is_shared_at(&self, vpn: VirtPageNum) -> bool {
@@ -218,8 +270,9 @@ impl MemorySet {
             return Err(Errno::EINVAL);
         }
         let mut tables = Vec::new();
-        let retired = self.vmas.unmap(&mut self.page_table, range, &mut tables);
-        crate::arch::flush_tlb();
+        let mut flush = TlbBatch::new();
+        let retired = self.vmas.unmap(&mut self.page_table, range, &mut tables, &mut flush);
+        flush.flush(&self.tlb, !tables.is_empty());
         drop((retired, tables));
         Ok(())
     }
@@ -268,6 +321,7 @@ impl MemorySet {
             search_from(hint.max(mmap_base)).or_else(|| search_from(mmap_base))
         };
         let mut tables = Vec::new();
+        let mut flush = TlbBatch::new();
         let remapped = self.vmas.mremap(
             &mut self.page_table,
             old_range,
@@ -277,10 +331,9 @@ impl MemorySet {
             find_slot,
             check_vacant,
             &mut tables,
+            &mut flush,
         );
-        if remapped.is_ok() || !tables.is_empty() {
-            crate::arch::flush_tlb();
-        }
+        flush.flush(&self.tlb, !tables.is_empty());
         let (start, retired) = remapped?;
         drop((retired, tables));
         Ok(start)
@@ -293,14 +346,7 @@ impl MemorySet {
     }
 
     pub(crate) fn invalidate_file_pages(&mut self, identity: (u64, u64), first_invalid: usize) {
-        let mut tables = Vec::new();
-        let retired = self.vmas.invalidate_file_pages(
-            &mut self.page_table, identity, first_invalid, &mut tables,
-        );
-        if !retired.is_empty() {
-            crate::arch::flush_tlb();
-        }
-        drop((retired, tables));
+        self.vmas.invalidate_file_pages(&mut self.page_table, identity, first_invalid, &self.tlb);
     }
 
     pub(crate) fn check_user_range(
@@ -323,19 +369,19 @@ impl MemorySet {
         Ok(())
     }
 
-    pub fn madvise(&self, range: Range<VirtPageNum>, advice: usize) -> SysResult<()> {
-        self.check_user_range(&range, MapPermission::U)?;
-        if matches!(advice, 9 | 18 | 19) {
-            if self.areas.iter().any(|area| {
-                area.map_perm.contains(MapPermission::U)
-                    && area.vpn_range.get_start() <= range.start
-                    && range.end <= area.vpn_range.get_end()
-            }) {
-                return if advice == 9 { Err(Errno::EINVAL) } else { Ok(()) };
-            }
-            self.vmas.madvise_check(range, advice)?;
-        }
+    pub fn set_vma_lock(&mut self, range: Range<VirtPageNum>, locked: bool) -> SysResult<()> {
+        self.check_user_range(&range, MapPermission::empty())?;
+        self.vmas.set_locked(range, locked);
         Ok(())
+    }
+
+    pub fn madvise(&mut self, range: Range<VirtPageNum>, advice: i32) -> SysResult<()> {
+        // Linux can apply advice to mapped portions before reporting gaps.
+        let covered = self.check_user_range(&range, MapPermission::U);
+        if matches!(advice, 4 | 8 | 18 | 19) {
+            self.vmas.madvise(&mut self.page_table, range, advice, &self.tlb)?;
+        }
+        covered
     }
 
     pub fn mprotect(&mut self, range: Range<VirtPageNum>, permissions: MapPermission) -> SysResult<()> {
@@ -347,7 +393,11 @@ impl MemorySet {
                 self.page_table.set_flags(vpn, page.resident.flags(permissions));
             }
         }
-        crate::arch::flush_tlb();
+        let mut flush = TlbBatch::new();
+        for page in (range.start.0..range.end.0).take(TLB_BATCH_PAGES + 1) {
+            flush.record(VirtPageNum(page));
+        }
+        flush.flush(&self.tlb, false);
         if permissions.contains(MapPermission::X) {
             crate::arch::fence_icache();
         }
@@ -377,8 +427,21 @@ impl MemorySet {
             .iter()
             .position(|area| area.vpn_range.get_start() == start_vpn)
         {
-            self.areas.remove(idx).unmap_frames(&mut self.page_table);
+            let area = self.areas.remove(idx);
+            self.unmap_framed_area(area);
         }
+    }
+
+    fn unmap_framed_area(&mut self, area: MapArea) {
+        debug_assert_eq!(area.map_type, MapType::Framed);
+        let mut tables = Vec::new();
+        let mut flush = TlbBatch::new();
+        for &vpn in area.data_frames.keys() {
+            self.page_table.unmap_and_reclaim(vpn, &mut tables);
+            flush.record(vpn);
+        }
+        flush.flush(&self.tlb, !tables.is_empty());
+        drop((area, tables));
     }
     fn push(&mut self, mut map_area: MapArea, data: Option<&[u8]>) {
         map_area.map(&mut self.page_table);
@@ -407,6 +470,7 @@ impl MemorySet {
     /// Without kernel stacks.
     pub fn new_kernel() -> Self {
         let mut memory_set = Self::new_bare();
+        memory_set.tlb.shared_kernel = true;
         memory_set.map_trampoline();
         let regions = CurrentArch::kernel_regions(crate::mm::frame_allocator::ram_end());
         for region in regions.iter() {
@@ -534,15 +598,18 @@ impl MemorySet {
         child.vmas = self.vmas.fork_child(&mut child.page_table).ok_or(Errno::ENOMEM)?;
 
         // Commit the parent's write protection only after the child's mappings succeeded.
+        let mut flush = TlbBatch::new();
         for area in &mut self.areas {
             for (&vpn, page) in &mut area.data_frames {
-                if page.permissions.contains(MapPermission::U) {
-                    page.resident.write_protect(&mut self.page_table, vpn, page.permissions);
+                if page.permissions.contains(MapPermission::U)
+                    && page.resident.write_protect(&mut self.page_table, vpn, page.permissions)
+                {
+                    flush.record(vpn);
                 }
             }
         }
-        self.vmas.write_protect_private(&mut self.page_table);
-        crate::arch::flush_tlb();
+        self.vmas.write_protect_private(&mut self.page_table, &mut flush);
+        flush.flush(&self.tlb, false);
         Ok(child)
     }
     pub fn activate(&self) {
@@ -552,19 +619,22 @@ impl MemorySet {
         self.page_table.translate(vpn).map(|(ppn, _)| ppn)
     }
     pub fn recycle_data_pages(&mut self) {
-        self.vmas = VmaSpace::default();
-        self.areas.clear();
+        debug_assert_eq!(self.tlb.active_cpus.load(Ordering::Acquire), 0);
+        let retired = (core::mem::take(&mut self.vmas), core::mem::take(&mut self.areas));
         if CurrentArch::FLUSH_TLB_ON_DROP {
-            crate::arch::flush_tlb();
+            crate::arch::local_flush_tlb();
         }
+        drop(retired);
     }
 }
 
 impl Drop for MemorySet {
     fn drop(&mut self) {
-        // Guard against reusing a freed root page table PPN with stale ASID-0 TLB entries.
+        // Other CPUs either switched out or never used this root. A later
+        // dispatch invalidates ASID-0 translations before using a new root.
+        debug_assert_eq!(self.tlb.active_cpus.load(Ordering::Acquire), 0);
         if CurrentArch::FLUSH_TLB_ON_DROP {
-            crate::arch::flush_tlb();
+            crate::arch::local_flush_tlb();
         }
     }
 }
@@ -622,16 +692,6 @@ impl MapArea {
         true
     }
 
-    fn unmap_frames(self, page_table: &mut PageTable) {
-        debug_assert_eq!(self.map_type, MapType::Framed);
-        let mut tables = Vec::new();
-        for &vpn in self.data_frames.keys() {
-            page_table.unmap_and_reclaim(vpn, &mut tables);
-        }
-        crate::arch::flush_tlb();
-        drop((self, tables));
-    }
-
     pub fn map(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
             assert!(self.try_map_one(page_table, vpn), "out of frames for a mapped area");
@@ -665,44 +725,84 @@ pub enum MapType {
     Framed,
 }
 
+/// 两阶段缺页处理：在进程自旋锁内完成 VMA 校验与快速路径；
+/// 若需加载文件或 ELF 后备页，先释放进程锁再执行可能进入 OverlayFS `SleepMutex` 或磁盘 I/O 的加载，
+/// 随后重新加锁复核并安装页表项，避免持自旋锁睡眠或逆序加锁。
+pub(crate) fn fault_process_page(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    expected_token: Option<usize>,
+    vpn: VirtPageNum,
+    access: MapPermission,
+    try_lock: bool,
+) -> PageFault {
+    let prepared = {
+        let mut inner = if try_lock {
+            let Some(guard) = process.try_inner_exclusive_access() else {
+                return PageFault::Invalid;
+            };
+            guard
+        } else {
+            process.inner_exclusive_access()
+        };
+        if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+            return PageFault::Invalid;
+        }
+        inner.memory_set.prepare_page_fault(vpn, access)
+    };
+    match prepared {
+        PreparedFault::Done(fault) => fault,
+        PreparedFault::Load { backing, offset } => {
+            let page = match backing.load(offset) {
+                Ok(page) => page,
+                Err(fault) => return fault,
+            };
+            let mut inner = if try_lock {
+                let Some(guard) = process.try_inner_exclusive_access() else {
+                    return PageFault::Invalid;
+                };
+                guard
+            } else {
+                process.inner_exclusive_access()
+            };
+            if expected_token.map_or(false, |token| inner.memory_set.token() != token) {
+                return PageFault::Invalid;
+            }
+            inner.memory_set.finish_page_fault(vpn, access, page)
+        }
+    }
+}
+
+pub(crate) fn populate_process_range(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    range: Range<VirtPageNum>,
+) -> SysResult<()> {
+    process
+        .inner_exclusive_access()
+        .memory_set
+        .check_user_range(&range, MapPermission::empty())?;
+    for raw in range.start.0..range.end.0 {
+        let vpn = VirtPageNum(raw);
+        let access = process
+            .inner_exclusive_access()
+            .memory_set
+            .vma_populate_access(vpn);
+        if let Some(access) = access {
+            if fault_process_page(process, None, vpn, access, false) != PageFault::Resolved {
+                return Err(Errno::ENOMEM);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 用户态缺页入口：找到当前进程，交给它的 MemorySet 处理。
-///
-/// 文件/可执行页的加载可能阻塞在（现已改为可睡眠的）块设备上，因此必须先在
-/// 进程 `inner` 的 `IrqSpinLock` 之外把后备页预取到页缓存，再在锁内做映射。
-/// 预取返回的帧在映射完成前保持强引用，确保页缓存条目不会被并发淘汰。
 pub fn handle_user_page_fault(stval: usize, access: MapPermission) -> PageFault {
     if stval >= USER_END {
         return PageFault::Invalid;
     }
     let vpn = VirtPageNum(stval / PAGE_SIZE);
     let process = crate::task::current_process();
-    let mut attempts = 0usize;
-    loop {
-        let hint = {
-            let inner = process.inner_exclusive_access();
-            inner.memory_set.prefetch_hint(vpn, access)
-        };
-        let pinned = match &hint {
-            Some(hint) => prefetch_hint_pages(hint),
-            None => Vec::new(),
-        };
-        let mut inner = process.inner_exclusive_access();
-        let changed = match (&hint, &inner.memory_set.prefetch_hint(vpn, access)) {
-            (None, None) | (Some(_), None) => false,
-            (Some(a), Some(b)) => !a.same_as(b),
-            (None, Some(_)) => true,
-        };
-        if changed && attempts < 4 {
-            drop(inner);
-            drop(pinned);
-            attempts += 1;
-            continue;
-        }
-        let result = inner.memory_set.handle_page_fault(vpn, access);
-        drop(inner);
-        drop(pinned);
-        return result;
-    }
+    fault_process_page(&process, None, vpn, access, false)
 }
 
 pub fn remap_test() {

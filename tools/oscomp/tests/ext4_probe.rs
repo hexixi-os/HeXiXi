@@ -66,6 +66,29 @@ mod mm {
         })
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct Watermarks {
+        pub min: usize,
+        pub low: usize,
+        pub high: usize,
+    }
+
+    pub(crate) fn total_frame_count() -> usize {
+        0
+    }
+
+    pub(crate) fn free_frame_count() -> usize {
+        0
+    }
+
+    pub(crate) fn watermarks() -> Watermarks {
+        Watermarks {
+            min: 64,
+            low: 192,
+            high: 384,
+        }
+    }
+
     pub fn live_frames() -> usize {
         LIVE_FRAMES.load(Ordering::Relaxed)
     }
@@ -94,6 +117,7 @@ mod sync {
 
 static DISK: OnceLock<HostFile> = OnceLock::new();
 static SECTORS_READ: AtomicUsize = AtomicUsize::new(0);
+static DEVICE_READS: AtomicUsize = AtomicUsize::new(0);
 
 struct ImageDevice;
 
@@ -122,8 +146,6 @@ impl BlockDevice for ImageDevice {
 
 struct RwFileDevice(HostFile);
 
-static DEVICE_READS: AtomicUsize = AtomicUsize::new(0);
-
 impl BlockDevice for RwFileDevice {
     fn num_blocks(&self) -> u64 {
         self.0.metadata().unwrap().len() / self.block_size() as u64
@@ -134,7 +156,6 @@ impl BlockDevice for RwFileDevice {
     }
 
     fn read_blocks(&self, block: u64, buf: &mut [u8]) -> SysResult<()> {
-        DEVICE_READS.fetch_add(1, Ordering::Relaxed);
         self.0
             .read_exact_at(buf, block * self.block_size() as u64)
             .map_err(|_| Errno::EIO)
@@ -190,10 +211,7 @@ fn check_sequential_reads(file: &Arc<dyn OpenFile>, expected: &[u8]) {
         "/dense: {} KiB read in {REQUESTS} requests, {sectors} sector reads",
         REQUEST_SIZE * REQUESTS / 1024
     );
-    // The 8th sequential read triggers a bounded readahead window.
-    let expected_sectors = REQUEST_SIZE * REQUESTS / 512
-        + page_cache::READAHEAD_PAGES * config::PAGE_SIZE / 512;
-    assert_eq!(sectors, expected_sectors);
+    assert_eq!(sectors, REQUEST_SIZE * REQUESTS / 512);
 
     assert_eq!(file.seek(SeekFrom::Start(0)).unwrap(), 0);
     let before = SECTORS_READ.load(Ordering::Relaxed);
@@ -250,7 +268,7 @@ fn check_cache_sharing(fs: &Arc<ext4::Ext4Fs>, file: &Arc<dyn OpenFile>, expecte
         "read -> mmap"
     );
 
-    let offset = (8 + page_cache::READAHEAD_PAGES) * PAGE;
+    let offset = 8 * PAGE;
     let before = SECTORS_READ.load(Ordering::Relaxed);
     let warmed_by_mmap = mapping_frame(&other, offset);
     assert_eq!(SECTORS_READ.load(Ordering::Relaxed) - before, PAGE / 512);
@@ -286,7 +304,7 @@ fn check_cache_bound(file: &Arc<dyn OpenFile>) {
     let _ = mapping_frame(file, cap * PAGE);
     let _ = mapping_frame(file, 0);
     assert_eq!(SECTORS_READ.load(Ordering::Relaxed) - before, PAGE / 512);
-    let _ = mapping_frame(file, PAGE);
+    let _ = mapping_frame(file, page_cache::NUM_SHARDS * PAGE);
     assert_eq!(
         SECTORS_READ.load(Ordering::Relaxed) - before,
         2 * PAGE / 512
@@ -401,9 +419,61 @@ fn check_writable_roundtrip(image_path: &std::ffi::OsStr) {
     println!("Writable EXT4 persistence roundtrip passed ({} bytes)", payload.len());
 }
 
+fn check_redirty_during_writeback() {
+    for batch in [true, false] {
+        let fs_id = page_cache::new_fs_id();
+        let cache = Arc::new_cyclic(|weak: &std::sync::Weak<page_cache::InodePageCache>| {
+            let weak = weak.clone();
+            let writes = AtomicUsize::new(0);
+            page_cache::InodePageCache::new(fs_id, 1, |_, _| Ok(()))
+                .with_flusher(move |index, snapshot| {
+                    if writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                        assert_eq!(snapshot[0], 1);
+                        let cache = weak.upgrade().unwrap();
+                        assert!(cache.write_cached_page(index, 0, &[2], false)?);
+                    } else {
+                        assert_eq!(snapshot[0], 2);
+                    }
+                    Ok(())
+                })
+        });
+        assert!(cache.write_cached_page(0, 0, &[1], false).unwrap());
+        if batch {
+            assert_eq!(cache.flush_dirty_batch(1), 1);
+        } else {
+            cache.flush_range(0, 1).unwrap();
+        }
+        assert_eq!(cache.flush_dirty_batch(1), 1, "write during writeback was lost");
+        assert_eq!(cache.flush_dirty_batch(1), 0);
+        page_cache::discard_fs(fs_id);
+    }
+    println!("Page-cache batch and range writeback preserve concurrent dirtying");
+}
+
+fn check_failed_page_load() {
+    let key = page_cache::FilePageKey {
+        fs: page_cache::new_fs_id(),
+        inode: 1,
+        index: 0,
+    };
+    let failed = page_cache::get_or_load(key, CacheAccess::Fault, |bytes| {
+        bytes[0] = 1;
+        Err(Errno::EIO)
+    });
+    assert_eq!(failed.err(), Some(Errno::EIO));
+    assert!(page_cache::existing(key).is_none());
+    let loaded = page_cache::get_or_load(key, CacheAccess::Fault, |bytes| {
+        bytes[0] = 2;
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(loaded.ppn.get_bytes_array()[0], 2);
+    page_cache::discard_fs(key.fs);
+    println!("Page-cache load failure discards the placeholder and permits retry");
+}
+
 /// 回归：fsync/fdatasync 走 `sync_range(0, usize::MAX)`，必须把脏页真正写回。
-/// 刻意不 drop 第一份 inode（Ext4Inode::drop 会额外 sync_dirty_pages），
-/// 而是用第二个挂载实例验证磁盘上确实已有数据。
 fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
     let rw_path = format!("{}.fsync.img", image_path.to_str().unwrap());
     std::fs::copy(image_path, &rw_path).unwrap();
@@ -417,8 +487,6 @@ fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
         .unwrap();
     let payload: Vec<u8> = (0..(8 * 1024 + 37)).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
     assert_eq!(file_inode.write_at(0, &payload).unwrap(), payload.len());
-
-    // 等价于 sys_fsync 的非 filesystem 分支。
     file_inode.sync_range(0, usize::MAX).unwrap();
 
     // 不 drop file_inode / fs；用新的挂载实例从磁盘读。
@@ -451,17 +519,24 @@ fn check_io_coalescing(fs: &ext4::Ext4Fs, inode: &ext4::Inode) {
     let before = DEVICE_READS.load(Ordering::Relaxed);
     assert_eq!(fs.read_file_at(inode, 0, &mut buf), buf.len());
     let requests = DEVICE_READS.load(Ordering::Relaxed) - before;
-    assert!(
-        requests == 1,
-        "expected one coalesced 64 KiB read request, got {requests}"
-    );
+    assert_eq!(requests, 1, "expected one coalesced 64 KiB read request, got {requests}");
     println!("/dense: 64 KiB coalesced into {requests} device request");
+}
+
+#[test]
+#[cfg(not(feature = "page_cache_none"))]
+fn page_cache_writeback_and_load_failure() {
+    check_redirty_during_writeback();
+    check_failed_page_load();
 }
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if page_cache::policy_name() == "none" {
-        let cache = page_cache::InodePageCache::new(1, 1, |_, bytes| bytes.fill(42));
+        let cache = page_cache::InodePageCache::new(1, 1, |_, bytes| {
+            bytes.fill(42);
+            Ok(())
+        });
         assert!(cache.get_or_load_page(0, CacheAccess::read()).unwrap().is_none());
         assert_eq!(mm::live_frames(), 0);
         let page = cache.get_or_load_page(0, CacheAccess::Fault).unwrap().unwrap();
@@ -501,6 +576,8 @@ fn main() {
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
             check_fsync_full_range_persists(image);
+            check_redirty_during_writeback();
+            check_failed_page_load();
         }
     }
     drop(file);

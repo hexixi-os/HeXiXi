@@ -18,6 +18,7 @@
 | rCore-Tutorial 教程 | https://rcore-os.cn/rCore-Tutorial-Book-v3/ | 内核结构参考 |
 | RISC-V 指令集手册 | https://github.com/riscv/riscv-isa-manual | 特权架构与 Sv39 页表 |
 | RISC-V SBI 规范 | https://github.com/riscv-non-isa/riscv-sbi-doc | OpenSBI / HSM / RFENCE 接口 |
+| LoongArch64 架构文档 | https://loongson.github.io/LoongArch-Documentation/ | DMW 映射、TLB 重填与 EIOINTC/IPI 规范 |
 | Linux 系统调用手册 | https://man7.org/linux/man-pages/man2/syscalls.2.html | 系统调用语义 |
 | Linux 系统调用号表 | https://filippo.io/linux-syscall-table/ | 按架构查阅系统调用号 |
 

@@ -12,15 +12,16 @@ pub(crate) use task::BufferedIo;
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};
 use lazy_static::*;
-use manager::fetch_task;
 pub(crate) use process::{ProcessControlBlock, ProcessControlBlockInner, MAX_OPEN_FILES, RLIMIT_NOFILE};
 use switch::__switch;
 use crate::timer::remove_timer;
 
 pub use context::TaskContext;
 pub use id::{kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
+pub(crate) use id::pid_alloc_exact;
 pub(crate) use manager::{
-    has_shared_writable_mapping, invalidate_file_pages, mount_is_busy, process_ids,
+    has_shared_writable_mapping, invalidate_file_pages, mount_is_busy, process_ids, schedstat,
+    set_task_affinity, task_affinity,
 };
 pub use manager::{add_task, remove_task, pid2process, remove_from_pid2process, tid2task};
 #[allow(unused_imports)]
@@ -32,6 +33,7 @@ pub use signal::SignalFlags;
 pub(crate) use manager::{has_ready_task, wake_blocked_task};
 pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait};
 pub use task::{TaskControlBlock, TaskStatus};
+pub(crate) use task::SchedAttr;
 pub(crate) use task::TaskControlBlockInner;
 use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
@@ -45,6 +47,20 @@ pub(crate) fn poll_waiters() -> &'static HxWaitQueue {
 
 pub(crate) fn wake_poll_waiters() {
     POLL_WAITERS.wake_all(PollEvents::all());
+}
+
+pub(crate) fn migrate_current_if_disallowed() {
+    loop {
+        let allowed = {
+            let task = current_task().unwrap();
+            let inner = task.inner_exclusive_access();
+            inner.cpu_affinity & (1 << crate::arch::hart_id()) != 0
+        };
+        if allowed {
+            return;
+        }
+        suspend_current_and_run_next();
+    }
 }
 
 pub fn suspend_current_and_run_next() {
@@ -62,15 +78,6 @@ pub fn suspend_current_and_run_next() {
     processor::record_ready_yield();
     // jump to scheduling cycle
     processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Requeue(task)));
-}
-
-pub fn block_current_and_run_next() {
-    let task = take_current_task().unwrap();
-    let mut task_inner = task.inner_exclusive_access();
-    let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
-    task_inner.task_status = TaskStatus::Blocking;
-    drop(task_inner);
-    processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Parked(task)));
 }
 
 pub(crate) fn park_current_unless_permitted() -> bool {
@@ -106,10 +113,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let inner = task.inner_exclusive_access();
         (inner.res.as_ref().unwrap().tid, inner.clear_child_tid, inner.robust_list != 0)
     };
-    let (legacy_exit, last_thread) = {
-        let inner = process.inner_exclusive_access();
-        (inner.legacy_thread_exit, inner.thread_count() == 1)
-    };
     if has_robust || clear_child_tid != 0 {
         let token = process.inner_exclusive_access().memory_set.token();
         if has_robust {
@@ -122,22 +125,37 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     }
     let linux_thread = task.linux_thread;
     drop(take_current_task());
-    let mut task_inner = task.inner_exclusive_access();
-    // record exit code
-    task_inner.exit_code = Some(exit_code);
-    if let Some(res) = task_inner.res.as_mut() {
-        res.release_mappings();
-    }
-    task_inner.buffered_io = None;
-    task_inner.user_io_frames.clear();
-    let file = task_inner.user_io_file.take();
-    drop(task_inner);
+    let (notify_group, last_thread, status, file) = {
+        let mut process_inner = process.inner_exclusive_access();
+        let notify = (group || tid == 0 && process_inner.legacy_thread_exit)
+            && process_inner.group_exit.is_none();
+        if notify {
+            process_inner.group_exit = Some((exit_code, wait_status));
+        }
+        let mut task_inner = task.inner_exclusive_access();
+        task_inner.exit_code = Some(exit_code);
+        task_inner.pending_signals = 0;
+        task_inner.signal_info.clear();
+        if let Some(res) = task_inner.res.as_mut() {
+            res.release_mappings(&mut process_inner.memory_set);
+        }
+        task_inner.buffered_io = None;
+        task_inner.user_io_frames.clear();
+        let file = task_inner.user_io_file.take();
+        drop(task_inner);
+        // Mark the exit and count surviving threads in the same PCB critical section.
+        let last_thread = process_inner.thread_count() == 0;
+        if !last_thread && linux_thread {
+            drop(process_inner.tasks[tid].take());
+        }
+        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file)
+    };
     drop(file);
-    drop(task);
-    // however, if this is the main thread of current process
-    // the process should terminate at once
-    let mut post_recycle: Option<Arc<TaskControlBlock>> = None;
-    if group || last_thread || (tid == 0 && legacy_exit) {
+    if notify_group && !last_thread {
+        crate::syscall::signal::terminate_thread_group(&process);
+    }
+    if last_thread {
+        let (exit_code, wait_status) = status;
         process.flush_tty();
         let pid = process.getpid();
         if pid == IDLE_PID {
@@ -154,9 +172,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);
         // mark this process as a zombie process
         process_inner.is_zombie = true;
+        process_inner.signal_pending = 0;
+        process_inner.signal_info.clear();
         // record exit code of main process
         process_inner.wait_status = wait_status;
         // Take parent handle and release child's PCB lock before locking parent (prevents parent<->child AB-BA deadlock with waitpid).
+        let exit_signal = process_inner.exit_signal;
         let parent_proc = process_inner.parent.as_ref().and_then(|p| p.upgrade());
         drop(process_inner);
 
@@ -166,10 +187,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             } else {
                 (2, wait_status & 0x7f) // CLD_KILLED
             };
-            let info = crate::syscall::signal::SignalInfo::child(pid, code, status);
             let parent_waiters = {
                 let mut parent_inner = parent.inner_exclusive_access();
-                crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
+                if exit_signal != 0 {
+                    let info = crate::syscall::signal::SignalInfo::child_exit(exit_signal, pid, code, status);
+                    crate::syscall::signal::queue_process_signal(&mut parent_inner, info);
+                }
                 parent_inner.child_waiters.clone()
             };
             parent_waiters.wake_all(PollEvents::all());
@@ -189,6 +212,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
                 let sig = {
                     let mut ci = child.inner_exclusive_access();
                     ci.parent = Some(Arc::downgrade(&INITPROC));
+                    ci.exit_signal = 17;
                     if !ci.is_zombie && ci.pdeathsig != 0 {
                         Some(ci.pdeathsig as usize)
                     } else {
@@ -236,10 +260,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
         process_inner.cmdline = None;
-        // 主线程此刻还在自己的内核栈上跑：如果随 tasks.clear() 一起 drop，
-        // KernelStack::drop 会把当前内核栈从内核页表 unmap，接着的栈访问就缺页
-        //（libcbench/ltp 的 kernel StorePageFault 就是这个原因：TLB 没失效时侥幸不炸）。
-        let exiting_task = process_inner.tasks.get_mut(tid).and_then(|t| t.take());
         // deallocate other data in user space i.e. program code/data section
         process_inner.memory_set.recycle_data_pages();
         let old_fds = core::mem::take(&mut process_inner.fd_table);
@@ -255,18 +275,11 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         for file in old_fds.into_iter().flatten() {
             crate::syscall::lock::on_file_closed(pid, &file);
         }
-        // 切回 idle 栈后再析构本线程内核栈，避免无 BKL 时被其他核提前 unmap
-        post_recycle = exiting_task;
-    } else if linux_thread {
-        let mut process_inner = process.inner_exclusive_access();
-        if tid < process_inner.tasks.len() {
-            post_recycle = process_inner.tasks[tid].take();
-        }
     }
     drop(process);
-    // we do not have to save task context
+    // Retain the current stack even if another hart removes the task from the PCB.
     let mut _unused = TaskContext::zero_init();
-    processor::schedule_with_action(&mut _unused as *mut _, post_recycle.map(processor::PostSwitch::Recycle));
+    processor::schedule_with_action(&mut _unused as *mut _, Some(processor::PostSwitch::Recycle(task)));
 }
 
 lazy_static! {
@@ -309,7 +322,11 @@ pub fn add_initproc(oscomp_group: Option<&str>) {
         }
     }
     #[cfg(not(feature = "oscomp_runner"))]
-    let _ = (initproc, oscomp_group);
+    let _ = oscomp_group;
+    // Publish the task only after its working directory and startup arguments
+    // are ready. Another CPU can steal it as soon as it is enqueued.
+    let task = initproc.inner_exclusive_access().get_task(0);
+    add_task(task);
 }
 
 /// 进程被 kill(SIGKILL) 后，在内核里的轮询/等待循环中尽快退出。
@@ -362,7 +379,7 @@ static HAS_RECYCLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 lazy_static! {
     /// 已退出线程的 TCB 延迟回收（不能在自己的内核栈上析构）
     static ref RECYCLE_QUEUE: crate::sync::IrqSpinLock<Vec<Arc<TaskControlBlock>>> =
-        crate::sync::IrqSpinLock::new(Vec::new());
+        crate::sync::IrqSpinLock::new_leveled(Vec::new(), 6, "Task recycle queue");
 }
 
 #[allow(dead_code)]

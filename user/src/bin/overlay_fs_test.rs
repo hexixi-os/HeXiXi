@@ -231,9 +231,14 @@ fn test_names_and_temporary() {
     assert_eq!(write(target, b"dst"), 3);
     let identity = stat(CWD, "a/src\0", 0).0;
     assert_ne!(stat(CWD, "b/dst\0", 0).0, identity);
-    assert_eq!(rename(a, "src\0", CWD, "/dev/null\0", 0), -30);
+    assert_eq!(rename(a, "src\0", CWD, "/dev/null\0", 0), -18);
     assert_eq!(open_at(CWD, "/dev/hidden\0", CREATE | RDWR), -30);
     assert_eq!(rename(a, "src\0", b, "dst\0", 1), -17);
+    let other_identity = stat(b, "dst\0", 0).0;
+    assert_eq!(rename(a, "src\0", b, "dst\0", 2), 0);
+    assert_eq!(stat(a, "src\0", 0).0, other_identity);
+    assert_eq!(stat(b, "dst\0", 0).0, identity);
+    assert_eq!(rename(a, "src\0", b, "dst\0", 2), 0);
     assert_eq!(rename(a, "src\0", b, "dst\0", 0), 0);
     assert_eq!(stat(b, "dst\0", 0).0, identity);
     assert_eq!(stat(source, "\0", 0x1000).0, identity);

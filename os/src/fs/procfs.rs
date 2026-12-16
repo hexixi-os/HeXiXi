@@ -384,11 +384,16 @@ impl Inode for ProcInode {
 }
 
 pub(super) fn memory_info() -> Vec<u8> {
+    let kb_per_page = crate::config::PAGE_SIZE / 1024;
     let total = crate::mm::ram_end().saturating_sub(crate::arch::RAM_BASE) / 1024;
-    let free = crate::mm::free_frame_count() * (crate::config::PAGE_SIZE / 1024);
+    let free = crate::mm::free_frame_count() * kb_per_page;
+    let stats = page_cache::statistics();
+    let cached = stats.resident_pages * kb_per_page;
+    let reclaimable = stats.resident_pages.saturating_sub(stats.pinned_pages) * kb_per_page;
+    let available = free.saturating_add(reclaimable).min(total);
     format!(
-        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\n",
-        total, free, free
+        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nCached:         {:8} kB\n",
+        total, free, available, cached
     )
     .into_bytes()
 }
@@ -556,18 +561,19 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         .and_then(|parent| parent.upgrade())
         .map_or(0, |parent| parent.getpid());
     let threads = inner.thread_count();
-    let state = if inner.is_zombie {
+    // Both the process entry and task entries report the selected thread's state.
+    let state = if inner.is_zombie && tid == pid {
         'Z'
     } else if inner.job_stopped {
         'T'
-    } else if inner.tasks.iter().flatten().any(|task| {
-        let task = task.inner_exclusive_access();
-        task.exit_code.is_none()
-            && matches!(task.task_status, TaskStatus::Running | TaskStatus::Ready)
-    }) {
-        'R'
     } else {
-        'S'
+        let task = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?;
+        let task = task.inner_exclusive_access();
+        match (task.exit_code, task.task_status) {
+            (Some(_), _) => 'Z',
+            (_, TaskStatus::Running | TaskStatus::Ready) => 'R',
+            (_, TaskStatus::Blocking) => 'S',
+        }
     };
     let text = if entry == "status" {
         let groups = inner

@@ -252,28 +252,28 @@ pub(super) fn accept([fd, address, len, flags, ..]: [usize; 6]) -> SysResult {
     if flags & !SOCK_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
-    let has_slot = || {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        inner.available_fd_from(0).is_some()
-    };
-    let result = on_any_socket(fd, |socket| match socket {
-        AnySocket::Inet(s) => {
-            let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0, has_slot)?;
-            if address != 0 {
-                write_address(address, len, peer)?;
-            }
-            install(accepted, flags & SOCK_CLOEXEC != 0)
+    on_any_socket(fd, |socket| {
+        // Inspect the descriptor table before the listener and network locks.
+        if current_process().inner_exclusive_access().available_fd_from(0).is_none() {
+            return Err(Errno::EMFILE);
         }
-        AnySocket::Unix(s) => {
-            let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0, has_slot)?;
-            if address != 0 {
-                write_unix_address(address, len, &peer)?;
+        match socket {
+            AnySocket::Inet(s) => {
+                let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0)?;
+                if address != 0 {
+                    write_address(address, len, peer)?;
+                }
+                install(accepted, flags & SOCK_CLOEXEC != 0)
             }
-            install(accepted, flags & SOCK_CLOEXEC != 0)
+            AnySocket::Unix(s) => {
+                let (accepted, peer) = s.accept(flags & SOCK_NONBLOCK != 0)?;
+                if address != 0 {
+                    write_unix_address(address, len, &peer)?;
+                }
+                install(accepted, flags & SOCK_CLOEXEC != 0)
+            }
         }
-    });
-    result
+    })
 }
 
 pub(super) fn connect([fd, address, len, ..]: [usize; 6]) -> SysResult {

@@ -7,6 +7,8 @@ mod trap_cx;
 pub use boot::boot_info;
 #[cfg(feature = "smp")]
 pub use smp::{boot as boot_smp, mark_cpu_online, next_hart, online_hart_mask};
+#[cfg(feature = "smp")]
+pub(crate) use smp::flush_remote;
 pub use trap_cx::TrapContext;
 
 #[cfg(not(feature = "smp"))]
@@ -108,6 +110,14 @@ impl ArchCpu for CurrentArch {
         unsafe {
             asm!("idle 0", options(nomem, nostack));
         }
+        #[cfg(feature = "smp")]
+        smp::clear_local_ipi();
+    }
+
+    #[cfg(feature = "smp")]
+    #[inline]
+    fn on_user_trap() {
+        smp::enter_kernel();
     }
 
     #[cfg(feature = "smp")]
@@ -208,9 +218,7 @@ impl ArchMmu for CurrentArch {
 
     #[inline]
     fn flush_tlb_all(va: Option<VirtAddr>) {
-        Self::flush_tlb_local(va);
-        #[cfg(feature = "smp")]
-        smp::flush_remote();
+        crate::flush_tlb_mask(crate::online_hart_mask() | (1 << cpu_id()), va);
     }
 
     #[inline]
@@ -383,10 +391,7 @@ pub fn install_kernel_trap(_handler: usize) {
 
 pub fn handle_software_interrupt() {
     #[cfg(feature = "smp")]
-    {
-        smp::clear_local_ipi();
-        CurrentArch::flush_tlb_local(None);
-    }
+    smp::clear_local_ipi();
 }
 
 pub fn trap_info() -> (TrapCause, usize, usize) {
@@ -427,5 +432,7 @@ pub unsafe fn return_to_user(
     before_return: fn(),
 ) -> ! {
     before_return();
+    #[cfg(feature = "smp")]
+    smp::enter_user();
     __loongarch_restore(cx, token)
 }

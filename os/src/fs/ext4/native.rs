@@ -180,17 +180,7 @@ impl Ext4Storage {
         let read_meta = Arc::clone(&disk_inode);
         let mut cache = InodePageCache::new(self.id, ino, move |page_idx, buf| {
             let disk = read_meta.lock().clone();
-            read_backing.load_raw_page(&disk, page_idx, buf);
-        });
-        let readahead_backing = Arc::clone(self);
-        let readahead_meta = Arc::clone(&disk_inode);
-        cache = cache.with_readahead_loader(move |start_page, out| {
-            let disk = readahead_meta.lock().clone();
-            let _ = readahead_backing.read_file_at(
-                &disk,
-                start_page * PAGE_SIZE as u64,
-                out,
-            );
+            read_backing.load_raw_page(&disk, page_idx, buf)
         });
         if !self.readonly {
             let write_backing = Arc::clone(self);
@@ -238,20 +228,6 @@ impl Inode for Ext4Inode {
 
     fn metadata(&self) -> SysResult<InodeMeta> {
         Ok(self.snapshot().metadata(self.storage.id as u64))
-    }
-
-    /// Cheap kind test: reads only `mode` instead of cloning the whole `DiskInode`
-    /// (whose `blocks: [u8; 60]` extent area is irrelevant to the file kind).
-    #[inline]
-    fn kind(&self) -> SysResult<FileType> {
-        let mode = self.inode.lock().mode;
-        Ok(FileType::from_mode(mode).unwrap_or(FileType::Regular))
-    }
-
-    /// Cheap size test: `live_size` already mirrors the authoritative size.
-    #[inline]
-    fn size(&self) -> SysResult<u64> {
-        Ok(self.live_size.load(Ordering::Acquire))
     }
 
     fn set_metadata(&self, patch: MetaPatch) -> SysResult<()> {
@@ -437,16 +413,6 @@ impl Inode for Ext4Inode {
                 pos += count as u64;
                 remaining = rest;
             }
-            // Sequential readahead: only when the access stream is detected as sequential.
-            // Keep the window bounded (4 pages) so small reads / random reads are not polluted.
-            if len > 0 && matches!(access, CacheAccess::Read { sequential: true, .. }) {
-                let next = (offset as u64 + len as u64 + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-                let end_page = (file_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-                if next < end_page && cache.resident_frame(next).is_none() {
-                    let pages = (end_page - next).min(page_cache::READAHEAD_PAGES as u64) as usize;
-                    let _ = cache.prefetch_pages(next, pages);
-                }
-            }
             return Ok(len);
         }
         Ok(self.storage.read_cached_at(&node, offset as u64, buf, access))
@@ -540,9 +506,7 @@ impl Inode for Ext4Inode {
         if let Some(cache) = &self.cache {
             let start_page = (offset / PAGE_SIZE) as u64;
             // 全区间同步（fsync/fdatasync 传 (0, usize::MAX)）或 range 末尾
-            // 超出地址空间时，直接刷全部页。不能用 `offset + length + PAGE_SIZE - 1`
-            // 直接算：`usize::MAX + PAGE_SIZE - 1` 在 release 下会回绕成 4094，
-            // 导致 end_page == 0、flush_range 一页都不刷。
+            // 超出地址空间时，直接刷全部页；避免 `usize::MAX + PAGE_SIZE - 1` 回绕成 4094。
             let end_page = if length == 0 || length == usize::MAX {
                 u64::MAX
             } else {

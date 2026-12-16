@@ -37,7 +37,7 @@ pub(super) fn read_console(buf: &mut [u8]) -> usize {
 
 fn buffer_line_output(bytes: &[u8]) -> Option<Vec<u8>> {
     let process = current_task()?.process.upgrade()?;
-    let mut inner = process.try_inner_exclusive_access()?;
+    let mut inner = process.inner_exclusive_access();
     let line = &mut inner.tty_line_buf;
     if line.is_empty() && (bytes.ends_with(b"\n") || bytes.len() >= TTY_LINE_BUF_LIMIT) {
         return None;

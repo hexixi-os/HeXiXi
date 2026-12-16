@@ -13,6 +13,9 @@ DISASM ?= -x
 TEST ?=
 
 FEATURES :=
+ifeq ($(LOCKDEP),1)
+FEATURES += lockdep
+endif
 ifeq ($(SMP),1)
 FEATURES += smp
 endif
@@ -24,6 +27,9 @@ else ifeq ($(PAGE_CACHE_POLICY),adaptive)
 FEATURES += page_cache_adaptive
 else ifneq ($(PAGE_CACHE_POLICY),lru)
 $(error PAGE_CACHE_POLICY must be lru, adaptive or none)
+endif
+ifeq ($(PAGE_CACHE_FIXED_256),1)
+FEATURES += page_cache_fixed_256
 endif
 ifeq ($(ELF_STARTUP_STATS),1)
 FEATURES += elf_startup_stats

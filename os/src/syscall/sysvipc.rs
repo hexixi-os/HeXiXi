@@ -202,11 +202,11 @@ struct ShmTable {
 }
 
 lazy_static! {
-    static ref SHM_TABLE: IrqSpinLock<ShmTable> = IrqSpinLock::new(ShmTable {
+    static ref SHM_TABLE: IrqSpinLock<ShmTable> = IrqSpinLock::new_leveled(ShmTable {
             next_id: 1,
             seq: 1,
             segments: BTreeMap::new(),
-        });
+        }, 4, "SysV shared memory");
 }
 
 pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> SysResult {
@@ -581,11 +581,11 @@ struct MsgTable {
 }
 
 lazy_static! {
-    static ref MSG_TABLE: IrqSpinLock<MsgTable> = IrqSpinLock::new(MsgTable {
+    static ref MSG_TABLE: IrqSpinLock<MsgTable> = IrqSpinLock::new_leveled(MsgTable {
             next_id: 1,
             seq: 1,
             queues: BTreeMap::new(),
-        });
+        }, 4, "SysV message queues");
 }
 
 pub fn sys_msgget(key: i32, msgflg: usize) -> SysResult {
@@ -938,11 +938,11 @@ struct SemTable {
 }
 
 lazy_static! {
-    static ref SEM_TABLE: IrqSpinLock<SemTable> = IrqSpinLock::new(SemTable {
+    static ref SEM_TABLE: IrqSpinLock<SemTable> = IrqSpinLock::new_leveled(SemTable {
             next_id: 1,
             seq: 1,
             sets: BTreeMap::new(),
-        });
+        }, 4, "SysV semaphores");
 }
 
 pub fn sys_semget(key: i32, nsems: i32, semflg: usize) -> SysResult {
