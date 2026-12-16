@@ -476,7 +476,7 @@ impl Inode for Ext4Inode {
                 if let Some(frame) = cache.resident_frame(tail_page) {
                     let bytes = frame.ppn.get_bytes_array();
                     bytes[rem..].fill(0);
-                    cache.pin_dirty(tail_page, frame);
+                    cache.pin_dirty(tail_page, frame, crate::fs::qos::current_io_class());
                 }
             }
         }

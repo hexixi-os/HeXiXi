@@ -127,11 +127,19 @@ pub fn run_tasks() -> ! {
             let process = task.process.upgrade().unwrap();
             // Serialize publication with PTE changes and exec. Both architectures
             // invalidate old translations before the dispatched task enters user mode.
-            let address_space = process.memory_exclusive_access();
+            // The kernel-only writeback worker uses the kernel page table throughout
+            // and has no user address space to publish or mark active.
+            let address_space = if task.kernel_thread {
+                None
+            } else {
+                Some(process.memory_exclusive_access())
+            };
             let idle_task_cx_ptr = {
                 let mut processor = local_processor().lock();
                 debug_assert!(processor.active_cpus.is_none());
-                processor.set_address_space(Some(address_space.space.active_cpus()));
+                if let Some(address_space) = address_space.as_ref() {
+                    processor.set_address_space(Some(address_space.space.active_cpus()));
+                }
                 processor.current = Some(Arc::clone(&task));
                 processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()

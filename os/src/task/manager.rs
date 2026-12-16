@@ -92,7 +92,7 @@ fn notify_enqueue(target: EnqueueTarget) {
 pub fn add_task(task: Arc<TaskControlBlock>) {
     let placement = {
         let mut inner = task.inner_exclusive_access();
-        if inner.exit_code.is_some() || inner.res.is_none() {
+        if inner.exit_code.is_some() || (inner.res.is_none() && !task.kernel_thread) {
             return;
         }
         debug_assert!(!inner.on_cpu && inner.task_status == TaskStatus::Ready);
@@ -210,7 +210,7 @@ pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)
         inner.queued_cpu = None;
         inner.ready_node = Some(node);
         if inner.exit_code.is_some()
-            || inner.res.is_none()
+            || (inner.res.is_none() && !task.kernel_thread)
             || inner.task_status != TaskStatus::Ready
         {
             continue;

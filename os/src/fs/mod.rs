@@ -20,6 +20,16 @@ pub(crate) use devfs::{is_zero_device, DEV_DEVICE};
 pub(crate) use opened::DirectoryOpenFile;
 pub(crate) use procfs::{is_pagemap, pagemap_read_len};
 pub(crate) use stdio::is_terminal;
+
+/// Start the kernel writeback worker once the init process exists. The worker
+/// uses init as its owning process but is not a member of its thread list and
+/// never activates a user address space.
+pub(crate) fn start_background_worker() {
+    crate::task::spawn_kernel_worker(
+        crate::task::INITPROC.clone(),
+        page_cache::background_worker_entry as *const () as usize,
+    );
+}
 pub use executable::{open_executable, open_dentry_executable, Executable};
 pub(crate) use executable::open_inode_executable;
 pub use inode::list_apps;
@@ -322,6 +332,8 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
                     "history_entries={}\next4_sectors_read={}\n",
                     "shards={}\nactive_pages={}\ninactive_pages={}\n",
                     "direct_reclaims={}\ndirty_writebacks={}\n",
+                    "dirty_foreground={}\ndirty_background={}\n",
+                    "dirty_budget={}\ndirty_background_limit={}\n",
                     "free_frames={}\nwmark_min={}\nwmark_low={}\nwmark_high={}\n"
                 ),
                 page_cache::policy_name(),
@@ -340,6 +352,10 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
                 ext.inactive_pages,
                 ext.direct_reclaims,
                 ext.dirty_writebacks,
+                page_cache::dirty_foreground_pages(),
+                page_cache::dirty_background_pages(),
+                page_cache::dirty_budget(),
+                page_cache::background_dirty_limit(),
                 crate::mm::free_frame_count(),
                 wmark.min,
                 wmark.low,

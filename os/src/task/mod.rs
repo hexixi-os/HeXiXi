@@ -44,6 +44,11 @@ use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
 lazy_static! {
     static ref POLL_WAITERS: HxWaitQueue = HxWaitQueue::new();
+    /// Kernel-only tasks are not members of a process's thread list. Keep a
+    /// strong owner here so a parked worker (whose wait wakers hold Weak
+    /// references) is not dropped and lost while it is blocked on a sleep lock.
+    static ref KERNEL_WORKERS: hx_sync::IrqSpinLock<Vec<Arc<TaskControlBlock>>> =
+        hx_sync::IrqSpinLock::new_leveled(Vec::new(), 3, "Kernel worker keepalive");
 }
 
 pub(crate) fn current_fs_context() -> Arc<fs_context::FsContext> {
@@ -357,6 +362,14 @@ lazy_static! {
         };
         ProcessControlBlock::new(crate::fs::open_executable(name).expect("missing init executable"), Some(name))
     };
+}
+
+pub(crate) fn spawn_kernel_worker(process: Arc<ProcessControlBlock>, entry: usize) {
+    if let Some(task) = TaskControlBlock::new_kernel_thread(process, entry) {
+        let task = Arc::new(task);
+        KERNEL_WORKERS.lock().push(Arc::clone(&task));
+        add_task(task);
+    }
 }
 
 pub fn add_initproc(oscomp_group: Option<&str>) {

@@ -30,6 +30,7 @@ pub struct TaskControlBlock {
     pub kstack: KernelStack,
     linux_tid: Option<PidHandle>,
     pub(super) linux_thread: bool,
+    pub(super) kernel_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
     pub(super) ready_affinity: AtomicUsize,
@@ -231,6 +232,61 @@ impl TaskControlBlock {
         Self::with_resources(process, res, kstack, None, false, cpu_affinity, files.bind(), fs_context)
     }
 
+    /// A kernel-only task has no user resources or filesystem context. It is
+    /// scheduled through the same run queue and has its own kernel stack.
+    pub(crate) fn new_kernel_thread(
+        process: Arc<ProcessControlBlock>,
+        entry: usize,
+    ) -> Option<Self> {
+        let kstack = try_kstack_alloc()?;
+        let kstack_top = kstack.get_top();
+        let cpu_affinity = crate::arch::online_hart_mask();
+        Some(Self {
+            process: Arc::downgrade(&process),
+            kstack,
+            linux_tid: None,
+            linux_thread: false,
+            kernel_thread: true,
+            wake_permit: core::sync::atomic::AtomicBool::new(false),
+            ready_affinity: AtomicUsize::new(cpu_affinity),
+            files: IrqSpinLock::new_leveled(None, 3, "Task file table binding"),
+            inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
+                    fs_context: None,
+                    res: None,
+                    trap_cx_ppn: PhysPageNum(0),
+                    task_cx: TaskContext::goto_kernel(entry, kstack_top),
+                    task_status: TaskStatus::Ready,
+                    on_cpu: false,
+                    cpu_usage: TaskCpuUsage::default(),
+                    cpu_affinity,
+                    last_cpu: usize::MAX,
+                    queued_cpu: None,
+                    ready_node: Some(QueueEntry::new(None)),
+                    pending_wakeup: false,
+                    wait_interruptible: false,
+                    wait_tokens: Vec::new(),
+                    exit_code: None,
+                    clear_child_tid: 0,
+                    set_child_tid: None,
+                    robust_list: 0,
+                    futex_result: None,
+                    signal_mask: 0,
+                    saved_signal_mask: None,
+                    pending_signals: 0,
+                    signal_info: Default::default(),
+                    alt_stack: Default::default(),
+                    job_parked: false,
+                    user_io_frames: Vec::new(),
+                    fd_reservation: None,
+                    user_io_file: None,
+                    buffered_io: None,
+                    comm: [0; 16],
+                    // SCHED_BATCH makes the worker's block I/O Background class.
+                    sched: SchedAttr { policy: 3, ..SchedAttr::default() },
+                }, 6, "Task scheduler and signal state"),
+        })
+    }
+
     /// Linux clone supplies its own stack. Teaching threads pass a stack hint.
     pub(crate) fn try_thread(
         process: Arc<ProcessControlBlock>,
@@ -271,6 +327,7 @@ impl TaskControlBlock {
             kstack,
             linux_tid,
             linux_thread,
+            kernel_thread: false,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),

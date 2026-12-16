@@ -28,6 +28,12 @@ mod config {
     pub const PAGE_SIZE: usize = 4096;
 }
 
+#[path = "../../../os/src/fs/qos.rs"]
+mod qos;
+mod fs {
+    pub(crate) use super::qos;
+}
+
 mod mm {
     use crate::config::PAGE_SIZE;
     use hx_mm_types::PhysPageNum;
@@ -513,6 +519,52 @@ fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
     println!("fsync full-range persistence passed ({} bytes)", payload.len());
 }
 
+
+/// 回归：脏页不经过 fsync，仅由后台回写批次写入真实 ext4 数据块。
+fn check_background_writeback_persists(image_path: &std::ffi::OsStr) {
+    let rw_path = format!("{}.bg-wb.img", image_path.to_str().unwrap());
+    std::fs::copy(image_path, &rw_path).unwrap();
+    let host_file = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file));
+    let fs = ext4::Ext4Fs::mount_device_rw(Arc::clone(&dev), false).unwrap();
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    let file_inode = root_inode
+        .create("bg_wb_probe", CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
+        .unwrap();
+    let payload: Vec<u8> = (0..(16 * 1024 + 37)).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    assert_eq!(file_inode.write_at(0, &payload).unwrap(), payload.len());
+    let dirty = page_cache::dirty_total_pages();
+    assert!(dirty > 0, "write did not leave dirty cached pages");
+    let flushed = page_cache::background_writeback_step(64);
+    assert!(flushed >= 4, "background step flushed only {flushed} pages");
+    assert_eq!(page_cache::dirty_total_pages(), 0, "background step left dirty pages");
+    // Metadata is synced by the filesystem; data must already be on disk from the step above.
+    fs.sync().unwrap();
+
+    let host_file2 = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev2: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file2));
+    let fs2 = ext4::Ext4Fs::mount_device_rw(dev2, true).unwrap();
+    let root2 = fs2.root_dentry();
+    let dentry2 = hx_vfs_core::resolve_path(&root2, &root2, "/bg_wb_probe", true).unwrap();
+    let inode2 = dentry2.inode().unwrap();
+    assert_eq!(inode2.metadata().unwrap().size, payload.len() as u64);
+    let mut readback = vec![0u8; payload.len()];
+    assert_eq!(inode2.read_at(0, &mut readback).unwrap(), payload.len());
+    assert_eq!(readback, payload);
+
+    drop(inode2);
+    drop(dentry2);
+    drop(root2);
+    drop(fs2);
+    drop(file_inode);
+    drop(root_inode);
+    drop(root);
+    drop(fs);
+    let _ = std::fs::remove_file(&rw_path);
+    println!("background EXT4 page writeback persistence passed ({} bytes)", payload.len());
+}
+
 /// 回归：连续物理块的大读必须合并为较大的块设备请求，而不是逐块 4 KiB 提交。
 fn check_io_coalescing(fs: &ext4::Ext4Fs, inode: &ext4::Inode) {
     let mut buf = vec![0u8; 64 * 1024];
@@ -523,11 +575,98 @@ fn check_io_coalescing(fs: &ext4::Ext4Fs, inode: &ext4::Inode) {
     println!("/dense: 64 KiB coalesced into {requests} device request");
 }
 
+
+/// Dirty-page owner class, quota and background writeback behavior.
+fn check_dirty_qos() {
+    use fs::qos::IoClass;
+
+    assert_eq!(page_cache::dirty_total_pages(), 0, "dirty counters must start clean");
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let flush_counter = Arc::clone(&flushes);
+    let fs_id = page_cache::new_fs_id();
+    let cache = Arc::new(
+        page_cache::InodePageCache::new(fs_id, 77, |_, bytes| {
+            bytes.fill(0);
+            Ok(())
+        })
+        .with_flusher(move |_, _| {
+            flush_counter.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    page_cache::register_inode_cache(&cache);
+
+    // A foreground write upgrades the page; a later background write never downgrades it.
+    cache.write_cached_page_class(0, 0, &[1], true, IoClass::Background).unwrap();
+    assert_eq!(page_cache::dirty_background_pages(), 1);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    cache.write_cached_page_class(0, 0, &[2], true, IoClass::Normal).unwrap();
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    cache.write_cached_page_class(0, 0, &[3], true, IoClass::Background).unwrap();
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+
+    // Background writes self-throttle at the background cap and never flush the foreground page.
+    let limit = page_cache::background_dirty_limit();
+    assert!(limit > 0);
+    for index in 1..=(limit as u64 + 2) {
+        cache
+            .write_cached_page_class(index, 0, &[index as u8], true, IoClass::Background)
+            .unwrap();
+    }
+    assert!(
+        page_cache::dirty_background_pages() <= limit,
+        "background dirty {} exceeded cap {limit}",
+        page_cache::dirty_background_pages()
+    );
+    assert_eq!(page_cache::dirty_foreground_pages(), 1, "background throttle flushed foreground");
+
+    // Exceeding the global budget evicts background pages before foreground pages.
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    let base = 100u64;
+    for i in 0..limit as u64 {
+        cache.write_cached_page_class(base + i, 0, &[1], true, IoClass::Background).unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), limit);
+    let budget = page_cache::dirty_budget();
+    let normal_needed = budget.saturating_sub(limit) + 1;
+    for i in 0..normal_needed as u64 {
+        cache.write_cached_page_class(base + limit as u64 + i, 0, &[2], true, IoClass::Normal).unwrap();
+    }
+    assert_eq!(
+        page_cache::dirty_foreground_pages(),
+        normal_needed,
+        "foreground quota flushed foreground instead of background"
+    );
+    assert!(
+        page_cache::dirty_background_pages() < limit,
+        "foreground quota did not evict a background page"
+    );
+    assert!(page_cache::dirty_total_pages() <= budget);
+
+    // The background worker pass drains background-owned pages first.
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    for i in 0..3u64 {
+        cache.write_cached_page_class(500 + i, 0, &[3], true, IoClass::Background).unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), 3);
+    assert_eq!(page_cache::background_writeback_step(3), 3);
+    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert!(flushes.load(Ordering::Relaxed) >= 3);
+    page_cache::discard_fs(fs_id);
+    drop(cache);
+    println!("Page-cache dirty class, quotas and background writeback passed");
+}
+
 #[test]
 #[cfg(not(feature = "page_cache_none"))]
 fn page_cache_writeback_and_load_failure() {
     check_redirty_during_writeback();
     check_failed_page_load();
+    check_dirty_qos();
 }
 
 fn main() {
@@ -576,8 +715,10 @@ fn main() {
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
             check_fsync_full_range_persists(image);
+            check_background_writeback_persists(image);
             check_redirty_during_writeback();
             check_failed_page_load();
+            check_dirty_qos();
         }
     }
     drop(file);

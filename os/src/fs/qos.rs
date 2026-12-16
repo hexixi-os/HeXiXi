@@ -65,6 +65,7 @@ pub(crate) fn current_io_class() -> IoClass {
 static FOREGROUND_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static BACKGROUND_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static BACKGROUND_THROTTLED: AtomicUsize = AtomicUsize::new(0);
+static BACKGROUND_WORKER_PASSES: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn record_block_request(class: IoClass) {
     if class.is_background() {
@@ -80,12 +81,23 @@ pub(crate) fn record_background_throttled() {
     BACKGROUND_THROTTLED.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn record_background_worker_pass() {
+    BACKGROUND_WORKER_PASSES.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn snapshot() -> Vec<u8> {
     alloc::format!(
-        "foreground_requests={}\nbackground_requests={}\nbackground_throttled={}\n",
+        concat!(
+            "foreground_requests={}\nbackground_requests={}\nbackground_throttled={}\n",
+            "foreground_max_request={}\nbackground_max_request={}\n",
+            "background_worker_passes={}\n",
+        ),
         FOREGROUND_REQUESTS.load(Ordering::Relaxed),
         BACKGROUND_REQUESTS.load(Ordering::Relaxed),
         BACKGROUND_THROTTLED.load(Ordering::Relaxed),
+        FOREGROUND_MAX_REQUEST,
+        BACKGROUND_MAX_REQUEST,
+        BACKGROUND_WORKER_PASSES.load(Ordering::Relaxed),
     )
     .into_bytes()
 }

@@ -1320,6 +1320,31 @@ fn test_cpu_usage() {
     println!("cpu-usage-abi-ok");
 }
 
+fn test_io_qos() {
+    let mut text = [0u8; 512];
+    let mut worker_ran = false;
+    for _ in 0..100 {
+        let fd = open_at(CWD, "/proc/io_qos\0", 0);
+        assert!(fd >= 0);
+        let n = read(fd as usize, &mut text) as usize;
+        assert_eq!(close(fd as usize), 0);
+        assert!(n > 0);
+        let s = core::str::from_utf8(&text[..n]).unwrap();
+        assert!(s.contains("foreground_max_request=65536\n"));
+        assert!(s.contains("background_max_request=16384\n"));
+        if let Some(rest) = s.split("background_worker_passes=").nth(1) {
+            let line = rest.split('\n').next().unwrap();
+            if line.parse::<usize>().unwrap_or(0) > 0 {
+                worker_ran = true;
+                break;
+            }
+        }
+        sleep(10);
+    }
+    assert!(worker_ran, "background writeback worker never ran");
+    println!("io-qos-abi-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     test_madvise_remove();
@@ -1485,6 +1510,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_sighand_copy();
     test_wait_events();
     test_cpu_usage();
+    test_io_qos();
 
     println!("vfs-abi-test-ok");
     0

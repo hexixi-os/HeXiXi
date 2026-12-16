@@ -93,5 +93,6 @@ pub fn rust_main() -> ! {
     fs::init_runtime_dirs();
     net::init();
     task::add_initproc(boot.oscomp_group());
+    fs::start_background_worker();
     task::run_tasks()
 }
