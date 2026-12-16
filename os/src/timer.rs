@@ -8,7 +8,7 @@ use alloc::collections::BinaryHeap;
 use alloc::sync::Arc;
 use lazy_static::*;
 
-const TICKS_PER_SEC: usize = 100;
+pub(crate) const TICKS_PER_SEC: usize = 100;
 const MSEC_PER_SEC: usize = 1000;
 #[cfg(feature = "smp")]
 const IDLE_TICKS_MS: usize = 100;
@@ -66,7 +66,13 @@ pub fn set_realtime_ns(target_ns: u64) {
 
 fn next_timer_interval_ticks() -> usize {
     let freq = timer_frequency();
-    if crate::task::has_ready_task() || crate::net::has_active_sockets() {
+    // A running task needs timer ticks even when no peer is ready: the fair
+    // scheduler charges vruntime and advances its queue floor on each tick,
+    // which bounds wakeup credit after a long solo run.
+    if crate::task::has_ready_task()
+        || crate::task::current_task().is_some()
+        || crate::net::has_active_sockets()
+    {
         return freq / TICKS_PER_SEC;
     }
     let mut earliest_ms = TIMERS

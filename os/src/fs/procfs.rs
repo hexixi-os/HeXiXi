@@ -17,7 +17,7 @@ use hx_vfs_core::{
     Dentry, DirEntry, FileSystem, FileSystemType, FileType, Inode, InodeMeta, MountFlags, OpenFile,
 };
 
-const PROCESS_FILES: &[&str] = &["stat", "status", "cmdline", "mounts", "maps", "cwd", "exe", "pagemap"];
+const PROCESS_FILES: &[&str] = &["stat", "status", "cmdline", "mounts", "maps", "cwd", "exe", "pagemap", "sched"];
 const PROCESS_DIRS: &[&str] = &["fd", "task"];
 
 pub(super) struct ProcFs {
@@ -620,7 +620,7 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
     }
     let (pid, raw_entry) = pid_path(path)?;
     let (tid, entry) = resolve_task_entry(pid, raw_entry)?;
-    if !matches!(entry, "stat" | "status" | "cmdline" | "mounts" | "maps") {
+    if !matches!(entry, "stat" | "status" | "cmdline" | "mounts" | "maps" | "sched") {
         return None;
     }
     if entry == "mounts" {
@@ -635,6 +635,10 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
         process.memory_exclusive_access().space.locked_pages() * (crate::config::PAGE_SIZE / 1024)
     });
     let inner = process.inner_exclusive_access();
+    if entry == "sched" {
+        let task = inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?;
+        return Some(crate::task::sched_snapshot(task).into_bytes());
+    }
     if entry == "cmdline" {
         return Some(inner.cmdline.as_deref().unwrap_or_default().to_vec());
     }

@@ -3,6 +3,13 @@
 
 extern crate alloc;
 
+pub mod fair;
+
+pub use fair::{
+    charge_vruntime, nice_to_weight, virtual_deadline, VtimeKey, VtimeQueue, MAX_NICE, MIN_NICE,
+    NICE_0_WEIGHT,
+};
+
 use alloc::collections::LinkedList;
 use core::mem;
 

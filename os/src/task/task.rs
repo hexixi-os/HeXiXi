@@ -11,6 +11,7 @@ use crate::{
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use super::sched::ReadyKey;
 use hx_sched::QueueEntry;
 use hx_sync::IrqSpinGuard;
 
@@ -133,6 +134,9 @@ pub(crate) struct SchedAttr {
     pub period: u64,
     pub util_min: u32,
     pub util_max: u32,
+    /// Linux SCHED_FLAG_LATENCY_NICE hint in [-20, 19]. Negative values
+    /// request a shorter scheduling slice; the zero value is neutral.
+    pub latency_nice: i32,
 }
 
 impl SchedAttr {
@@ -161,6 +165,16 @@ pub struct TaskControlBlockInner {
     pub(super) last_cpu: usize,
     pub(super) queued_cpu: Option<usize>,
     pub(super) ready_node: Option<ReadyNode>,
+    /// Membership key of the ready-queue entry, valid while `queued_cpu` is set.
+    pub(super) ready_key: Option<ReadyKey>,
+    /// EEVDF virtual runtime in `ticks * NICE_0_WEIGHT` units.
+    pub(crate) vruntime: u64,
+    /// Virtual deadline of the current scheduling request.
+    pub(super) sched_deadline: u64,
+    /// Raw timer tick at which the task was last dispatched.
+    pub(crate) sched_dispatch_tick: usize,
+    /// Raw timer tick at which virtual runtime was last charged.
+    pub(crate) sched_charge_tick: usize,
     pub(crate) pending_wakeup: bool,
     pub(crate) wait_interruptible: bool,
     pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
@@ -262,6 +276,11 @@ impl TaskControlBlock {
                     last_cpu: usize::MAX,
                     queued_cpu: None,
                     ready_node: Some(QueueEntry::new(None)),
+                    ready_key: None,
+                    vruntime: 0,
+                    sched_deadline: 0,
+                    sched_dispatch_tick: 0,
+                    sched_charge_tick: 0,
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
@@ -343,6 +362,11 @@ impl TaskControlBlock {
                     last_cpu: usize::MAX,
                     queued_cpu: None,
                     ready_node: Some(QueueEntry::new(None)),
+                    ready_key: None,
+                    vruntime: 0,
+                    sched_deadline: 0,
+                    sched_dispatch_tick: 0,
+                    sched_charge_tick: 0,
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),

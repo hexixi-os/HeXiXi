@@ -7,6 +7,7 @@ mod sighand;
 mod id;
 mod manager;
 mod process;
+mod sched;
 mod processor;
 mod signal;
 mod switch;
@@ -31,7 +32,7 @@ pub(crate) use manager::{
 pub use manager::{add_task, remove_task, pid2process, tid2task};
 #[allow(unused_imports)]
 pub use processor::{
-    current_kstack_top, current_process, current_slice_elapsed, current_task, current_trap_cx,
+    current_kstack_top, current_process, current_should_yield, current_task, current_trap_cx,
     current_user_token, run_tasks, take_current_task,
 };
 pub use signal::SignalFlags;
@@ -39,6 +40,7 @@ pub(crate) use manager::{has_ready_task, wake_blocked_task};
 pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait};
 pub use task::{TaskControlBlock, TaskStatus};
 pub(crate) use task::SchedAttr;
+pub(crate) use sched::task_snapshot as sched_snapshot;
 pub(crate) use task::TaskControlBlockInner;
 use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
@@ -94,7 +96,9 @@ pub fn suspend_current_and_run_next() {
 
     // ---- access current TCB exclusively
     let mut task_inner = task.inner_exclusive_access();
-    task_inner.cpu_usage.deschedule(crate::arch::read_ticks() as u64);
+    let now = crate::arch::read_ticks();
+    sched::charge_runtime(&mut task_inner, now as u64);
+    task_inner.cpu_usage.deschedule(now as u64);
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     // Defer status change & enqueue until this hart has switched onto its idle stack.
     drop(task_inner);
@@ -112,13 +116,46 @@ pub(crate) fn park_current_unless_permitted() -> bool {
     if task.wake_permit.swap(false, core::sync::atomic::Ordering::SeqCst) {
         return false;
     }
-    task_inner.cpu_usage.deschedule(crate::arch::read_ticks() as u64);
+    let now = crate::arch::read_ticks();
+    sched::charge_runtime(&mut task_inner, now as u64);
+    task_inner.cpu_usage.deschedule(now as u64);
     let _ = take_current_task();
     let task_cx_ptr = &mut task_inner.task_cx as *mut TaskContext;
     task_inner.task_status = TaskStatus::Blocking;
     drop(task_inner);
     processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Parked(task)));
     true
+}
+
+/// Charge the running fair task on every timer tick and lift the local
+/// fair-queue floor with its progress. Without this a task that ran alone
+/// for seconds would only be charged when it finally yields or is
+/// preempted, leaving a later wakeup unjustly far behind.
+pub(crate) fn account_timer_tick() {
+    let Some(task) = current_task() else { return };
+    let mut inner = task.inner_exclusive_access();
+    if !sched::is_fair(inner.sched.policy) {
+        return;
+    }
+    let now = crate::arch::read_ticks();
+    sched::charge_runtime(&mut inner, now as u64);
+    let vruntime = inner.vruntime;
+    drop(inner);
+    manager::advance_fair_floor(vruntime);
+}
+
+/// Explicit `sched_yield`: forfeit the remainder of the current request so
+/// another runnable task gets the CPU even if our vruntime is still lowest.
+pub(crate) fn yield_current() {
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    sched::forfeit_current_slice(&mut inner);
+    let vruntime = inner.vruntime;
+    drop(inner);
+    // A yield alone must also lift the floor; otherwise a later wakeup is
+    // placed behind the forfeited vruntime and gets a long solo-run credit.
+    manager::advance_fair_floor(vruntime);
+    suspend_current_and_run_next();
 }
 
 pub fn exit_current_and_run_next(exit_code: i32) {

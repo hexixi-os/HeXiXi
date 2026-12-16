@@ -18,7 +18,7 @@ use crate::task::{
     current_files,
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
     migrate_current_if_disallowed, process_ids, set_task_affinity,
-    suspend_current_and_run_next, task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
+    task_affinity, tid2task, ProcessControlBlock, TaskControlBlock,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -29,7 +29,7 @@ pub fn sys_exit(exit_code: i32) -> ! {
 }
 
 pub fn sys_yield() -> SysResult {
-    suspend_current_and_run_next();
+    crate::task::yield_current();
     Ok(0)
 }
 
@@ -1012,28 +1012,6 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
     Ok(0)
 }
 
-fn sched_target_process(pid: i32) -> SysResult<Arc<ProcessControlBlock>> {
-    if pid < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if pid == 0 {
-        return Ok(current_process());
-    }
-    if let Some(p) = pid2process(pid as usize) {
-        if !p.inner_exclusive_access().is_zombie {
-            return Ok(p);
-        }
-    }
-    if let Some(t) = crate::task::tid2task(pid as usize) {
-        if let Some(p) = t.process.upgrade() {
-            if !p.inner_exclusive_access().is_zombie {
-                return Ok(p);
-            }
-        }
-    }
-    Err(Errno::ESRCH) // ESRCH
-}
-
 pub fn sys_sched_get_priority_max(policy: i32) -> SysResult {
     match policy {
         1 | 2 => Ok(99),
@@ -1055,7 +1033,16 @@ const SCHED_DEADLINE_FLAGS: u64 = 2 | 4;
 const SCHED_KEEP_POLICY: u64 = 8;
 const SCHED_KEEP_PARAMS: u64 = 16;
 const SCHED_UTIL_FLAGS: u64 = 0x20 | 0x40;
+const SCHED_LATENCY_NICE_FLAG: u64 = 0x80;
 const SCHED_ATTR_V0: usize = 48;
+const SCHED_ATTR_VER1: usize = 56;
+const SCHED_ATTR_VER2: usize = 60;
+const MIN_NICE: i32 = -20;
+const MAX_NICE: i32 = 19;
+const MIN_LATENCY_NICE: i32 = -20;
+const MAX_LATENCY_NICE: i32 = 19;
+const FAIR_SLICE_MIN_NS: u64 = 100_000;
+const FAIR_SLICE_MAX_NS: u64 = 100_000_000;
 const SCHED_ATTR_SIZE: usize = core::mem::size_of::<crate::task::SchedAttr>();
 
 unsafe impl super::user_abi::AbiValue for crate::task::SchedAttr {}
@@ -1097,30 +1084,51 @@ fn set_sched(
         }
     }
 
+    let fair_policy = |policy: u32| matches!(policy, 0 | 3 | 5);
     let maximum = sys_sched_get_priority_max(next.policy as i32)? as u32;
     let minimum = sys_sched_get_priority_min(next.policy as i32)? as u32;
-    if !(minimum..=maximum).contains(&next.priority) || next.flags & !0x7f != 0 {
+    if !(minimum..=maximum).contains(&next.priority) || next.flags & !0xff != 0 {
         return Err(Errno::EINVAL);
     }
     if next.flags & SCHED_UTIL_FLAGS != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    if next.policy == 6 {
-        if next.period == 0 {
-            next.period = next.deadline;
-        }
-        if next.runtime < 1024 || next.runtime > next.deadline || next.deadline > next.period
-            || next.period > i64::MAX as u64
-        {
+    if next.flags & SCHED_LATENCY_NICE_FLAG != 0 {
+        if !(MIN_LATENCY_NICE..=MAX_LATENCY_NICE).contains(&next.latency_nice) {
             return Err(Errno::EINVAL);
         }
-        next.nice = old.nice;
+    }
+    if !fair_policy(next.policy) {
+        // Latency hints and fair custom slices are only meaningful for the
+        // fair class. RT/DEADLINE are latency-sensitive by policy.
+        next.latency_nice = old.latency_nice;
+        if next.policy == 6 {
+            if next.period == 0 {
+                next.period = next.deadline;
+            }
+            if next.runtime < 1024 || next.runtime > next.deadline || next.deadline > next.period
+                || next.period > i64::MAX as u64
+            {
+                return Err(Errno::EINVAL);
+            }
+            next.nice = old.nice;
+        } else {
+            next.runtime = 0;
+            next.deadline = 0;
+            next.period = 0;
+            next.nice = old.nice;
+        }
     } else {
         next.flags &= !SCHED_DEADLINE_FLAGS;
-        next.runtime = 0;
         next.deadline = 0;
         next.period = 0;
-        next.nice = if matches!(next.policy, 0 | 3) { next.nice.clamp(-20, 19) } else { old.nice };
+        next.nice = next.nice.clamp(MIN_NICE, MAX_NICE);
+        if next.flags & SCHED_LATENCY_NICE_FLAG == 0 {
+            next.latency_nice = old.latency_nice;
+        }
+        if next.runtime != 0 {
+            next.runtime = next.runtime.clamp(FAIR_SLICE_MIN_NS, FAIR_SLICE_MAX_NS);
+        }
     }
     if !privileged && (euid != creds.uid && euid != creds.euid
         || next.policy == 6 || maximum != 0 && (next.policy != old.policy || next.priority > old.priority)
@@ -1152,7 +1160,10 @@ pub fn sys_sched_setattr(pid: i32, ptr: *mut u8, flags: u32) -> SysResult {
         }
         other => other?,
     };
-    if attr.policy > i32::MAX as u32 || attr.flags & SCHED_UTIL_FLAGS != 0 && size < SCHED_ATTR_SIZE {
+    if attr.policy > i32::MAX as u32
+        || attr.flags & SCHED_UTIL_FLAGS != 0 && size < SCHED_ATTR_VER1
+        || attr.flags & SCHED_LATENCY_NICE_FLAG != 0 && size < SCHED_ATTR_VER2
+    {
         return Err(Errno::EINVAL);
     }
     set_sched(&sched_task(pid)?, attr, false)
@@ -1221,12 +1232,22 @@ pub fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SysResult {
     if pid < 0 {
         return Err(Errno::EINVAL);
     }
-    let _target = match sched_target_process(pid) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
+    let target = sched_task(pid)?;
+    // Linux reports zero for policies without a round-robin quantum, the RR
+    // quantum for SCHED_RR (we use 100 ms), and the requested runtime for
+    // SCHED_DEADLINE.
+    let nanos = {
+        let sched = target.inner_exclusive_access().sched;
+        match sched.policy {
+            2 => 100_000_000u64,
+            6 => sched.runtime,
+            _ => 0,
+        }
     };
     if !tp.is_null() {
-        if let Err(err) = write_abi(current_user_token(), tp, &Timespec::new(0, 10_000_000)) {
+        if let Err(err) =
+            write_abi(current_user_token(), tp, &Timespec::from_nanos(nanos))
+        {
             return Err(err);
         }
     }

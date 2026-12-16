@@ -1,3 +1,4 @@
+use super::sched::{self, ReadyKey, YieldCheck};
 use super::task::ReadyNode;
 use super::{
     ProcessControlBlock, TaskContext, TaskControlBlock, TaskControlBlockInner, TaskStatus,
@@ -7,10 +8,91 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
-use hx_sched::{select_cpu, FifoRunQueue, RunQueue};
+use hx_sched::{select_cpu, QueueEntry, VtimeQueue};
 use lazy_static::*;
 
-type LocalRunQueue = FifoRunQueue<Option<Arc<TaskControlBlock>>>;
+/// Per-CPU ready queue: an RT priority map plus the EEVDF-lite fair queue.
+/// RT policies are ordered by priority (larger number first) and FIFO within
+/// one priority; RR additionally preempts on the per-task quantum.
+struct LocalRunQueue {
+    fair: VtimeQueue<Option<Arc<TaskControlBlock>>>,
+    rt: BTreeMap<(u32, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    rt_seq: u64,
+}
+
+impl LocalRunQueue {
+    fn new() -> Self {
+        Self { fair: VtimeQueue::new(), rt: BTreeMap::new(), rt_seq: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.fair.len() + self.rt.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fair.is_empty() && self.rt.is_empty()
+    }
+
+    fn enqueue_rt(&mut self, priority: u32, node: ReadyNode) -> u64 {
+        self.rt_seq = self.rt_seq.wrapping_add(1);
+        let seq = self.rt_seq;
+        self.rt.insert((priority, seq), node);
+        seq
+    }
+
+    fn dequeue_rt(&mut self) -> Option<ReadyNode> {
+        let priority = self.rt.keys().next_back()?.0;
+        let key = *self.rt.range((priority, u64::MIN)..=(priority, u64::MAX)).next()?.0;
+        self.rt.remove(&key)
+    }
+
+    fn high_rt_priority(&self) -> Option<u32> {
+        self.rt.keys().next_back().map(|(priority, _)| *priority)
+    }
+
+    fn remove_rt(&mut self, priority: u32, seq: u64) -> Option<ReadyNode> {
+        self.rt.remove(&(priority, seq))
+    }
+
+    /// Steal the least urgent RT task matching `pred`: lowest priority first,
+    /// newest arrival within that priority.
+    fn steal_rt_matching(
+        &mut self,
+        mut pred: impl FnMut(&Option<Arc<TaskControlBlock>>) -> bool,
+    ) -> Option<ReadyNode> {
+        let mut found: Option<(u32, u64)> = None;
+        for (&(priority, seq), node) in self.rt.iter() {
+            if !pred(node.value()) {
+                continue;
+            }
+            match found {
+                None => found = Some((priority, seq)),
+                Some((best_priority, _)) if priority == best_priority => {
+                    found = Some((priority, seq))
+                }
+                Some(_) => break,
+            }
+        }
+        let key = found?;
+        self.rt.remove(&key)
+    }
+
+    /// Fallback removal when the key was lost (e.g. a concurrent dequeue).
+    fn remove_by_task(&mut self, task: &Arc<TaskControlBlock>) -> Option<ReadyNode> {
+        let matching = |queued: &Option<Arc<TaskControlBlock>>| {
+            queued.as_ref().map_or(false, |queued| Arc::ptr_eq(queued, task))
+        };
+        if let Some(node) = self.fair.remove(matching) {
+            return Some(node);
+        }
+        let key = self
+            .rt
+            .iter()
+            .find(|(_, node)| matching(node.value()))
+            .map(|(key, _)| *key)?;
+        self.rt.remove(&key)
+    }
+}
 
 #[derive(Default)]
 struct CpuSched {
@@ -59,11 +141,25 @@ fn enqueue_locked(
     let mut node = inner.ready_node.take().expect("ready node already in use");
     *node.value_mut() = Some(Arc::clone(task));
     inner.queued_cpu = Some(cpu);
+    let rt = sched::is_rt(inner.sched.policy);
+    let rt_priority = if rt { sched::rt_priority(&inner.sched) } else { 0 };
+    let weight = if rt { 0 } else { sched::fair_weight(&inner.sched) };
+    let slice = if rt { 0 } else { sched::slice_raw_ticks(&inner.sched) as u64 };
 
     let state = CPU_SCHED.get(cpu);
     let mut queue = RUN_QUEUES.get(cpu).lock();
     let first_ready = queue.is_empty();
-    queue.enqueue(node);
+    if rt {
+        let seq = queue.enqueue_rt(rt_priority, node);
+        inner.ready_key = Some(ReadyKey::Rt { priority: rt_priority, seq });
+    } else {
+        let vruntime = inner.vruntime.max(queue.fair.floor());
+        inner.vruntime = vruntime;
+        let deadline = hx_sched::virtual_deadline(vruntime, slice, weight);
+        let key = queue.fair.enqueue(vruntime, deadline, weight, node);
+        inner.ready_key = Some(ReadyKey::Fair(key));
+        inner.sched_deadline = deadline;
+    }
     state.queued.store(queue.len(), Ordering::Release);
     let wake_idle = cpu != local && state.is_idle.swap(false, Ordering::Relaxed);
     EnqueueTarget {
@@ -106,9 +202,19 @@ fn detach_queued(
     inner: &mut TaskControlBlockInner,
 ) -> Option<Arc<TaskControlBlock>> {
     let cpu = inner.queued_cpu?;
+    let key = inner.ready_key.take();
     let mut node = {
         let mut queue = RUN_QUEUES.get(cpu).lock();
-        let node = queue.remove(|queued| Arc::ptr_eq(queued.as_ref().unwrap(), task))?;
+        let node = match key {
+            Some(ReadyKey::Fair(key)) => queue
+                .fair
+                .cancel_key(key)
+                .or_else(|| queue.remove_by_task(task)),
+            Some(ReadyKey::Rt { priority, seq }) => queue
+                .remove_rt(priority, seq)
+                .or_else(|| queue.remove_by_task(task)),
+            None => queue.remove_by_task(task),
+        }?;
         CPU_SCHED
             .get(cpu)
             .queued
@@ -166,7 +272,9 @@ pub(crate) fn set_task_affinity(task: &Arc<TaskControlBlock>, mask: usize) -> Sy
 fn dequeue() -> Option<ReadyNode> {
     let state = CPU_SCHED.current();
     let mut queue = RUN_QUEUES.current().lock();
-    let node = queue.dequeue()?;
+    let node = queue
+        .dequeue_rt()
+        .or_else(|| queue.fair.dequeue().map(|(_, node)| node))?;
     state.queued.store(queue.len(), Ordering::Relaxed);
     Some(node)
 }
@@ -181,14 +289,16 @@ fn steal() -> Option<ReadyNode> {
             continue;
         }
         let Some(mut queue) = RUN_QUEUES.get(cpu).try_lock() else { continue };
-        if let Some(node) = queue.steal_back_matching(|task| {
-            task.as_ref()
-                .unwrap()
-                .ready_affinity
-                .load(Ordering::Relaxed)
-                & local_bit
-                != 0
-        }) {
+        let eligible = |task: &Option<Arc<TaskControlBlock>>| {
+            task.as_ref().map_or(false, |task| {
+                task.ready_affinity.load(Ordering::Relaxed) & local_bit != 0
+            })
+        };
+        let node = queue
+            .fair
+            .steal_back_matching(eligible)
+            .or_else(|| queue.steal_rt_matching(eligible));
+        if let Some(node) = node {
             CPU_SCHED
                 .get(cpu)
                 .queued
@@ -208,6 +318,7 @@ pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)
         let task = node.value_mut().take().unwrap();
         let mut inner = task.inner_exclusive_access();
         inner.queued_cpu = None;
+        inner.ready_key = None;
         inner.ready_node = Some(node);
         if inner.exit_code.is_some()
             || (inner.res.is_none() && !task.kernel_thread)
@@ -230,6 +341,9 @@ pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)
         inner.on_cpu = true;
         inner.pending_wakeup = false;
         inner.task_status = TaskStatus::Running;
+        let now = crate::arch::read_ticks();
+        inner.sched_dispatch_tick = now;
+        inner.sched_charge_tick = now;
         let context = &inner.task_cx as *const TaskContext;
         drop(inner);
         state.running.store(true, Ordering::Relaxed);
@@ -283,18 +397,63 @@ pub(crate) fn schedstat() -> Vec<u8> {
         let cpu = online.trailing_zeros() as usize;
         online &= online - 1;
         let state = CPU_SCHED.get(cpu);
+        let (queued, fair_floor) = {
+            let queue = RUN_QUEUES.get(cpu).lock();
+            (queue.len(), queue.fair.floor())
+        };
         let _ = writeln!(
             snapshot,
-            "cpu{} dispatches={} steals={} ipi_wakes={} migrations={} idle_entries={}",
+            "cpu{} dispatches={} steals={} ipi_wakes={} migrations={} idle_entries={} queued={} fair_floor={}",
             cpu,
             state.dispatches.load(Ordering::Relaxed),
             state.steals.load(Ordering::Relaxed),
             state.ipi_wakes.load(Ordering::Relaxed),
             state.migrations.load(Ordering::Relaxed),
-            state.idle_entries.load(Ordering::Relaxed)
+            state.idle_entries.load(Ordering::Relaxed),
+            queued,
+            fair_floor
         );
     }
     snapshot.into_bytes()
+}
+
+/// Lift the local fair-queue floor to the running task's virtual runtime so a
+/// later wakeup is not placed behind work that ran alone for a long time.
+pub(super) fn advance_fair_floor(vruntime: u64) {
+    let mut queue = RUN_QUEUES.current().lock();
+    // Like CFS min_vruntime: the floor tracks the minimum virtual runtime
+    // among runnable entities (the running task and the queued minimum), not
+    // just the running task. Raising it past a queued lower vruntime would
+    // otherwise clamp that task on its next enqueue and destroy its weight share.
+    let target = match queue.fair.min_vruntime() {
+        Some(queued) => vruntime.min(queued),
+        None => vruntime,
+    };
+    queue.fair.advance_floor(target);
+}
+
+/// Decide whether the running task should give way to a ready task on this CPU.
+pub(super) fn should_yield(check: &YieldCheck) -> bool {
+    let queue = RUN_QUEUES.current().lock();
+    let highest_rt = queue.high_rt_priority();
+    if sched::is_rt(check.policy) {
+        if let Some(priority) = highest_rt {
+            if priority > check.priority {
+                return true;
+            }
+        }
+        return sched::is_rr(check.policy) && check.elapsed >= check.slice as u64;
+    }
+    if highest_rt.is_some() {
+        return true;
+    }
+    if check.elapsed >= check.slice as u64 {
+        return true;
+    }
+    queue
+        .fair
+        .min_eligible_deadline()
+        .map_or(false, |deadline| deadline < check.deadline)
 }
 
 pub(crate) fn clear_wait_tokens(task: &TaskControlBlock) {

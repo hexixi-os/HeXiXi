@@ -118,9 +118,10 @@ pub fn trap_handler() -> ! {
                 check_timer();
                 set_next_trigger();
             }
+            crate::task::account_timer_tick();
             // 时间片轮转：仅在就绪队列有其它可运行任务且当前任务已运行足够时间片时让出 CPU，
             // 避免单任务基准测试空切产生抖动，也避免刚切入的子任务在残余 tick 上立刻被抢占。
-            if crate::task::has_ready_task() && crate::task::current_slice_elapsed() {
+            if crate::task::has_ready_task() && crate::task::current_should_yield() {
                 crate::task::suspend_current_and_run_next();
             }
         }
@@ -134,7 +135,7 @@ pub fn trap_handler() -> ! {
                 arch::handle_software_interrupt();
             }
             if crate::task::has_ready_task() {
-                if crate::task::current_slice_elapsed() {
+                if crate::task::current_should_yield() {
                     crate::task::suspend_current_and_run_next();
                 } else {
                     crate::timer::arm_within_ms(5);

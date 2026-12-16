@@ -5,7 +5,6 @@ use crate::sync::{IrqSpinLock, PerCpu};
 use crate::trap::TrapContext;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use hx_sched::{RoundRobin, Scheduler};
 use lazy_static::*;
 
 #[cfg(feature = "sched_switch_stats")]
@@ -39,7 +38,6 @@ pub struct Processor {
     active_cpus: Option<Arc<AtomicUsize>>,
     post_switch: Option<PostSwitch>,
     idle_task_cx: TaskContext,
-    scheduler: RoundRobin,
 }
 
 impl Processor {
@@ -49,7 +47,6 @@ impl Processor {
             active_cpus: None,
             post_switch: None,
             idle_task_cx: TaskContext::zero_init(),
-            scheduler: RoundRobin::new((crate::arch::timer_frequency() / 200).max(1)),
         }
     }
     fn get_idle_task_cx_ptr(&mut self) -> *mut TaskContext {
@@ -141,7 +138,6 @@ pub fn run_tasks() -> ! {
                     processor.set_address_space(Some(address_space.space.active_cpus()));
                 }
                 processor.current = Some(Arc::clone(&task));
-                processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()
             };
             drop(address_space);
@@ -220,8 +216,16 @@ pub fn current_kstack_top() -> usize {
     current_task().map(|t| t.kstack.get_top()).unwrap_or(0)
 }
 
-pub fn current_slice_elapsed() -> bool {
-    local_processor().lock().scheduler.on_tick(crate::arch::read_ticks())
+/// Whether the running task should be preempted by a ready task on this
+/// CPU: its slice is exhausted, a higher-priority RT task is queued, or a
+/// queued fair task has an earlier virtual deadline.
+pub fn current_should_yield() -> bool {
+    let Some(task) = current_task() else { return false };
+    let check = {
+        let inner = task.inner_exclusive_access();
+        super::sched::yield_check(&inner, crate::arch::read_ticks())
+    };
+    manager::should_yield(&check)
 }
 
 pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, action: Option<PostSwitch>) {

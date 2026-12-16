@@ -1320,6 +1320,95 @@ fn test_cpu_usage() {
     println!("cpu-usage-abi-ok");
 }
 
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SchedAttrAbi {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+    latency_nice: i32,
+}
+
+fn test_sched_attr_abi() {
+    const SCHED_SETATTR: usize = 274;
+    const SCHED_GETATTR: usize = 275;
+    const SCHED_FLAG_LATENCY_NICE: u64 = 0x80;
+    let mut attr = SchedAttrAbi {
+        size: 60,
+        flags: SCHED_FLAG_LATENCY_NICE,
+        latency_nice: -6,
+        ..Default::default()
+    };
+    assert_eq!(
+        syscall6(SCHED_SETATTR, [0, &attr as *const _ as usize, 0, 0, 0, 0]),
+        0
+    );
+    let mut got = SchedAttrAbi::default();
+    assert_eq!(
+        syscall6(SCHED_GETATTR, [0, &mut got as *mut _ as usize, 60, 0, 0, 0]),
+        0
+    );
+    assert_eq!(got.latency_nice, -6);
+    assert_eq!(got.policy, 0);
+    attr.latency_nice = -21;
+    assert_eq!(
+        syscall6(SCHED_SETATTR, [0, &attr as *const _ as usize, 0, 0, 0, 0]),
+        -22
+    );
+    attr.latency_nice = 0;
+    assert_eq!(
+        syscall6(SCHED_SETATTR, [0, &attr as *const _ as usize, 0, 0, 0, 0]),
+        0
+    );
+
+    let mut runtime_attr = SchedAttrAbi { size: 64, runtime: 1_000_000, ..Default::default() };
+    assert_eq!(
+        syscall6(SCHED_SETATTR, [0, &runtime_attr as *const _ as usize, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        syscall6(SCHED_GETATTR, [0, &mut got as *mut _ as usize, 64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(got.runtime, 1_000_000);
+    assert_eq!(got.latency_nice, 0);
+
+    let mut text = [0u8; 512];
+    let fd = open_at(CWD, "/proc/self/sched\0", 0);
+    assert!(fd >= 0);
+    let n = read(fd as usize, &mut text) as usize;
+    assert_eq!(close(fd as usize), 0);
+    let sched = core::str::from_utf8(&text[..n]).unwrap();
+    assert!(sched.contains("policy=0\n"), "{sched}");
+    assert!(sched.contains("latency_nice=0\n"), "{sched}");
+    assert!(sched.contains("is_rt=0\n"), "{sched}");
+    assert!(sched.contains("slice_raw_ticks="), "{sched}");
+    assert!(sched.contains("weight=1024\n"), "{sched}");
+
+    runtime_attr.runtime = 0;
+    assert_eq!(
+        syscall6(SCHED_SETATTR, [0, &runtime_attr as *const _ as usize, 0, 0, 0, 0]),
+        0
+    );
+
+    let fd = open_at(CWD, "/proc/io_qos\0", 0);
+    assert!(fd >= 0);
+    let n = read(fd as usize, &mut text) as usize;
+    assert_eq!(close(fd as usize), 0);
+    let qos = core::str::from_utf8(&text[..n]).unwrap();
+    assert!(qos.contains("critical_requests="), "{qos}");
+    assert!(qos.contains("critical_max_request=65536\n"), "{qos}");
+    println!("sched-attr-abi-ok");
+}
+
 fn test_io_qos() {
     let mut text = [0u8; 512];
     let mut worker_ran = false;
@@ -1511,6 +1600,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_wait_events();
     test_cpu_usage();
     test_io_qos();
+    test_sched_attr_abi();
 
     println!("vfs-abi-test-ok");
     0
