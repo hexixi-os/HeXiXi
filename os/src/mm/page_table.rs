@@ -1,6 +1,7 @@
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use super::user_access::{copy_live_bytes, zero_live_bytes, UserValue};
+use super::vma::PreparedFault;
 use super::{
     frame_alloc, FrameTracker, MapPermission, PageFault, PhysAddr, PhysAddrExt, PhysPageNum,
     PhysPageNumExt, VirtAddr, VirtPageNum, USER_END,
@@ -395,6 +396,85 @@ pub(crate) fn clear_child_tid(
         || (crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false)
             == PageFault::Resolved
             && store().is_some())
+}
+
+fn for_user_chunks(start: usize, len: usize, mut visit: impl FnMut(usize, usize) -> SysResult<()>) -> SysResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start.checked_add(len).filter(|end| *end <= USER_END).ok_or(Errno::EFAULT)?;
+    let mut va = start;
+    while va < end {
+        let n = (end - va).min(PAGE_SIZE - va % PAGE_SIZE);
+        visit(va, n)?;
+        va += n;
+    }
+    Ok(())
+}
+
+/// Fault in short copyout ranges before entering a non-scheduling transaction.
+pub(crate) fn prepare_copyout(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    ranges: &[(usize, usize)],
+) -> SysResult<()> {
+    let token = process.get_user_token();
+    for &(start, len) in ranges {
+        for_user_chunks(start, len, |va, _| {
+            let vpn = VirtAddr::from(va).floor();
+            (crate::mm::fault_process_page(process, Some(token), vpn, MapPermission::W, false)
+                == PageFault::Resolved)
+                .then_some(())
+                .ok_or(Errno::EFAULT)
+        })?;
+    }
+    Ok(())
+}
+
+/// Revalidate all destinations and copy under the address-space lock. No user
+/// fault I/O, scheduling or partial writes on EFAULT.
+pub(crate) fn copyout_resident(
+    process: &Arc<crate::task::ProcessControlBlock>,
+    records: &[(usize, &[u8])],
+) -> SysResult<()> {
+    let mut memory = process.memory_exclusive_access();
+    let table = PageTable::from_token(memory.space.token());
+    let required = PTEFlags::U | MapPermission::W.to_pte_flags();
+    let writable = |va: usize| {
+        let (ppn, flags) = table.translate(VirtAddr::from(va).floor())?;
+        let pa = PhysAddr::from(ppn);
+        (flags.contains(required) && phys_addr_sane(pa.0))
+            .then(|| pa.kernel_address() + va % PAGE_SIZE)
+    };
+    for &(start, bytes) in records {
+        for_user_chunks(start, bytes.len(), |va, _| {
+            if writable(va).is_none() {
+                // A concurrent fork may have re-protected the prepared page.
+                // Allow resident COW but do not load new backing here.
+                let vpn = VirtAddr::from(va).floor();
+                let present_user = table
+                    .translate(vpn)
+                    .map_or(false, |(_, flags)| flags.contains(PTEFlags::U));
+                if !present_user
+                    || !matches!(
+                        memory.space.prepare_page_fault(vpn, MapPermission::W, false),
+                        PreparedFault::Done(PageFault::Resolved)
+                    )
+                    || writable(va).is_none()
+                {
+                    return Err(Errno::EFAULT);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    for &(start, bytes) in records {
+        for_user_chunks(start, bytes.len(), |va, n| {
+            let dst = writable(va).expect("copyout mapping checked under the memory lock") as *mut u8;
+            unsafe { copy_live_bytes(bytes.as_ptr().add(va - start), dst, n) };
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_user<T: UserValue>(token: usize, ptr: *mut T, value: T) {

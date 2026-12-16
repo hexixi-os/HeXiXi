@@ -253,7 +253,7 @@ impl MemorySet {
         Ok(())
     }
 
-    fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission, user_read: bool) -> PreparedFault {
+    pub(super) fn prepare_page_fault(&mut self, vpn: VirtPageNum, access: MapPermission, user_read: bool) -> PreparedFault {
         if let Some(page) = self.areas.iter_mut().find_map(|area| area.data_frames.get_mut(&vpn)) {
             return PreparedFault::Done(
                 page.resident.write_fault(&mut self.page_table, vpn, page.permissions, access, &self.tlb),

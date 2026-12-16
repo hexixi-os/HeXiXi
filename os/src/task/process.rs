@@ -1,6 +1,7 @@
 use crate::sync::HxWaitQueue;
 use hx_abi::Errno;
 use hx_abi::SysResult;
+use super::family::{ChildEvents, ChildRef};
 use super::files::Files;
 use super::sighand::Sighand;
 use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
@@ -59,15 +60,14 @@ pub struct ProcessControlBlockInner {
     /// The first group exit selects the exit code and the parent-visible wait status.
     pub(crate) group_exit: Option<(i32, i32)>,
     pub parent: Option<Weak<ProcessControlBlock>>,
-    pub children: Vec<Arc<ProcessControlBlock>>,
+    pub(super) children: Vec<ChildRef>,
     pub(crate) child_waiters: HxWaitQueue,
-    pub wait_status: i32,
     // Keep IDs reserved after the original group or session leader has exited.
     pub(crate) pgid: Arc<PidHandle>,
     pub(crate) sid: Arc<PidHandle>,
     pub(crate) execed: bool,
     pub(crate) job_stopped: bool,
-    pub(crate) job_wait_status: Option<i32>,
+    pub(crate) child_events: ChildEvents,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -309,12 +309,11 @@ impl ProcessControlBlock {
                     parent: None,
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
-                    wait_status: 0,
                     pgid: group_handle.clone(),
                     sid: group_handle,
                     execed: false,
                     job_stopped: false,
-                    job_wait_status: None,
+                    child_events: ChildEvents::default(),
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -686,12 +685,11 @@ impl ProcessControlBlock {
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     child_waiters: HxWaitQueue::new(),
-                    wait_status: 0,
                     pgid: parent.pgid.clone(),
                     sid: parent.sid.clone(),
                     execed: false,
                     job_stopped: false,
-                    job_wait_status: None,
+                    child_events: ChildEvents::default(),
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,
@@ -775,7 +773,8 @@ impl ProcessControlBlock {
         trap_cx.set_return_value(0);
         drop(task_inner);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
-        self.inner_exclusive_access().children.push(Arc::clone(&child));
+        let caller = super::current_task().unwrap();
+        self.inner_exclusive_access().children.push(ChildRef::new(Arc::clone(&child), &caller));
         // add this thread to scheduler
         add_task(task);
         #[cfg(feature = "elf_startup_stats")]

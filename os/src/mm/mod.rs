@@ -28,8 +28,8 @@ pub(crate) use resident::ResidentPage;
 pub use vma::{PageFault, VmaBacking, USER_END};
 use page_table::PTEFlags;
 pub(crate) use page_table::{
-    clear_child_tid, futex_phys_addr, prepare_user_write, read_user, translated_c_bytes, try_read_user,
-    try_write_user, write_user,
+    clear_child_tid, copyout_resident, futex_phys_addr, prepare_copyout, prepare_user_write,
+    read_user, translated_c_bytes, try_read_user, try_write_user, write_user,
 };
 pub use page_table::{
     translated_byte_buffer, translated_path, PageTable, UserBuffer,

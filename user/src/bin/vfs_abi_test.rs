@@ -1220,6 +1220,70 @@ fn test_sighand_copy() {
     println!("sighand-copy-abi-ok");
 }
 
+
+fn test_wait_events() {
+    const SYS_WAIT4: usize = 260;
+    const SYS_WAITID: usize = 95;
+    const WNOHANG: usize = 1;
+    const WEXITED: usize = 4;
+    const WNOWAIT: usize = 0x0100_0000;
+
+    // waitid(WNOWAIT) snapshots the exit record without consuming it.
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        exit(42);
+    }
+    let mut siginfo = [0u8; 128];
+    let rc = syscall6(SYS_WAITID, [
+        1, // P_PID
+        child as usize,
+        siginfo.as_mut_ptr() as usize,
+        WEXITED | WNOWAIT,
+        0,
+        0,
+    ]);
+    assert_eq!(rc, 0);
+    let pid = i32::from_ne_bytes(siginfo[16..20].try_into().unwrap());
+    let code = i32::from_ne_bytes(siginfo[8..12].try_into().unwrap());
+    let exit_status = i32::from_ne_bytes(siginfo[24..28].try_into().unwrap());
+    assert_eq!(pid, child as i32);
+    assert_eq!(code, 1); // CLD_EXITED
+    assert_eq!(exit_status, 42);
+    let mut status = -1i32;
+    let rc = syscall(SYS_WAIT4, [
+        child as usize,
+        &mut status as *mut i32 as usize,
+        0,
+        0,
+    ]);
+    assert_eq!(rc, child);
+    assert_eq!(status, 42 << 8);
+    println!("waitid-wnowait-ok");
+
+    // waitid(WNOHANG) with a live child must zero the siginfo record.
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        sleep(200);
+        exit(7);
+    }
+    let mut siginfo = [0x55u8; 128];
+    let rc = syscall6(SYS_WAITID, [
+        1, // P_PID
+        child as usize,
+        siginfo.as_mut_ptr() as usize,
+        WNOHANG | WEXITED,
+        0,
+        0,
+    ]);
+    assert_eq!(rc, 0);
+    assert!(siginfo.iter().all(|&byte| byte == 0), "waitid WNOHANG did not zero siginfo");
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 7);
+    println!("waitid-nohang-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     test_madvise_remove();
@@ -1383,6 +1447,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_clone_thread_files(true);
     test_fs_context();
     test_sighand_copy();
+    test_wait_events();
 
     println!("vfs-abi-test-ok");
     0

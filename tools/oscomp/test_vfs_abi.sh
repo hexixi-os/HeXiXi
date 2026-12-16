@@ -73,6 +73,8 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fd-thread-shared-abi-ok' "$log" ||
    ! grep -aqF 'fs-context-abi-ok' "$log" ||
    ! grep -aqF 'sighand-copy-abi-ok' "$log" ||
+   ! grep -aqF 'waitid-wnowait-ok' "$log" ||
+   ! grep -aqF 'waitid-nohang-ok' "$log" ||
    ! grep -aqF 'vfs-abi-test-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "VFS ABI 回归失败，见 $log"
