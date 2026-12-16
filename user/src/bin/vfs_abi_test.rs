@@ -1126,6 +1126,50 @@ fn test_files_after_leader_exit() {
     assert_eq!(status, 0);
 }
 
+
+fn test_fs_context() {
+    const CLONE_FS: usize = 0x200;
+    const SIGCHLD: usize = 17;
+    let original_umask = syscall(166, [0o022, 0, 0, 0]);
+    assert!(original_umask >= 0);
+    assert_eq!(syscall(49, [b"/\0".as_ptr() as usize, 0, 0, 0]), 0);
+
+    // CLONE_FS shares cwd and umask with the new process.
+    let child = syscall6(220, [CLONE_FS | SIGCHLD, 0, 0, 0, 0, 0]);
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(syscall(49, [b"/tmp\0".as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(syscall(166, [0o077, 0, 0, 0]), 0o022);
+        exit(0);
+    }
+    let mut status = -1;
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    let mut cwd = [0u8; 64];
+    let len = read_link(CWD, "/proc/self/cwd\0", &mut cwd);
+    assert_eq!(len, 4);
+    assert_eq!(&cwd[..4], b"/tmp");
+    assert_eq!(syscall(166, [0o077, 0, 0, 0]), 0o077);
+
+    // A plain fork must copy the context rather than share it.
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(syscall(49, [b"/\0".as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(syscall(166, [0o027, 0, 0, 0]), 0o077);
+        exit(0);
+    }
+    assert_eq!(waitpid(child as usize, &mut status), child);
+    assert_eq!(status, 0);
+    let len = read_link(CWD, "/proc/self/cwd\0", &mut cwd);
+    assert_eq!(len, 4);
+    assert_eq!(&cwd[..4], b"/tmp");
+    assert_eq!(syscall(166, [0o077, 0, 0, 0]), 0o077);
+    syscall(166, [original_umask as usize, 0, 0, 0]);
+    assert_eq!(syscall(49, [b"/\0".as_ptr() as usize, 0, 0, 0]), 0);
+    println!("fs-context-abi-ok");
+}
+
 #[no_mangle]
 fn main(_argc: usize, args: &[&str]) -> i32 {
     test_madvise_remove();
@@ -1287,6 +1331,7 @@ fn main(_argc: usize, args: &[&str]) -> i32 {
     test_files_after_leader_exit();
     test_clone_thread_files(false);
     test_clone_thread_files(true);
+    test_fs_context();
 
     println!("vfs-abi-test-ok");
     0

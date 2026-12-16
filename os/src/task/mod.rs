@@ -1,5 +1,6 @@
 mod context;
 pub(crate) mod files;
+mod fs_context;
 mod id;
 mod manager;
 mod process;
@@ -40,6 +41,10 @@ use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
 lazy_static! {
     static ref POLL_WAITERS: HxWaitQueue = HxWaitQueue::new();
+}
+
+pub(crate) fn current_fs_context() -> Arc<fs_context::FsContext> {
+    current_task().unwrap().fs_context().expect("running task without FsContext")
 }
 
 pub(crate) fn current_files() -> Arc<files::Files> {
@@ -140,6 +145,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     crate::syscall::lock::clear_record_waiter(task.linux_tid());
     // Close outside task/PCB locks and before removing the CPU's current task.
     drop(files);
+    drop(task.take_fs_context());
     drop(take_current_task());
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
@@ -329,7 +335,9 @@ lazy_static! {
             if crate::fs::has_ext4() {
                 if let Ok(cwd) = crate::fs::working_directory("musl") {
                     let process = ProcessControlBlock::new(crate::fs::Executable::Embedded(runner), None);
-                    process.inner_exclusive_access().cwd = cwd;
+                    let fs = process.inner_exclusive_access().tasks[0]
+                        .as_ref().unwrap().fs_context().unwrap();
+                    fs.set_cwd(cwd);
                     return process;
                 }
             }

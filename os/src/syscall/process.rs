@@ -179,13 +179,12 @@ pub fn sys_execveat(
             return Err(Errno::EACCES);
         }
         let (file, close_on_exec, root) = {
-            let process = current_process();
             let files = crate::task::current_files();
             let file = files.lookup(dirfd as usize).ok_or(Errno::EBADF)?;
             let close_on_exec = files
                 .fd_flags(dirfd as usize, None, false)
                 .map_or(false, |flags| flags != 0);
-            let root = process.inner_exclusive_access().root.clone();
+            let root = crate::task::current_fs_context().root();
             (file, close_on_exec, root)
         };
         let inode = file.inode().ok_or(Errno::EACCES)?;
@@ -552,9 +551,7 @@ pub fn sys_setsid() -> SysResult {
 }
 
 pub fn sys_umask(mask: u32) -> SysResult {
-    let caller = current_process();
-    let mut inner = caller.inner_exclusive_access();
-    Ok(core::mem::replace(&mut inner.umask, mask & 0o777) as usize)
+    Ok(crate::task::current_fs_context().set_umask(mask) as usize)
 }
 
 struct UtsNames {

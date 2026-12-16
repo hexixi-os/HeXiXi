@@ -71,6 +71,7 @@ if grep -aqE '\[kernel\] PANIC|Panicked at' "$log" ||
    ! grep -aqF 'fd-leader-exit-abi-ok' "$log" ||
    ! grep -aqF 'fd-thread-private-abi-ok' "$log" ||
    ! grep -aqF 'fd-thread-shared-abi-ok' "$log" ||
+   ! grep -aqF 'fs-context-abi-ok' "$log" ||
    ! grep -aqF 'vfs-abi-test-ok' "$log" ||
    ! grep -aqF 'Idle process exit with exit_code 0' "$log"; then
     die "VFS ABI 回归失败，见 $log"

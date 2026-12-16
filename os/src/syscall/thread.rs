@@ -17,6 +17,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> SysResult {
     };
     let new_task = match TaskControlBlock::try_thread(
         Arc::clone(&process), Some(ustack_base), cpu_affinity, None, task.inherit_files(true)?,
+        task.inherit_fs_context(true),
     ) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
@@ -86,6 +87,7 @@ pub fn sys_waittid(tid: usize) -> i32 {
 }
 
 const CLONE_VM: usize = 0x100;
+const CLONE_FS: usize = 0x200;
 const CLONE_SETTLS: usize = 0x80000;
 const CLONE_PARENT_SETTID: usize = 0x100000;
 const CLONE_CHILD_CLEARTID: usize = 0x200000;
@@ -119,7 +121,6 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
     const CLONE_PARENT: usize = 0x8000;
     const CLONE_NEWTIME: usize = 0x80;
     const CLONE_PIDFD: usize = 0x1000;
-    const CLONE_FS: usize = 0x200;
     const CLONE_NEWNS: usize = 0x20000;
     const CLONE_NEWUSER: usize = 0x10000000;
     const CLONE_NEWPID: usize = 0x20000000;
@@ -196,8 +197,14 @@ pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, cti
     if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
         return Err(Errno::EINVAL);
     }
-    // Preserve the legacy clone entry point's waitable-child convention.
-    clone_task(flags & !0xff, stack, ptid, tls, ctid, 17, None)
+    // Honor the signal on the VM/FS sharing and vfork paths. Keep the historic
+    // waitable-child convention for the older CoW paths.
+    let exit_signal = if flags & (CLONE_VM | CLONE_FS | CLONE_VFORK) != 0 {
+        exit_signal
+    } else {
+        17
+    };
+    clone_task(flags & !0xff, stack, ptid, tls, ctid, exit_signal, None)
 }
 
 fn clone_task(
@@ -210,11 +217,11 @@ fn clone_task(
     requested_tid: Option<usize>,
 ) -> SysResult {
     const CLONE_FILES: usize = 0x400;
-    const CLONE_FS: usize = 0x200;
     const CLONE_SIGHAND: usize = 0x800;
     const CLONE_SYSVSEM: usize = 0x40000;
-    const GROUP: usize = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+    const GROUP: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
     const THREAD_FLAGS: usize = GROUP
+        | CLONE_FS
         | CLONE_FILES
         | CLONE_SYSVSEM
         | CLONE_SETTLS
@@ -224,6 +231,7 @@ fn clone_task(
         | CLONE_CHILD_SETTID;
     if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
         const FORK_ALLOWED: usize = CLONE_VM
+            | CLONE_FS
             | CLONE_FILES
             | CLONE_CLEAR_SIGHAND
             | CLONE_SETTLS
@@ -254,6 +262,7 @@ fn clone_task(
             exit_signal,
             flags & CLONE_CLEAR_SIGHAND != 0,
             flags & CLONE_FILES != 0,
+            flags & CLONE_FS != 0,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,
@@ -293,7 +302,8 @@ fn clone_task(
     };
     let tid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
     let files = task.inherit_files(flags & CLONE_FILES != 0)?;
-    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity, tid, files) {
+    let fs = task.inherit_fs_context(flags & CLONE_FS != 0);
+    let new_task = match TaskControlBlock::try_thread(Arc::clone(&process), None, cpu_affinity, tid, files, fs) {
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };

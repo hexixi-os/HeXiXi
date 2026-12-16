@@ -7,7 +7,6 @@ use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
 use crate::fs::Executable;
-use hx_vfs_core::Dentry;
 use crate::mm::{kernel_token, write_user, LockMode, MapPermission, MemorySet, ResidentPage, VirtPageNum, VmaBacking};
 use crate::sync::IrqSpinLock;
 use crate::syscall::sync::{Condvar, Mutex, Semaphore};
@@ -68,7 +67,6 @@ pub struct ProcessControlBlockInner {
     pub(crate) execed: bool,
     pub(crate) job_stopped: bool,
     pub(crate) job_wait_status: Option<i32>,
-    pub(crate) umask: u32,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -84,10 +82,6 @@ pub struct ProcessControlBlockInner {
     pub mutex_list: Vec<Option<Arc<Mutex>>>,
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
-    /// 当前工作目录
-    pub cwd: Arc<Dentry>,
-    /// chroot 根目录前缀（空串代表真实根 "/"）
-    pub root: Arc<Dentry>,
     pub executable: Option<String>,
     pub cmdline: Option<Arc<[u8]>>,
     pub(crate) pdeathsig: u8,
@@ -311,7 +305,6 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     job_wait_status: None,
-                    umask: 0o022,
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -327,8 +320,6 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    cwd: crate::fs::root_dentry(),
-                    root: crate::fs::root_dentry(),
                     executable: executable.map(String::from),
                     cmdline: None,
                     pdeathsig: 0,
@@ -638,6 +629,7 @@ impl ProcessControlBlock {
         exit_signal: usize,
         clear_sighand: bool,
         share_files: bool,
+        share_fs: bool,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
         pid: Option<PidHandle>,
@@ -645,6 +637,7 @@ impl ProcessControlBlock {
         #[cfg(feature = "elf_startup_stats")]
         crate::fork_stats::begin();
         self.flush_tty();
+        let fs_context = super::current_task().unwrap().inherit_fs_context(share_fs);
         let parent = self.inner_exclusive_access();
         if parent.tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
@@ -695,7 +688,6 @@ impl ProcessControlBlock {
                     execed: false,
                     job_stopped: false,
                     job_wait_status: None,
-                    umask: parent.umask,
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,
@@ -711,8 +703,6 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    cwd: parent.cwd.clone(),
-                    root: parent.root.clone(),
                     executable: parent.executable.clone(),
                     cmdline: parent.cmdline.clone(),
                     pdeathsig: 0,
@@ -757,6 +747,7 @@ impl ProcessControlBlock {
             #[cfg(target_arch = "riscv64")]
             trap_frame,
             files,
+            fs_context,
         ));
         // attach task to child process
         let mut child_inner = child.inner_exclusive_access();
