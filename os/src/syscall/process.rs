@@ -180,9 +180,12 @@ pub fn sys_execveat(
         let (file, close_on_exec, root) = {
             let process = current_process();
             let inner = process.inner_exclusive_access();
-            let file = inner.fd_table.get(dirfd as usize)
-                .and_then(Option::as_ref).cloned().ok_or(Errno::EBADF)?;
-            (file, inner.close_on_exec.contains(&(dirfd as usize)), inner.root.clone())
+            let file = inner.files.lookup(dirfd as usize).ok_or(Errno::EBADF)?;
+            let close_on_exec = inner
+                .files
+                .fd_flags(dirfd as usize, None, false)
+                .map_or(false, |flags| flags != 0);
+            (file, close_on_exec, inner.root.clone())
         };
         let inode = file.inode().ok_or(Errno::EACCES)?;
         let meta = inode.metadata()?;
@@ -850,8 +853,8 @@ pub fn sys_mmap(
         (VmaBacking::anonymous(shared), memory, limit)
     } else {
         let inner = process.inner_exclusive_access();
-        let file = match inner.fd_table.get(fd).and_then(|file| file.as_ref()) {
-            Some(file) => file.clone(),
+        let file = match inner.files.lookup(fd) {
+            Some(file) => file,
             None => return Err(Errno::EBADF),
         };
         drop(inner);
@@ -870,7 +873,7 @@ pub fn sys_mmap(
             return Err(Errno::EACCES);
         }
         let inner = process.inner_exclusive_access();
-        if !inner.fd_table.get(fd).and_then(Option::as_ref).map_or(false, |f| Arc::ptr_eq(f, &file)) {
+        if !inner.files.contains_description(fd, &file) {
             return Err(Errno::EBADF);
         }
         (backing, process.memory_exclusive_access(), inner.memlock_limit())
@@ -1490,20 +1493,11 @@ pub fn sys_pselect6(
             final_w.fill(0);
             final_e.fill(0);
             let files: alloc::vec::Vec<Option<alloc::sync::Arc<dyn crate::fs::OpenFile>>> = {
-                let process = current_process();
-                let inner = process.inner_exclusive_access();
-                (0..nfds)
-                    .map(|fd| {
-                        let want = req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
-                            || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
-                            || req_e.as_ref().map_or(false, |e| fdset_get(e, fd));
-                        if want {
-                            inner.fd_table.get(fd).and_then(|f| f.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+                current_process().files().select_files(nfds, |fd| {
+                    req_r.as_ref().map_or(false, |r| fdset_get(r, fd))
+                        || req_w.as_ref().map_or(false, |w| fdset_get(w, fd))
+                        || req_e.as_ref().map_or(false, |e| fdset_get(e, fd))
+                })
             };
             let mut nready = 0usize;
             for fd in 0..nfds {

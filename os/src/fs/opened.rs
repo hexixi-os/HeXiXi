@@ -256,7 +256,7 @@ impl OpenFile for DirectoryOpenFile {
     }
 }
 
-pub(super) struct PathOpenFile {
+pub(crate) struct PathOpenFile {
     pub dentry: Arc<Dentry>,
     pub flags: OpenFlags,
     pub filesystem: Option<Arc<dyn FileSystem>>,

@@ -1,11 +1,12 @@
 use crate::sync::HxWaitQueue;
 use hx_abi::Errno;
 use hx_abi::SysResult;
+use super::files::Files;
 use super::id::{try_kstack_alloc, RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::{add_task, pid_alloc, PidHandle, SignalFlags, TaskControlBlock};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
-use crate::fs::{Executable, OpenFile, Stdin, Stdout};
+use crate::fs::Executable;
 use hx_vfs_core::Dentry;
 use crate::mm::{kernel_token, write_user, LockMode, MapPermission, MemorySet, ResidentPage, VirtPageNum, VmaBacking};
 use crate::sync::IrqSpinLock;
@@ -15,9 +16,7 @@ use crate::arch::TrapFrameOps;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::sync::{Arc, Weak};
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
-use alloc::collections::BTreeSet;
 use hx_sync::IrqSpinGuard;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,8 +77,8 @@ pub struct ProcessControlBlockInner {
     pub(crate) sgid: u32,
     pub(crate) fsgid: u32,
     pub(crate) groups: Vec<u32>,
-    pub fd_table: Vec<Option<Arc<dyn OpenFile>>>,
-    pub close_on_exec: BTreeSet<usize>,
+    // Transitional binding: shared by all tasks in this PCB until TaskResources.
+    pub(crate) files: Arc<Files>,
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
@@ -162,44 +161,9 @@ impl ProcessControlBlockInner {
         self.fsuid = euid;
     }
 
-    pub fn set_close_on_exec(&mut self, fd: usize, close: bool) {
-        if close {
-            self.close_on_exec.insert(fd);
-        } else {
-            self.close_on_exec.remove(&fd);
-        }
-    }
 
     pub fn nofile_limit(&self) -> usize {
         self.resource_limits[RLIMIT_NOFILE][0]
-    }
-
-    pub fn available_fd_from(&self, minimum: usize) -> Option<usize> {
-        let limit = self.nofile_limit();
-        let occupied = self.fd_table.len().min(limit);
-        (minimum..occupied).find(|&fd| self.fd_table[fd].is_none())
-            .or_else(|| {
-                let fd = minimum.max(occupied);
-                (fd < limit).then_some(fd)
-            })
-    }
-
-    pub fn alloc_fd(&mut self) -> Option<usize> {
-        self.alloc_fd_from(0)
-    }
-
-    pub fn alloc_fd_from(&mut self, minimum: usize) -> Option<usize> {
-        let fd = self.available_fd_from(minimum)?;
-        self.ensure_fd_slot(fd).ok()?;
-        Some(fd)
-    }
-
-    pub fn ensure_fd_slot(&mut self, fd: usize) -> SysResult<()> {
-        if fd >= self.fd_table.len() {
-            self.fd_table.try_reserve(fd + 1 - self.fd_table.len()).map_err(|_| Errno::ENOMEM)?;
-            self.fd_table.resize(fd + 1, None);
-        }
-        Ok(())
     }
 
     pub fn alloc_tid(&mut self) -> usize {
@@ -232,6 +196,16 @@ impl ProcessControlBlock {
             }
         }
         Err(Errno::ESRCH)
+    }
+
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub(crate) fn files(&self) -> Arc<Files> {
+        self.inner_exclusive_access().files.clone()
+    }
+
+    pub(crate) fn files_and_limit(&self) -> (Arc<Files>, usize) {
+        let inner = self.inner_exclusive_access();
+        (inner.files.clone(), inner.nofile_limit())
     }
 
     #[cfg_attr(feature = "lockdep", track_caller)]
@@ -280,7 +254,7 @@ impl ProcessControlBlock {
             return Err(Errno::EAGAIN);
         }
         if let VmaBacking::File { file, sysv: false, .. } = backing {
-            if !inner.fd_table.iter().flatten().any(|fd| Arc::ptr_eq(fd, file)) {
+            if !inner.files.contains_file(file) {
                 return Err(Errno::EBADF);
             }
         }
@@ -350,15 +324,7 @@ impl ProcessControlBlock {
                     sgid: 0,
                     fsgid: 0,
                     groups: Vec::new(),
-                    fd_table: vec![
-                        // 0 -> stdin
-                        Some(Arc::new(Stdin)),
-                        // 1 -> stdout
-                        Some(Arc::new(Stdout)),
-                        // 2 -> stderr
-                        Some(Arc::new(Stdout)),
-                    ],
-                    close_on_exec: BTreeSet::new(),
+                    files: Files::stdio(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -493,10 +459,7 @@ impl ProcessControlBlock {
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
         self.flush_tty();
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
-        let old_attachments = core::mem::take(&mut self.memory_exclusive_access().shm_attachments);
-        for attachment in old_attachments {
-            shm_detach_id(attachment.id, self.getpid());
-        }
+        let close_fds = self.inner_exclusive_access().files.detach_cloexec()?;
         let task = self.inner_exclusive_access().get_task(0);
         #[cfg(target_arch = "riscv64")]
         TaskUserRes::map_user_stack(&mut memory_set, elf.stack_base);
@@ -505,7 +468,7 @@ impl ProcessControlBlock {
             let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
             TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid)
         };
-        let old = {
+        let (old, old_attachments) = {
             let mut memory = self.memory_exclusive_access();
             super::processor::replace_current_address_space(memory_set.active_cpus(), new_token);
             let old = core::mem::replace(&mut memory.space, memory_set);
@@ -513,9 +476,12 @@ impl ProcessControlBlock {
             memory.brk = heap_base;
             memory.mmap_top = MMAP_BASE;
             self.cached_user_token.store(new_token, Ordering::Release);
-            old
+            (old, core::mem::take(&mut memory.shm_attachments))
         };
         drop(old);
+        for attachment in old_attachments {
+            shm_detach_id(attachment.id, self.getpid());
+        }
         // The new address space already contains the main thread's stack and trap frame.
         let mut task_inner = task.inner_exclusive_access();
         task_inner.clear_child_tid = 0;
@@ -534,7 +500,7 @@ impl ProcessControlBlock {
             task_inner.trap_cx_ppn = trap_cx_ppn;
         }
         drop(task_inner);
-        let (uid, euid, gid, egid, close_fds) = {
+        let (uid, euid, gid, egid) = {
             let mut pinner = self.inner_exclusive_access();
             pinner.suid = pinner.euid;
             pinner.sgid = pinner.egid;
@@ -553,22 +519,14 @@ impl ProcessControlBlock {
                 .take(PAGE_SIZE).collect::<Vec<_>>().into());
             pinner.legacy_thread_exit = true;
             pinner.execed = true;
-            let mut closed = Vec::new();
-            for fd in core::mem::take(&mut pinner.close_on_exec) {
-                if let Some(f) = pinner.fd_table[fd].take() {
-                    closed.push(f);
-                }
-            }
             for action in &mut pinner.signal_actions {
                 if action.handler != 1 {
                     *action = Default::default();
                 }
             }
-            (pinner.uid, pinner.euid, pinner.gid, pinner.egid, closed)
+            (pinner.uid, pinner.euid, pinner.gid, pinner.egid)
         };
-        for f in close_fds {
-            crate::syscall::lock::on_file_closed(self.getpid(), &f);
-        }
+        crate::syscall::fs::notify_file_closes(self, close_fds, false);
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
         let mut sp = elf.stack_base + USER_STACK_SIZE;
@@ -695,10 +653,8 @@ impl ProcessControlBlock {
         {
             return Err(Errno::EAGAIN); // EAGAIN
         }
-        let mut new_fd_table = Vec::new();
-        new_fd_table.try_reserve_exact(parent.fd_table.len()).map_err(|_| Errno::ENOMEM)?;
-        new_fd_table.extend(parent.fd_table.iter().cloned());
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
+        let files = parent.files.snapshot()?;
         #[cfg(target_arch = "riscv64")]
         let trap_frame = crate::mm::frame_alloc().ok_or(Errno::ENOMEM)?;
         let memory = {
@@ -751,8 +707,7 @@ impl ProcessControlBlock {
                     sgid: parent.sgid,
                     fsgid: parent.fsgid,
                     groups: parent.groups.clone(),
-                    fd_table: new_fd_table,
-                    close_on_exec: parent.close_on_exec.clone(),
+                    files,
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
