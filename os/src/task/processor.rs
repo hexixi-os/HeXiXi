@@ -181,6 +181,10 @@ pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
         (processor.current.take(), processor.set_address_space(None))
     };
     drop(old);
+    // The task is leaving the CPU: the fair scheduler's active group must
+    // be reinserted (if it still has queued tasks) before the task can be
+    // requeued into it.
+    manager::clear_active_group();
     task
 }
 

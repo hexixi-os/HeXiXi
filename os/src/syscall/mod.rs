@@ -215,6 +215,7 @@ const SYSCALL_SEMAPHORE_DOWN: usize = 1022;
 const SYSCALL_CONDVAR_CREATE: usize = 1030;
 const SYSCALL_CONDVAR_SIGNAL: usize = 1031;
 const SYSCALL_CONDVAR_WAIT: usize = 1032;
+const SYSCALL_SCHED_GROUP: usize = 1050;
 
 pub(crate) mod epoll;
 pub(crate) mod eventfd;
@@ -593,6 +594,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_CONDVAR_CREATE => sys_condvar_create(args[0]),
         SYSCALL_CONDVAR_SIGNAL => sys_condvar_signal(args[0]),
         SYSCALL_CONDVAR_WAIT => sys_condvar_wait(args[0], args[1]),
+        SYSCALL_SCHED_GROUP => sys_sched_group(args[0], args[1], args[2]),
         _ => {
             // 串口 115200 波特下每行约 6ms，高频缺失会拖慢测试，只打印前 40 条
             let n = MISSING_PRINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

@@ -1387,11 +1387,11 @@ fn test_sched_attr_abi() {
     let n = read(fd as usize, &mut text) as usize;
     assert_eq!(close(fd as usize), 0);
     let sched = core::str::from_utf8(&text[..n]).unwrap();
-    assert!(sched.contains("policy=0\n"), "{sched}");
-    assert!(sched.contains("latency_nice=0\n"), "{sched}");
-    assert!(sched.contains("is_rt=0\n"), "{sched}");
-    assert!(sched.contains("slice_raw_ticks="), "{sched}");
-    assert!(sched.contains("weight=1024\n"), "{sched}");
+    assert!(sched.contains("policy=0\n"), "{}", sched);
+    assert!(sched.contains("latency_nice=0\n"), "{}", sched);
+    assert!(sched.contains("is_rt=0\n"), "{}", sched);
+    assert!(sched.contains("slice_raw_ticks="), "{}", sched);
+    assert!(sched.contains("weight=1024\n"), "{}", sched);
 
     runtime_attr.runtime = 0;
     assert_eq!(
@@ -1404,8 +1404,19 @@ fn test_sched_attr_abi() {
     let n = read(fd as usize, &mut text) as usize;
     assert_eq!(close(fd as usize), 0);
     let qos = core::str::from_utf8(&text[..n]).unwrap();
-    assert!(qos.contains("critical_requests="), "{qos}");
-    assert!(qos.contains("critical_max_request=65536\n"), "{qos}");
+    assert!(qos.contains("critical_requests="), "{}", qos);
+    assert!(qos.contains("critical_max_request=65536\n"), "{}", qos);
+
+    let fd = open_at(CWD, "/proc/sched_latency\0", 0);
+    assert!(fd >= 0);
+    let n = read(fd as usize, &mut text) as usize;
+    assert_eq!(close(fd as usize), 0);
+    let latency = core::str::from_utf8(&text[..n]).unwrap();
+    for class in ["critical", "normal", "background"] {
+        let mut key = alloc::string::String::from(class);
+        key.push_str(" count=");
+        assert!(latency.contains(&key), "{}", latency);
+    }
     println!("sched-attr-abi-ok");
 }
 

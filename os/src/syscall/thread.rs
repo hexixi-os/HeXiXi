@@ -301,9 +301,10 @@ fn clone_task(
         None
     };
     // 复制父线程的用户上下文
-    let (parent_cx, signal_mask, cpu_affinity, sched) = {
+    let (parent_cx, signal_mask, cpu_affinity, sched, parent_group) = {
         let parent_inner = task.inner_exclusive_access();
-        (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity, parent_inner.sched.for_fork())
+        (*parent_inner.get_trap_cx(), parent_inner.signal_mask, parent_inner.cpu_affinity,
+         parent_inner.sched.for_fork(), parent_inner.sched_group)
     };
     let tid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
     let files = task.inherit_files(flags & CLONE_FILES != 0)?;
@@ -312,6 +313,7 @@ fn clone_task(
         Some(task) => Arc::new(task),
         None => return Err(Errno::ENOMEM),
     };
+    let sched = crate::task::admit_inherited_deadline(&new_task, sched);
     let linux_tid = new_task.linux_tid();
     if let Some(word) = parent_tid {
         word.write(linux_tid as i32);
@@ -319,6 +321,7 @@ fn clone_task(
     let mut new_task_inner = new_task.inner_exclusive_access();
     new_task_inner.signal_mask = signal_mask;
     new_task_inner.sched = sched;
+    crate::task::apply_sched_change(&mut new_task_inner, &sched);
     new_task_inner.set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(ctid);
     let new_task_res = new_task_inner.res.as_ref().unwrap();
     let new_tid = new_task_res.tid;
@@ -338,6 +341,7 @@ fn clone_task(
     }
     new_cx.set_return_value(0);
     drop(new_task_inner);
+    let _ = crate::task::group_join(&new_task, parent_group);
     {
         let mut process_inner = process.inner_exclusive_access();
         process_inner.legacy_thread_exit = false;

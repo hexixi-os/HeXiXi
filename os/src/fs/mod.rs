@@ -370,6 +370,8 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
     let text: &str = match proc_path {
         "proc/io_qos" => return Some(qos::snapshot()),
         "proc/schedstat" => return Some(crate::task::schedstat()),
+        "proc/sched_latency" => return Some(crate::task::sched_latency_snapshot()),
+        "proc/sched_groups" => return Some(crate::task::sched_groups_snapshot()),
         "proc/meminfo" => return Some(procfs::memory_info()),
         "proc/loadavg" => "0.00 0.00 0.00 1/1 1\n",
         "proc/uptime" => {
@@ -401,5 +403,7 @@ pub const PROC_FILES: &[&str] = &[
     "mounts",
     "page_cache",
     "schedstat",
+    "sched_latency",
+    "sched_groups",
     "io_qos",
 ];

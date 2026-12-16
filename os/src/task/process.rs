@@ -752,11 +752,12 @@ impl ProcessControlBlock {
         });
         // 子进程继承父进程的工作目录
         let parent_cpu_limit = parent.resource_limits[0];
-        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched) = {
+        let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched, parent_group) = {
             let parent_task = parent.get_task(0);
             let thread = parent_task.inner_exclusive_access();
             (thread.res.as_ref().unwrap().ustack_base(), *thread.get_trap_cx(),
-             thread.signal_mask, thread.alt_stack, thread.cpu_affinity, thread.sched.for_fork())
+             thread.signal_mask, thread.alt_stack, thread.cpu_affinity, thread.sched.for_fork(),
+             thread.sched_group)
         };
         drop(parent);
         if parent_cpu_limit != [usize::MAX; 2] {
@@ -773,6 +774,7 @@ impl ProcessControlBlock {
             files,
             fs_context,
         ));
+        let sched = crate::task::admit_inherited_deadline(&task, sched);
         // attach task to child process
         let mut child_inner = child.inner_exclusive_access();
         child_inner.tasks.push(Some(Arc::clone(&task)));
@@ -781,6 +783,7 @@ impl ProcessControlBlock {
         task_inner.signal_mask = signal_mask;
         task_inner.alt_stack = alt_stack;
         task_inner.sched = sched;
+        crate::task::apply_sched_change(&mut task_inner, &sched);
         task_inner.set_child_tid = set_child_tid;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
@@ -794,6 +797,7 @@ impl ProcessControlBlock {
         }
         trap_cx.set_return_value(0);
         drop(task_inner);
+        let _ = crate::task::group_join(&task, parent_group);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         let caller = super::current_task().unwrap();
         self.inner_exclusive_access().children.push(ChildRef::new(Arc::clone(&child), &caller));

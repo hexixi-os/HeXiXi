@@ -8,29 +8,72 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
-use hx_sched::{select_cpu, QueueEntry, VtimeQueue};
+use hx_sched::{select_cpu, GroupQueue, QueueEntry};
 use lazy_static::*;
 
 /// Per-CPU ready queue: an RT priority map plus the EEVDF-lite fair queue.
 /// RT policies are ordered by priority (larger number first) and FIFO within
 /// one priority; RR additionally preempts on the per-task quantum.
 struct LocalRunQueue {
-    fair: VtimeQueue<Option<Arc<TaskControlBlock>>>,
+    groups: GroupQueue<Option<Arc<TaskControlBlock>>>,
     rt: BTreeMap<(u32, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
     rt_seq: u64,
+    deadline: BTreeMap<(usize, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    deadline_seq: u64,
 }
 
 impl LocalRunQueue {
     fn new() -> Self {
-        Self { fair: VtimeQueue::new(), rt: BTreeMap::new(), rt_seq: 0 }
+        Self {
+            groups: GroupQueue::new(),
+            rt: BTreeMap::new(),
+            rt_seq: 0,
+            deadline: BTreeMap::new(),
+            deadline_seq: 0,
+        }
     }
 
     fn len(&self) -> usize {
-        self.fair.len() + self.rt.len()
+        self.groups.len() + self.rt.len() + self.deadline.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.fair.is_empty() && self.rt.is_empty()
+        self.groups.is_empty() && self.rt.is_empty() && self.deadline.is_empty()
+    }
+
+    fn enqueue_deadline(&mut self, deadline_tick: usize, node: ReadyNode) -> u64 {
+        self.deadline_seq = self.deadline_seq.wrapping_add(1);
+        let seq = self.deadline_seq;
+        self.deadline.insert((deadline_tick, seq), node);
+        seq
+    }
+
+    fn dequeue_deadline(&mut self) -> Option<ReadyNode> {
+        let key = *self.deadline.keys().next()?;
+        self.deadline.remove(&key)
+    }
+
+    fn high_deadline_tick(&self) -> Option<usize> {
+        self.deadline.keys().next().map(|(deadline, _)| *deadline)
+    }
+
+    fn remove_deadline(&mut self, deadline_tick: usize, seq: u64) -> Option<ReadyNode> {
+        self.deadline.remove(&(deadline_tick, seq))
+    }
+
+    /// Steal the least urgent matching deadline task: the latest server deadline.
+    fn steal_deadline_matching(
+        &mut self,
+        mut pred: impl FnMut(&Option<Arc<TaskControlBlock>>) -> bool,
+    ) -> Option<ReadyNode> {
+        let mut found: Option<(usize, u64)> = None;
+        for (&(deadline, seq), node) in self.deadline.iter() {
+            if pred(node.value()) {
+                found = Some((deadline, seq));
+            }
+        }
+        let key = found?;
+        self.deadline.remove(&key)
     }
 
     fn enqueue_rt(&mut self, priority: u32, node: ReadyNode) -> u64 {
@@ -82,8 +125,15 @@ impl LocalRunQueue {
         let matching = |queued: &Option<Arc<TaskControlBlock>>| {
             queued.as_ref().map_or(false, |queued| Arc::ptr_eq(queued, task))
         };
-        if let Some(node) = self.fair.remove(matching) {
+        if let Some(node) = self.groups.remove(matching) {
             return Some(node);
+        }
+        if let Some((&key, _)) = self
+            .deadline
+            .iter()
+            .find(|(_, node)| matching(node.value()))
+        {
+            return self.deadline.remove(&key);
         }
         let key = self
             .rt
@@ -104,6 +154,12 @@ struct CpuSched {
     ipi_wakes: AtomicUsize,
     migrations: AtomicUsize,
     idle_entries: AtomicUsize,
+    /// RT bandwidth accounting: ticks consumed in the current 1 s period.
+    rt_runtime_used: AtomicUsize,
+    /// End (absolute tick) of the current RT bandwidth period.
+    rt_period_end: AtomicUsize,
+    /// While now < this tick, RT tasks are throttled on this CPU.
+    rt_throttled_until: AtomicUsize,
 }
 
 lazy_static! {
@@ -141,24 +197,59 @@ fn enqueue_locked(
     let mut node = inner.ready_node.take().expect("ready node already in use");
     *node.value_mut() = Some(Arc::clone(task));
     inner.queued_cpu = Some(cpu);
+    let deadline_task = sched::is_deadline(inner.sched.policy);
     let rt = sched::is_rt(inner.sched.policy);
     let rt_priority = if rt { sched::rt_priority(&inner.sched) } else { 0 };
-    let weight = if rt { 0 } else { sched::fair_weight(&inner.sched) };
-    let slice = if rt { 0 } else { sched::slice_raw_ticks(&inner.sched) as u64 };
+    let weight = if rt || deadline_task { 0 } else { sched::fair_weight(&inner.sched) };
+    let slice = if rt || deadline_task { 0 } else { sched::slice_raw_ticks(&inner.sched) as u64 };
 
     let state = CPU_SCHED.get(cpu);
+    inner.ready_since_tick = crate::arch::read_ticks();
     let mut queue = RUN_QUEUES.get(cpu).lock();
     let first_ready = queue.is_empty();
-    if rt {
+    if deadline_task {
+        let now = crate::arch::read_ticks();
+        if !inner.dl_initialized {
+            inner.dl_server_deadline_tick = now.saturating_add(inner.dl_deadline_ticks);
+            inner.dl_budget_ticks = inner.dl_runtime_ticks;
+            inner.dl_initialized = true;
+        } else if inner.dl_throttled {
+            // Woken at the replenishment deadline: budget is available now.
+            inner.dl_throttled = false;
+            inner.dl_budget_ticks = inner.dl_runtime_ticks;
+        } else if now >= inner.dl_server_deadline_tick {
+            // Slept past one or more server periods without exhausting the
+            // budget. Move to the next deadline and start with a full budget.
+            let period = inner.dl_period_ticks.max(1);
+            let missed = (now - inner.dl_server_deadline_tick) / period + 1;
+            inner.dl_server_deadline_tick =
+                inner.dl_server_deadline_tick.saturating_add(missed.saturating_mul(period));
+            inner.dl_budget_ticks = inner.dl_runtime_ticks;
+        }
+        let deadline_tick = inner.dl_server_deadline_tick;
+        let seq = queue.enqueue_deadline(deadline_tick, node);
+        inner.ready_key = Some(ReadyKey::Deadline { deadline_tick, seq });
+    } else if rt {
         let seq = queue.enqueue_rt(rt_priority, node);
         inner.ready_key = Some(ReadyKey::Rt { priority: rt_priority, seq });
     } else {
-        let vruntime = inner.vruntime.max(queue.fair.floor());
-        inner.vruntime = vruntime;
+        let group = inner.sched_group;
+        let group_weight = crate::task::group_weight(group);
+        let group_slice = sched::group_slice_ticks();
+        let vruntime = inner.vruntime;
         let deadline = hx_sched::virtual_deadline(vruntime, slice, weight);
-        let key = queue.fair.enqueue(vruntime, deadline, weight, node);
-        inner.ready_key = Some(ReadyKey::Fair(key));
-        inner.sched_deadline = deadline;
+        let key = queue.groups.enqueue(
+            group,
+            group_weight,
+            group_slice,
+            vruntime,
+            deadline,
+            weight,
+            node,
+        );
+        inner.vruntime = key.vruntime;
+        inner.sched_deadline = key.deadline;
+        inner.ready_key = Some(ReadyKey::Fair { group, key });
     }
     state.queued.store(queue.len(), Ordering::Release);
     let wake_idle = cpu != local && state.is_idle.swap(false, Ordering::Relaxed);
@@ -171,7 +262,10 @@ fn enqueue_locked(
 
 fn notify_enqueue(target: EnqueueTarget) {
     if target.cpu == crate::arch::hart_id() {
-        crate::timer::arm_within_ms(10);
+        // A new ready task may have an earlier virtual deadline than the
+        // running one. Arm a short timer so the preemption check runs soon
+        // instead of waiting for the next 10 ms tick.
+        crate::timer::arm_within_ms(1);
     } else if target.wake_idle || target.first_ready {
         if target.wake_idle {
             CPU_SCHED
@@ -206,12 +300,15 @@ fn detach_queued(
     let mut node = {
         let mut queue = RUN_QUEUES.get(cpu).lock();
         let node = match key {
-            Some(ReadyKey::Fair(key)) => queue
-                .fair
-                .cancel_key(key)
+            Some(ReadyKey::Fair { group, key }) => queue
+                .groups
+                .cancel_key(group, key)
                 .or_else(|| queue.remove_by_task(task)),
             Some(ReadyKey::Rt { priority, seq }) => queue
                 .remove_rt(priority, seq)
+                .or_else(|| queue.remove_by_task(task)),
+            Some(ReadyKey::Deadline { deadline_tick, seq }) => queue
+                .remove_deadline(deadline_tick, seq)
                 .or_else(|| queue.remove_by_task(task)),
             None => queue.remove_by_task(task),
         }?;
@@ -270,11 +367,19 @@ pub(crate) fn set_task_affinity(task: &Arc<TaskControlBlock>, mask: usize) -> Sy
 }
 
 fn dequeue() -> Option<ReadyNode> {
+    let now = crate::arch::read_ticks();
     let state = CPU_SCHED.current();
     let mut queue = RUN_QUEUES.current().lock();
     let node = queue
-        .dequeue_rt()
-        .or_else(|| queue.fair.dequeue().map(|(_, node)| node))?;
+        .dequeue_deadline()
+        .or_else(|| {
+            if rt_throttled(now) {
+                None
+            } else {
+                queue.dequeue_rt()
+            }
+        })
+        .or_else(|| queue.groups.dequeue().map(|pick| pick.entry))?;
     state.queued.store(queue.len(), Ordering::Relaxed);
     Some(node)
 }
@@ -294,10 +399,17 @@ fn steal() -> Option<ReadyNode> {
                 task.ready_affinity.load(Ordering::Relaxed) & local_bit != 0
             })
         };
+        let now = crate::arch::read_ticks();
         let node = queue
-            .fair
-            .steal_back_matching(eligible)
-            .or_else(|| queue.steal_rt_matching(eligible));
+            .steal_deadline_matching(eligible)
+            .or_else(|| {
+                if rt_throttled(now) {
+                    None
+                } else {
+                    queue.steal_rt_matching(eligible)
+                }
+            })
+            .or_else(|| queue.groups.steal_back_matching(eligible));
         if let Some(node) = node {
             CPU_SCHED
                 .get(cpu)
@@ -314,7 +426,10 @@ fn steal() -> Option<ReadyNode> {
 pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)> {
     let cpu = crate::arch::hart_id();
     loop {
-        let mut node = dequeue().or_else(steal)?;
+        let (mut node, stolen) = match dequeue() {
+            Some(node) => (node, false),
+            None => (steal()?, true),
+        };
         let task = node.value_mut().take().unwrap();
         let mut inner = task.inner_exclusive_access();
         inner.queued_cpu = None;
@@ -324,13 +439,31 @@ pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)
             || (inner.res.is_none() && !task.kernel_thread)
             || inner.task_status != TaskStatus::Ready
         {
+            drop(inner);
+            clear_active_group();
             continue;
         }
         if inner.cpu_affinity & (1 << cpu) == 0 {
+            clear_active_group();
             let placement = enqueue_locked(&task, &mut inner);
             drop(inner);
             notify_enqueue(placement);
             continue;
+        }
+        if sched::is_rt(inner.sched.policy) && rt_throttled(crate::arch::read_ticks()) {
+            clear_active_group();
+            let placement = enqueue_locked(&task, &mut inner);
+            drop(inner);
+            notify_enqueue(placement);
+            continue;
+        }
+        if stolen && sched::is_fair(inner.sched.policy) {
+            let group = inner.sched_group;
+            let weight = crate::task::group_weight(group);
+            let slice = sched::group_slice_ticks();
+            drop(inner);
+            activate_stolen_group(group, weight, slice);
+            inner = task.inner_exclusive_access();
         }
         let state = CPU_SCHED.current();
         if inner.last_cpu != usize::MAX && inner.last_cpu != cpu {
@@ -344,8 +477,19 @@ pub(super) fn fetch_task() -> Option<(Arc<TaskControlBlock>, *const TaskContext)
         let now = crate::arch::read_ticks();
         inner.sched_dispatch_tick = now;
         inner.sched_charge_tick = now;
+        if inner.ready_since_tick != 0 && now >= inner.ready_since_tick {
+            let class = crate::fs::qos::IoClass::from_sched(
+                inner.sched.policy,
+                inner.sched.latency_nice,
+            );
+            super::sched_latency::record_wait(now - inner.ready_since_tick, class);
+        }
+        inner.ready_since_tick = 0;
+        sched::setup_dispatch(&mut inner, now);
+        let slice_end = inner.sched_slice_end_tick;
         let context = &inner.task_cx as *const TaskContext;
         drop(inner);
+        crate::timer::arm_at_tick(slice_end);
         state.running.store(true, Ordering::Relaxed);
         state.dispatches.fetch_add(1, Ordering::Relaxed);
         return Some((task, context));
@@ -362,8 +506,12 @@ pub(super) fn finish_dispatch() {
 
 pub(super) fn publish_idle() -> bool {
     let state = CPU_SCHED.current();
+    let now = crate::arch::read_ticks();
     let queue = RUN_QUEUES.current().lock();
-    if !queue.is_empty() {
+    let dispatchable = !queue.groups.is_empty()
+        || !queue.deadline.is_empty()
+        || (!rt_throttled(now) && !queue.rt.is_empty());
+    if dispatchable {
         return false;
     }
     // Serialized with target enqueues. A racing enqueue either appears above
@@ -399,11 +547,11 @@ pub(crate) fn schedstat() -> Vec<u8> {
         let state = CPU_SCHED.get(cpu);
         let (queued, fair_floor) = {
             let queue = RUN_QUEUES.get(cpu).lock();
-            (queue.len(), queue.fair.floor())
+            (queue.len(), queue.groups.floor())
         };
         let _ = writeln!(
             snapshot,
-            "cpu{} dispatches={} steals={} ipi_wakes={} migrations={} idle_entries={} queued={} fair_floor={}",
+            "cpu{} dispatches={} steals={} ipi_wakes={} migrations={} idle_entries={} queued={} fair_floor={} rt_used={} rt_quota={} rt_throttled_until={}",
             cpu,
             state.dispatches.load(Ordering::Relaxed),
             state.steals.load(Ordering::Relaxed),
@@ -411,7 +559,10 @@ pub(crate) fn schedstat() -> Vec<u8> {
             state.migrations.load(Ordering::Relaxed),
             state.idle_entries.load(Ordering::Relaxed),
             queued,
-            fair_floor
+            fair_floor,
+            state.rt_runtime_used.load(Ordering::Relaxed),
+            crate::arch::timer_frequency().max(1) * 95 / 100,
+            state.rt_throttled_until.load(Ordering::Relaxed)
         );
     }
     snapshot.into_bytes()
@@ -421,39 +572,122 @@ pub(crate) fn schedstat() -> Vec<u8> {
 /// later wakeup is not placed behind work that ran alone for a long time.
 pub(super) fn advance_fair_floor(vruntime: u64) {
     let mut queue = RUN_QUEUES.current().lock();
-    // Like CFS min_vruntime: the floor tracks the minimum virtual runtime
-    // among runnable entities (the running task and the queued minimum), not
-    // just the running task. Raising it past a queued lower vruntime would
-    // otherwise clamp that task on its next enqueue and destroy its weight share.
-    let target = match queue.fair.min_vruntime() {
-        Some(queued) => vruntime.min(queued),
-        None => vruntime,
-    };
-    queue.fair.advance_floor(target);
+    if let Some(group) = queue.groups.active_group() {
+        queue.groups.advance_task_floor(group, vruntime);
+    }
+}
+
+/// Charge the active group's virtual runtime while its task runs.
+pub(super) fn charge_active_group(delta_ticks: u64) {
+    if delta_ticks != 0 {
+        RUN_QUEUES.current().lock().groups.charge_active(delta_ticks);
+    }
+}
+
+/// Clear the active group when the running task leaves the CPU.
+pub(super) fn clear_active_group() {
+    RUN_QUEUES.current().lock().groups.clear_active();
+}
+
+/// Activate the group of a fair task stolen from another CPU.
+pub(super) fn activate_stolen_group(group: u64, weight: u32, slice_ticks: u64) {
+    RUN_QUEUES.current()
+        .lock()
+        .groups
+        .activate_external(group, weight, slice_ticks);
 }
 
 /// Decide whether the running task should give way to a ready task on this CPU.
 pub(super) fn should_yield(check: &YieldCheck) -> bool {
     let queue = RUN_QUEUES.current().lock();
-    let highest_rt = queue.high_rt_priority();
+    let now = check.now;
+    let highest_deadline = queue.high_deadline_tick();
+    if check.policy == sched::SCHED_DEADLINE {
+        // Earliest-deadline-first preemption among deadline tasks.
+        return highest_deadline.map_or(false, |deadline| deadline < check.deadline_tick);
+    }
+    let throttled = rt_throttled(now);
+    let highest_rt = if throttled { None } else { queue.high_rt_priority() };
+    let slice_expired = now >= check.slice_end_tick;
     if sched::is_rt(check.policy) {
+        if throttled {
+            return true;
+        }
+        if highest_deadline.is_some() {
+            return true;
+        }
         if let Some(priority) = highest_rt {
             if priority > check.priority {
                 return true;
             }
         }
-        return sched::is_rr(check.policy) && check.elapsed >= check.slice as u64;
+        return sched::is_rr(check.policy) && slice_expired;
+    }
+    if highest_deadline.is_some() {
+        return true;
     }
     if highest_rt.is_some() {
         return true;
     }
-    if check.elapsed >= check.slice as u64 {
+    if slice_expired {
         return true;
     }
-    queue
-        .fair
+    // Cross-group preemption: another group has an earlier group deadline.
+    let active_group_deadline = queue.groups.active_deadline();
+    if queue
+        .groups
         .min_eligible_deadline()
+        .map_or(false, |deadline| deadline < active_group_deadline)
+    {
+        return true;
+    }
+    // Within the active group, a queued peer may have an earlier task deadline.
+    queue
+        .groups
+        .min_task_deadline(check.group)
         .map_or(false, |deadline| deadline < check.deadline)
+}
+
+/// RT bandwidth throttling (Linux-like 95% runtime per 1 s per CPU).
+/// Called on each timer tick while an RT task is running.
+pub(super) fn account_rt_tick(now: usize, elapsed_ticks: u64) -> bool {
+    let state = CPU_SCHED.current();
+    let period = crate::arch::timer_frequency().max(1);
+    let end = state.rt_period_end.load(Ordering::Relaxed);
+    if end == 0 || now >= end {
+        state.rt_period_end.store(now.saturating_add(period), Ordering::Relaxed);
+        state.rt_runtime_used.store(0, Ordering::Relaxed);
+        state.rt_throttled_until.store(0, Ordering::Relaxed);
+    }
+    let used = state
+        .rt_runtime_used
+        .fetch_add(elapsed_ticks as usize, Ordering::Relaxed)
+        + elapsed_ticks as usize;
+    let quota = period * 95 / 100;
+    if used >= quota {
+        let end = state.rt_period_end.load(Ordering::Relaxed);
+        state.rt_throttled_until.store(end, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+pub(super) fn rt_throttled(now: usize) -> bool {
+    now < CPU_SCHED.current().rt_throttled_until.load(Ordering::Relaxed)
+}
+
+/// Re-key a queued task after its scheduling attributes changed.
+pub(crate) fn reschedule_task(task: &Arc<TaskControlBlock>) {
+    let mut inner = task.inner_exclusive_access();
+    if inner.exit_code.is_some() || inner.queued_cpu.is_none() {
+        return;
+    }
+    if let Some(removed) = detach_queued(task, &mut inner) {
+        let placement = enqueue_locked(task, &mut inner);
+        drop(inner);
+        drop(removed);
+        notify_enqueue(placement);
+    }
 }
 
 pub(crate) fn clear_wait_tokens(task: &TaskControlBlock) {

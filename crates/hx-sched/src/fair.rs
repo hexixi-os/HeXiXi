@@ -256,6 +256,22 @@ impl<T> VtimeQueue<T> {
         Some((picked, slot.entry))
     }
 
+    /// Largest key among entries matching `pred`, without removing anything.
+    /// Used by a group queue to pick the least urgent matching task across
+    /// several per-group queues.
+    pub fn max_matching_key(&self, mut pred: impl FnMut(&T) -> bool) -> Option<VtimeKey> {
+        self.entries
+            .iter()
+            .filter_map(|(key, slot)| {
+                if pred(slot.entry.value()) {
+                    Some(*key)
+                } else {
+                    None
+                }
+            })
+            .max()
+    }
+
     /// Removes the first entry in key order (`(vruntime, deadline, seq)`) whose
     /// task matches `pred`, scanning linearly.
     ///

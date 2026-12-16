@@ -73,7 +73,16 @@ fn next_timer_interval_ticks() -> usize {
         || crate::task::current_task().is_some()
         || crate::net::has_active_sockets()
     {
-        return freq / TICKS_PER_SEC;
+        let tick_interval = freq / TICKS_PER_SEC;
+        // Sub-tick slices: if the running task's request ends before the
+        // next regular tick, wake at the slice boundary instead.
+        if let Some(slice_end) = crate::task::current_slice_end_tick() {
+            let now = get_time();
+            if slice_end > now {
+                return (slice_end - now).min(tick_interval).max(1);
+            }
+        }
+        return tick_interval;
     }
     let mut earliest_ms = TIMERS
         .lock()
@@ -99,6 +108,20 @@ pub fn set_next_trigger() {
     let deadline = get_time() + next_timer_interval_ticks();
     local_next_trigger().store(deadline, AtomicOrdering::Relaxed);
     set_timer(deadline);
+}
+
+/// Program the local timer no later than `deadline` (absolute raw tick).
+/// Used to wake at a sub-tick scheduling slice boundary.
+pub fn arm_at_tick(deadline: usize) {
+    if deadline == 0 || deadline == usize::MAX {
+        return;
+    }
+    let slot = local_next_trigger();
+    let current = slot.load(AtomicOrdering::Relaxed);
+    if current == 0 || deadline < current {
+        slot.store(deadline, AtomicOrdering::Relaxed);
+        set_timer(deadline);
+    }
 }
 
 pub fn arm_within_ms(max_ms: usize) {

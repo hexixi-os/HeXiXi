@@ -7,7 +7,9 @@ mod sighand;
 mod id;
 mod manager;
 mod process;
+mod groups;
 mod sched;
+mod sched_latency;
 mod processor;
 mod signal;
 mod switch;
@@ -37,10 +39,20 @@ pub use processor::{
 };
 pub use signal::SignalFlags;
 pub(crate) use manager::{has_ready_task, wake_blocked_task};
-pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait};
+pub(crate) use manager::{clear_wait_tokens, interrupt_blocked_wait, reschedule_task};
 pub use task::{TaskControlBlock, TaskStatus};
 pub(crate) use task::SchedAttr;
 pub(crate) use sched::task_snapshot as sched_snapshot;
+pub(crate) use sched_latency::snapshot as sched_latency_snapshot;
+pub(crate) use groups::snapshot as sched_groups_snapshot;
+pub(crate) use groups::{destroy as group_destroy, set_weight as group_set_weight};
+pub(crate) fn group_create(weight: u32) -> hx_abi::SysResult<u64> { groups::create(weight) }
+pub(crate) fn group_join(task: &Arc<TaskControlBlock>, gid: u64) -> hx_abi::SysResult<()> { groups::join(task, gid) }
+pub(crate) fn group_of(task: &TaskControlBlock) -> u64 { groups::group_of(task) }
+pub(crate) fn group_weight(gid: u64) -> u32 { groups::weight(gid) }
+pub(crate) use sched::{
+    admit_inherited_deadline, apply_sched_change, update_deadline_admission,
+};
 pub(crate) use task::TaskControlBlockInner;
 use hx_sync::{PollEvents, WaitQueue as HxWaitQueue};
 
@@ -131,17 +143,80 @@ pub(crate) fn park_current_unless_permitted() -> bool {
 /// fair-queue floor with its progress. Without this a task that ran alone
 /// for seconds would only be charged when it finally yields or is
 /// preempted, leaving a later wakeup unjustly far behind.
-pub(crate) fn account_timer_tick() {
-    let Some(task) = current_task() else { return };
-    let mut inner = task.inner_exclusive_access();
-    if !sched::is_fair(inner.sched.policy) {
-        return;
-    }
+/// Absolute raw tick at which the running task's slice ends, if any.
+pub(crate) fn current_slice_end_tick() -> Option<usize> {
+    let task = current_task()?;
+    let end = task.inner_exclusive_access().sched_slice_end_tick;
+    (end != 0 && end != usize::MAX).then_some(end)
+}
+
+pub(crate) enum TimerTickAction {
+    None,
+    Reschedule,
+    Parked,
+}
+
+pub(crate) fn account_timer_tick() -> TimerTickAction {
+    let Some(task) = current_task() else { return TimerTickAction::None };
     let now = crate::arch::read_ticks();
-    sched::charge_runtime(&mut inner, now as u64);
-    let vruntime = inner.vruntime;
+    let mut inner = task.inner_exclusive_access();
+    match inner.sched.policy {
+        sched::SCHED_DEADLINE => {
+            // Constant Bandwidth Server: charge the running deadline task's
+            // budget; when exhausted, advance its server deadline by a period,
+            // replenish the budget and park it until the new deadline.
+            let elapsed = now.saturating_sub(inner.sched_charge_tick);
+            inner.sched_charge_tick = now;
+            inner.dl_budget_ticks = inner.dl_budget_ticks.saturating_sub(elapsed);
+            if inner.dl_budget_ticks == 0 {
+                let period = inner.dl_period_ticks.max(1);
+                inner.dl_server_deadline_tick =
+                    inner.dl_server_deadline_tick.saturating_add(period);
+                inner.dl_throttled = true;
+                let wake_ms = sched::ticks_to_ms_ceil(inner.dl_server_deadline_tick)
+                    .max(crate::timer::get_time_ms() + 1);
+                drop(inner);
+                park_current_until(wake_ms);
+                return TimerTickAction::Parked;
+            }
+            TimerTickAction::None
+        }
+        sched::SCHED_FIFO | sched::SCHED_RR => {
+            let elapsed = now.saturating_sub(inner.sched_charge_tick) as u64;
+            inner.sched_charge_tick = now;
+            drop(inner);
+            if manager::account_rt_tick(now, elapsed) {
+                TimerTickAction::Reschedule
+            } else {
+                TimerTickAction::None
+            }
+        }
+        _ => {
+            let elapsed = now.saturating_sub(inner.sched_charge_tick) as u64;
+            sched::charge_runtime(&mut inner, now as u64);
+            let vruntime = inner.vruntime;
+            drop(inner);
+            manager::charge_active_group(elapsed);
+            manager::advance_fair_floor(vruntime);
+            TimerTickAction::None
+        }
+    }
+}
+
+/// Park the current task until `wake_ms` (used by SCHED_DEADLINE budget
+/// exhaustion). The timer wakes it through the normal blocked-task path.
+fn park_current_until(wake_ms: usize) {
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    let now = crate::arch::read_ticks();
+    inner.cpu_usage.deschedule(now as u64);
+    inner.task_status = TaskStatus::Blocking;
+    task.wake_permit.store(false, core::sync::atomic::Ordering::SeqCst);
+    let task_cx_ptr = &mut inner.task_cx as *mut TaskContext;
     drop(inner);
-    manager::advance_fair_floor(vruntime);
+    let _ = take_current_task();
+    crate::timer::add_timer(wake_ms, Arc::clone(&task));
+    processor::schedule_with_action(task_cx_ptr, Some(processor::PostSwitch::Parked(task)));
 }
 
 /// Explicit `sched_yield`: forfeit the remainder of the current request so
@@ -149,9 +224,12 @@ pub(crate) fn account_timer_tick() {
 pub(crate) fn yield_current() {
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();
+    let last_charge = inner.sched_charge_tick;
     sched::forfeit_current_slice(&mut inner);
     let vruntime = inner.vruntime;
     drop(inner);
+    let elapsed = crate::arch::read_ticks().saturating_sub(last_charge) as u64;
+    manager::charge_active_group(elapsed);
     // A yield alone must also lift the floor; otherwise a later wakeup is
     // placed behind the forfeited vruntime and gets a long solo-run credit.
     manager::advance_fair_floor(vruntime);
@@ -195,6 +273,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     drop(task.take_fs_context());
     task.inner_exclusive_access().cpu_usage.deschedule(crate::arch::read_ticks() as u64);
     drop(take_current_task());
+    sched::deadline_release(&task);
+    groups::leave(&task);
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
         let notify = (group || tid == 0 && process_inner.legacy_thread_exit)

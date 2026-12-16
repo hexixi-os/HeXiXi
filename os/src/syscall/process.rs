@@ -28,6 +28,57 @@ pub fn sys_exit(exit_code: i32) -> ! {
     panic!("Unreachable in sys_exit!");
 }
 
+fn group_privileged() -> bool {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    inner.euid == 0 || inner.caps[0][0] & (1 << 23) != 0
+}
+
+fn group_target(tid: usize) -> SysResult<Arc<TaskControlBlock>> {
+    if tid == 0 {
+        Ok(current_task().unwrap())
+    } else {
+        tid2task(tid).ok_or(Errno::ESRCH)
+    }
+}
+
+/// Custom scheduler-group control (see `os/src/task/groups.rs`).
+pub fn sys_sched_group(op: usize, a: usize, b: usize) -> SysResult {
+    match op {
+        0 => {
+            if !group_privileged() { return Err(Errno::EPERM); }
+            Ok(crate::task::group_create(a as u32)? as usize)
+        }
+        1 => {
+            if !group_privileged() { return Err(Errno::EPERM); }
+            let task = group_target(a)?;
+            crate::task::group_join(&task, b as u64)?;
+            Ok(0)
+        }
+        2 => {
+            if !group_privileged() { return Err(Errno::EPERM); }
+            crate::task::group_set_weight(a as u64, b as u32)?;
+            Ok(0)
+        }
+        3 => {
+            if !group_privileged() { return Err(Errno::EPERM); }
+            crate::task::group_destroy(a as u64)?;
+            Ok(0)
+        }
+        4 => {
+            let task = group_target(a)?;
+            Ok(crate::task::group_of(&task) as usize)
+        }
+        5 => {
+            if !group_privileged() { return Err(Errno::EPERM); }
+            let task = group_target(a)?;
+            crate::task::group_join(&task, 0)?;
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
 pub fn sys_yield() -> SysResult {
     crate::task::yield_current();
     Ok(0)
@@ -1137,7 +1188,11 @@ fn set_sched(
         return Err(Errno::EPERM);
     }
     next.flags &= SCHED_RESET_ON_FORK | SCHED_DEADLINE_FLAGS;
+    crate::task::update_deadline_admission(target, &next)?;
+    crate::task::apply_sched_change(&mut thread, &next);
     thread.sched = next;
+    drop(thread);
+    crate::task::reschedule_task(target);
     Ok(0)
 }
 

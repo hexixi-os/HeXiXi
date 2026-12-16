@@ -175,6 +175,19 @@ pub struct TaskControlBlockInner {
     pub(crate) sched_dispatch_tick: usize,
     /// Raw timer tick at which virtual runtime was last charged.
     pub(crate) sched_charge_tick: usize,
+    /// Absolute raw tick at which the current scheduling request ends.
+    pub(crate) sched_slice_end_tick: usize,
+    /// Raw tick at which this task last became ready (run-queue latency start).
+    pub(crate) ready_since_tick: usize,
+    /// SCHED_DEADLINE CBS parameters and state, in raw timer ticks.
+    pub(crate) dl_runtime_ticks: usize,
+    pub(crate) dl_deadline_ticks: usize,
+    pub(crate) dl_period_ticks: usize,
+    pub(crate) dl_budget_ticks: usize,
+    pub(crate) dl_server_deadline_tick: usize,
+    pub(crate) dl_initialized: bool,
+    /// Parked because the CBS budget was exhausted; waiting for replenishment.
+    pub(crate) dl_throttled: bool,
     pub(crate) pending_wakeup: bool,
     pub(crate) wait_interruptible: bool,
     pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
@@ -196,6 +209,8 @@ pub struct TaskControlBlockInner {
     pub(crate) user_io_file: Option<Arc<dyn crate::fs::OpenFile>>,
     pub(crate) buffered_io: Option<alloc::boxed::Box<BufferedIo>>,
     pub(crate) comm: [u8; 16],
+    /// CPU scheduling group (0 = root); inherited across fork/clone.
+    pub(crate) sched_group: u64,
     pub(crate) sched: SchedAttr,
 }
 
@@ -281,6 +296,15 @@ impl TaskControlBlock {
                     sched_deadline: 0,
                     sched_dispatch_tick: 0,
                     sched_charge_tick: 0,
+                    sched_slice_end_tick: 0,
+                    ready_since_tick: 0,
+                    dl_runtime_ticks: 0,
+                    dl_deadline_ticks: 0,
+                    dl_period_ticks: 0,
+                    dl_budget_ticks: 0,
+                    dl_server_deadline_tick: 0,
+                    dl_initialized: false,
+                    dl_throttled: false,
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
@@ -301,6 +325,7 @@ impl TaskControlBlock {
                     buffered_io: None,
                     comm: [0; 16],
                     // SCHED_BATCH makes the worker's block I/O Background class.
+                    sched_group: 0,
                     sched: SchedAttr { policy: 3, ..SchedAttr::default() },
                 }, 6, "Task scheduler and signal state"),
         })
@@ -367,6 +392,15 @@ impl TaskControlBlock {
                     sched_deadline: 0,
                     sched_dispatch_tick: 0,
                     sched_charge_tick: 0,
+                    sched_slice_end_tick: 0,
+                    ready_since_tick: 0,
+                    dl_runtime_ticks: 0,
+                    dl_deadline_ticks: 0,
+                    dl_period_ticks: 0,
+                    dl_budget_ticks: 0,
+                    dl_server_deadline_tick: 0,
+                    dl_initialized: false,
+                    dl_throttled: false,
                     pending_wakeup: false,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
@@ -386,6 +420,7 @@ impl TaskControlBlock {
                     user_io_file: None,
                     buffered_io: None,
                     comm: [0; 16],
+                    sched_group: 0,
                     sched: SchedAttr::default(),
                 }, 6, "Task scheduler and signal state"),
         }
