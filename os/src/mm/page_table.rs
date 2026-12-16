@@ -10,6 +10,9 @@ use crate::config::PAGE_SIZE;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering;
 
 pub use hx_mm_types::PTEFlags;
 use hx_mm_types::{GenericPageTable, MapError, PageTableMemory, RawPte, ReclaimedTables, PTE_PER_PAGE};
@@ -57,12 +60,40 @@ impl PageTableMemory for KernelTableMem {
 
 pub struct PageTable(GenericPageTable<CurrentArch, KernelTableMem>);
 
+#[cfg(target_arch = "riscv64")]
+static KERNEL_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
 impl PageTable {
     pub(super) fn try_new() -> Option<Self> {
         let frame = frame_alloc()?;
         let root = frame.ppn;
         let memory = KernelTableMem { frames: vec![frame] };
         Some(Self(GenericPageTable::new(root, memory)))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn publish_kernel_root(&mut self) {
+        // Pin the stack arena's top-level directory even when it has no live stacks.
+        let anchor = VirtAddr::from(crate::config::TRAMPOLINE).floor();
+        assert!(self.try_map(anchor, self.0.root_ppn(), PTEFlags::R));
+        KERNEL_TOKEN.store(self.token(), Ordering::Release);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn kernel_token() -> usize {
+        let token = KERNEL_TOKEN.load(Ordering::Acquire);
+        assert_ne!(token, 0, "kernel root not published");
+        token
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn share_kernel_root(&mut self) {
+        // Kernel root slots are fixed after publication. Stack PTEs below the
+        // pinned directory are shared, and their frames remain owned by KERNEL_SPACE.
+        let src = CurrentArch::token_to_root(Self::kernel_token()).bytes_ptr().cast::<RawPte>();
+        let dst = self.0.root_ppn().bytes_ptr().cast::<RawPte>();
+        let half = PTE_PER_PAGE / 2;
+        unsafe { core::ptr::copy_nonoverlapping(src.add(half), dst.add(half), half) };
     }
 
     /// Create a temporary read-only view for translating user addresses.
@@ -90,6 +121,10 @@ impl PageTable {
 
     pub(super) fn remap(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
         self.0.remap(vpn, ppn, flags).unwrap();
+    }
+
+    pub(super) fn unmap_leaf(&mut self, vpn: VirtPageNum) {
+        self.0.unmap(vpn).unwrap();
     }
 
     /// Unlink empty non-root tables. The caller holds their frames until after the TLB flush.
@@ -146,7 +181,7 @@ fn phys_addr_sane(pa: usize) -> bool {
 
 /// 发现异常页表项时打印一次现场（诊断用），然后调用方退回哑页
 fn dummy_warned() -> bool {
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::AtomicBool;
     static WARNED: AtomicBool = AtomicBool::new(false);
     WARNED.swap(true, Ordering::Relaxed)
 }
@@ -252,7 +287,7 @@ pub fn translated_path(token: usize, ptr: *const u8) -> SysResult<String> {
 }
 
 /// Copy a syscall string before taking subsystem locks. A demand fault may
-/// perform I/O and must wait for transient contention on the process lock.
+/// perform I/O and must wait for transient contention on the address-space lock.
 pub(crate) fn translated_c_bytes(token: usize, ptr: *const u8) -> SysResult<Vec<u8>> {
     const PATH_MAX: usize = 4096;
     let page_table = PageTable::from_token(token);
@@ -336,9 +371,9 @@ fn pin_user_page(token: usize, vpn: VirtPageNum) {
     if let Some(task) = crate::task::current_task() {
         if let Some(process) = task.process.upgrade() {
             let page = {
-                let inner = process.inner_exclusive_access();
-                if inner.memory_set.token() == token {
-                    inner.memory_set.pin_user_page(vpn)
+                let memory = process.memory_exclusive_access();
+                if memory.space.token() == token {
+                    memory.space.pin_user_page(vpn)
                 } else {
                     None
                 }

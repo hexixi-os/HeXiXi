@@ -123,16 +123,15 @@ fn finish_post_switch() {
 pub fn run_tasks() -> ! {
     loop {
         finish_post_switch();
-        super::drain_recycled_tasks();
         if let Some((task, next_task_cx_ptr)) = manager::fetch_task() {
             let process = task.process.upgrade().unwrap();
             // Serialize publication with PTE changes and exec. Both architectures
             // invalidate old translations before the dispatched task enters user mode.
-            let address_space = process.inner_exclusive_access();
+            let address_space = process.memory_exclusive_access();
             let idle_task_cx_ptr = {
                 let mut processor = local_processor().lock();
                 debug_assert!(processor.active_cpus.is_none());
-                processor.set_address_space(Some(address_space.memory_set.active_cpus()));
+                processor.set_address_space(Some(address_space.space.active_cpus()));
                 processor.current = Some(task);
                 processor.scheduler.on_dispatch(crate::arch::read_ticks());
                 processor.get_idle_task_cx_ptr()
@@ -169,13 +168,17 @@ pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
         let mut processor = local_processor().lock();
         // The task is already in the kernel. Clear its bit before teardown or
         // requeue, including the park path that already holds the task lock.
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::activate_kernel_table(crate::mm::kernel_token());
         (processor.current.take(), processor.set_address_space(None))
     };
     drop(old);
     task
 }
 
-pub(super) fn replace_current_address_space(active_cpus: Arc<AtomicUsize>) {
+pub(super) fn replace_current_address_space(active_cpus: Arc<AtomicUsize>, _token: usize) {
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::activate_kernel_table(_token);
     let old = local_processor().lock().set_address_space(Some(active_cpus));
     debug_assert!(old.is_some());
 }
@@ -198,17 +201,6 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
         .unwrap()
         .inner_exclusive_access()
         .get_trap_cx()
-}
-
-#[allow(dead_code)]
-pub fn current_trap_cx_user_va() -> usize {
-    current_task()
-        .unwrap()
-        .inner_exclusive_access()
-        .res
-        .as_ref()
-        .unwrap()
-        .trap_cx_user_va()
 }
 
 pub fn current_kstack_top() -> usize {
@@ -236,9 +228,4 @@ pub(super) fn schedule_with_action(switched_task_cx_ptr: *mut TaskContext, actio
     }
     #[cfg(feature = "lockdep")]
     hx_sync::lockdep::resume(held);
-}
-
-#[allow(dead_code)]
-pub fn schedule(switched_task_cx_ptr: *mut TaskContext) {
-    schedule_with_action(switched_task_cx_ptr, None);
 }

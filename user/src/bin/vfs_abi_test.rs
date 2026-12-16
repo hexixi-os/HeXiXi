@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use core::convert::TryInto;
 use core::sync::atomic::{AtomicU32, Ordering};
 use user_lib::{close, exit, fork, get_monotonic_ms, read, sleep, waitpid, write};
@@ -25,33 +24,8 @@ const EXT4_MAGIC: u64 = 0xef53;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const PROC_MAGIC: u64 = 0x9fa0;
 
-fn syscall6(id: usize, [a0, a1, a2, a3, a4, a5]: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!(
-            "ecall",
-            in("a7") id,
-            inlateout("a0") a0 => result,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            in("a5") a5,
-        );
-        #[cfg(target_arch = "loongarch64")]
-        asm!(
-            "syscall 0",
-            in("$a7") id,
-            inlateout("$a0") a0 => result,
-            in("$a1") a1,
-            in("$a2") a2,
-            in("$a3") a3,
-            in("$a4") a4,
-            in("$a5") a5,
-        );
-    }
-    result
+fn syscall6(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn syscall(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
@@ -75,6 +49,35 @@ fn test_capability_drop() {
     let mut status = 0;
     assert_eq!(waitpid(child as usize, &mut status), child);
     assert_eq!(status, 0);
+}
+
+fn test_vectored_io() {
+    let mut pipe = [0i32; 2];
+    assert_eq!(syscall(59, [pipe.as_mut_ptr() as usize, 0, 0, 0]), 0);
+    let [rx, tx] = pipe.map(|fd| fd as usize);
+    let src = b"abc".as_ptr() as usize;
+    let parts = [[src, 1], [src + 1, 2]];
+    let bad = [[src, 1], [usize::MAX, 1]];
+    let mut bytes = [0u8; 4];
+    let dst = bytes.as_mut_ptr() as usize;
+    let out = [[dst, 2], [dst + 2, 2]];
+    assert_eq!(syscall(66, [tx, bad.as_ptr() as usize, 2, 0]), -14);
+    for id in [66, 75] { // writev, vmsplice
+        assert_eq!(syscall(id, [tx, parts.as_ptr() as usize, 2, 0]), 3);
+        assert_eq!(syscall(65, [rx, out.as_ptr() as usize, 2, 0]), 3);
+        assert_eq!(&bytes, b"abc\0");
+        bytes.fill(0);
+    }
+    assert_eq!(close(rx), 0);
+    assert_eq!(close(tx), 0);
+
+    let fd = open_at(CWD, "/tmp/iov\0", O_CREAT | O_RDWR);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(syscall(70, [fd, parts.as_ptr() as usize, 2, 0]), 3);
+    assert_eq!(syscall(69, [fd, out.as_ptr() as usize, 2, 1]), 2);
+    assert_eq!(&bytes, b"bc\0\0");
+    assert_eq!(close(fd), 0);
 }
 
 fn test_splice_backpressure() {
@@ -698,6 +701,7 @@ fn main() -> i32 {
     test_devices_and_lib_links();
     test_shared_futex();
     test_capability_drop();
+    test_vectored_io();
     test_splice_backpressure();
     test_timerfd_poll();
     test_signalfd_poll();

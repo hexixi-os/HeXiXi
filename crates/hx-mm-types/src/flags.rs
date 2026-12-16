@@ -24,6 +24,8 @@ pub type PTEFlags = PteFlags;
 bitflags! {
     /// Virtual memory area mapping permissions.
     pub struct MapPerm: u8 {
+        // PROT_WRITE without PROT_READ. R is present only for the hardware mapping.
+        const IMPLICIT_READ = 1 << 0;
         const R = 1 << 1;
         const W = 1 << 2;
         const X = 1 << 3;
@@ -37,7 +39,7 @@ pub type MapPermission = MapPerm;
 impl MapPerm {
     #[inline]
     pub const fn to_pte_flags(self) -> PteFlags {
-        PteFlags::from_bits_truncate(self.bits())
+        PteFlags::from_bits_truncate(self.bits() & !Self::IMPLICIT_READ.bits())
     }
 }
 
@@ -83,6 +85,12 @@ pub trait PteCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_read_is_not_a_pte_flag() {
+        let perm = MapPermission::R | MapPermission::W | MapPermission::IMPLICIT_READ;
+        assert_eq!(perm.to_pte_flags(), PteFlags::R | PteFlags::W);
+    }
 
     #[test]
     fn map_perm_matches_pte_flag_positions() {

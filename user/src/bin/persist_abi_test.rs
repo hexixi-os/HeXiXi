@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use core::convert::TryInto;
 use user_lib::{chdir, close, exec, fork, open, read, waitpid, write, OpenFlags};
 
@@ -39,33 +38,8 @@ const ORIGINAL_LEN: usize = 4 * PAGE + 103;
 const SHRUNK_LEN: usize = PAGE + 37;
 const REGROWN_LEN: usize = 3 * PAGE + 123;
 
-fn syscall(id: usize, [a0, a1, a2, a3, a4, a5]: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!(
-            "ecall",
-            in("a7") id,
-            inlateout("a0") a0 => result,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            in("a5") a5,
-        );
-        #[cfg(target_arch = "loongarch64")]
-        asm!(
-            "syscall 0",
-            in("$a7") id,
-            inlateout("$a0") a0 => result,
-            in("$a1") a1,
-            in("$a2") a2,
-            in("$a3") a3,
-            in("$a4") a4,
-            in("$a5") a5,
-        );
-    }
-    result
+fn syscall(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn call(id: usize, [a, b, c, d]: [usize; 4]) -> isize {

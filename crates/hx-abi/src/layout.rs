@@ -193,4 +193,7 @@ pub const MAP_PRIVATE: usize = 2;
 pub const MAP_SHARED_VALIDATE: usize = 3;
 pub const MAP_FIXED: usize = 0x10;
 pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_LOCKED: usize = 0x2000;
+pub const MAP_POPULATE: usize = 0x8000;
+pub const MAP_NONBLOCK: usize = 0x10000;
 pub const MAP_FIXED_NOREPLACE: usize = 0x100000;

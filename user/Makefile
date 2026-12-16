@@ -13,7 +13,7 @@ ifeq ($(TEST), 1)
 endif
 
 oscomp-runner:
-	cargo build --release --target-dir target --bin oscomp_runner
+	cargo rustc --locked --release --target-dir target --bin oscomp_runner -- -C opt-level=s -C strip=symbols
 
 clean:
 	@cargo clean

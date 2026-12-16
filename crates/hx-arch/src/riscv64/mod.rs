@@ -24,7 +24,7 @@ use crate::codec::{
 };
 use crate::traits::{
     ArchCpu, ArchIrqController, ArchMmu, ArchSignalFrame, KernelRegion, KernelRegions,
-    KernelSectionBounds, TrapCause, MAX_CPUS, TRAMPOLINE,
+    KernelSectionBounds, TrapCause, MAX_CPUS,
 };
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -41,11 +41,13 @@ use riscv::register::{
 global_asm!(include_str!("entry.S"));
 #[cfg(feature = "smp")]
 global_asm!(include_str!("smp_entry.S"), max_harts = const smp::MAX_HARTS);
+global_asm!(include_str!("boot_vm.S"));
 global_asm!(include_str!("trap.S"));
 global_asm!(include_str!("switch.S"));
 
 const DEFAULT_CLOCK_FREQ: usize = 12_500_000;
-const VIRT_TEST_ADDR: u64 = 0x10_0000;
+const KERNEL_OFFSET: usize = 0xffff_ffc0_0000_0000;
+const VIRT_TEST_ADDR: usize = 0x10_0000;
 const QEMU_EXIT_SUCCESS: u32 = 0x5555;
 const QEMU_EXIT_FAILURE: u32 = (1 << 16) | 0x3333;
 const VIRTIO_MMIO_BASE: usize = 0x1000_1000;
@@ -133,7 +135,7 @@ impl ArchCpu for CurrentArch {
             QEMU_EXIT_FAILURE
         };
         unsafe {
-            asm!("sw {0}, 0({1})", in(reg) code, in(reg) VIRT_TEST_ADDR);
+            asm!("sw {0}, 0({1})", in(reg) code, in(reg) mmio_address(VIRT_TEST_ADDR));
             loop {
                 asm!("wfi", options(nomem, nostack));
             }
@@ -149,12 +151,17 @@ impl ArchMmu for CurrentArch {
 
     #[inline]
     fn phys_to_virt(pa: PhysAddr) -> VirtAddr {
-        VirtAddr::new_raw(pa.0)
+        VirtAddr::new_raw(KERNEL_OFFSET + pa.0)
+    }
+
+    #[inline]
+    fn kernel_virt_to_phys(va: usize) -> PhysAddr {
+        PhysAddr(va.wrapping_sub(KERNEL_OFFSET))
     }
 
     #[inline]
     fn mmio_phys_to_virt(pa: PhysAddr, _size: usize) -> VirtAddr {
-        VirtAddr::new_raw(pa.0)
+        VirtAddr::new_raw(mmio_address(pa.0))
     }
 
     #[inline]
@@ -169,8 +176,7 @@ impl ArchMmu for CurrentArch {
 
     #[inline]
     fn activate_table(root_ppn: PhysPageNum) {
-        satp::write(Self::root_to_token(root_ppn));
-        Self::flush_tlb_local(None);
+        activate_token(Self::root_to_token(root_ppn));
     }
 
     #[inline]
@@ -200,14 +206,6 @@ impl ArchMmu for CurrentArch {
         unsafe {
             asm!("fence.i");
         }
-    }
-
-    #[inline]
-    fn trampoline_paddr() -> Option<PhysAddr> {
-        extern "C" {
-            fn strampoline();
-        }
-        Some(Self::kernel_virt_to_phys(strampoline as usize))
     }
 
     fn kernel_regions(ram_end: usize) -> KernelRegions {
@@ -250,14 +248,14 @@ impl ArchMmu for CurrentArch {
         regions.push(KernelRegion {
             name: "physical memory",
             start: ekernel as usize,
-            end: ram_end,
+            end: Self::phys_to_virt(PhysAddr(ram_end)).as_raw(),
             perm: MapPerm::R | MapPerm::W,
         });
         for &(name, base, size) in QEMU_MMIO {
             regions.push(KernelRegion {
                 name,
-                start: base,
-                end: base + size,
+                start: mmio_address(base),
+                end: mmio_address(base + size),
                 perm: MapPerm::R | MapPerm::W,
             });
         }
@@ -345,7 +343,16 @@ pub fn boot_info() -> BootInfo {
 }
 
 pub const fn mmio_address(pa: usize) -> usize {
-    pa
+    KERNEL_OFFSET + pa
+}
+
+#[inline]
+fn activate_token(token: usize) {
+    if satp::read().bits() != token {
+        satp::write(token);
+        // User roots use ASID 0. Invalidate old translations when changing roots.
+        CurrentArch::flush_tlb_local(None);
+    }
 }
 
 #[inline(always)]
@@ -388,7 +395,7 @@ pub fn enable_timer_interrupt() {
 }
 
 fn user_status() -> usize {
-    // Return to U mode with FS enabled for eager FP context save and restore.
+    // Return to U mode with FP enabled.
     const SPP: usize = 1 << 8;
     const FS_DIRTY: usize = 3 << 13;
     (sstatus::read().bits() & !SPP) | FS_DIRTY
@@ -428,7 +435,7 @@ pub fn trap_info() -> (TrapCause, usize, usize) {
 
 pub unsafe fn return_to_user(
     context: *mut TrapContext,
-    context_va: usize,
+    _context_va: usize,
     token: usize,
     before_return: fn(),
 ) -> ! {
@@ -437,14 +444,13 @@ pub unsafe fn return_to_user(
         fn __restore();
     }
     (*context).kernel_hart = hart_id();
-    stvec::write(TRAMPOLINE, TrapMode::Direct);
-    let restore_va = __restore as usize - __alltraps as usize + TRAMPOLINE;
+    activate_token(token);
+    stvec::write(__alltraps as usize, TrapMode::Direct);
     before_return();
     asm!(
         "jr {restore_va}",
-        restore_va = in(reg) restore_va,
-        in("a0") context_va,
-        in("a1") token,
+        restore_va = in(reg) __restore as usize,
+        in("a0") context,
         options(noreturn)
     );
 }

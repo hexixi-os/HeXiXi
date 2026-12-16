@@ -57,14 +57,14 @@ impl FutexWord {
 fn resolve_futex_word(token: usize, address: usize, private: bool) -> Option<FutexWord> {
     let vpn = VirtAddr::from(address).floor();
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.memory_set.token() != token {
+    let mut memory = process.memory_exclusive_access();
+    if memory.space.token() != token {
         return None;
     }
-    let frame = match inner.memory_set.pin_present_readable_user_page(address) {
+    let frame = match memory.space.pin_present_readable_user_page(address) {
         Some(frame) => frame,
         None => {
-            drop(inner);
+            drop(memory);
             if crate::mm::fault_process_page(
                 &process,
                 Some(token),
@@ -75,15 +75,15 @@ fn resolve_futex_word(token: usize, address: usize, private: bool) -> Option<Fut
             {
                 return None;
             }
-            inner = process.inner_exclusive_access();
-            if inner.memory_set.token() != token {
+            memory = process.memory_exclusive_access();
+            if memory.space.token() != token {
                 return None;
             }
-            inner.memory_set.pin_present_readable_user_page(address)?
+            memory.space.pin_present_readable_user_page(address)?
         }
     };
     let pa = PhysAddr(PhysAddr::from(frame.ppn).0 | (address % crate::config::PAGE_SIZE));
-    let key = if !private && inner.memory_set.is_shared_at(vpn) {
+    let key = if !private && memory.space.is_shared_at(vpn) {
         Key::Shared { phys: pa.0 }
     } else {
         Key::Private { token, address }

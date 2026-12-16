@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use user_lib::{close, exit, fork, open, read, waitpid, write, OpenFlags};
@@ -111,33 +110,8 @@ struct PollFd {
     revents: i16,
 }
 
-fn syscall6(id: usize, [a0, a1, a2, a3, a4, a5]: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!(
-            "ecall",
-            in("a7") id,
-            inlateout("a0") a0 => result,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            in("a5") a5,
-        );
-        #[cfg(target_arch = "loongarch64")]
-        asm!(
-            "syscall 0",
-            in("$a7") id,
-            inlateout("$a0") a0 => result,
-            in("$a1") a1,
-            in("$a2") a2,
-            in("$a3") a3,
-            in("$a4") a4,
-            in("$a5") a5,
-        );
-    }
-    result
+fn syscall6(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn syscall(id: usize, [a, b, c]: [usize; 3]) -> isize {

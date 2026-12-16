@@ -362,14 +362,14 @@ pub fn remove_from_pid2process(pid: usize) {
 /// Truncate holds the kernel lock and has released its file borrow.
 pub(crate) fn invalidate_file_pages(identity: (u64, u64), first_invalid: usize) {
     for process in PID2PCB.read().values() {
-        process.inner_exclusive_access().memory_set.invalidate_file_pages(identity, first_invalid);
+        process.memory_exclusive_access().space.invalidate_file_pages(identity, first_invalid);
     }
 }
 
 pub(crate) fn has_shared_writable_mapping(identity: (u64, u64)) -> bool {
     for process in PID2PCB.read().values() {
         let inner = process.inner_exclusive_access();
-        if !inner.is_zombie && inner.memory_set.has_shared_writable_mapping(identity) {
+        if !inner.is_zombie && process.memory_exclusive_access().space.has_shared_writable_mapping(identity) {
             return true;
         }
     }
@@ -385,7 +385,7 @@ pub(crate) fn mount_is_busy(root: &Arc<hx_vfs_core::Dentry>, dev: Option<u64>) -
         if inner.cwd.path_from(root).is_some() || inner.root.path_from(root).is_some() {
             return true;
         }
-        if dev.map_or(false, |device| inner.memory_set.has_device_mapping(device)) {
+        if dev.map_or(false, |device| process.memory_exclusive_access().space.has_device_mapping(device)) {
             return true;
         }
         for file in inner.fd_table.iter().flatten() {

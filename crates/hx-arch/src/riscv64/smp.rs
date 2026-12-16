@@ -30,7 +30,8 @@ pub fn boot(configured: usize, kernel_token: usize, secondary_entry: fn(usize) -
     ONLINE.store(local, Ordering::Release);
     for hart in 0..MAX_HARTS {
         if (requested & !local) & (1 << hart) != 0 {
-            sbi::hart_start(hart, _start_secondary as usize, kernel_token)
+            let entry_pa = crate::kernel_virt_to_phys(_start_secondary as usize).0;
+            sbi::hart_start(hart, entry_pa, kernel_token)
                 .unwrap_or_else(|error| panic!("SBI hart_start({}) returned {}", hart, error));
         }
     }

@@ -16,3 +16,5 @@ exclude = ["user", "easy-fs-fuse"]
 
 [profile.release]
 debug = true
+lto = "thin"
+codegen-units = 1

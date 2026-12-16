@@ -4,11 +4,11 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use user_lib::{close, exec, exit, fork, open, read, waitpid, OpenFlags};
 
 const PAGE: usize = 4096;
 const COLD_PAGES: usize = 1024;
+const PRESSURE_PAGES: usize = 20480;
 const HOT_PAGES: usize = 128;
 const ROUNDS: usize = 3;
 
@@ -37,15 +37,8 @@ struct Stats {
     sectors: usize,
 }
 
-fn syscall(number: usize, args: [usize; 3]) -> isize {
-    let result;
-    unsafe {
-        asm!(
-            "ecall", in("a7") number, inlateout("a0") args[0] => result,
-            in("a1") args[1], in("a2") args[2],
-        );
-    }
-    result
+fn syscall(id: usize, args: [usize; 3]) -> isize {
+    unsafe { user_lib::syscall6(id, [args[0], args[1], args[2], 0, 0, 0]) }
 }
 
 fn open_read(path: &str) -> usize {
@@ -135,6 +128,17 @@ fn scan(fd: usize, block: &mut Block, first: usize, count: usize) {
     }
 }
 
+fn cold_stride(fd: usize, block: &mut Block, count: usize) {
+    for index in 0..count {
+        let page = (index * 17) % count;
+        seek_page(fd, page);
+        let value = 0x10000 + page;
+        read_page(fd, block, value);
+        let expected = (value as u32).to_le_bytes();
+        assert!(block.0.chunks_exact(4).all(|word| word == expected));
+    }
+}
+
 fn hot(fd: usize, block: &mut Block, count: usize) {
     for index in 0..count {
         let page = (index * 17) % count;
@@ -161,11 +165,19 @@ fn exercise(scenario: &str, cold: usize, warm: usize, block: &mut Block) -> (usi
     let mut hot_hits = 0;
     let mut hot_misses = 0;
     match scenario {
-        "mixed32" | "mixed128" => {
+        "mixed32" | "mixed128" | "hot_stride" | "pressure" => {
             let count = if scenario == "mixed32" { 32 } else { HOT_PAGES };
+            let rounds = if scenario == "pressure" { 1 } else { ROUNDS };
             hot(warm, block, count);
-            for _ in 0..ROUNDS {
-                scan(cold, block, 0, COLD_PAGES);
+            if scenario == "hot_stride" {
+                hot(warm, block, count);
+            }
+            for _ in 0..rounds {
+                match scenario {
+                    "hot_stride" => cold_stride(cold, block, COLD_PAGES),
+                    "pressure" => cold_stride(cold, block, PRESSURE_PAGES),
+                    _ => scan(cold, block, 0, COLD_PAGES),
+                }
                 let before = snapshot();
                 hot(warm, block, count);
                 let after = snapshot();
@@ -222,6 +234,16 @@ fn main() -> i32 {
     assert!(after.history <= after.capacity * 2);
     assert!(after.refaults - before.refaults <= after.misses - before.misses);
 
+    if matches!(scenario, "hot_stride" | "pressure") {
+        assert!(after.evictions > before.evictions);
+        if scenario == "hot_stride" {
+            assert_eq!(hot_hits + hot_misses, ROUNDS * HOT_PAGES);
+            assert_eq!(hot_hits, ROUNDS * HOT_PAGES);
+        } else {
+            assert_eq!(hot_hits + hot_misses, HOT_PAGES);
+        }
+    }
+
     let monitored = matches!(scenario, "mixed32" | "mixed128" | "revisit");
     let tight_cache = after.capacity < 1024;
     match after.policy {
@@ -258,11 +280,11 @@ fn main() -> i32 {
     }
 
     println!(
-        "page-cache-result scenario={} policy={:?} hits={} misses={} evictions={} bypasses={} refaults={} resident={} pinned={} history={} sectors={} hot_hits={} hot_misses={} us={}",
+        "page-cache-result scenario={} policy={:?} hits={} misses={} evictions={} bypasses={} refaults={} resident={} pinned={} history={} sectors={} hot_hits={} hot_misses={} us={} capacity={} endcap={}",
         scenario, after.policy, after.hits - before.hits, after.misses - before.misses,
         after.evictions - before.evictions, after.bypasses - before.bypasses,
         after.refaults - before.refaults, after.resident, after.pinned, after.history,
-        after.sectors - before.sectors, hot_hits, hot_misses, elapsed,
+        after.sectors - before.sectors, hot_hits, hot_misses, elapsed, before.capacity, after.capacity,
     );
     close(cold);
     close(warm);

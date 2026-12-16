@@ -315,48 +315,56 @@ pub fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: usize) -> SysResult {
     let pages = aligned_size / PAGE_SIZE;
     let proc = current_process();
     let pid = proc.getpid();
-    let mut inner = proc.inner_exclusive_access();
+    let (memory, limit) = proc.memory_for_mapping();
     let range = if addr != 0 {
         let r = VirtPageNum(addr / PAGE_SIZE)..VirtPageNum((addr + aligned_size) / PAGE_SIZE);
-        if shmflg & SHM_REMAP != 0 {
-            if let Err(e) = inner.memory_set.munmap(r.clone()) {
-                return Err(e);
-            }
-        } else if !inner.memory_set.vacant(&r) {
+        if shmflg & SHM_REMAP == 0 && !memory.space.vacant(&r) {
             return Err(Errno::EINVAL); // EINVAL if address in use without SHM_REMAP
         }
         r
     } else {
         const MMAP_BASE: usize = 0x1000_0000;
-        let start = VirtPageNum(inner.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
-        match inner
-            .memory_set
+        let start = VirtPageNum(memory.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
+        match memory
+            .space
             .find_vacant(start, pages)
-            .or_else(|| inner.memory_set.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
+            .or_else(|| memory.space.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
         {
-            Some(r) => {
-                inner.mmap_top = r.end.0 * PAGE_SIZE;
-                r
-            }
+            Some(r) => r,
             None => return Err(Errno::ENOMEM),
         }
     };
     let mapped_va = range.start.0 * PAGE_SIZE;
-    inner
-        .memory_set
-        .insert_vma(range.clone(), perms, VmaBacking::file(backing, 0, true));
+    let mapping = VmaBacking::File { file: backing.clone(), offset: 0, shared: true, sysv: true };
+    let (mut memory, pages) = proc.prepare_mapping(memory, limit, &range, perms, &mapping)?;
+    {
+        let mut table = SHM_TABLE.lock();
+        let seg = table.segments.get_mut(&id).ok_or(Errno::EINVAL)?;
+        if !Arc::ptr_eq(&seg.backing, &backing) {
+            return Err(Errno::EINVAL);
+        }
+        seg.perm.check_perm(&cred, want_perm)?;
+        seg.nattch += 1;
+    }
+    let lock = memory.space.future_lock;
+    if let Err(e) = memory.space.map_new(range.clone(), perms, mapping, pages, shmflg & SHM_REMAP != 0, lock) {
+        shm_detach_id(id, pid);
+        return Err(e);
+    }
+    if addr == 0 {
+        memory.mmap_top = range.end.0 * PAGE_SIZE;
+    }
     {
         let mut table = SHM_TABLE.lock();
         let seg = table.segments.get_mut(&id).unwrap();
-        seg.nattch += 1;
         seg.atime = now_sec();
         seg.lpid = pid as i32;
     }
     if shmflg & SHM_REMAP != 0 {
         // Count the new attachment before detaching any old mapping of the same segment.
-        inner.forget_shm_range(&range, pid);
+        memory.forget_shm_range(&range, pid);
     }
-    inner.shm_attachments.push(ShmAttachment {
+    memory.shm_attachments.push(ShmAttachment {
         id,
         base: mapped_va,
         ranges: vec![range],
@@ -371,13 +379,13 @@ pub fn sys_shmdt(shmaddr: usize) -> SysResult {
     let proc = current_process();
     let pid = proc.getpid();
     let found = {
-        let mut inner = proc.inner_exclusive_access();
-        let Some(pos) = inner.shm_attachments.iter().rposition(|attachment| attachment.base == shmaddr) else {
+        let mut memory = proc.memory_exclusive_access();
+        let Some(pos) = memory.shm_attachments.iter().rposition(|attachment| attachment.base == shmaddr) else {
             return Err(Errno::EINVAL);
         };
-        let attachment = inner.shm_attachments.remove(pos);
+        let attachment = memory.shm_attachments.remove(pos);
         for range in attachment.ranges {
-            if let Err(error) = inner.memory_set.munmap(range) {
+            if let Err(error) = memory.space.munmap(range) {
                 return Err(error);
             }
         }

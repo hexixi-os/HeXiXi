@@ -1,8 +1,8 @@
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
-use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use hx_abi::{AtFlags, Errno, Rusage, SysInfo, Timespec, Timeval, UtsName, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_LOCKED, MAP_NONBLOCK, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::config::{PAGE_SIZE, USER_STACK_SIZE};
-use crate::mm::{MapPermission, VirtPageNum, VmaBacking, USER_END};
+use crate::mm::{LockMode, MapPermission, VirtPageNum, VmaBacking, USER_END};
 use core::ops::Range;
 use crate::fs::{open_dentry_executable, Executable};
 use crate::mm::{
@@ -316,7 +316,7 @@ pub fn sys_waitid(
         } else {
             None
         };
-        let token = inner.get_user_token();
+        let token = process.get_user_token();
         drop(inner);
         if let Some((idx, found_pid, cuid, code, status, exited)) = event {
             if infop != 0 {
@@ -430,7 +430,7 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32, options: usize) -> SysRe
         } else {
             None
         };
-        let token = inner.get_user_token();
+        let token = process.get_user_token();
         drop(inner); // Copyout may fault in a page through the calling PCB.
         if let Some((idx, found_pid, status, exited)) = event {
             if !exit_code_ptr.is_null() && try_write_user(token, exit_code_ptr, status).is_none() {
@@ -767,27 +767,32 @@ pub fn sys_gettimeofday(tv: *mut u8, tz: *mut u8) -> SysResult {
 /// brk(214): grow or shrink the anonymous heap without overlapping another mapping.
 pub fn sys_brk(addr: usize) -> SysResult {
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let old = inner.brk;
-    if addr == 0 || addr < inner.brk_base || addr >= USER_END {
+    let (mut memory, limit) = process.memory_for_mapping();
+    let old = memory.brk;
+    if addr == 0 || addr < memory.brk_base || addr >= USER_END {
         return Ok(old as usize);
     }
     let old_end = VirtPageNum((old + PAGE_SIZE - 1) / PAGE_SIZE);
     let new_end = VirtPageNum((addr + PAGE_SIZE - 1) / PAGE_SIZE);
     if new_end > old_end {
         let range = old_end..new_end;
-        if !inner.memory_set.vacant(&range) {
+        if !memory.space.vacant(&range) {
             return Ok(old as usize);
         }
-        inner.memory_set.insert_vma(
-            range,
-            MapPermission::U | MapPermission::R | MapPermission::W,
-            VmaBacking::Anonymous,
-        );
-    } else if new_end < old_end && inner.memory_set.munmap(new_end..old_end).is_err() {
+        let perms = MapPermission::U | MapPermission::R | MapPermission::W;
+        let backing = VmaBacking::Anonymous;
+        let Ok((mut guard, pages)) = process.prepare_mapping(memory, limit, &range, perms, &backing) else {
+            return Ok(process.memory_exclusive_access().brk);
+        };
+        let lock = guard.space.future_lock;
+        if guard.brk != old || guard.space.map_new(range, perms, backing, pages, false, lock).is_err() {
+            return Ok(guard.brk);
+        }
+        memory = guard;
+    } else if new_end < old_end && memory.space.munmap(new_end..old_end).is_err() {
         return Ok(old as usize);
     }
-    inner.brk = addr;
+    memory.brk = addr;
     Ok(addr as usize)
 }
 
@@ -834,59 +839,70 @@ pub fn sys_mmap(
     }
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let backing = if flags & MAP_ANONYMOUS != 0 {
-        VmaBacking::anonymous(shared)
+    let locked = flags & MAP_LOCKED != 0;
+    let (backing, memory, limit) = if flags & MAP_ANONYMOUS != 0 {
+        let (memory, limit) = if locked {
+            let inner = process.inner_exclusive_access();
+            (process.memory_exclusive_access(), inner.memlock_limit())
+        } else {
+            process.memory_for_mapping()
+        };
+        (VmaBacking::anonymous(shared), memory, limit)
     } else {
+        let inner = process.inner_exclusive_access();
         let file = match inner.fd_table.get(fd).and_then(|file| file.as_ref()) {
             Some(file) => file.clone(),
             None => return Err(Errno::EBADF),
         };
+        drop(inner);
         if !file.readable() {
             return Err(Errno::EACCES);
         }
-        if crate::fs::is_zero_device(file.as_ref()) {
+        let backing = if crate::fs::is_zero_device(file.as_ref()) {
             VmaBacking::anonymous(shared)
         } else {
             if crate::fs::mapping_size(file.as_ref()).is_none() {
                 return Err(Errno::ENODEV);
             }
-            VmaBacking::file(file, offset, shared)
+            VmaBacking::file(file.clone(), offset, shared)
+        };
+        if !backing.allows(permissions) {
+            return Err(Errno::EACCES);
         }
+        let inner = process.inner_exclusive_access();
+        if !inner.fd_table.get(fd).and_then(Option::as_ref).map_or(false, |f| Arc::ptr_eq(f, &file)) {
+            return Err(Errno::EBADF);
+        }
+        (backing, process.memory_exclusive_access(), inner.memlock_limit())
     };
-    if !backing.allows(permissions) {
-        return Err(Errno::EACCES);
-    }
+    let mut advance_top = false;
+    let replace = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == MAP_FIXED;
     let range = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         let range = match page_range(addr, size) {
             Some(range) if addr >= PAGE_SIZE => range,
             _ => return Err(Errno::EINVAL),
         };
-        if flags & MAP_FIXED_NOREPLACE != 0 {
-            if !inner.memory_set.vacant(&range) {
-                return Err(Errno::EEXIST);
-            }
-        } else if let Err(error) = inner.unmap(range.clone(), process.getpid()) {
-            return Err(error);
+        if !replace && !memory.space.vacant(&range) {
+            return Err(Errno::EEXIST);
         }
         range
     } else {
         const MMAP_BASE: usize = 0x1000_0000;
         let hint = addr & !(PAGE_SIZE - 1);
         if let Some(range) = page_range(hint, size)
-            .filter(|range| hint >= PAGE_SIZE && inner.memory_set.vacant(range))
+            .filter(|range| hint >= PAGE_SIZE && memory.space.vacant(range))
         {
             range
         } else {
             let pages = size / PAGE_SIZE;
-            let start = VirtPageNum(inner.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
-            match inner
-                .memory_set
+            let start = VirtPageNum(memory.mmap_top.max(MMAP_BASE) / PAGE_SIZE);
+            match memory
+                .space
                 .find_vacant(start, pages)
-                .or_else(|| inner.memory_set.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
+                .or_else(|| memory.space.find_vacant(VirtPageNum(MMAP_BASE / PAGE_SIZE), pages))
             {
                 Some(range) => {
-                    inner.mmap_top = range.end.0 * PAGE_SIZE;
+                    advance_top = true;
                     range
                 }
                 None => return Err(Errno::ENOMEM),
@@ -894,7 +910,47 @@ pub fn sys_mmap(
         }
     };
     let start = range.start.0 * PAGE_SIZE;
-    inner.memory_set.insert_vma(range, permissions, backing);
+    let mut lock = memory.space.future_lock;
+    let (mut memory, pages) = if locked {
+        if limit == Some(0) {
+            return Err(Errno::EPERM);
+        }
+        memory.space.check_locked_mapping(&range, limit)?;
+        if lock == LockMode::Unlocked {
+            lock = LockMode::Eager;
+        }
+        (memory, Vec::new())
+    } else {
+        process.prepare_mapping(memory, limit, &range, permissions, &backing)?
+    };
+    let populate = flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE;
+    let prefault_after_map = match lock {
+        LockMode::Unlocked => populate,
+        LockMode::Eager => locked, // FUTURE alone already populated in prepare_mapping.
+        LockMode::OnFault => false,
+    };
+    let prefault = (prefault_after_map && permissions.intersects(MapPermission::R | MapPermission::X))
+        .then(|| backing.clone());
+    memory.space.map_new(range.clone(), permissions, backing, pages, replace, lock)?;
+    if replace {
+        memory.forget_shm_range(&range, process.getpid());
+    }
+    if advance_top {
+        memory.mmap_top = range.end.0 * PAGE_SIZE;
+    }
+    // Once mapped, MAP_POPULATE and MAP_LOCKED prefault only on a best-effort basis.
+    if let Some(backing) = prefault {
+        let version = memory.space.mapping_version();
+        drop(memory);
+        let access = if populate && !shared && permissions.contains(MapPermission::W) {
+            MapPermission::W
+        } else if permissions.contains(MapPermission::R) {
+            MapPermission::R
+        } else {
+            MapPermission::X
+        };
+        let _ = crate::mm::populate_ranges(&process, version, [(range, backing, access)]);
+    }
     Ok(start as usize)
 }
 
@@ -905,11 +961,11 @@ pub fn sys_munmap(addr: usize, len: usize) -> SysResult {
         None => return Err(Errno::EINVAL),
     };
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    match inner.unmap(range.clone(), process.getpid()) {
+    let mut memory = process.memory_exclusive_access();
+    match memory.unmap(range.clone(), process.getpid()) {
         Ok(()) => {
-            if inner.mmap_top == range.end.0 * PAGE_SIZE {
-                inner.mmap_top = (range.start.0 * PAGE_SIZE).max(MMAP_BASE);
+            if memory.mmap_top == range.end.0 * PAGE_SIZE {
+                memory.mmap_top = (range.start.0 * PAGE_SIZE).max(MMAP_BASE);
             }
             Ok(0)
         }
@@ -975,26 +1031,47 @@ pub fn sys_mremap(
     };
 
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
+    let inner = process.inner_exclusive_access();
+    let mut limit = inner.memlock_limit();
+    let mut memory = process.memory_exclusive_access();
+    drop(inner);
     let source = old_range.start..old_range.end.max(VirtPageNum(old_range.start.0 + 1));
-    if inner.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
+    if memory.shm_attachments.iter().any(|attachment| attachment.overlaps(&source)) {
         return Err(Errno::EINVAL); // SysV attachments retain their shmat address for shmdt.
     }
+    let may_move = flags & MREMAP_MAYMOVE != 0;
+    let old_pages = aligned_old / PAGE_SIZE;
+    let mut pages = Vec::new();
+    if new_pages > old_pages {
+        if let Some(backing) = memory.space.remap_population(&old_range, new_pages, fixed_dest, may_move, limit)? {
+            let version = memory.space.mapping_version();
+            drop(memory);
+            pages = backing.populate(new_pages - old_pages)?;
+            let inner = process.inner_exclusive_access();
+            limit = inner.memlock_limit();
+            memory = process.memory_exclusive_access();
+            if memory.space.mapping_version() != version {
+                return Err(Errno::EAGAIN);
+            }
+        }
+    }
     let mmap_base = VirtPageNum(MMAP_BASE / PAGE_SIZE);
-    match inner.memory_set.mremap(
+    match memory.space.mremap(
         old_range,
         new_pages,
         fixed_dest,
-        flags & MREMAP_MAYMOVE != 0,
+        may_move,
         mmap_base,
+        limit,
+        pages,
     ) {
         Ok(start) => {
             if let Some(dest) = fixed_dest {
-                inner.forget_shm_range(&(dest..VirtPageNum(dest.0 + new_pages)), process.getpid());
+                memory.forget_shm_range(&(dest..VirtPageNum(dest.0 + new_pages)), process.getpid());
             }
             let end_va = (start.0 + new_pages) * PAGE_SIZE;
-            if end_va > inner.mmap_top {
-                inner.mmap_top = end_va;
+            if end_va > memory.mmap_top {
+                memory.mmap_top = end_va;
             }
             Ok((start.0 * PAGE_SIZE) as usize)
         }
@@ -1018,10 +1095,10 @@ pub fn sys_msync(addr: usize, len: usize, flags: usize) -> SysResult {
     };
     let files = {
         let process = current_process();
-        let inner = process.inner_exclusive_access();
-        inner.memory_set.check_user_range(&range, MapPermission::empty())?;
+        let memory = process.memory_exclusive_access();
+        memory.space.check_user_range(&range, MapPermission::empty())?;
         if flags & MS_SYNC != 0 && range.start < range.end {
-            inner.memory_set.mapped_file_ranges(&range)
+            memory.space.mapped_file_ranges(&range)
         } else {
             Vec::new()
         }
@@ -1558,6 +1635,9 @@ fn prot_to_perm(prot: usize) -> Option<MapPermission> {
     }
     if prot & PROT_WRITE != 0 {
         permissions |= MapPermission::W;
+        if prot & PROT_READ == 0 {
+            permissions |= MapPermission::IMPLICIT_READ;
+        }
     }
     if prot & PROT_EXEC != 0 {
         permissions |= MapPermission::X;
@@ -1580,16 +1660,18 @@ pub fn sys_mprotect(addr: usize, len: usize, prot: usize) -> SysResult {
         _ => return Err(Errno::EINVAL),
     };
     let process = current_process();
-    let result = process.inner_exclusive_access().memory_set.mprotect(range, permissions);
+    let result = process.memory_exclusive_access().space.mprotect(range, permissions);
     result.map(|_| 0)
 }
 
 pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     const MADV_REMOVE: i32 = 9;
+    const MADV_POPULATE_READ: i32 = 22;
+    const MADV_POPULATE_WRITE: i32 = 23;
     if addr % PAGE_SIZE != 0 {
         return Err(Errno::EINVAL);
     }
-    if !matches!(advice, 0..=4 | 8..=11 | 14..=21) {
+    if !matches!(advice, 0..=4 | 8..=11 | 14..=21 | MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
         return Err(Errno::EINVAL);
     }
     if len == 0 {
@@ -1599,12 +1681,16 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     addr.checked_add(size).ok_or(Errno::EINVAL)?;
     let range = page_range(addr, size).ok_or(Errno::ENOMEM)?;
     let process = current_process();
+    if matches!(advice, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
+        let access = if advice == MADV_POPULATE_READ { MapPermission::R } else { MapPermission::W };
+        return crate::mm::populate_advice(&process, range, access).map(|_| 0);
+    }
     if advice == MADV_REMOVE {
         let (files, covered) = {
-            let inner = process.inner_exclusive_access();
-            inner.memory_set.check_remove_mappings(&range)?;
-            let covered = inner.memory_set.check_user_range(&range, MapPermission::U);
-            (inner.memory_set.mapped_file_ranges(&range), covered)
+            let memory = process.memory_exclusive_access();
+            memory.space.check_remove_mappings(&range)?;
+            let covered = memory.space.check_user_range(&range, MapPermission::U);
+            (memory.space.mapped_file_ranges(&range), covered)
         };
         // The filesystem may block or take its own locks. Pin the files, then release the VMA lock.
         for (file, offset, length) in files {
@@ -1612,36 +1698,35 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
         }
         return covered.map(|()| 0);
     }
-    let result = process.inner_exclusive_access().memory_set.madvise(range, advice);
+    let result = process.memory_exclusive_access().space.madvise(range, advice);
     result.map(|_| 0)
 }
 
-pub fn sys_capget(hdrp: *mut u32, datap: *mut u32) -> SysResult {
+fn read_cap_header(token: usize, hdrp: *mut u32, probe_null_datap: bool) -> SysResult<Option<(usize, i32)>> {
     const CAP_V1: u32 = 0x1998_0330;
     const CAP_V2: u32 = 0x2007_1026;
     const CAP_V3: u32 = 0x2008_0522;
     if hdrp.is_null() {
         return Err(Errno::EFAULT);
     }
-    let token = current_user_token();
-    let Some(version) = try_read_user(token, hdrp as *const u32) else {
-        return Err(Errno::EFAULT);
-    };
-    let Some(pid_ptr) = (hdrp as usize).checked_add(4) else {
-        return Err(Errno::EFAULT);
-    };
-    let Some(pid) = try_read_user(token, pid_ptr as *const i32) else {
-        return Err(Errno::EFAULT);
-    };
+    let version = try_read_user(token, hdrp as *const u32).ok_or(Errno::EFAULT)?;
+    let pid_ptr = (hdrp as usize).checked_add(4).ok_or(Errno::EFAULT)?;
+    let pid = try_read_user(token, pid_ptr as *const i32).ok_or(Errno::EFAULT)?;
     let words = match version {
         CAP_V1 => 1usize,
         CAP_V2 | CAP_V3 => 2usize,
         _ => {
-            if try_write_user(token, hdrp, CAP_V3).is_none() {
-                return Err(Errno::EFAULT);
-            }
-            return if datap.is_null() { Ok(0) } else { Err(Errno::EINVAL) };
+            try_write_user(token, hdrp, CAP_V3).ok_or(Errno::EFAULT)?;
+            return if probe_null_datap { Ok(None) } else { Err(Errno::EINVAL) };
         }
+    };
+    Ok(Some((words, pid)))
+}
+
+pub fn sys_capget(hdrp: *mut u32, datap: *mut u32) -> SysResult {
+    let token = current_user_token();
+    let Some((words, pid)) = read_cap_header(token, hdrp, datap.is_null())? else {
+        return Ok(0);
     };
     if pid < 0 {
         return Err(Errno::EINVAL);
@@ -1665,44 +1750,16 @@ pub fn sys_capget(hdrp: *mut u32, datap: *mut u32) -> SysResult {
     }
     for w in 0..words {
         for (slot, val) in caps[w].into_iter().enumerate() {
-            let Some(off) = (datap as usize).checked_add((w * 3 + slot) * 4) else {
-                return Err(Errno::EFAULT);
-            };
-            if try_write_user(token, off as *mut u32, val).is_none() {
-                return Err(Errno::EFAULT);
-            }
+            let off = (datap as usize).checked_add((w * 3 + slot) * 4).ok_or(Errno::EFAULT)?;
+            try_write_user(token, off as *mut u32, val).ok_or(Errno::EFAULT)?;
         }
     }
     Ok(0)
 }
 
 pub fn sys_capset(hdrp: *mut u32, datap: *const u32) -> SysResult {
-    const CAP_V1: u32 = 0x1998_0330;
-    const CAP_V2: u32 = 0x2007_1026;
-    const CAP_V3: u32 = 0x2008_0522;
-    if hdrp.is_null() {
-        return Err(Errno::EFAULT);
-    }
     let token = current_user_token();
-    let Some(version) = try_read_user(token, hdrp as *const u32) else {
-        return Err(Errno::EFAULT);
-    };
-    let Some(pid_ptr) = (hdrp as usize).checked_add(4) else {
-        return Err(Errno::EFAULT);
-    };
-    let Some(pid) = try_read_user(token, pid_ptr as *const i32) else {
-        return Err(Errno::EFAULT);
-    };
-    let words = match version {
-        CAP_V1 => 1usize,
-        CAP_V2 | CAP_V3 => 2usize,
-        _ => {
-            if try_write_user(token, hdrp, CAP_V3).is_none() {
-                return Err(Errno::EFAULT);
-            }
-            return Err(Errno::EINVAL);
-        }
-    };
+    let (words, pid) = read_cap_header(token, hdrp, false)?.unwrap();
     if datap.is_null() {
         return Err(Errno::EFAULT);
     }
@@ -1714,13 +1771,8 @@ pub fn sys_capset(hdrp: *mut u32, datap: *const u32) -> SysResult {
     let mut next = [[0u32; 3]; 2];
     for w in 0..words {
         for slot in 0..3 {
-            let Some(off) = (datap as usize).checked_add((w * 3 + slot) * 4) else {
-                return Err(Errno::EFAULT);
-            };
-            let Some(val) = try_read_user(token, off as *const u32) else {
-                return Err(Errno::EFAULT);
-            };
-            next[w][slot] = val;
+            let off = (datap as usize).checked_add((w * 3 + slot) * 4).ok_or(Errno::EFAULT)?;
+            next[w][slot] = try_read_user(token, off as *const u32).ok_or(Errno::EFAULT)?;
         }
     }
     let proc = current_process();
@@ -2002,8 +2054,8 @@ pub fn sys_mincore(addr: usize, len: usize, vec: *mut u8) -> SysResult {
     let range = VirtPageNum(addr / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     let out = {
         let proc = current_process();
-        let inner = proc.inner_exclusive_access();
-        match inner.memory_set.mincore_vec(range) {
+        let memory = proc.memory_exclusive_access();
+        match memory.space.mincore_vec(range) {
             Ok(v) => v,
             Err(e) => return Err(e),
         }
@@ -2033,22 +2085,18 @@ pub fn sys_mlock2(addr: usize, len: usize, flags: u32) -> SysResult {
         return Err(Errno::ENOMEM);
     }
     let proc = current_process();
-    let inner = proc.inner_exclusive_access();
-    if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 {
-        let limit = inner.resource_limits[8][0]; // RLIMIT_MEMLOCK
-        if limit == 0 {
-            return Err(Errno::EPERM); // EPERM
-        }
-        if end - start > limit {
-            return Err(Errno::ENOMEM); // ENOMEM
-        }
-    }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
-    drop(inner);
     if flags & 1 == 0 {
+        {
+            let inner = proc.inner_exclusive_access();
+            proc.memory_exclusive_access().space.check_mlock(&range, inner.memlock_limit())?;
+        }
         crate::mm::populate_process_range(&proc, range.clone())?;
     }
-    proc.inner_exclusive_access().memory_set.set_vma_lock(range, true)?;
+    // Permissions, limits and mappings may have changed while faulting pages in.
+    let inner = proc.inner_exclusive_access();
+    let lock = if flags == 0 { LockMode::Eager } else { LockMode::OnFault };
+    proc.memory_exclusive_access().space.set_user_lock(range, lock, inner.memlock_limit())?;
     Ok(0)
 }
 
@@ -2068,21 +2116,51 @@ pub fn sys_munlock(addr: usize, len: usize) -> SysResult {
     }
     let range = VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE);
     current_process()
-        .inner_exclusive_access()
-        .memory_set
-        .set_vma_lock(range, false)
+        .memory_exclusive_access()
+        .space
+        .set_user_lock(range, LockMode::Unlocked, None)
         .map(|_| 0)
 }
 
 pub fn sys_mlockall(flags: u32) -> SysResult {
-    if flags == 0 || flags & !7 != 0 || flags == 4 {
+    if flags & 3 == 0 || flags & !7 != 0 {
         return Err(Errno::EINVAL);
     }
     let proc = current_process();
-    let inner = proc.inner_exclusive_access();
-    if inner.euid != 0 && (inner.caps[0][0] & (1 << 14)) == 0 && inner.resource_limits[8][0] == 0 {
+    let current = flags & 1 != 0;
+    let mode = if flags & 4 == 0 { LockMode::Eager } else { LockMode::OnFault };
+    let mut inner = proc.inner_exclusive_access();
+    let mut memory = proc.memory_exclusive_access();
+    if inner.memlock_limit() == Some(0) {
         return Err(Errno::EPERM);
     }
+    if current {
+        memory.space.check_mlockall(inner.memlock_limit())?;
+        let zeros = memory.space.zero_page_count();
+        let mut private = Vec::new();
+        if mode == LockMode::Eager || zeros != 0 {
+            let version = memory.space.mapping_version();
+            drop(memory);
+            drop(inner);
+            if mode == LockMode::Eager {
+                crate::mm::populate_current(&proc, version)?;
+            }
+            private = VmaBacking::Anonymous.populate(zeros)?;
+            inner = proc.inner_exclusive_access();
+            memory = proc.memory_exclusive_access();
+            if memory.space.mapping_version() != version {
+                return Err(Errno::EAGAIN);
+            }
+            memory.space.check_mlockall(inner.memlock_limit())?;
+        }
+        memory.space.lock_current(mode, private)?;
+    }
+    memory.space.future_lock = if flags & 2 != 0 { mode } else { LockMode::Unlocked };
+    Ok(0)
+}
+
+pub fn sys_munlockall() -> SysResult {
+    current_process().memory_exclusive_access().space.unlock_all();
     Ok(0)
 }
 

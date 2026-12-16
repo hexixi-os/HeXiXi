@@ -78,6 +78,19 @@ make kernel-la                   # 单核评测内核（ELF 格式 kernel-la）
 make kernel-la SMP=1             # 多核评测内核（IOCSR Mailbox/IPI + EIOINTC）
 ```
 
+### 评测镜像与调试符号
+
+Release profile 默认启用 `lto = "thin"` 与 `codegen-units = 1`；评测构建用 `cargo rustc` 在链接时对内嵌 `oscomp_runner` 开启 `-C opt-level=s` 并去掉 `oscomp_runner` 和 `kernel-la` 的符号与调试信息。`kernel-rv` 仍是裸二进制，带符号的 RV64 内核保存在 `target/riscv64gc-unknown-none-elf/release/os`。
+
+普通 `cargo build --release` 保留调试信息。调试 LA64 时，先执行 `make kernel-la` 准备 runner，再用相同的内核特性构建带符号的 ELF。以下命令对应单核默认配置，多核时给 `--features` 补上 `smp`。
+
+```bash
+(cd os && RUSTC_BOOTSTRAP=1 cargo +1.98.1 build --locked --release \
+  --target loongarch64-unknown-none-softfloat --features oscomp_runner)
+```
+
+调试时加载 `target/loongarch64-unknown-none-softfloat/release/os`。再次执行 `make kernel-la` 会重新生成去符号的版本。
+
 ## 3. 运行 easy-fs `usertests`
 
 教学程序与评测 runner 从 ELF 初始栈读取参数。升级内核时请重新构建教学程序和 easy-fs 镜像。内核直启的 `initproc` 使用教学启动栈，经 `execve` 启动的程序会收到 ELF 加载器使用的 auxv 条目。

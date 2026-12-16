@@ -564,7 +564,7 @@ fn dispatch(syscall_id: usize, args: [usize; 6]) -> SysResult {
         SYSCALL_MLOCK2 => sys_mlock2(args[0], args[1], args[2] as u32),
         SYSCALL_MUNLOCK => sys_munlock(args[0], args[1]),
         SYSCALL_MLOCKALL => sys_mlockall(args[0] as u32),
-        SYSCALL_MUNLOCKALL => Ok(0),
+        SYSCALL_MUNLOCKALL => sys_munlockall(),
         SYSCALL_GET_TIME => sys_gettimeofday(args[0] as *mut u8, args[1] as *mut u8),
         SYSCALL_BRK => sys_brk(args[0]),
         SYSCALL_MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),

@@ -1129,7 +1129,7 @@ pub(crate) fn mapping_page(
     inode: &dyn Inode,
     offset: usize,
     shared: bool,
-) -> Option<Arc<FrameTracker>> {
+) -> Option<SysResult<Arc<FrameTracker>>> {
     let inode = inode.as_any().downcast_ref::<OverlayInode>()?;
     if inode.pinned.is_some() {
         return None;
@@ -1138,7 +1138,7 @@ pub(crate) fn mapping_page(
     if offset % PAGE_SIZE != 0 || offset >= data.lock().len() {
         return None;
     }
-    super::load_page(&data, offset, shared)
+    Some(super::load_page(&data, offset, shared).ok_or(Errno::ENOMEM))
 }
 
 pub(crate) fn supports_mapped_writes(inode: &dyn Inode) -> bool {

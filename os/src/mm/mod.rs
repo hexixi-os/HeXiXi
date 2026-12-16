@@ -1,4 +1,5 @@
 mod address;
+mod buddy;
 mod elf;
 mod frame_allocator;
 mod heap_allocator;
@@ -17,11 +18,13 @@ pub(crate) use frame_allocator::{
     frame_alloc_charged, free_frame_count, total_frame_count, watermarks,
 };
 #[allow(unused_imports)]
-pub use frame_allocator::frame_dealloc;
+pub use frame_allocator::{alloc_pages, alloc_pages_exact, frame_dealloc, FrameRange};
 pub use frame_allocator::{frame_alloc, ram_end, set_ram_end, FrameTracker};
-pub(crate) use memory_set::{fault_process_page, populate_process_range};
+pub(crate) use memory_set::{fault_process_page, populate_advice, populate_current, populate_process_range, populate_ranges};
 pub use memory_set::{handle_user_page_fault, kernel_token, remap_test, MemorySet, KERNEL_SPACE};
 pub use hx_mm_types::MapPermission;
+pub(crate) use vma::LockMode;
+pub(crate) use resident::ResidentPage;
 pub use vma::{PageFault, VmaBacking, USER_END};
 use page_table::PTEFlags;
 pub(crate) use page_table::{
@@ -37,4 +40,7 @@ pub fn init() {
     heap_allocator::init_heap();
     frame_allocator::init_frame_allocator();
     KERNEL_SPACE.lock().activate();
+    if cfg!(feature = "shared_zero_page") {
+        resident::init_zero_page();
+    }
 }

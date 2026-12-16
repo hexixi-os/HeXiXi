@@ -48,7 +48,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 回归项 | 命令 |
 |---|---|
-| 基座与 EasyFS 宿主单元测试（55 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
+| 基座与 EasyFS 宿主单元测试（57 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
 | `hx-sync` Lockdep 宿主单元测试（22 项） | `cargo test -p hx-sync --features lockdep` |
 | EXT4 区间读取、可写持久化与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
 | 双架构 2/4/8 核并发压测 | `bash tools/oscomp/test_smp_scale.sh all "$HOME/oscomp-work/smp-scale"` |
@@ -58,12 +58,37 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 | VFS、挂载、设备与共享 `futex`（双架构） | `bash tools/oscomp/test_vfs_abi.sh <riscv64\|loongarch64> /tmp/hexixi-vfs.log` |
 | IPv4 TCP/UDP、epoll 与 VirtIO 网络（双架构） | `bash tools/oscomp/test_net_abi.sh [--virtio] <riscv64\|loongarch64\|all>` |
 | EasyFS 持久化数据盘（双架构） | `bash tools/oscomp/test_persistent_fs.sh <riscv64\|loongarch64\|all> /tmp/hexixi-persist` |
-| basic ABI / `mmap` / 按需 ELF / CoW / Overlay | `bash tools/oscomp/test_{basic_abi,mmap_vma,elf_demand,fork_cow,overlay_fs}.sh` |
+| basic ABI / 按需 ELF / Overlay | `bash tools/oscomp/test_{basic_abi,elf_demand,overlay_fs}.sh` |
+| 双架构 mmap / VMA | `ARCH=loongarch64 bash tools/oscomp/test_mmap_vma.sh [log]` |
+| 双架构 fork CoW / OOM 回滚 | `ARCH=loongarch64 FORK_BENCH_ONLY=0 bash tools/oscomp/test_fork_cow.sh [log]` |
 | 页缓存策略对照 | `bash tools/oscomp/test_page_cache_policy.sh <scenario> <log>` |
 | RISC-V64 双核 SMP | `make all SMP=1 && KERNEL="$PWD/kernel-rv" bash tools/oscomp/test_smp.sh /tmp/hexixi-smp.log` |
 | Pipe 等待队列 | `tools/oscomp/test_pipe_wait.sh`（默认 RV64 双核，单核用 `QEMU_SMP=1`，LoongArch64 用 `ARCH=loongarch64`） |
 | LoongArch64 启动与 `clone` | `make kernel-la && bash tools/oscomp/test_loongarch_boot.sh /tmp/hexixi-la.log` |
 | 动态 ELF / pthread（需先准备 fixture） | `bash tools/oscomp/test_{elf_dynamic,pthread_abi}.sh <fixture-root> <log>` |
+
+### 双架构 mmap 与 fork 回归
+
+在 Linux 仓库根目录运行。`ARCH` 默认为 `riscv64`，也可设为 `loongarch64`；未知架构在构建前报错。两个脚本都用单核和独立 EXT4 盘。省略日志参数时分别写入 `$WORK/mmap-vma.log`、`$WORK/fork-cow.log`。跨架构运行请指定不同文件：
+
+```bash
+out=$(mktemp -d)
+for arch in riscv64 loongarch64; do
+  ARCH="$arch" bash tools/oscomp/test_mmap_vma.sh "$out/$arch-mmap.log" || exit 1
+  ARCH="$arch" FORK_BENCH_ONLY=0 bash tools/oscomp/test_fork_cow.sh "$out/$arch-cow.log" || exit 1
+done
+```
+
+`QEMU_MEM` 默认 256 MiB，只有 RV64 fork 用 128 MiB。`QEMU_TIMEOUT` 默认 30 秒，超时即失败。完整回归检查客机架构、线程退出清零、测试成功标记和正常关机。`FORK_BENCH_ONLY=1` 只跑 40 MiB 驻留集的 fork → exec，不能代替隔离和 OOM 回归。
+
+`KERNEL` 指定预编译内核，`USER_BIN_DIR` 指定同架构的 `oscomp_runner` 和本版测试程序所在目录。可分别指定，同时指定则跳过两项构建。例如，复用上一步的 LA64 产物：
+
+```bash
+target=loongarch64-unknown-none-softfloat
+ARCH=loongarch64 KERNEL="$PWD/target/$target/release/os" \
+  USER_BIN_DIR="$PWD/user/target/$target/release" FORK_BENCH_ONLY=0 \
+  bash tools/oscomp/test_fork_cow.sh "$out/prebuilt-loongarch64-cow.log"
+```
 
 ### 构建动态 ELF / pthread 测试 fixture
 

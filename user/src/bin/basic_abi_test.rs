@@ -17,14 +17,8 @@ const O_TRUNC: usize = 0o1000;
 const O_RDWR: usize = 2;
 const CROSS_PAGE: usize = 1024 * 1024;
 
-fn syscall(number: usize, args: [usize; 4]) -> isize {
-    let result;
-    unsafe {
-        asm!("ecall", in("a7") number, inlateout("a0") args[0] => result,
-            in("a1") args[1], in("a2") args[2], in("a3") args[3],
-            in("a4") 0usize, in("a5") 0usize);
-    }
-    result
+fn syscall(id: usize, args: [usize; 4]) -> isize {
+    unsafe { user_lib::syscall6(id, [args[0], args[1], args[2], args[3], 0, 0]) }
 }
 
 fn openat(dir: isize, path: &str, flags: usize) -> isize {

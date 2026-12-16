@@ -27,7 +27,7 @@ pub use manager::{add_task, remove_task, pid2process, remove_from_pid2process, t
 #[allow(unused_imports)]
 pub use processor::{
     current_kstack_top, current_process, current_slice_elapsed, current_task, current_trap_cx,
-    current_trap_cx_user_va, current_user_token, run_tasks, schedule, take_current_task,
+    current_user_token, run_tasks, take_current_task,
 };
 pub use signal::SignalFlags;
 pub(crate) use manager::{has_ready_task, wake_blocked_task};
@@ -114,7 +114,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         (inner.res.as_ref().unwrap().tid, inner.clear_child_tid, inner.robust_list != 0)
     };
     if has_robust || clear_child_tid != 0 {
-        let token = process.inner_exclusive_access().memory_set.token();
+        let token = process.get_user_token();
         if has_robust {
             crate::syscall::futex::exit_robust_list(&task, token);
         }
@@ -131,14 +131,17 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             && process_inner.group_exit.is_none();
         if notify {
             process_inner.group_exit = Some((exit_code, wait_status));
+            process.group_exited.store(true, core::sync::atomic::Ordering::Release);
         }
+        let mut memory = process.memory_exclusive_access();
         let mut task_inner = task.inner_exclusive_access();
         task_inner.exit_code = Some(exit_code);
         task_inner.pending_signals = 0;
         task_inner.signal_info.clear();
         if let Some(res) = task_inner.res.as_mut() {
-            res.release_mappings(&mut process_inner.memory_set);
+            res.release_mappings(&mut memory.space);
         }
+        drop(memory);
         task_inner.buffered_io = None;
         task_inner.user_io_frames.clear();
         let file = task_inner.user_io_file.take();
@@ -261,9 +264,12 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         process_inner.children.clear();
         process_inner.cmdline = None;
         // deallocate other data in user space i.e. program code/data section
-        process_inner.memory_set.recycle_data_pages();
+        let old_shm = {
+            let mut memory = process.memory_exclusive_access();
+            memory.space.recycle_data_pages();
+            core::mem::take(&mut memory.shm_attachments)
+        };
         let old_fds = core::mem::take(&mut process_inner.fd_table);
-        let old_shm = core::mem::take(&mut process_inner.shm_attachments);
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);
@@ -344,83 +350,14 @@ pub fn current_has_handler(signo: usize) -> bool {
         .map_or(false, |action| action.handler > 1)
 }
 
-/// 给当前进程置“待投递信号”位（用于 SIGSEGV handler 投递）
-#[allow(dead_code)]
-pub fn current_set_pending(signo: usize) -> bool {
-    if (1..=64).contains(&signo) {
-        crate::syscall::signal::queue_current(signo);
-        true
-    } else {
-        false
-    }
-}
-
 pub fn check_signals_of_current() -> Option<(i32, &'static str)> {
     let process = current_process();
     let process_inner = process.inner_exclusive_access();
     process_inner.signals.check_error()
 }
 
-#[allow(dead_code)]
-pub fn current_add_signal(signal: SignalFlags) {
-    let process = current_process();
-    let mut process_inner = process.inner_exclusive_access();
-    process_inner.signals |= signal;
-}
-
 pub fn remove_inactive_task(task: Arc<TaskControlBlock>) {
     crate::syscall::futex::remove_task(&task);
     remove_task(Arc::clone(&task));
     remove_timer(Arc::clone(&task));
-}
-
-static HAS_RECYCLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-lazy_static! {
-    /// 已退出线程的 TCB 延迟回收（不能在自己的内核栈上析构）
-    static ref RECYCLE_QUEUE: crate::sync::IrqSpinLock<Vec<Arc<TaskControlBlock>>> =
-        crate::sync::IrqSpinLock::new_leveled(Vec::new(), 6, "Task recycle queue");
-}
-
-#[allow(dead_code)]
-pub fn recycle_task(task: Arc<TaskControlBlock>) {
-    RECYCLE_QUEUE.lock().push(task);
-    HAS_RECYCLED.store(true, core::sync::atomic::Ordering::Release);
-}
-
-/// 在“别的内核栈”上真正析构已退出线程的 TCB。
-/// 析构会 unmap 它的内核栈，所以绝不能析构正在运行的那个任务（那等于拆自己的梯子）。
-/// 调用点：trap_handler 入口（此时 sp 属于即将运行的任务，不是队列里的任何 TCB）。
-pub fn drain_recycled_tasks() {
-    if !HAS_RECYCLED.load(core::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let cur = current_task();
-    let tasks: Vec<Arc<TaskControlBlock>> = {
-        let mut q = RECYCLE_QUEUE.lock();
-        HAS_RECYCLED.store(false, core::sync::atomic::Ordering::Release);
-        if q.is_empty() {
-            return;
-        }
-        core::mem::take(&mut *q)
-    };
-    let mut requeue: Vec<Arc<TaskControlBlock>> = Vec::new();
-    for t in tasks {
-        let is_current = match &cur {
-            Some(c) => Arc::ptr_eq(c, &t),
-            None => false,
-        };
-        if is_current {
-            requeue.push(t);
-        } else {
-            drop(t);
-        }
-    }
-    if !requeue.is_empty() {
-        let mut q = RECYCLE_QUEUE.lock();
-        for t in requeue {
-            q.push(t);
-        }
-        HAS_RECYCLED.store(true, core::sync::atomic::Ordering::Release);
-    }
 }

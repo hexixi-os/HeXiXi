@@ -13,6 +13,9 @@ DISASM ?= -x
 TEST ?=
 
 FEATURES :=
+ifeq ($(SHARED_ZERO_PAGE),1)
+FEATURES += shared_zero_page
+endif
 ifeq ($(LOCKDEP),1)
 FEATURES += lockdep
 endif

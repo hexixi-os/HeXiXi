@@ -394,6 +394,28 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reclaim_unlinks_each_empty_table_once() {
+        let (mem, root) = MockMem::new(4);
+        let mut pt = GenericPageTable::<Sv39MockCodec, _>::new(root, mem);
+        let first = VirtPageNum(0);
+        let last = VirtPageNum(PTE_PER_PAGE - 1);
+        let next = VirtPageNum(PTE_PER_PAGE);
+        for vpn in [first, last, next] {
+            pt.map(vpn, PhysPageNum(0x90000), PteFlags::R).unwrap();
+        }
+
+        pt.unmap(first).unwrap();
+        assert!(pt.reclaim_empty_path(first).is_empty());
+        pt.unmap(last).unwrap();
+        assert_eq!(pt.reclaim_empty_path(last).len(), 1);
+        assert!(pt.reclaim_empty_path(last).is_empty());
+        assert!(pt.translate(next).is_some());
+        pt.unmap(next).unwrap();
+        assert_eq!(pt.reclaim_empty_path(next).len(), 2);
+        assert!(pt.reclaim_empty_path(next).is_empty());
+    }
+
+    #[test]
     fn oom_during_branch_allocation_rolls_back_cleanly() {
         // Budget = 2: 1 for root, 1 for middle, 0 left for leaf -> must roll back middle.
         let (mem, root) = MockMem::new(2);

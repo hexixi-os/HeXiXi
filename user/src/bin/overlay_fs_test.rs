@@ -6,7 +6,6 @@ extern crate user_lib;
 extern crate alloc;
 
 use alloc::string::String;
-use core::arch::asm;
 use user_lib::{close, exec, exit, fork, read, write};
 
 const PAGE: usize = 4096;
@@ -20,14 +19,8 @@ const APPEND: usize = 0o2000;
 const DIRECTORY: usize = 0o200000;
 const TMPFILE: usize = 0o20000000 | DIRECTORY;
 
-fn call(number: usize, args: [usize; 6]) -> isize {
-    let result;
-    unsafe {
-        asm!("ecall", in("a7") number, inlateout("a0") args[0] => result,
-             in("a1") args[1], in("a2") args[2], in("a3") args[3],
-             in("a4") args[4], in("a5") args[5]);
-    }
-    result
+fn call(id: usize, args: [usize; 6]) -> isize {
+    unsafe { user_lib::syscall6(id, args) }
 }
 
 fn open_at(dir: usize, name: &str, flags: usize) -> isize {

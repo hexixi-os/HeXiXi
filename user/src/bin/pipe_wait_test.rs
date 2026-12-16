@@ -4,7 +4,6 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 use user_lib::{
     close, exec, exit, fork, get_time, kill, open, pipe, read, sleep, thread_create, waitpid,
@@ -17,17 +16,8 @@ const EPIPE: isize = -32;
 static ALARM_HANDLED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn syscall(number: usize, [a0, a1, a2, a3]: [usize; 4]) -> isize {
-    let result;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!("ecall", in("a7") number, inlateout("a0") a0 => result,
-            in("a1") a1, in("a2") a2, in("a3") a3);
-        #[cfg(target_arch = "loongarch64")]
-        asm!("syscall 0", in("$a7") number, inlateout("$a0") a0 => result,
-            in("$a1") a1, in("$a2") a2, in("$a3") a3);
-    }
-    result
+fn syscall(id: usize, args: [usize; 4]) -> isize {
+    unsafe { user_lib::syscall6(id, [args[0], args[1], args[2], args[3], 0, 0]) }
 }
 
 fn set_handler(signal: usize, handler: usize) {

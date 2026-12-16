@@ -34,29 +34,28 @@ const SYSCALL_CONDVAR_CREATE: usize = 1030;
 const SYSCALL_CONDVAR_SIGNAL: usize = 1031;
 const SYSCALL_CONDVAR_WAIT: usize = 1032;
 
-fn syscall4(id: usize, args: [usize; 4]) -> isize {
-    let mut ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        asm!(
-            "ecall",
-            inlateout("x10") args[0] => ret,
-            in("x11") args[1],
-            in("x12") args[2],
-            in("x13") args[3],
-            in("x17") id
-        );
-        #[cfg(target_arch = "loongarch64")]
-        asm!(
-            "syscall 0",
-            inlateout("$a0") args[0] => ret,
-            in("$a1") args[1],
-            in("$a2") args[2],
-            in("$a3") args[3],
-            in("$a7") id
-        );
-    }
+/// # Safety
+/// The caller must satisfy the syscall's memory and register requirements.
+#[inline]
+pub unsafe fn syscall6(id: usize, args: [usize; 6]) -> isize {
+    let ret;
+    #[cfg(target_arch = "riscv64")]
+    asm!(
+        "ecall", in("a7") id, inlateout("a0") args[0] => ret,
+        in("a1") args[1], in("a2") args[2], in("a3") args[3],
+        in("a4") args[4], in("a5") args[5],
+    );
+    #[cfg(target_arch = "loongarch64")]
+    asm!(
+        "syscall 0", in("$a7") id, inlateout("$a0") args[0] => ret,
+        in("$a1") args[1], in("$a2") args[2], in("$a3") args[3],
+        in("$a4") args[4], in("$a5") args[5],
+    );
     ret
+}
+
+fn syscall4(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
+    unsafe { syscall6(id, [a, b, c, d, 0, 0]) }
 }
 
 fn syscall(id: usize, args: [usize; 3]) -> isize {
