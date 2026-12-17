@@ -138,6 +138,64 @@ fn scoped_ino(id: usize, thread: bool, local: u32) -> u64 {
     (((id as u64 + 1) * 2 + u64::from(thread)) << LOCAL_BITS) | u64::from(local)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tunable {
+    RtRuntimeUs,
+    RtPeriodUs,
+    LatencyStats,
+}
+
+fn tunable(path: &str) -> Option<Tunable> {
+    match path {
+        "proc/sys/kernel/sched_rt_runtime_us" => Some(Tunable::RtRuntimeUs),
+        "proc/sys/kernel/sched_rt_period_us" => Some(Tunable::RtPeriodUs),
+        "proc/sys/kernel/sched_latency_stats" => Some(Tunable::LatencyStats),
+        _ => None,
+    }
+}
+
+fn tunable_read(kind: Tunable) -> Vec<u8> {
+    let text = match kind {
+        Tunable::RtRuntimeUs => alloc::format!("{}\n", crate::task::rt_runtime_us()),
+        Tunable::RtPeriodUs => alloc::format!("{}\n", crate::task::rt_period_us()),
+        Tunable::LatencyStats => alloc::format!(
+            "{}\n",
+            usize::from(crate::task::sched_latency_enabled())
+        ),
+    };
+    text.into_bytes()
+}
+
+fn current_privileged() -> bool {
+    let process = crate::task::current_process();
+    let inner = process.inner_exclusive_access();
+    inner.euid == 0 || inner.caps[0][0] & (1 << 23) != 0
+}
+
+fn tunable_write(kind: Tunable, buf: &[u8]) -> SysResult<usize> {
+    if !current_privileged() {
+        return Err(Errno::EPERM);
+    }
+    let text = core::str::from_utf8(buf).map_err(|_| Errno::EINVAL)?;
+    let value: i64 = text.trim().parse().map_err(|_| Errno::EINVAL)?;
+    match kind {
+        Tunable::RtRuntimeUs => crate::task::set_rt_runtime_us(value)?,
+        Tunable::RtPeriodUs => {
+            if value < 0 {
+                return Err(Errno::EINVAL);
+            }
+            crate::task::set_rt_period_us(value as u64)?;
+        }
+        Tunable::LatencyStats => {
+            if value != 0 && value != 1 {
+                return Err(Errno::EINVAL);
+            }
+            crate::task::set_sched_latency_enabled(value == 1);
+        }
+    }
+    Ok(buf.len())
+}
+
 impl ProcInode {
     fn child_ino(&self, name: &str, local: u32) -> u64 {
         if self.path == "proc" {
@@ -256,6 +314,7 @@ impl Inode for ProcInode {
         let perm = match self.kind {
             FileType::Directory => 0o555,
             FileType::Symlink => 0o777,
+            _ if tunable(&self.path).is_some() => 0o644,
             _ => 0o444,
         };
         let mut meta = InodeMeta::new(self.ino, self.dev, self.kind, perm);
@@ -417,6 +476,24 @@ impl Inode for ProcInode {
         Ok(count)
     }
 
+    fn write_at(&self, offset: usize, buf: &[u8]) -> SysResult<usize> {
+        let Some(kind) = tunable(&self.path) else {
+            return Err(Errno::EROFS);
+        };
+        if offset != 0 {
+            return Err(Errno::EINVAL);
+        }
+        tunable_write(kind, buf)
+    }
+
+    fn truncate(&self, new_size: usize) -> SysResult<()> {
+        if tunable(&self.path).is_some() && new_size == 0 {
+            Ok(())
+        } else {
+            Err(Errno::EROFS)
+        }
+    }
+
     fn open(
         self: Arc<Self>,
         dentry: Option<Arc<Dentry>>,
@@ -434,6 +511,11 @@ impl Inode for ProcInode {
         }
         if self.kind == FileType::Symlink {
             return Err(Errno::ELOOP);
+        }
+        if tunable(&self.path).is_some() {
+            // Tunable sysctl files must stay live so writes reach the kernel;
+            // they are not snapshot copies like read-only proc files.
+            return open_regular(self, dentry, flags);
         }
         if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
             return Err(Errno::EROFS);
@@ -612,6 +694,9 @@ pub(super) fn symlink_target(path: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
+    if let Some(kind) = tunable(path) {
+        return Some(tunable_read(kind));
+    }
     if let Some(val) = sysctl_value(path) {
         return Some(Vec::from(val.as_bytes()));
     }
@@ -766,6 +851,9 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
                 (String::from("ngroups_max"), 215, 1),
                 (String::from("overflowuid"), 216, 1),
                 (String::from("overflowgid"), 217, 1),
+                (String::from("sched_rt_runtime_us"), 218, 1),
+                (String::from("sched_rt_period_us"), 219, 1),
+                (String::from("sched_latency_stats"), 220, 1),
             ]);
         }
         "proc/sys/fs" => {

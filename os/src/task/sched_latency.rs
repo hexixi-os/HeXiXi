@@ -9,7 +9,7 @@
 
 use crate::fs::qos::IoClass;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 
 const CLASSES: usize = 3;
@@ -41,6 +41,17 @@ lazy_static! {
     static ref LATENCY: LatencyStats = LatencyStats::new();
 }
 
+/// Histogram collection switch (`/proc/sys/kernel/sched_latency_stats`).
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
 fn class_index(class: IoClass) -> usize {
     match class {
         IoClass::Background => 0,
@@ -64,7 +75,7 @@ fn ticks_to_ns(ticks: u64) -> u64 {
 
 /// Record that a task of `class` waited `wait_ticks` raw ticks in a run queue.
 pub(crate) fn record_wait(wait_ticks: usize, class: IoClass) {
-    if wait_ticks == 0 {
+    if wait_ticks == 0 || !enabled() {
         return;
     }
     let ns = ticks_to_ns(wait_ticks as u64);

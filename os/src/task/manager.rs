@@ -6,7 +6,7 @@ use super::{
 use crate::sync::{IrqSpinLock, PerCpu, RwSpinLock};
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
 use hx_sched::{select_cpu, GroupQueue, QueueEntry};
 use lazy_static::*;
@@ -160,6 +160,69 @@ struct CpuSched {
     rt_period_end: AtomicUsize,
     /// While now < this tick, RT tasks are throttled on this CPU.
     rt_throttled_until: AtomicUsize,
+}
+
+/// RT bandwidth tuning in microseconds (`/proc/sys/kernel/sched_rt_*`).
+/// runtime -1 disables throttling; 0 throttles RT immediately; default 95% of 1s.
+static RT_RUNTIME_US: AtomicI64 = AtomicI64::new(950_000);
+static RT_PERIOD_US: AtomicI64 = AtomicI64::new(1_000_000);
+
+pub(crate) fn rt_runtime_us() -> i64 {
+    RT_RUNTIME_US.load(Ordering::Relaxed)
+}
+
+/// Drop any active RT throttle so a tunable change takes effect immediately.
+fn clear_rt_throttle() {
+    let online = crate::arch::online_hart_mask();
+    for cpu in 0..crate::sync::MAX_CPUS {
+        if online & (1 << cpu) != 0 {
+            CPU_SCHED.get(cpu).rt_throttled_until.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn rt_period_us() -> u64 {
+    RT_PERIOD_US.load(Ordering::Relaxed).max(1) as u64
+}
+
+pub(crate) fn set_rt_runtime_us(value: i64) -> SysResult<()> {
+    if value < -1 {
+        return Err(Errno::EINVAL);
+    }
+    if value >= 0 && value as u64 > rt_period_us() {
+        return Err(Errno::EINVAL);
+    }
+    RT_RUNTIME_US.store(value, Ordering::Relaxed);
+    clear_rt_throttle();
+    Ok(())
+}
+
+pub(crate) fn set_rt_period_us(value: u64) -> SysResult<()> {
+    if !(1_000..=1_000_000_000).contains(&value) {
+        return Err(Errno::EINVAL);
+    }
+    let runtime = rt_runtime_us();
+    if runtime >= 0 && runtime as u64 > value {
+        return Err(Errno::EINVAL);
+    }
+    RT_PERIOD_US.store(value as i64, Ordering::Relaxed);
+    clear_rt_throttle();
+    Ok(())
+}
+
+/// RT runtime quota in raw timer ticks for the current period.
+pub(crate) fn rt_quota_ticks() -> usize {
+    let runtime = rt_runtime_us();
+    if runtime < 0 {
+        return usize::MAX;
+    }
+    let freq = crate::arch::timer_frequency().max(1) as u128;
+    ((runtime as u64 as u128 * freq + 999_999) / 1_000_000).min(usize::MAX as u128) as usize
+}
+
+fn rt_period_ticks() -> usize {
+    let freq = crate::arch::timer_frequency().max(1) as u128;
+    ((rt_period_us() as u128 * freq + 999_999) / 1_000_000).max(1) as usize
 }
 
 lazy_static! {
@@ -561,7 +624,7 @@ pub(crate) fn schedstat() -> Vec<u8> {
             queued,
             fair_floor,
             state.rt_runtime_used.load(Ordering::Relaxed),
-            crate::arch::timer_frequency().max(1) * 95 / 100,
+            rt_quota_ticks(),
             state.rt_throttled_until.load(Ordering::Relaxed)
         );
     }
@@ -652,7 +715,7 @@ pub(super) fn should_yield(check: &YieldCheck) -> bool {
 /// Called on each timer tick while an RT task is running.
 pub(super) fn account_rt_tick(now: usize, elapsed_ticks: u64) -> bool {
     let state = CPU_SCHED.current();
-    let period = crate::arch::timer_frequency().max(1);
+    let period = rt_period_ticks();
     let end = state.rt_period_end.load(Ordering::Relaxed);
     if end == 0 || now >= end {
         state.rt_period_end.store(now.saturating_add(period), Ordering::Relaxed);
@@ -663,7 +726,10 @@ pub(super) fn account_rt_tick(now: usize, elapsed_ticks: u64) -> bool {
         .rt_runtime_used
         .fetch_add(elapsed_ticks as usize, Ordering::Relaxed)
         + elapsed_ticks as usize;
-    let quota = period * 95 / 100;
+    let quota = rt_quota_ticks();
+    if quota == usize::MAX {
+        return false;
+    }
     if used >= quota {
         let end = state.rt_period_end.load(Ordering::Relaxed);
         state.rt_throttled_until.store(end, Ordering::Relaxed);
@@ -673,6 +739,9 @@ pub(super) fn account_rt_tick(now: usize, elapsed_ticks: u64) -> bool {
 }
 
 pub(super) fn rt_throttled(now: usize) -> bool {
+    if rt_runtime_us() < 0 {
+        return false;
+    }
     now < CPU_SCHED.current().rt_throttled_until.load(Ordering::Relaxed)
 }
 

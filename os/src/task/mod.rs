@@ -44,6 +44,10 @@ pub use task::{TaskControlBlock, TaskStatus};
 pub(crate) use task::SchedAttr;
 pub(crate) use sched::task_snapshot as sched_snapshot;
 pub(crate) use sched_latency::snapshot as sched_latency_snapshot;
+pub(crate) use sched_latency::{enabled as sched_latency_enabled, set_enabled as set_sched_latency_enabled};
+pub(crate) use manager::{
+    rt_period_us, rt_runtime_us, set_rt_period_us, set_rt_runtime_us,
+};
 pub(crate) use groups::snapshot as sched_groups_snapshot;
 pub(crate) use groups::{destroy as group_destroy, set_weight as group_set_weight};
 pub(crate) fn group_create(weight: u32) -> hx_abi::SysResult<u64> { groups::create(weight) }

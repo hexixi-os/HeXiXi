@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <sched.h>
 #include <stdint.h>
@@ -112,6 +113,29 @@ static unsigned long long parse_value(const char *buf, const char *key)
 	return end == p ? ULLONG_MAX : value;
 }
 
+static int write_proc(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -1;
+	ssize_t written = write(fd, text, strlen(text));
+	int saved = errno;
+	close(fd);
+	if (written != (ssize_t)strlen(text)) {
+		errno = written < 0 ? saved : EIO;
+		return -1;
+	}
+	return 0;
+}
+
+static unsigned long long proc_number(const char *path, const char *key)
+{
+	char buf[4096];
+	if (read_proc(path, buf, sizeof(buf)) == 0)
+		return ULLONG_MAX;
+	return parse_value(buf, key);
+}
+
 static int online_cpus(void)
 {
 	char buf[4096];
@@ -210,7 +234,8 @@ static void test_cbs(void)
 	       normal_delta, dl_delta, cpus);
 }
 
-static void test_rt_throttle(void)
+static void rt_phase(long milliseconds, unsigned long long *spin_out,
+		     unsigned long long *child_out)
 {
 	shared->stop = 0;
 	pid_t child = spawn_spinner(0);
@@ -224,15 +249,99 @@ static void test_rt_throttle(void)
 		for (int i = 0; i < 4096; ++i)
 			spin++;
 		check(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "rt clock loop");
-	} while (elapsed_ns(start, now) < 1500000000LL);
-	unsigned long long child_delta = shared->count[0] - child_before;
+	} while (elapsed_ns(start, now) < milliseconds * 1000000LL);
+	*child_out = shared->count[0] - child_before;
+	*spin_out = spin;
 	check(set_attr(0, 0, 0, 0, 0, 0, 0, 0, 0, 64) == 0, "reset self normal");
 	shared->stop = 1;
 	wait_children(&child, 1);
 	shared->stop = 0;
+}
+
+static void rt_starve_phase(long milliseconds, unsigned long long *spin_out,
+			    unsigned long long *child_out)
+{
+	shared->stop = 0;
+	check(set_attr(0, 1, 10, 0, 0, 0, 0, 0, 0, 64) == 0, "self SCHED_FIFO before fork");
+	pid_t child = fork();
+	check(child >= 0, "fork starved spinner");
+	if (child == 0)
+		spinner(0);
+	unsigned long long before = shared->count[0];
+	struct timespec start, now;
+	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "starve clock start");
+	unsigned long long spin = 0;
+	do {
+		for (int i = 0; i < 4096; ++i)
+			spin++;
+		check(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "starve clock loop");
+	} while (elapsed_ns(start, now) < milliseconds * 1000000LL);
+	*child_out = shared->count[0] - before;
+	*spin_out = spin;
+	check(set_attr(0, 0, 0, 0, 0, 0, 0, 0, 0, 64) == 0, "reset self normal");
+	shared->stop = 1;
+	wait_children(&child, 1);
+	shared->stop = 0;
+}
+
+static void test_rt_throttle(void)
+{
+	unsigned long long spin = 0, child_delta = 0;
+	rt_phase(1500, &spin, &child_delta);
 	check(child_delta > 0, "fair child ran during RT throttling");
 	check(child_delta * 4 < spin, "RT throttling still leaves most CPU to RT");
 	printf("sched-advanced rt-throttle ok (rt=%llu fair=%llu)\n", spin, child_delta);
+}
+
+static void test_rt_tunables(void)
+{
+	check(proc_number("/proc/sys/kernel/sched_rt_runtime_us", "") == 950000,
+	      "default rt runtime");
+	check(proc_number("/proc/sys/kernel/sched_rt_period_us", "") == 1000000,
+	      "default rt period");
+
+	errno = 0;
+	check(write_proc("/proc/sys/kernel/sched_rt_runtime_us", "2000000") == -1 &&
+		      errno == EINVAL,
+	      "runtime above period rejected");
+	errno = 0;
+	check(write_proc("/proc/sys/kernel/sched_rt_period_us", "0") == -1 && errno == EINVAL,
+	      "zero period rejected");
+	check(proc_number("/proc/sys/kernel/sched_rt_runtime_us", "") == 950000,
+	      "rejected write leaves runtime unchanged");
+	check(proc_number("/proc/sys/kernel/sched_rt_period_us", "") == 1000000,
+	      "rejected write leaves period unchanged");
+
+	check(write_proc("/proc/sys/kernel/sched_rt_runtime_us", "-1\n") == 0,
+	      "disable rt throttling");
+	check(proc_number("/proc/sys/kernel/sched_rt_runtime_us", "") ==
+		      (unsigned long long)-1,
+	      "runtime -1 readable");
+	unsigned long long spin = 0, starved = 0, child_delta = 0;
+	rt_starve_phase(500, &spin, &starved);
+	check(starved * 100 < spin, "runtime -1 lets RT starve fair tasks");
+
+	check(write_proc("/proc/sys/kernel/sched_rt_runtime_us", "50000\n") == 0,
+	      "set 5% rt runtime");
+	check(proc_number("/proc/sys/kernel/sched_rt_runtime_us", "") == 50000,
+	      "runtime 5% readable");
+	rt_phase(1000, &spin, &child_delta);
+	check(child_delta > spin, "5% rt quota leaves most CPU to fair tasks");
+
+	check(write_proc("/proc/sys/kernel/sched_rt_period_us", "2000000\n") == 0,
+	      "set 2s rt period");
+	check(proc_number("/proc/sys/kernel/sched_rt_period_us", "") == 2000000,
+	      "period readable");
+	check(write_proc("/proc/sys/kernel/sched_rt_period_us", "1000000\n") == 0,
+	      "restore 1s rt period");
+	check(write_proc("/proc/sys/kernel/sched_rt_runtime_us", "950000\n") == 0,
+	      "restore rt runtime");
+	check(proc_number("/proc/sys/kernel/sched_rt_runtime_us", "") == 950000,
+	      "runtime restored");
+	check(proc_number("/proc/sys/kernel/sched_rt_period_us", "") == 1000000,
+	      "period restored");
+	printf("sched-advanced rt-tunables ok (starved=%llu fair_at_5pct=%llu rt=%llu)\n",
+	       starved, child_delta, spin);
 }
 
 static long group_op(int op, unsigned long a, unsigned long b)
@@ -353,6 +462,61 @@ static void test_latency(void)
 	}
 }
 
+static void critical_spin(void)
+{
+	pin_cpu0();
+	check(set_attr(0, 0, 0, 0, -20, 0, 0, 0, SCHED_FLAG_LATENCY_NICE, 60) == 0,
+	      "critical spinner latency_nice");
+	while (!shared->stop)
+		shared->count[7]++;
+	_exit(0);
+}
+
+static void run_critical_pair(long milliseconds)
+{
+	shared->stop = 0;
+	pid_t first = fork();
+	check(first >= 0, "fork critical pair 1");
+	if (first == 0)
+		critical_spin();
+	pid_t second = fork();
+	check(second >= 0, "fork critical pair 2");
+	if (second == 0)
+		critical_spin();
+	sleep_ms(milliseconds);
+	shared->stop = 1;
+	pid_t all[2] = {first, second};
+	wait_children(all, 2);
+	shared->stop = 0;
+}
+
+static void test_latency_toggle(void)
+{
+	check(proc_number("/proc/sys/kernel/sched_latency_stats", "") == 1,
+	      "latency stats enabled by default");
+	errno = 0;
+	check(write_proc("/proc/sys/kernel/sched_latency_stats", "2") == -1 &&
+		      errno == EINVAL,
+	      "invalid latency stats value rejected");
+	check(write_proc("/proc/sys/kernel/sched_latency_stats", "0\n") == 0,
+	      "disable latency stats");
+	check(proc_number("/proc/sys/kernel/sched_latency_stats", "") == 0,
+	      "latency stats disabled readable");
+	unsigned long long off_before = proc_number("/proc/sched_latency", "critical count=");
+	check(off_before != ULLONG_MAX, "read critical count");
+	run_critical_pair(250);
+	unsigned long long off_after = proc_number("/proc/sched_latency", "critical count=");
+	check(off_after == off_before, "disabled histogram records nothing");
+
+	check(write_proc("/proc/sys/kernel/sched_latency_stats", "1\n") == 0,
+	      "re-enable latency stats");
+	run_critical_pair(250);
+	unsigned long long on_after = proc_number("/proc/sched_latency", "critical count=");
+	check(on_after > off_after, "enabled histogram records waits");
+	printf("sched-advanced latency-toggle ok (disabled=%llu enabled=%llu)\n",
+	       off_after, on_after);
+}
+
 static void bench_latency(int seconds)
 {
 	shared->stop = 0;
@@ -436,8 +600,10 @@ int main(int argc, char **argv)
 	test_subtick();
 	test_cbs();
 	test_rt_throttle();
+	test_rt_tunables();
 	test_groups();
 	test_latency();
+	test_latency_toggle();
 	printf("sched-advanced-ok\n");
 	return 0;
 }
