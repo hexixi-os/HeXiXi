@@ -879,9 +879,15 @@ impl InodePageCache {
                 }
             }
         }
-        let Some(frame) =
-            get_or_load(self.key(page_idx), access, |buf| (self.loader)(page_idx, buf))?
-        else {
+        #[cfg(target_os = "none")]
+        let load_start = crate::arch::read_ticks();
+        let loaded = get_or_load(self.key(page_idx), access, |buf| (self.loader)(page_idx, buf));
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::PageLoad,
+            crate::arch::read_ticks().saturating_sub(load_start),
+        );
+        let Some(frame) = loaded? else {
             return Ok(None);
         };
         if matches!(access, CacheAccess::Fault | CacheAccess::Write) {
@@ -1047,6 +1053,12 @@ impl InodePageCache {
     /// full budget and evict Background, then Normal, and finally Critical
     /// pages only if still over budget.
     fn throttle_dirty(&self, class: IoClass) {
+        #[cfg(target_os = "none")]
+        let start = crate::arch::read_ticks();
+        // Only a call that actually exceeded the budget counts as throttle
+        // wait; the common fast path (no excess) is not a wait at all.
+        #[allow(unused_mut)]
+        let mut throttled = false;
         match class {
             IoClass::Background => {
                 let limit = background_dirty_limit();
@@ -1055,6 +1067,7 @@ impl InodePageCache {
                     if over == 0 {
                         break;
                     }
+                    throttled = true;
                     let done = writeback_class_some(IoClass::Background, over.min(16), false);
                     if done == 0 {
                         break;
@@ -1069,6 +1082,7 @@ impl InodePageCache {
                     if noncritical <= limit {
                         break;
                     }
+                    throttled = true;
                     let excess = (noncritical - limit).min(16);
                     let background = dirty_background_pages();
                     let mut done = 0usize;
@@ -1101,6 +1115,7 @@ impl InodePageCache {
                     if total <= budget {
                         break;
                     }
+                    throttled = true;
                     let excess = (total - budget).min(16);
                     let background = dirty_background_pages();
                     let mut done = 0usize;
@@ -1115,6 +1130,7 @@ impl InodePageCache {
                     if total <= budget {
                         break;
                     }
+                    throttled = true;
                     let excess = (total - budget).min(16);
                     let normal = dirty_foreground_pages();
                     if normal > 0 {
@@ -1124,6 +1140,7 @@ impl InodePageCache {
                     if total <= budget {
                         break;
                     }
+                    throttled = true;
                     let excess = (total - budget).min(16);
                     let critical = dirty_critical_pages();
                     if critical > 0 {
@@ -1135,6 +1152,13 @@ impl InodePageCache {
                     }
                 }
             }
+        }
+        #[cfg(target_os = "none")]
+        if throttled {
+            crate::fs::latency::record(
+                crate::fs::latency::WaitKind::DirtyThrottle,
+                crate::arch::read_ticks().saturating_sub(start),
+            );
         }
     }
 

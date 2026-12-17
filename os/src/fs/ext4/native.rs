@@ -492,32 +492,52 @@ impl Inode for Ext4Inode {
     }
 
     fn sync_data(&self) -> SysResult<()> {
-        self.sync_dirty_pages()?;
-        if !self.storage.readonly {
-            self.storage.sync_device()?;
-        }
-        Ok(())
+        #[cfg(target_os = "none")]
+        let start = crate::arch::read_ticks();
+        let result: SysResult<()> = (|| {
+            self.sync_dirty_pages()?;
+            if !self.storage.readonly {
+                self.storage.sync_device()?;
+            }
+            Ok(())
+        })();
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::Fsync,
+            crate::arch::read_ticks().saturating_sub(start),
+        );
+        result
     }
 
     fn sync_range(&self, offset: usize, length: usize) -> SysResult<()> {
         if self.storage.readonly {
             return Ok(());
         }
-        if let Some(cache) = &self.cache {
-            let start_page = (offset / PAGE_SIZE) as u64;
-            // 全区间同步（fsync/fdatasync 传 (0, usize::MAX)）或 range 末尾
-            // 超出地址空间时，直接刷全部页；避免 `usize::MAX + PAGE_SIZE - 1` 回绕成 4094。
-            let end_page = if length == 0 || length == usize::MAX {
-                u64::MAX
-            } else {
-                match offset.checked_add(length) {
-                    Some(end) => ((end.saturating_add(PAGE_SIZE - 1)) / PAGE_SIZE) as u64,
-                    None => u64::MAX,
-                }
-            };
-            cache.flush_range(start_page, end_page)?;
-        }
-        self.storage.sync_device()
+        #[cfg(target_os = "none")]
+        let start = crate::arch::read_ticks();
+        let result: SysResult<()> = (|| {
+            if let Some(cache) = &self.cache {
+                let start_page = (offset / PAGE_SIZE) as u64;
+                // 全区间同步（fsync/fdatasync 传 (0, usize::MAX)）或 range 末尾
+                // 超出地址空间时，直接刷全部页；避免 `usize::MAX + PAGE_SIZE - 1` 回绕成 4094。
+                let end_page = if length == 0 || length == usize::MAX {
+                    u64::MAX
+                } else {
+                    match offset.checked_add(length) {
+                        Some(end) => ((end.saturating_add(PAGE_SIZE - 1)) / PAGE_SIZE) as u64,
+                        None => u64::MAX,
+                    }
+                };
+                cache.flush_range(start_page, end_page)?;
+            }
+            self.storage.sync_device()
+        })();
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::Fsync,
+            crate::arch::read_ticks().saturating_sub(start),
+        );
+        result
     }
 
     fn fallocate(&self, mode: u32, offset: usize, length: usize) -> SysResult<()> {

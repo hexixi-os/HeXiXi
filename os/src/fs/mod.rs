@@ -4,6 +4,7 @@ mod devfs;
 mod executable;
 pub mod ext4;
 mod inode;
+pub(crate) mod latency;
 pub mod mount;
 mod opened;
 pub(crate) mod overlay;
@@ -371,6 +372,7 @@ pub(super) fn virtual_file_for_proc_path(proc_path: &str) -> Option<Vec<u8>> {
         "proc/io_qos" => return Some(qos::snapshot()),
         "proc/schedstat" => return Some(crate::task::schedstat()),
         "proc/sched_latency" => return Some(crate::task::sched_latency_snapshot()),
+        "proc/fs_latency" => return Some(latency::snapshot()),
         "proc/sched_groups" => return Some(crate::task::sched_groups_snapshot()),
         "proc/meminfo" => return Some(procfs::memory_info()),
         "proc/loadavg" => "0.00 0.00 0.00 1/1 1\n",
@@ -404,6 +406,7 @@ pub const PROC_FILES: &[&str] = &[
     "page_cache",
     "schedstat",
     "sched_latency",
+    "fs_latency",
     "sched_groups",
     "io_qos",
 ];

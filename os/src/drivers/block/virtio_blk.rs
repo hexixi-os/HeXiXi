@@ -403,6 +403,8 @@ impl VirtIOBlock {
     /// The caller must keep the directly mapped buffer valid and exclusively
     /// borrowed (for reads) until this function returns.
     unsafe fn submit_and_wait(&self, sector: usize, data: DmaData, class: IoClass) -> SysResult<()> {
+        #[cfg(target_os = "none")]
+        let start = crate::arch::read_ticks();
         let request = Arc::new(Request {
             req: UnsafeCell::new(BlkReq::default()),
             resp: UnsafeCell::new(BlkResp::default()),
@@ -447,6 +449,11 @@ impl VirtIOBlock {
             }
         }
         let result = request.result.lock().take().unwrap();
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::BlockQueue,
+            crate::arch::read_ticks().saturating_sub(start),
+        );
         result.map_err(block_errno)
     }
 

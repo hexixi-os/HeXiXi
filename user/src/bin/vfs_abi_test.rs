@@ -1417,6 +1417,18 @@ fn test_sched_attr_abi() {
         key.push_str(" count=");
         assert!(latency.contains(&key), "{}", latency);
     }
+
+    let fd = open_at(CWD, "/proc/fs_latency\0", 0);
+    assert!(fd >= 0);
+    let n = read(fd as usize, &mut text) as usize;
+    assert_eq!(close(fd as usize), 0);
+    let fs_latency = core::str::from_utf8(&text[..n]).unwrap();
+    for kind in ["block_queue", "page_load", "fsync", "dirty_throttle"] {
+        let mut key = alloc::string::String::from(kind);
+        key.push_str(" count=");
+        assert!(fs_latency.contains(&key), "{}", fs_latency);
+    }
+    assert!(fs_latency.contains("enabled="), "{}", fs_latency);
     println!("sched-attr-abi-ok");
 }
 
