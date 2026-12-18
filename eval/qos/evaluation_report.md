@@ -1,0 +1,131 @@
+# HeXiXi OS 跨层延迟分级：评估报告（2026-12-18）
+
+> 本报告按 `D:/workspace/core/计划书.md` 的证据结构撰写，所有数字可由 `eval/qos/raw/` 原始日志与 `eval/qos/results/` 自动汇总复核。**核心结论：候选跨层延迟分级机制在当前实现（Ext4 全局 `write_lock`）下没有端到端收益，实测为负；本轮真正获得可重复正结果的是 SleepMutex FIFO 公平性修复与可验证观测/语义设施。**
+
+- 基线提交：`feat/fs-io-class` @ `6cc0d88d`
+- 机制改造：`a630a571`（LWW owner、消融、等待分解、计数）
+- 锁公平性修复：`25da1ad7`（FIFO ticket SleepMutex）
+- H1 观测探针：`fefb1d96`（当前代码 HEAD 对应；H2 临时改动已回退，未进入最终代码）
+- 证据包提交：`7befca8e` → `f4cfc237` → `6449e480` → `37781b67` → `90adafb5` → 本报告所在提交
+- 证据主索引：`evidence_ledger.md`、`WP0_baseline.md`、`mechanism_model_v2.md`、`mechanism_invariants.md`、`WP2_fifo_mutex.md`、`WP2_H2_sleep_handoff.md`
+
+## 1. 问题与目标
+
+HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端设备。主创新候选为“线程级 I/O 延迟分类”：用线程调度属性表达关键性，让同一 `IoClass`（Critical/Normal/Background）语义从 CPU 调度进入块设备软件队列、脏页预算/回写与 fsync 预约，并内建可关闭观测和逐层消融以检验收益来源。支撑候选为“逐页脏页 owner class + Critical 预留 + 同 inode fsync 前台优先”。
+
+计划书预设决策门（公开可复核，不可看到结果后修改）：相对最强局部基线，完整链路 Critical fsync p99/p999 至少一个尾部分位改善 ≥15%，总吞吐下降 ≤10%，Background 持续进展，无正确性失败；否则按负结果调整主张。
+
+## 2. 实验环境与方法
+
+| 项 | 值 |
+|---|---|
+| 宿主 | WSL2 Ubuntu 24.04，Linux 6.18.33.2-microsoft-standard-WSL2，x86_64，8 逻辑 CPU，15.6 GiB RAM |
+| 编译器/工具 | rustc 1.64.0-nightly (nightly-2022-08-05)，stable（宿主测试），1.98.1（LA64 构建用）；riscv64-linux-gnu-gcc 13.3.0；mke2fs/e2fsck 1.47.0 |
+| QEMU | RV64 8.2.2（本轮全部 QEMU 结果）；LA64 10.1.0 未本轮复跑 |
+| 基线内核 | SMP=1 构建，sha256 `25a4a591…72d47`（1,678,976 bytes） |
+| WP1/FIFO 内核 | SMP=1，FIFO 修正版 sha256 `050a0064…b3d88c`（1,683,208 bytes） |
+| H1/WP3 内核 | SMP=1，sha256 `73e9e5a6…40d7be`（1,683,240 bytes，含 H1 观测；当前 HEAD） |
+| H2/wp4 内核 | sha256 `420dca7c…7d09ac`（临时，已回退） |
+| 压力负载 | `experiments/qos_pressure.c`：Critical 线程 `SCHED_OTHER+latency_nice=-20`（约每 20ms 写 256B+fsync 独立小文件）；Normal 约每 50ms 写+fsync；1 个 Background 线程 `SCHED_BATCH` 覆盖写 72 MiB 后台文件。三者使用分离 inode（同 inode fsync 会按语义刷整个 inode，校准中出现单次 68s，故主实验分离 inode） |
+| QEMU 参数 | `-machine virt -smp 2 -m 256M -drive ...,throttling.bps-write=2097152`（写限速 2 MiB/s）；warmup 1500ms + 测量 5000ms |
+| 轮次 | 最终矩阵 A0/A4/A1 各 5 轮 + A2/A3 各 3 轮交错；H1/H2/stats0 各 3 轮交错；原始样本逐条保留 |
+| 统计 | 精确 nearest-rank 分位数；95% CI 为 pooled bootstrap（2000次，seed 20261218）；直方图为 2 的幂桶下界估计，只用于机制归因，不当主指标；异常值不剔除 |
+
+**工作负载公平性说明**：早期 24MiB 后台工作量（`results/calib24/`）小于全局 dirty 预算 64MiB，A0/A4 未触发全局节流，不是公平主比较；主矩阵改用 72MiB 使 A0/A4/A1 均进入同一 dirty 预算/压力区。主矩阵使用分离 inode，故不检验同 inode fsync 前台优先（H4 未做）。
+
+## 3. 正确性与回归
+
+- 基线干净 worktree 重建：`cargo test -p hx-sched` 29 项、`hx-sync` 13 项通过；宿主 `test_ext4.sh` 通过；RV64 QEMU `fs_latency`、`sched_policy`、`sched_advanced`、`vfs_abi`(SMP=2)、`basic_abi` 通过（`raw/baseline-6cc0d88d/`）。
+- WP1 改造（`a630a571`）后同样全部通过（`raw/wp1/`）；新增宿主不变量测试：LWW owner 迁移/清脏清除、三类配额与 Background→Normal→Critical 驱逐、回写窗口代际校验、消融边界/全局预算回退、旧 `/proc` 字段兼容。
+- FIFO 修正（`25da1ad7`）后同样全部通过（`raw/wp2/`）；另构建 SMP+`LOCKDEP=1` 内核并在 QEMU 跑 `vfs_abi`、`sched_advanced`、`fs_latency` 通过（`raw/wp2/lockdep_*`）。
+- H1 观测探针（`fefb1d96`）后全部通过（`raw/wp3/`）。
+- H2 内核 wp4 仅跑压力 trial（`raw/wp4/`、`results/h2try/`）；临时实现已回退，非最终代码。
+- 未完成：真实掉电/强制重置持久性（仅宿主 ext4 重挂载、正常关机与 QEMU 正常退出）；LA64 本轮复跑；真实 SD/eMMC 真机；同 inode fsync 前台优先；A5 显式 ioprio 对照。
+
+## 4. 主要实验结果
+
+### 4.1 第一轮（`a630a571`）：直接对照为负
+
+同协议 72MiB 5轮（`results/a630_pre_fifo/matrix_summary.md`）：A1 Critical fsync p50/p99 = 103.15/951.99 ms，A4 = 46.28/276.56 ms，A0 = 29.09/270.95 ms；A1 后台吞吐 9.25 MiB/s、最长无进展 1.84s，A0/A4 约 13.2–13.3 MiB/s、0.35–0.45s。A2/A3（仅 dirty 开）仍远差于 A0/A4。**完整链路明显更差，未达任何收益门。**
+
+### 4.2 FIFO SleepMutex 修复（`25da1ad7`）：绝对延迟大幅下降
+
+发现 `SleepMutex` 原 try-acquire+wake_one 允许后台回写循环在被唤醒的 Critical fsync 运行前再次抢锁（barging），Ext4 全局 `write_lock` 上造成饥饿。改 FIFO ticket lock（取票、按 serving 进入、释放 wake_all 交接；try_lock 不插队；lock_interruptible 最终返回 EINTR）。最终 5 轮 + 3 轮矩阵（`results/matrix_summary.md`）：
+
+| 组 | mask | 轮数 | Critical n | fsync p50 ms [95%CI] | p99 ms [95%CI] | max ms | 后台 MiB/s | 后台最长无进展 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 全关 | 7 | 5 | 550 | 11.68 [10.99,12.42] | 24.21 [22.14,27.08] | 115.8 | 13.20 | 352 |
+| A4 去 dirty | 4 | 5 | 685 | 13.89 [13.47,14.22] | 24.76 [24.01,30.35] | 37.2 | 13.18 | 355 |
+| A1 完整 | 0 | 5 | 1068 | 18.81 [18.49,19.19] | 64.02 [52.34,67.39] | 70.6 | 8.03 | 3008 |
+| A2 去 CPU 提示 | 1 | 3 | 504 | 19.79 [18.97,20.32] | 78.95 [69.25,348.70] | 811.0 | 10.53 | 2509 |
+| A3 去块层 | 2 | 3 | 609 | 19.88 [19.27,20.49] | 61.65 [57.72,64.31] | 67.6 | 8.09 | 5405 |
+
+修复前后同协议：A1 p50 103.15→18.81 ms（−81.8%）、p99 951.99→64.02 ms（−93.3%）；A4 p50 46.28→13.89、A0 29.09→11.68 ms。**但相对最强局部基线 A4/A0，A1 仍 p50 高约 35%/61%、p99 高约 159%/164%，后台吞吐 −39%，最长无进展约 8.5 倍；A2/A3 仍与 A1 同档且差于 A4/A0。核心收益仍未证（负结果）。** A1 样本 1068 达 1000，其余组 550/685/504/609 未达每组≥1000 正式门槛，本报告只作短跑校准级证据。
+
+### 4.3 H1 归因（`fefb1d96`）：v2 模型预测通过
+
+在 FIFO 内核上加 `Ext4Storage::lock_write()` 按任务 IoClass 记录 `ext4_write_lock_{background,normal,critical}` 等待直方图；A0/A4/A1 各 3 轮（`results/h1_lock_wait_summary.md`）：
+
+| 观测（3轮合并） | A0 | A4 | A1 |
+|---|---:|---:|---:|
+| Critical write_lock 等待均值 | 4.96 ms | 7.01 ms | **10.96 ms** |
+| Critical 等待 p99 桶下界 | 8.4 ms | 16.8 ms | **33.6 ms** |
+| Background 等待均值 | 1.99 ms | 2.47 ms | **5.81 ms** |
+| Normal 等待均值 | 4.24 ms | 6.55 ms | **7.58 ms** |
+| `fsync_own_writeback` 均值（全部任务） | 6.81 ms | 10.00 ms | **16.56 ms** |
+| `block_software_queue` 均值 | 0.035 ms | 0.036 ms | 0.038 ms |
+| `block_device_service` 均值 | 0.222 ms | 0.247 ms | 0.471 ms |
+| `dirty_throttle` 次数（3轮合计） | 376 | 206 | **21868** |
+
+结论：剩余差异主因确实是 Ext4 全局 `write_lock` 等待（被 Background 自限流的同步 Ext4 事务放大），不是块软件队列；v2 模型在未见观测上预测正确，得到可操作归因。
+
+### 4.4 H2（已回退）：睡眠 handoff 大幅改善但未过收益门
+
+按 v2 H2 预注册，临时将 Background 超限改为真正 wait-queue park、worker 刷脏（wp4 内核），A0/A4/A1 各 3 轮（`results/h2try/matrix_summary.md`、`WP2_H2_sleep_handoff.md`）：
+
+| 组 | Critical n | fsync p50 | fsync p99 | 后台 MiB/s |
+|---|---:|---:|---:|---:|
+| A0 | 352 | 11.00 ms | 20.85 ms | 13.27 |
+| A4 | 477 | 11.20 ms | 21.48 ms | 13.25 |
+| A1 | 703 | **12.95 ms** | **25.37 ms** | **3.57** |
+
+相对 FIFO A1 p50 −31%、p99 −60%（方向符合模型）；但相对 A4/A0 仍 p50 +16–18%、p99 +18–22%，**未达尾部分位改善 ≥15%**；后台吞吐 −73%，**远超 ≤10% 门**。判定失败，已 `git checkout` 回退，未进入最终代码。剩余差异已从锁等待（H2 后 Critical write_lock 等待约 6.5ms 与 A0/A4 同档）转向调度/设备/flush 小项；继续堆功能收益不足，按计划书停止扩展。
+
+### 4.5 观测采样开销（WP1 遗留项，部分完成）
+
+`results/observation_overhead.md`：在 A1 压力下用 `/proc/sys/kernel/sched_latency_stats` 切换采样，3 轮 on/off 交替：Critical fsync p50 +9.1%、p90 +17.2%、p99 +2.0%、max −15.6%、后台吞吐 −6.5%、Normal p50 +11.2%；off 时 `block_queue` 累计计数冻结（240→243 仅初始化期间），on 最终 7400。另跑 3 轮 **stats off 矩阵**（`results/stats0/matrix_summary.md`）：A1 p50/p99=19.71/64.50 ms vs 采样 on 最终矩阵 18.81/64.02 ms（方向不一致）；A4 off 13.43/22.51 vs on 13.89/24.76；A0 off 10.22/23.78 vs on 11.68/24.21。**A1 仍显著差于 A4/A0，主结论对采样状态稳健。** 因样本小/宿主噪声，本轮既不声称精确开销上界，也继续不引用“低开销”作为已证结论；只确认开关可关闭且不改变结论。
+
+## 5. 机制模型 v2（负结果修订）
+
+v1 隐含“class 优先级叠加即降尾延迟”被证伪；v2（`mechanism_model_v2.md`）显式建模：
+
+```
+T_fsync ≈ W_res(inode预约) + W_write_lock(Ext4全局事务锁 FIFO) + T_own_ext4
+          + W_block_sw + W_dev + W_flush + W_cpu
+```
+
+- `SleepMutex` barging 让 `W_write_lock` 从 FIFO 有界等待退化；`25da1ad7` 修正后绝对延迟大降。
+- Dirty 开启使 Background 自限流在用户线程上下文同步执行 Ext4 事务（A1 `dirty_throttle_background` ~6170 次/轮 vs A4 29），增加 `write_lock` 到达率/队列，是 FIFO 后 A1 仍差于 A4/A0 的主因（H1 证实）。
+- H2 移除大部分锁竞争后 Critical 仍不优于 A4/A0且吞吐代价巨大 → 仅靠当前结构的 class 预留/回写协调不足以证明候选价值；若继续研究需从根上分片/去除 Ext4 全局事务锁或找到不牺牲吞吐的新协调机制，而非继续调优先级。
+
+## 6. 权衡、局限与未完成项
+
+- **权衡**：A1 相比 A4/A0 无尾延迟收益，反而更慢；H2 把 A1 p99 降到 25.37ms（接近但仍高于 A4 21.48ms），代价是后台用户吞吐降至 3.57 MiB/s（−73%）。不能以牺牲后台进展/吞吐换分位数。
+- **唯一强正结果**：FIFO ticket SleepMutex 工程/公平性修复（A1 p99 −93.3%、全组绝对延迟下降），有同协议前后数据与全套回归（含 SMP+LOCKDEP QEMU）。
+- **机制语义/方法正结果**：LWW owner、配额/代际不变量、消融 bit、9+3 类等待分解、H1 per-class Ext4 lock 等待探针；H1 证实 v2 预测。
+- **负结果/已回退**：A1 完整链路收益未证且为负；wp2btry 忙让出失败；H2 睡眠 handoff 失败；旧 24MiB 校准不公平仅存档。
+- **未完成**：真机弱存储、掉电注入、LA64 本轮、同 inode fsync 前台优先、A5 ioprio、正式每组≥1000×≥5轮（A1 达标其余未达）、旧页缓存/低内存/ELF 性能数字复核（已标历史待复核）、观测开销正式统计。
+- **已发现待修问题**：后台大文件 inode 最后引用由用户线程 close 触发同步刷脏与 worker 并发时退出可能长时间不返回（压测 teardown 现象；实验 harness 通过 main 持 fd + 结束 unlink 规避；根因/是否存在于基线未定）。
+
+## 7. 结论与对外口径
+
+1. **不能说**：跨层延迟分级已降低 Critical fsync 尾延迟/提供完整 QoS 保证；也不能拿 FIFO 修复前后 93% 的绝对改善当成跨层机制收益。
+2. **可以说**：实现了线程级 I/O 分类、LWW 脏页 owner、Critical 预留与回写预约、可关闭观测/逐层消融；发现并修复 SleepMutex barging 公平性缺陷（同协议 QEMU p99 显著改善，SMP+LOCKDEP 回归通过）；构建了可复核证据包，并如实报告跨层机制在当前 Ext4 全局写锁实现下的负结果与机制模型 v2（H1 预测通过，H2 失败回退）。
+3. **主创新定位**：由原“跨层类感知延迟控制候选”降级为“条件性/负机制研究 + 工程贡献（FIFO 锁公平性、LWW 语义、可观测与消融方法）”。若未来要恢复创新主张，须按计划书门槛在修正根因（分片/去除全局事务锁或新协调机制）后重新通过预注册实验，并补真机/掉电/LA64/≥1000×≥5 轮证据。
+
+## 8. 复跑与产物索引
+
+- 一键复跑：`README.md` §一键复跑（宿主测试、内核构建、QEMU 回归、压力矩阵、parser/图表）。
+- 证据账本：`evidence_ledger.md`（C1–C23、WP0/WP1/WP2/WP3/WP4 状态）。
+- 语义与不变量：`mechanism_invariants.md`；模型：`mechanism_model_v2.md`；相关工作：`related_work.md`；工程贡献：`WP3_engineering_contributions.md`；演示：`demo_2min.md`。
+- 原始日志：`raw/baseline-6cc0d88d/`、`raw/wp1/`、`raw/wp2/`、`raw/wp2b/`、`raw/wp3/`、`raw/wp4/`、`raw/exp/`；结果：`results/matrix_summary.md`（最终 FIFO 5+3 轮）及 `results/a630_pre_fifo/`、`h1/`、`h2try/`、`stats0/`、`observation_overhead.md`、`charts/*.svg`。

@@ -24,7 +24,7 @@
 | fsync 前台优先的独立增量 | **未证/待做** | 主矩阵用分离 inode，未隔离该机制；需同 inode 竞争专用实验与等待分解，见 `mechanism_invariants.md` §4/§9 |
 | 真实弱存储（真机 SD/eMMC）有效性与稳定性 | **未证/待做**（无硬件） | §D 未完成清单 |
 | 掉电/强制重置后已返回 fsync 记录不丢失 | **未证/待做**（只做正常重挂载与 QEMU 正常退出） | §D；不得用正常关机替代掉电 |
-| 观测“低开销” | **废弃（未量化）**；采样可关闭为已证 | `vfs_abi_test`/`fs_latency` 只验证开关与字段；无开销测量日志 |
+| 观测“低开销” | **废弃（未量化，不称低开销）**；采样可关闭、主结论对采样状态稳健为已证 | `vfs_abi_test`/`fs_latency` 验证开关/字段；`results/observation_overhead.md`、`results/stats0/` 显示 on/off 差异小但噪声/方向不一致，不报精确开销上界 |
 | LA64 本轮复跑、页缓存 −67.9%、低内存、共享零页、fork 643× 等历史数字 | **待复核**（仅历史文档；未在本次重跑，不进主结论） | `项目创新.md` §9.2/9.3 已标注；旧日志未绑定本次提交 |
 
 ## B. 回归原始日志对照
@@ -63,12 +63,14 @@
 | C15 | 16 分片动态页缓存、readahead/合并读、按需 ELF/CoW/共享零页、Buddy/SLUB/Per-CPU 帧缓存等 | `page_cache.rs`、`mm/*`、`fs/ext4/*` 等 | 已实现（历史）；本次只做宿主 `test_ext4.sh` 的页缓存结构与 ext4 回归 | 宿主 `test_ext4.sh` 通过；未重跑旧性能对照 | `raw/wp1/test_ext4.log`；`项目创新.md` §9.2/9.3 标历史 | 工程回归部分已证（当前提交）；旧收益数字待复核，不进入主结论 |
 | C16 | “低开销/低锁竞争/完整 QoS”等未量化措辞 | `项目创新.md` 多处 | **已修订**：删除或标“未量化”；采样开关可关闭有测试，开销无测量 | 文档 diff；`vfs_abi` 校验开关字段 | `WP0_baseline.md` §4；`项目创新.md` §0/§10.1 | 废弃原措辞；观测开销未证 |
 | C17 | 未移植进程生命周期阶段（vfork/共享地址空间/exec off-task/SIGCHLD auto-reap 等） | `docs/MERGE_PROCESS_LIFECYCLE_20261218.md` | 仍未移植 | 文档与测试清单 | `项目创新.md` §10.1 保留；未在本次声称完成 | 未完成（不变） |
-| C18 | 真机弱存储、掉电注入、LA64 本轮、观测开销测量 | — | 未执行 | — | 无原始日志 | **未证/待做** |
+| C18 | 真机弱存储、掉电注入、LA64 本轮（观测开销另见 C24 部分完成） | — | 未执行 | — | 无原始日志 | **未证/待做** |
 | C19 | Ext4 全局 `write_lock` 的 SleepMutex 允许运行中任务插队（barging），导致 woken Critical fsync 饥饿 | `crates/hx-sync/src/sleep_mutex.rs`（`lock`, `try_lock`, `lock_interruptible`, `Drop`）；`Ext4Storage::write_lock` 调用点 | **已修复**（`25da1ad7`，FIFO ticket lock；wake_all + serving 序；try_lock 不插队；lock_interruptible 保留最终 EINTR） | `cargo test -p hx-sync` 13通过；宿主 test_ext4 通过；QEMU wp2 普通内核 5 项回归通过；SMP+LOCKDEP 构建 + vfs_abi/sched_advanced/fs_latency 通过；同协议前后矩阵 | `raw/wp2/*`（含 `lockdep_*.log`、`build-rv-smp-lockdep.log`）；`WP2_fifo_mutex.md`；`results/a630_pre_fifo/` vs `results/matrix_summary.md` | 已证（工程修复）：A1 p50 103.15→18.81ms（−81.8%）、p99 951.99→64.02ms（−93.3%）；全部组绝对延迟下降；但核心收益仍负（C11） |
 | C20 | 把 Background 自限流刷脏 handoff 给 worker 的尝试 | `page_cache.rs::throttle_dirty(Background)`（临时修改，已回退） | **失败/已回退**（未进入最终代码） | 3轮 trial `wp2btry-*` | `results/wp2btry/matrix_summary.md`；`raw/wp2b/build-rv-smp.log`；`WP2_fifo_mutex.md` §4 | 负结果：A1 仅7样本、p50≈2.55s、后台3.33MiB/s；说明忙让出 handoff 设计不可行，保留为负证据 |
 | C21 | v1 简化机制模型（“class 优先级叠加即降尾延迟”）；更新为 v2 锁队列/自限流反馈模型 | 无代码改动；文档 `mechanism_model_v2.md`；影响后续 H1/H2 设计与口径 | **v1 假设已证伪/修订；v2 为当前工作模型** | 依据 final FIFO 矩阵 + `a630_pre_fifo` + `fs_latency` 分解：块软件排队 ~40–46µs 均值（不解释毫秒尾），A1 `fsync_own_writeback` 均值 18.18ms vs A4 12.06/A0 11.13；A1 `dirty_throttle_background` 约6170/轮 vs A4 29/A0 45 | `mechanism_model_v2.md`；`results/matrix_summary.md`；`raw/wp2/`；`WP2_fifo_mutex.md` §1/§3 | v2 预测：只要 Ext4 全局 write_lock 由后台同步事务主导，仅调 CPU/块层/FS class 不能使 A1 优于 A4；须先做 H1 归因，再以 H2 的预注册门槛判定；未达则按计划书把主创新降级为条件性机制/工程贡献（FIFO 锁公平性） |
 | C22 | v2 模型 H1 预测：A1 的 Ext4 `write_lock` 等待均值/尾部显著高于 A4，关闭 dirty 后下降；块软件排队仍为 µs 级不解释毫秒尾 | `os/src/fs/ext4/write.rs::lock_write`（所有 `write_lock.lock()` 收口 + 按 `current_io_class` 记录）；`os/src/fs/latency.rs` 新增 `ext4_write_lock_{background,normal,critical}` | 已实现并验证（`fefb1d96`，仅观测、不改调度/锁顺序） | `cargo test -p hx-sched` 29、`hx-sync` 13、宿主 `test_ext4.sh`、wp3 QEMU 5项回归全部通过；H1 同协议 A0/A4/A1 各3轮（72MiB/2MiB/s/SMP2/256M） | `raw/wp3/*`（内核 sha256 `73e9…40d7be`）；`raw/exp/h1-a*-r*.log`；`results/h1/`；`results/h1_lock_wait_summary.md`；`mechanism_model_v2.md` §3 | **H1 通过（模型预测成功）**：Critical write_lock 等待均值 A1 10.96ms > A4 7.01 > A0 4.96；p99 桶下界 33.6 > 16.8 > 8.4ms；Background 5.81>2.47>1.99ms；`fsync_own_writeback` 16.56>10.00>6.81ms；`block_software_queue` 0.035/0.036/0.038ms；dirty_throttle 次数 A1 21868 vs A4 206/A0 376。v2 获得新观测支持；H2 修复未做，机制收益仍未证 |
 | C23 | v2 H2：把 Background 自限流改为真正 park + worker 刷脏，可降低锁竞争并满足收益门 | `page_cache.rs::throttle_dirty(Background)` / `DIRTY_ROOM_WAKE` / worker wake（临时修改，已回退）；内核 wp4 sha256 `420dca7c…7d09ac` | 实验性实现已回退（未进入最终代码） | wp4 QEMU 同协议 A0/A4/A1 各3轮交错；H1探针同时记录 | `raw/wp4/build-rv-smp.log`；`raw/exp/h2try-*`；`results/h2try/matrix_summary.md`；`WP2_H2_sleep_handoff.md`；`mechanism_model_v2.md` §3 H2 | **H2 未过预注册门（失败）**：A1 p50/p99=12.95/25.37ms（相对 FIFO A1 18.81/64.02 大幅改善，方向符合 v2）但仍差于 A4 11.20/21.48、A0 11.00/20.85，未达尾部分位改善≥15%；后台吞吐3.57 vs A4 13.25 MiB/s（−73%，超≤10%门）；按计划书判负，已 `git checkout` 回退；主创新重定位为条件性/负机制研究+工程贡献，停止堆功能 |
+
+| C24 | WP1 观测采样开销：`sched_latency_stats` 开/关对 Critical fsync 与后台吞吐的影响 | `qos_pressure.c` 增加可配置 `sched_latency_stats`；`run_pressure.sh` 透传；`analyze_overhead.py` 聚合 | 已测（部分完成；小样本/宿主噪声，不能报精确开销上界） | A1 on/off 3轮交替 + 独立 stats-off 3轮 A0/A4/A1 敏感性矩阵；wp3 内核 | `results/observation_overhead.md`；`results/stats0/matrix_summary.md`；`raw/exp/overhead-*`、`stats0-*` | A1 on/off：p50 +9.1%、p90 +17.2%、p99 +2.0%、吞吐 −6.5%；stats0 下 A1 p50/p99=19.71/64.50ms 仍差于 A4 13.43/22.51、A0 10.22/23.78（与 on 方向一致）。主结论稳健；**仍不称低开销** |
 
 ## D. 未完成 / 停止门说明（对应计划书）
 
@@ -76,11 +78,11 @@
 |---|---|---|
 | WP0 冻结基线/证据账本/高风险文档修正/统计口径 | **完成** | 本目录 `WP0_baseline.md`、本账本、`项目创新.md` 修订；原始日志见 `raw/` |
 | WP1 机制语义、消融、等待分解、不变量测试 | **基本完成**（代码/文档/宿主测试） | `mechanism_invariants.md`；三个消融 bit；9 类直方图+计数；宿主 LWW/配额/代际/消融边界测试；QEMU 压力计数 |
-| WP1 观测开关开销测量 | 未做 | 不称“低开销” |
+| WP1 观测开关开销测量 | **部分完成** | `results/observation_overhead.md`（A1 on/off 3轮）+ `results/stats0/`（敏感性）；样本小/噪声大，不称“低开销”，不报精确上界；开关可关闭且主结论稳健 |
 | WP2A QEMU 对照（A0/A4/A1，另补 A2/A3 3 轮） | **短跑校准（最终 FIFO 内核；A0/A4/A1 各5轮，A2/A3各3轮）** | FIFO 修正后仍负向（A1 差于 A4/A0）；A1 样本1068达标，其余550/685/504/609未达每组≥1000，不做正式主结论；A5未做；前序 `a630_pre_fifo`、trial `wp2try`、失败 `wp2btry` 存档 |
 | WP2B 正确性/耐久性/掉电 | 部分 | host 持久性/并发/不变量通过；掉电/强制重置未做；压测发现 inode teardown 长挂起待修（`mechanism_invariants.md` §9.7） |
 | WP2C 真机弱存储 | 未做 | 无可用板卡/硬件 |
-| WP3 工程贡献数据复核（−67.9% 等） | 未做 | 旧数字标待复核，不进主结论 |
-| WP4 相关工作表、3 张主图、2 分钟演示、答辩材料 | 部分 | `项目创新.md` 已按 1 主候选+1 支撑+N 工程收束；待补官方文献逐条对照表、图表/录屏；矩阵 CSV 可直接作图 |
+| WP3 工程贡献数据复核（−67.9% 等） | **文档整理完成；历史数据未本轮重跑** | `WP3_engineering_contributions.md`：逐子系统旧问题→新机制→前后对比→公平性→测试/提交；−67.9% 指出动态容量 vs 固定256页物理内存额度不同，只能表述“允许更多内存时收益”，不得证明 adaptive/分片同容量更优；643× 按需 ELF 标“只测首访、非完整冷启动”；旧数字均标历史/待复核 |
+| WP4 相关工作表、3 张主图、2 分钟演示、答辩材料 | **文档/图表主体完成；正式录屏待做** | `related_work.md`（14 类官方来源/已有→采用→改动→证据支持 + 按证据强度排序）；`evaluation_report.md`；`demo_2min.md`；`results/charts/{critical_fsync_tail,wait_decomposition,tradeoff}.svg` 由 parser+make_charts 从原始数据自动生成；`项目创新.md` 已按 1 主候选+1 支撑+N工程收束；Q&A/录屏可在已有脚本上补演 |
 
 > **停止/调整判断（按 §2.3 预设门，不事后改标准）**：A1 相对最强局部基线 A4/A0 的 Critical fsync p99 没有下降 15%，实际显著上升；总吞吐（后台写入进展）下降；且未通过 ≥1000 样本/组正式门槛。因此本轮**不成立“跨层分级已有收益”**，按计划书应保留负结果、弱化创新主张，定位为“候选机制 + 可验证证据设施 + 工程贡献”；在修复/解释 Ext4 全局写锁主导的 fsync 长尾前，不继续扩大功能或宣称收益。

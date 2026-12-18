@@ -21,7 +21,8 @@ mkdir -p "$tmp/root"
     "$REPO/eval/qos/experiments/qos_pressure.c" -o "$tmp/root/qos_pressure"
 [ -f "$RUNNER" ] || { echo "missing runner: $RUNNER" >&2; exit 1; }
 cp "$RUNNER" "$tmp/root/oscomp_runner"
-printf '%s %s %s %s %s %s\n' "$mask" "$warmup" "$duration" "$bg" "$region" "$period" > "$tmp/root/qos_config"
+stats=${QOS_LATENCY_STATS:-1}
+printf '%s %s %s %s %s %s %s\n' "$mask" "$warmup" "$duration" "$bg" "$region" "$period" "$stats" > "$tmp/root/qos_config"
 printf './qos_pressure\n' > "$tmp/root/basic_testcode.sh"
 truncate -s 128M "$tmp/disk.img"
 mkfs.ext4 -q -F -b 4096 -d "$tmp/root" "$tmp/disk.img"

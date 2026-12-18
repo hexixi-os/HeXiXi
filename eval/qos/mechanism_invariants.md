@@ -102,7 +102,7 @@
 | `dirty_throttle`（原） | `throttle_dirty` 确实超限时全程 | 限流阻塞 |
 
 - 覆盖：`fsync total ≈ fsync_wait_writeback + fsync_own_writeback + fsync_device_flush + 残差（元数据 truncate_inode/调度等）`；`block_queue ≈ block_software_queue + block_device_service + 残差`。各段存在嵌套（own 含块软件/设备等），文档不把它们当作可简单相加的互斥项。
-- 采样开销：`/proc/sys/kernel/sched_latency_stats` 仍一键关闭所有直方图 record（启用计数为 0 时直接返回）；**本次未完成开销测量，主报告不引用“低开销”结论**。
+- 采样开销（部分测量，2026-12-18 晚）：`/proc/sys/kernel/sched_latency_stats` 仍一键关闭所有直方图 record（启用计数为 0 时直接返回；off 时 `block_queue` 累计计数冻结）。A1 on/off 3 轮交替：p50 +9.1%、p90 +17.2%、p99 +2.0%、吞吐 −6.5%、Normal p50 +11.2%；独立 stats-off 3 轮矩阵中 A1 p50/p99=19.71/64.50ms 仍差于 A4 13.43/22.51、A0 10.22/23.78（与 on 矩阵的 A1 18.81/64.02、A4 13.89/24.76、A0 11.68/24.21 对比方向一致）。样本小/宿主噪声，**不能据此宣称低开销，也不报精确开销上界**；主结论对采样状态稳健。见 `results/observation_overhead.md`、`results/stats0/`。
 - 所有机制计数（qos.rs）为原子计数，不依赖采样开关，压力下会变化；2026-12-18 QEMU 矩阵已验证 `dirty_throttle_background`、`reservation_*`、`writeback_pages_*`、`*_requests` 等非零/增长。
 
 ## 8. 不变量与正反用例清单
@@ -129,5 +129,5 @@
 3. **owner class 是最近写者而非 CPU 时间的确定性 owner**：并发同页时按最后标脏顺序，属于可接受的近似；不提供按字节归属。Block 请求 class 与页 owner 可能不同（见 §1）。
 4. **配额是软上限**：先标脏后节流、回写失败/让位可能超限；不能宣称硬上限或硬实时保证。
 5. **没有真机、没有掉电测试、没有 LA64 QEMU 复跑**（本次时间预算内只做 RV64 QEMU；基线 LA64 回归未重跑），相关主张继续标“未证/待做”。
-6. **观测开销未测**；不再使用“低开销”作为已证结论。
+6. **观测开销仅部分测量**：见 §7；on/off 有若干百分点差异但样本小且方向不一致，仍不使用“低开销”作为已证结论。
 7. **压测 teardown 发现**：当后台大文件的 inode 最后引用由用户线程 close 触发同步刷脏、同时内核回写 worker 仍在写时，退出清理可能长时间不返回。实验程序在 main 持有 fd 并在结束显式 unlink/close 后退出规避（见 `experiments/qos_pressure.c`）；根因与是否存在于基线提交未定，标为已观察待修问题。

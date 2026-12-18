@@ -94,6 +94,7 @@ static volatile int g_setup_errors;
 static volatile uint64_t g_bg_bytes;
 static volatile uint64_t g_bg_errors;
 static uint64_t g_bg_gap[MAX_BG_THREADS];
+static int g_latency_stats = 1;
 
 static uint64_t now_ns(void)
 {
@@ -163,6 +164,24 @@ static void set_ablation(int mask)
     ssize_t n = write(fd, text, (size_t)len);
     if (n != len) {
         printf("QOS_ERROR,qos_ablation_write,n=%ld,errno=%d\n", (long)n, errno);
+        g_setup_errors++;
+    }
+    close(fd);
+}
+
+static void set_latency_stats(int enabled)
+{
+    char text[16];
+    int len = snprintf(text, sizeof(text), "%d\n", enabled ? 1 : 0);
+    int fd = open("/proc/sys/kernel/sched_latency_stats", O_WRONLY);
+    if (fd < 0) {
+        printf("QOS_ERROR,latency_stats_open,errno=%d\n", errno);
+        g_setup_errors++;
+        return;
+    }
+    ssize_t n = write(fd, text, (size_t)len);
+    if (n != len) {
+        printf("QOS_ERROR,latency_stats_write,n=%ld,errno=%d\n", (long)n, errno);
         g_setup_errors++;
     }
     close(fd);
@@ -357,13 +376,13 @@ int main(int argc, char **argv)
         g_bg_threads = atoi(argv[4]);
         g_region_mb = atoi(argv[5]);
         g_period_us = atoi(argv[6]);
+        if (argc >= 8) g_latency_stats = atoi(argv[7]);
     } else {
         // oscomp_runner starts the guest binary without custom argv, so the
         // experiment parameters are also accepted from /qos_config.
         FILE *cfg = fopen("/qos_config", "r");
-        if (cfg == NULL ||
-            fscanf(cfg, "%d %d %d %d %d %d", &g_mask, &g_warmup_ms, &g_duration_ms,
-                   &g_bg_threads, &g_region_mb, &g_period_us) != 6) {
+        if (cfg == NULL || fscanf(cfg, "%d %d %d %d %d %d %d", &g_mask, &g_warmup_ms, &g_duration_ms,
+                   &g_bg_threads, &g_region_mb, &g_period_us, &g_latency_stats) < 6) {
             printf("usage: qos_pressure <mask> <warmup_ms> <duration_ms> <bg_threads> <region_mb> <period_us> (or /qos_config)\n");
             if (cfg) fclose(cfg);
             return 2;
@@ -380,7 +399,9 @@ int main(int argc, char **argv)
     dump_proc("before", "/proc/io_qos");
     dump_proc("before", "/proc/fs_latency");
     set_ablation(g_mask);
+    set_latency_stats(g_latency_stats);
     dump_proc("after_mask", "/proc/io_qos");
+    printf("QOS_OBS,latency_stats=%d\n", g_latency_stats);
     printf("QOS_CONFIG,mask=%d,warmup_ms=%d,duration_ms=%d,bg_threads=%d,region_mb=%d,period_us=%d\n",
            g_mask, g_warmup_ms, g_duration_ms, g_bg_threads, g_region_mb, g_period_us);
 
