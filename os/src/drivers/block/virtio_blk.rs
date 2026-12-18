@@ -113,6 +113,7 @@ struct InFlight {
     request: Arc<Request>,
     data: DmaData,
     background: bool,
+    dispatched_tick: usize,
 }
 
 // A request waiting in the software scheduler. Its caller remains blocked
@@ -121,7 +122,12 @@ struct Pending {
     request: Arc<Request>,
     sector: usize,
     data: DmaData,
+    /// Effective class used for software queueing (Normal when the block
+    /// layer is ablated).
     class: IoClass,
+    /// Class derived from the issuing thread; kept for accounting only.
+    account_class: IoClass,
+    enqueued_tick: usize,
     throttled: bool,
 }
 
@@ -195,7 +201,6 @@ fn pump_locked(queue: &mut Queue) {
         };
         let background = pending.class.is_background();
         let critical = pending.class.is_critical();
-        let class = pending.class;
         let result = unsafe {
             let driver = queue.driver.as_mut().unwrap();
             let req = &mut *pending.request.req.get();
@@ -211,10 +216,15 @@ fn pump_locked(queue: &mut Queue) {
         };
         match result {
             Ok(token) => {
+                crate::fs::latency::record(
+                    crate::fs::latency::WaitKind::BlockSoftwareQueue,
+                    crate::arch::read_ticks().saturating_sub(pending.enqueued_tick),
+                );
                 queue.in_flight[usize::from(token)] = Some(InFlight {
                     request: pending.request,
                     data: pending.data,
                     background,
+                    dispatched_tick: crate::arch::read_ticks(),
                 });
                 queue.pending += 1;
                 if background {
@@ -227,7 +237,7 @@ fn pump_locked(queue: &mut Queue) {
                     queue.critical_streak = 0;
                     queue.front_streak = queue.front_streak.saturating_add(1);
                 }
-                qos::record_block_request(class);
+                qos::record_block_request(pending.account_class);
             }
             Err(Error::QueueFull) => {
                 if critical {
@@ -340,7 +350,7 @@ impl VirtIOBlock {
             let driver = driver.as_mut().unwrap();
             driver.ack_interrupt();
             while let Some(token) = driver.peek_used() {
-                let InFlight { request, data, background } = in_flight[usize::from(token)]
+                let InFlight { request, data, background, dispatched_tick } = in_flight[usize::from(token)]
                     .take()
                     .expect("VirtIO used an unsubmitted block token");
                 // The used ring transfers ownership back to the driver. The buffers are
@@ -357,6 +367,10 @@ impl VirtIOBlock {
                         }
                     }
                 };
+                crate::fs::latency::record(
+                    crate::fs::latency::WaitKind::BlockDeviceService,
+                    crate::arch::read_ticks().saturating_sub(dispatched_tick),
+                );
                 *pending -= 1;
                 if background {
                     *background_in_flight = (*background_in_flight).saturating_sub(1);
@@ -422,16 +436,22 @@ impl VirtIOBlock {
                         self.wait_for_progress(generation);
                         continue;
                     }
+                    let effective = qos::block_sched_class(
+                        class,
+                        qos::block_class_enabled(),
+                    );
                     let pending = Pending {
                         request: Arc::clone(&request),
                         sector,
                         data,
-                        class,
+                        class: effective,
+                        account_class: class,
+                        enqueued_tick: crate::arch::read_ticks(),
                         throttled: false,
                     };
-                    if class.is_critical() {
+                    if effective.is_critical() {
                         queue.pending_critical.push_back(pending);
-                    } else if class.is_background() {
+                    } else if effective.is_background() {
                         queue.pending_back.push_back(pending);
                     } else {
                         queue.pending_front.push_back(pending);

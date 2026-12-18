@@ -11,16 +11,26 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
 
-const KINDS: usize = 4;
+const KINDS: usize = 9;
 const BUCKETS: usize = 64;
 
 /// Filesystem wait categories, rendered in index order by `/proc/fs_latency`.
+/// The first four are the original aggregate waits; the remaining entries
+/// decompose them: software queue vs. device service, and fsync's wait for an
+/// in-progress background writeback vs. its own writeback vs. the final flush.
+/// Buckets are lower-bound power-of-two estimates; exact samples live in the
+/// evaluation harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitKind {
     BlockQueue,
     PageLoad,
     Fsync,
     DirtyThrottle,
+    BlockSoftwareQueue,
+    BlockDeviceService,
+    FsyncWaitWriteback,
+    FsyncOwnWriteback,
+    FsyncDeviceFlush,
 }
 
 impl WaitKind {
@@ -30,11 +40,26 @@ impl WaitKind {
             Self::PageLoad => 1,
             Self::Fsync => 2,
             Self::DirtyThrottle => 3,
+            Self::BlockSoftwareQueue => 4,
+            Self::BlockDeviceService => 5,
+            Self::FsyncWaitWriteback => 6,
+            Self::FsyncOwnWriteback => 7,
+            Self::FsyncDeviceFlush => 8,
         }
     }
 }
 
-const NAMES: [&str; KINDS] = ["block_queue", "page_load", "fsync", "dirty_throttle"];
+const NAMES: [&str; KINDS] = [
+    "block_queue",
+    "page_load",
+    "fsync",
+    "dirty_throttle",
+    "block_software_queue",
+    "block_device_service",
+    "fsync_wait_writeback",
+    "fsync_own_writeback",
+    "fsync_device_flush",
+];
 
 struct LatencyStats {
     counts: [AtomicU64; KINDS],
@@ -118,26 +143,36 @@ fn percentile(index: usize, count: u64, percent: u64) -> u64 {
     1u64 << (BUCKETS - 1)
 }
 
+fn push_kind_line(out: &mut alloc::string::String, stats: &LatencyStats, index: usize) {
+    let count = stats.counts[index].load(Ordering::Relaxed);
+    let sum = stats.sums[index].load(Ordering::Relaxed);
+    let max = stats.maxs[index].load(Ordering::Relaxed);
+    let p50 = percentile(index, count, 50);
+    let p90 = percentile(index, count, 90);
+    let p99 = percentile(index, count, 99);
+    out.push_str(&alloc::format!(
+        "{} count={} sum_ns={} max_ns={} p50_ns={} p90_ns={} p99_ns={}\n",
+        NAMES[index], count, sum, max, p50, p90, p99
+    ));
+}
+
 pub(crate) fn snapshot() -> Vec<u8> {
     let stats = &*LATENCY;
     let mut out = alloc::string::String::new();
-    for index in 0..KINDS {
-        let count = stats.counts[index].load(Ordering::Relaxed);
-        let sum = stats.sums[index].load(Ordering::Relaxed);
-        let max = stats.maxs[index].load(Ordering::Relaxed);
-        let p50 = percentile(index, count, 50);
-        let p90 = percentile(index, count, 90);
-        let p99 = percentile(index, count, 99);
-        out.push_str(&alloc::format!(
-            "{} count={} sum_ns={} max_ns={} p50_ns={} p90_ns={} p99_ns={}\n",
-            NAMES[index], count, sum, max, p50, p90, p99
-        ));
+    // Keep the original four summary lines and `enabled=`/`buckets=` within
+    // the first 512 bytes: vfs_abi_test reads `/proc/fs_latency` with a fixed
+    // 512-byte buffer. Decomposition kinds follow the legacy header.
+    for index in 0..4 {
+        push_kind_line(&mut out, stats, index);
     }
     out.push_str(&alloc::format!(
         "enabled={}\n",
         usize::from(crate::task::sched_latency_enabled())
     ));
     out.push_str(&alloc::format!("buckets={}\n", BUCKETS));
+    for index in 4..KINDS {
+        push_kind_line(&mut out, stats, index);
+    }
     for index in 0..KINDS {
         out.push_str(NAMES[index]);
         out.push_str("_buckets=");

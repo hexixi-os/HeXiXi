@@ -497,7 +497,14 @@ impl Inode for Ext4Inode {
         let result: SysResult<()> = (|| {
             self.sync_dirty_pages()?;
             if !self.storage.readonly {
+                #[cfg(target_os = "none")]
+                let flush_start = crate::arch::read_ticks();
                 self.storage.sync_device()?;
+                #[cfg(target_os = "none")]
+                crate::fs::latency::record(
+                    crate::fs::latency::WaitKind::FsyncDeviceFlush,
+                    crate::arch::read_ticks().saturating_sub(flush_start),
+                );
             }
             Ok(())
         })();
@@ -530,7 +537,15 @@ impl Inode for Ext4Inode {
                 };
                 cache.flush_range(start_page, end_page)?;
             }
-            self.storage.sync_device()
+            #[cfg(target_os = "none")]
+            let flush_start = crate::arch::read_ticks();
+            let result = self.storage.sync_device();
+            #[cfg(target_os = "none")]
+            crate::fs::latency::record(
+                crate::fs::latency::WaitKind::FsyncDeviceFlush,
+                crate::arch::read_ticks().saturating_sub(flush_start),
+            );
+            result
         })();
         #[cfg(target_os = "none")]
         crate::fs::latency::record(

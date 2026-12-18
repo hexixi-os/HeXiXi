@@ -143,6 +143,7 @@ enum Tunable {
     RtRuntimeUs,
     RtPeriodUs,
     LatencyStats,
+    QosAblation,
 }
 
 fn tunable(path: &str) -> Option<Tunable> {
@@ -150,6 +151,7 @@ fn tunable(path: &str) -> Option<Tunable> {
         "proc/sys/kernel/sched_rt_runtime_us" => Some(Tunable::RtRuntimeUs),
         "proc/sys/kernel/sched_rt_period_us" => Some(Tunable::RtPeriodUs),
         "proc/sys/kernel/sched_latency_stats" => Some(Tunable::LatencyStats),
+        "proc/sys/kernel/qos_ablation" => Some(Tunable::QosAblation),
         _ => None,
     }
 }
@@ -162,6 +164,7 @@ fn tunable_read(kind: Tunable) -> Vec<u8> {
             "{}\n",
             usize::from(crate::task::sched_latency_enabled())
         ),
+        Tunable::QosAblation => alloc::format!("{}\n", crate::fs::qos::ablation_mask()),
     };
     text.into_bytes()
 }
@@ -191,6 +194,11 @@ fn tunable_write(kind: Tunable, buf: &[u8]) -> SysResult<usize> {
                 return Err(Errno::EINVAL);
             }
             crate::task::set_sched_latency_enabled(value == 1);
+        }
+        Tunable::QosAblation => {
+            if value < 0 || !crate::fs::qos::set_ablation_mask(value as usize) {
+                return Err(Errno::EINVAL);
+            }
         }
     }
     Ok(buf.len())
@@ -854,6 +862,7 @@ pub(super) fn entries(path: &str) -> Option<Vec<(String, u32, u8)>> {
                 (String::from("sched_rt_runtime_us"), 218, 1),
                 (String::from("sched_rt_period_us"), 219, 1),
                 (String::from("sched_latency_stats"), 220, 1),
+                (String::from("qos_ablation"), 221, 1),
             ]);
         }
         "proc/sys/fs" => {

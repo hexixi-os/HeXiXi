@@ -611,9 +611,10 @@ fn check_dirty_qos() {
     assert_eq!(limit, budget / 4);
     assert_eq!(reserve * 8, budget);
 
-    // Class upgrades are monotonic (Background < Normal < Critical): a
-    // Critical write upgrades any page and lower-class writes never downgrade
-    // a page that is already Critical.
+    // Owner class is last-writer-wins within one dirty epoch. A Critical write
+    // upgrades a Background/Normal page, while a later lower-class overwrite
+    // is charged to the lower class' quota (no stale Critical reservation).
+    let downgrades_before = fs::qos::dirty_owner_downgrades();
     cache.write_cached_page_class(0, 0, &[1], true, IoClass::Background).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 1);
     assert_eq!(page_cache::dirty_foreground_pages(), 0);
@@ -623,27 +624,42 @@ fn check_dirty_qos() {
     assert_eq!(page_cache::dirty_foreground_pages(), 1);
     assert_eq!(page_cache::dirty_critical_pages(), 0);
     cache.write_cached_page_class(0, 0, &[3], true, IoClass::Background).unwrap();
-    assert_eq!(page_cache::dirty_foreground_pages(), 1);
-    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0, "Background should take ownership");
+    assert_eq!(page_cache::dirty_background_pages(), 1);
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
     cache.write_cached_page_class(0, 0, &[4], true, IoClass::Critical).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 0);
     assert_eq!(page_cache::dirty_foreground_pages(), 0);
     assert_eq!(page_cache::dirty_critical_pages(), 1);
     cache.write_cached_page_class(0, 0, &[5], true, IoClass::Normal).unwrap();
-    assert_eq!(page_cache::dirty_critical_pages(), 1, "Normal downgraded Critical");
+    assert_eq!(page_cache::dirty_critical_pages(), 0, "Normal must not keep Critical quota");
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
     cache.write_cached_page_class(0, 0, &[6], true, IoClass::Background).unwrap();
-    assert_eq!(page_cache::dirty_critical_pages(), 1, "Background downgraded Critical");
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
+    assert_eq!(page_cache::dirty_background_pages(), 1, "Background must be charged to its own cap");
     assert_eq!(page_cache::dirty_foreground_pages(), 0);
-    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(
+        fs::qos::dirty_owner_downgrades() - downgrades_before,
+        3,
+        "three lower-class overwrites should be counted as owner downgrades"
+    );
 
     cache.write_cached_page_class(1, 0, &[7], true, IoClass::Background).unwrap();
-    assert_eq!(page_cache::dirty_background_pages(), 1);
+    assert_eq!(page_cache::dirty_background_pages(), 2);
     cache.write_cached_page_class(1, 0, &[8], true, IoClass::Normal).unwrap();
-    assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_background_pages(), 1);
     assert_eq!(page_cache::dirty_foreground_pages(), 1);
     cache.write_cached_page_class(1, 0, &[9], true, IoClass::Background).unwrap();
-    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    assert_eq!(page_cache::dirty_foreground_pages(), 0);
+    assert_eq!(page_cache::dirty_background_pages(), 2);
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    // A cleaned page has no memory of its old owner: the next write starts a
+    // fresh dirty epoch and is charged to the new writer's class.
+    cache.write_cached_page_class(0, 0, &[11], true, IoClass::Normal).unwrap();
     assert_eq!(page_cache::dirty_background_pages(), 0);
+    assert_eq!(page_cache::dirty_foreground_pages(), 1);
+    assert_eq!(page_cache::dirty_critical_pages(), 0);
     cache.flush_range(0, u64::MAX).unwrap();
     assert_eq!(page_cache::dirty_total_pages(), 0);
 
@@ -824,6 +840,96 @@ fn check_dirty_qos() {
     println!("Page-cache dirty classes, quotas and background writeback passed");
 }
 
+/// WP1 ablation switches and their host-observable boundaries.
+fn check_qos_ablation() {
+    use fs::qos::{self, IoClass};
+    use std::sync::Mutex;
+
+    assert_eq!(qos::ablation_mask(), 0, "host tests must start with the full mechanism");
+    assert!(!qos::set_ablation_mask(0b1000), "unknown ablation bits must be rejected");
+    assert_eq!(qos::ablation_mask(), 0);
+
+    let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let order_log = Arc::clone(&order);
+    let fs_id = page_cache::new_fs_id();
+    let cache = Arc::new(
+        page_cache::InodePageCache::new(fs_id, 91, |_, bytes| {
+            bytes.fill(0);
+            Ok(())
+        })
+        .with_flusher(move |index, _| {
+            order_log.lock().unwrap().push(index);
+            Ok(())
+        }),
+    );
+    page_cache::register_inode_cache(&cache);
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // Only the dirty layer is off: CPU/block bits remain enabled.
+    assert!(qos::set_ablation_mask(qos::ABLATE_DIRTY_QOS));
+    assert_eq!(qos::ablation_mask(), qos::ABLATE_DIRTY_QOS);
+    assert!(qos::dirty_class_enabled() == false);
+    assert!(qos::block_class_enabled());
+    assert!(qos::cpu_class_enabled());
+
+    let limit = page_cache::background_dirty_limit();
+    let budget = page_cache::dirty_budget();
+    // With the dirty layer ablated Background is no longer capped at budget/4.
+    for i in 0..(limit + 10) as u64 {
+        cache.write_cached_page_class(i, 0, &[i as u8], true, IoClass::Background).unwrap();
+    }
+    assert_eq!(page_cache::dirty_background_pages(), limit + 10);
+    assert!(page_cache::dirty_background_pages() > limit);
+    // ... but the fallback global budget still bounds dirty memory.
+    for i in ((limit + 10) as u64)..((budget + 5) as u64) {
+        cache.write_cached_page_class(i, 0, &[i as u8], true, IoClass::Background).unwrap();
+    }
+    assert!(
+        page_cache::dirty_total_pages() <= budget,
+        "ablated dirty layer must still enforce the global budget: {} > {budget}",
+        page_cache::dirty_total_pages()
+    );
+    cache.flush_range(0, u64::MAX).unwrap();
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    assert!(!order.lock().unwrap().is_empty());
+
+    // No class ordering: pages come back in page-index order regardless of
+    // the writer classes Background(50), Normal(10), Critical(30).
+    order.lock().unwrap().clear();
+    cache.write_cached_page_class(50, 0, &[1], true, IoClass::Background).unwrap();
+    cache.write_cached_page_class(10, 0, &[2], true, IoClass::Normal).unwrap();
+    cache.write_cached_page_class(30, 0, &[3], true, IoClass::Critical).unwrap();
+    assert_eq!(page_cache::background_writeback_step(1), 1);
+    assert_eq!(*order.lock().unwrap(), vec![10]);
+    assert_eq!(page_cache::background_writeback_step(2), 2);
+    assert_eq!(*order.lock().unwrap(), vec![10, 30, 50]);
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // Re-enable everything: class-ordered background writeback drains
+    // Background before Normal before Critical again.
+    assert!(qos::set_ablation_mask(0));
+    order.lock().unwrap().clear();
+    cache.write_cached_page_class(50, 0, &[1], true, IoClass::Background).unwrap();
+    cache.write_cached_page_class(10, 0, &[2], true, IoClass::Normal).unwrap();
+    cache.write_cached_page_class(30, 0, &[3], true, IoClass::Critical).unwrap();
+    assert_eq!(page_cache::background_writeback_step(3), 3);
+    assert_eq!(*order.lock().unwrap(), vec![50, 10, 30]);
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+
+    // Block-layer ablation only flattens the scheduling class and request cap;
+    // class derivation itself is still available to the dirty layer.
+    assert!(qos::set_ablation_mask(qos::ABLATE_BLOCK_QOS));
+    assert!(qos::block_class_enabled() == false);
+    assert_eq!(qos::block_sched_class(IoClass::Critical, qos::block_class_enabled()), IoClass::Normal);
+    assert_eq!(qos::max_request_bytes(IoClass::Background), qos::FOREGROUND_MAX_REQUEST);
+    assert!(qos::set_ablation_mask(0));
+    assert_eq!(qos::max_request_bytes(IoClass::Background), qos::BACKGROUND_MAX_REQUEST);
+
+    page_cache::discard_fs(fs_id);
+    drop(cache);
+    println!("QoS per-layer ablation switches and global fallback passed");
+}
+
 #[test]
 #[cfg(not(feature = "page_cache_none"))]
 fn page_cache_writeback_and_load_failure() {
@@ -882,6 +988,7 @@ fn main() {
             check_redirty_during_writeback();
             check_failed_page_load();
             check_dirty_qos();
+            check_qos_ablation();
         }
     }
     drop(file);

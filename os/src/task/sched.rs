@@ -3,8 +3,8 @@
 //! Fair policies (SCHED_NORMAL/BATCH/IDLE) run on an EEVDF-lite weighted fair
 //! queue ordered by virtual runtime and virtual deadline. RT policies keep a
 //! strict priority order and RR uses a fixed quantum; the deadline policy is
-//! treated as the highest RT priority (parameterized CBS admission is not
-//! implemented). Kernel-only workers use SCHED_BATCH so their block I/O is
+//! scheduled by per-CPU CBS deadline queues with runtime/period admission
+//! control and RT bandwidth throttling. Kernel-only workers use SCHED_BATCH so their block I/O is
 //! Background class while remaining a normal fair task on the CPU.
 
 use super::task::{SchedAttr, TaskControlBlockInner};
@@ -75,6 +75,13 @@ pub(crate) fn slice_ns(attr: &SchedAttr) -> u64 {
         SCHED_FIFO | SCHED_DEADLINE => u64::MAX,
         SCHED_RR => 100_000_000,
         _ => {
+            // Experimental CPU-layer ablation: keep the policy semantics
+            // (fair/RT/IDLE) but ignore latency_nice, sched_runtime and the
+            // BATCH slice hint, giving every fair task the same 10 ms slice.
+            // IoClass derivation is deliberately not changed by this switch.
+            if !crate::fs::qos::cpu_class_enabled() {
+                return 10_000_000;
+            }
             if attr.runtime != 0 {
                 return attr.runtime.clamp(100_000, 100_000_000);
             }

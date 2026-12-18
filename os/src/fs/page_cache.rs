@@ -348,9 +348,34 @@ fn writeback_class_some(class: IoClass, mut budget: usize, foreground_priority: 
     flushed
 }
 
+/// Flush dirty pages across classes in page order without any class ordering.
+/// Used only when the dirty-class mechanism is ablated: there is still a
+/// global dirty budget and forward progress, but no class preference.
+fn writeback_any_class(mut budget: usize, foreground_priority: bool) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let mut flushed = 0usize;
+    for cache in registered_inode_caches() {
+        if budget == 0 {
+            break;
+        }
+        let done = cache.flush_dirty_batch_for(budget, None, foreground_priority);
+        flushed += done;
+        budget = budget.saturating_sub(done);
+    }
+    flushed
+}
+
 /// Flushes up to `budget` dirty pages across registered inode caches without
 /// holding `CACHE`, lowest class first: Background, then Normal, then Critical.
 pub(super) fn writeback_some(budget: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    if !qos::dirty_class_enabled() {
+        return writeback_any_class(budget, false);
+    }
     let mut remaining = budget;
     let mut flushed = 0usize;
     for class in [IoClass::Background, IoClass::Normal, IoClass::Critical] {
@@ -731,17 +756,22 @@ impl InodePages {
     fn mark_dirty(&mut self, page_idx: u64, class: IoClass) {
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
         let previous = self.dirty.get(&page_idx).map(|entry| entry.class);
-        // The page keeps the highest class ever seen (Background < Normal <
-        // Critical): a Critical write upgrades any page, and neither a Normal
-        // nor a Background write can downgrade it.
-        let effective = previous.map_or(class, |previous| previous.max(class));
-        if previous != Some(effective) {
+        // Owner class is the class of the most recent dirtying writer
+        // (last-writer-wins), not the highest class ever seen. A lower-class
+        // overwrite is therefore charged to the lower class' quota instead of
+        // living forever in the Critical reserve. When the page is cleaned
+        // (`remove_dirty` / truncate) the entry disappears, so the next write
+        // establishes a fresh owner.
+        if previous != Some(class) {
             if let Some(previous) = previous {
                 dirty_remove(previous);
+                if previous > class {
+                    qos::record_owner_downgrade();
+                }
             }
-            dirty_add(effective);
+            dirty_add(class);
         }
-        self.dirty.insert(page_idx, DirtyEntry { generation: self.dirty_gen, class: effective });
+        self.dirty.insert(page_idx, DirtyEntry { generation: self.dirty_gen, class });
     }
 
     fn dirty_entry(&self, page_idx: u64) -> Option<DirtyEntry> {
@@ -780,22 +810,49 @@ struct Writeback {
 
 impl Writeback {
     fn try_reserve_background(&self) -> Option<WritebackReservation<'_>> {
+        // A foreground waiter always makes a new background acquisition yield.
+        // With the dirty layer enabled this happens per page; when ablated a
+        // background batch holds one reservation and only yields between
+        // batches. Either way a foreground waiter must make progress and
+        // cannot be starved by a background task re-acquiring immediately.
         if self.foreground_waiters.load(Ordering::Acquire) != 0 {
+            qos::record_background_reservation_yield();
             return None;
         }
         self.active
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| WritebackReservation(self))
+            .map(|_| {
+                qos::record_background_reservation_taken();
+                WritebackReservation(self)
+            })
     }
 
     fn reserve(&self) -> WritebackReservation<'_> {
         // Mark a foreground waiter so an in-progress background batch yields
         // after its current page instead of holding the inode for the batch.
         self.foreground_waiters.fetch_add(1, Ordering::AcqRel);
-        self.waiters.wait_until_uninterruptible(|| {
-            self.active.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
-        });
+        let immediate = self
+            .active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok();
+        if immediate {
+            qos::record_foreground_reservation_immediate();
+        } else {
+            qos::record_foreground_reservation_wait();
+            #[cfg(target_os = "none")]
+            let wait_start = crate::arch::read_ticks();
+            self.waiters.wait_until_uninterruptible(|| {
+                self.active
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            });
+            #[cfg(target_os = "none")]
+            crate::fs::latency::record(
+                crate::fs::latency::WaitKind::FsyncWaitWriteback,
+                crate::arch::read_ticks().saturating_sub(wait_start),
+            );
+        }
         self.foreground_waiters.fetch_sub(1, Ordering::AcqRel);
         WritebackReservation(self)
     }
@@ -980,7 +1037,9 @@ impl InodePageCache {
         let mut pages = self.pages.lock();
         if pages.dirty_entry(page_idx).map(|entry| entry.generation) == generation {
             if generation.is_some() {
-                pages.remove_dirty(page_idx);
+                if let Some(removed) = pages.remove_dirty(page_idx) {
+                    qos::record_writeback_page(removed.class);
+                }
             }
             if let Some(entry) = pages.tracked.get_mut(&page_idx) {
                 Self::release_clean_pin(entry, cached.as_ref());
@@ -1059,6 +1118,24 @@ impl InodePageCache {
         // wait; the common fast path (no excess) is not a wait at all.
         #[allow(unused_mut)]
         let mut throttled = false;
+        if !qos::dirty_class_enabled() {
+            // Ablated dirty layer: no class reserve and no class ordering.
+            // Keep one global dirty budget so the cache cannot pin unbounded
+            // dirty memory; a writer of any class flushes pages in page order.
+            let budget = dirty_budget();
+            for _ in 0..16 {
+                let total = dirty_total_pages();
+                if total <= budget {
+                    break;
+                }
+                throttled = true;
+                let excess = (total - budget).min(16);
+                let done = writeback_any_class(excess, true);
+                if done == 0 {
+                    break;
+                }
+            }
+        } else {
         match class {
             IoClass::Background => {
                 let limit = background_dirty_limit();
@@ -1153,6 +1230,13 @@ impl InodePageCache {
                 }
             }
         }
+        }
+        if throttled {
+            qos::record_dirty_throttle(class);
+            if class.is_critical() {
+                qos::record_critical_over_budget();
+            }
+        }
         #[cfg(target_os = "none")]
         if throttled {
             crate::fs::latency::record(
@@ -1185,6 +1269,19 @@ impl InodePageCache {
         };
         let mut flushed = 0usize;
         let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+        // With the dirty-class mechanism enabled, the reservation is acquired
+        // per page so a foreground fsync overtakes a background batch after at
+        // most one page. When the mechanism is ablated, a background batch
+        // holds one reservation for the whole batch: the foreground fsync must
+        // wait for it, reproducing the pre-priority behaviour.
+        let batch_reservation = if !qos::dirty_class_enabled() && !foreground_priority {
+            match self.writeback.try_reserve_background() {
+                Some(reservation) => Some(reservation),
+                None => return 0,
+            }
+        } else {
+            None
+        };
         for _ in 0..max_pages {
             let page_idx = {
                 let pages = self.pages.lock();
@@ -1193,12 +1290,17 @@ impl InodePageCache {
                     .map(|(&index, _)| index)
             };
             let Some(page_idx) = page_idx else { break; };
-            let reservation = if foreground_priority {
+            let reservation = if batch_reservation.is_some() {
+                None
+            } else if foreground_priority {
                 Some(self.writeback.reserve())
             } else {
                 self.writeback.try_reserve_background()
             };
-            let Some(_writeback) = reservation else { break; };
+            if batch_reservation.is_none() && reservation.is_none() {
+                break;
+            }
+            let _writeback = reservation;
             let still_dirty = {
                 let pages = self.pages.lock();
                 pages.dirty.get(&page_idx).map_or(false, |entry| {
@@ -1252,6 +1354,8 @@ impl PageCacheView for InodePageCache {
 
     fn flush_range(&self, start_page: u64, end_page: u64) -> SysResult<()> {
         let _writeback = self.writeback.reserve();
+        #[cfg(target_os = "none")]
+        let own_start = crate::arch::read_ticks();
         if let Some(flusher) = &self.flusher {
             let indices: BTreeSet<u64> = {
                 let pages = self.pages.lock();
@@ -1272,6 +1376,11 @@ impl PageCacheView for InodePageCache {
         } else {
             self.pages.lock().discard_dirty_range(start_page, end_page);
         }
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::FsyncOwnWriteback,
+            crate::arch::read_ticks().saturating_sub(own_start),
+        );
         Ok(())
     }
 
