@@ -4,21 +4,31 @@ use crate::lockdep::{self, Class, Kind};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_abi::SysResult;
 
 #[cfg(not(feature = "lockdep"))]
 use crate::current_irq_depth;
 #[cfg(feature = "lockdep")]
 use crate::IrqGuard;
-use crate::{IrqSpinLock, PollEvents, WaitQueue};
+use crate::{PollEvents, WaitQueue};
 
 /// Sleeping mutex (`docs/ARCHITECTURE.md` §3.2 & §4 Levels 0~3).
 ///
-/// Unlike [`IrqSpinLock`], a thread contending on `SleepMutex` yields the CPU via
+/// Unlike `IrqSpinLock`, a thread contending on `SleepMutex` yields the CPU via
 /// [`WaitQueue`] instead of busy-spinning with interrupts disabled, making it safe to
 /// hold across multi-sector block I/O, VFS directory operations, and `PageCache` loads.
+///
+/// Blocking acquisition is a FIFO ticket lock: an arriving locker may not barge
+/// ahead of an already-queued waiter. This matters for the Ext4 transaction
+/// lock, where a background writeback loop would otherwise re-acquire the lock
+/// immediately after releasing it and starve a woken foreground fsync.
 pub struct SleepMutex<T: ?Sized> {
-    locked: IrqSpinLock<bool>,
+    /// Next ticket to issue. The owner holds `serving`; `next != serving` means
+    /// the mutex is held or has waiters ahead.
+    next_ticket: AtomicUsize,
+    /// Ticket currently allowed to enter the critical section.
+    serving: AtomicUsize,
     waiters: WaitQueue,
     #[cfg(feature = "lockdep")]
     class: Class,
@@ -35,7 +45,8 @@ pub struct SleepMutexGuard<'a, T: ?Sized> {
 impl<T> SleepMutex<T> {
     pub fn new(val: T) -> Self {
         Self {
-            locked: IrqSpinLock::new_leveled(false, 7, "SleepMutex flag"),
+            next_ticket: AtomicUsize::new(0),
+            serving: AtomicUsize::new(0),
             waiters: WaitQueue::new(),
             #[cfg(feature = "lockdep")]
             class: Class::unlevelled("SleepMutex"),
@@ -66,27 +77,6 @@ impl<T> SleepMutex<T> {
 }
 
 impl<T: ?Sized> SleepMutex<T> {
-    #[inline]
-    #[cfg_attr(feature = "lockdep", track_caller)]
-    fn try_acquire_flag(&self, blocking: bool) -> bool {
-        #[cfg(feature = "lockdep")]
-        let _irq = IrqGuard::new();
-        #[cfg(feature = "lockdep")]
-        lockdep::check(self.lock_id(), self.class, Kind::Sleep, blocking);
-        #[cfg(not(feature = "lockdep"))]
-        let _ = blocking;
-        {
-            let mut locked = self.locked.lock();
-            if *locked {
-                return false;
-            }
-            *locked = true;
-        }
-        #[cfg(feature = "lockdep")]
-        lockdep::acquired(self.lock_id(), self.class, Kind::Sleep);
-        true
-    }
-
     #[cfg(feature = "lockdep")]
     fn lock_id(&self) -> usize {
         self as *const Self as *const () as usize
@@ -101,9 +91,24 @@ impl<T: ?Sized> SleepMutex<T> {
             0,
             "ARCHITECTURE.md Redline 1 violation: cannot acquire SleepMutex while holding a spinlock"
         );
-        if !self.try_acquire_flag(true) {
-            self.waiters
-                .wait_until_uninterruptible(|| self.try_acquire_flag(true));
+        #[cfg(feature = "lockdep")]
+        {
+            let _irq = IrqGuard::new();
+            lockdep::check(self.lock_id(), self.class, Kind::Sleep, true);
+        }
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        loop {
+            if self.serving.load(Ordering::Acquire) == ticket {
+                break;
+            }
+            self.waiters.wait_until_uninterruptible(|| {
+                self.serving.load(Ordering::Acquire) == ticket
+            });
+        }
+        #[cfg(feature = "lockdep")]
+        {
+            let _irq = IrqGuard::new();
+            lockdep::acquired(self.lock_id(), self.class, Kind::Sleep);
         }
         SleepMutexGuard { mutex: self }
     }
@@ -117,39 +122,72 @@ impl<T: ?Sized> SleepMutex<T> {
             0,
             "ARCHITECTURE.md Redline 1 violation: cannot acquire SleepMutex while holding a spinlock"
         );
-        if self.try_acquire_flag(true) {
-            return Ok(SleepMutexGuard { mutex: self });
-        }
-        match self
-            .waiters
-            .wait_until(None, || self.try_acquire_flag(true))
+        #[cfg(feature = "lockdep")]
         {
-            Ok(()) => Ok(SleepMutexGuard { mutex: self }),
-            Err(err) => {
-                // If we were woken via `wake_one` right as a signal arrived, pass the baton
-                // so another queued waiter does not stall.
-                if !self.is_locked() {
-                    self.waiters.wake_one(PollEvents::IN | PollEvents::OUT);
+            let _irq = IrqGuard::new();
+            lockdep::check(self.lock_id(), self.class, Kind::Sleep, true);
+        }
+        // Tickets cannot be abandoned without leaving a gap in the FIFO order.
+        // If interrupted, remember it, wait until our turn, release the lock
+        // and then report EINTR to the caller.
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let mut interrupted = false;
+        while self.serving.load(Ordering::Acquire) != ticket {
+            if !interrupted {
+                match self
+                    .waiters
+                    .wait_until(None, || self.serving.load(Ordering::Acquire) == ticket)
+                {
+                    Ok(()) => {}
+                    Err(_) => interrupted = true,
                 }
-                Err(err)
+            } else {
+                self.waiters.wait_until_uninterruptible(|| {
+                    self.serving.load(Ordering::Acquire) == ticket
+                });
             }
         }
+        #[cfg(feature = "lockdep")]
+        {
+            let _irq = IrqGuard::new();
+            lockdep::acquired(self.lock_id(), self.class, Kind::Sleep);
+        }
+        let guard = SleepMutexGuard { mutex: self };
+        if interrupted {
+            drop(guard);
+            return Err(hx_abi::Errno::EINTR);
+        }
+        Ok(guard)
     }
 
     /// Attempts to acquire the mutex without sleeping.
     #[inline]
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
-        if self.try_acquire_flag(false) {
-            Some(SleepMutexGuard { mutex: self })
-        } else {
-            None
+        #[cfg(feature = "lockdep")]
+        let _irq = IrqGuard::new();
+        #[cfg(feature = "lockdep")]
+        lockdep::check(self.lock_id(), self.class, Kind::Sleep, false);
+        let current = self.serving.load(Ordering::Acquire);
+        if self.next_ticket.load(Ordering::Acquire) != current {
+            return None;
         }
+        self.next_ticket
+            .compare_exchange(
+                current,
+                current.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        #[cfg(feature = "lockdep")]
+        lockdep::acquired(self.lock_id(), self.class, Kind::Sleep);
+        Some(SleepMutexGuard { mutex: self })
     }
 
     #[inline]
     pub fn is_locked(&self) -> bool {
-        *self.locked.lock()
+        self.serving.load(Ordering::Acquire) != self.next_ticket.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -194,10 +232,11 @@ impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
     fn drop(&mut self) {
         #[cfg(feature = "lockdep")]
         lockdep::released(self.mutex.lock_id());
-        *self.mutex.locked.lock() = false;
-        self.mutex
-            .waiters
-            .wake_one(PollEvents::IN | PollEvents::OUT);
+        self.mutex.serving.fetch_add(1, Ordering::Release);
+        // Waking every waiter is required: WaitQueue registration order is
+        // not necessarily ticket order, and only the owner of the new
+        // `serving` ticket may enter. Non-front waiters re-register on loop.
+        self.mutex.waiters.wake_all(PollEvents::IN | PollEvents::OUT);
     }
 }
 
