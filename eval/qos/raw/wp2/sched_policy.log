@@ -1,0 +1,9 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+sched-policy attr ok
+sched-policy nice share ok (nice0=193290329 nice10=16717643)
+sched-policy batch ok
+sched-policy idle share ok (normal=203764311 idle=0)
+sched-policy rt ok
+sched-policy rr ok
+sched-policy-ok
+sched-policy-ok (riscv64) /home/rc/wt/wt-fs-io-class/eval/qos/raw/wp2/sched_policy.qemu.log

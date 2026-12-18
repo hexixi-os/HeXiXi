@@ -1,0 +1,94 @@
+   Compiling bitflags v1.3.2
+   Compiling hx-abi v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-abi)
+   Compiling hx-mm-types v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-mm-types)
+   Compiling hx-sync v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-sync)
+   Compiling hx-driver-core v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-driver-core)
+   Compiling hx-vfs-core v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-vfs-core)
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.aCkXgplS6q)
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> /home/rc/wt/wt-fs-io-class/tools/oscomp/tests/../../../os/src/fs/qos.rs:264:29
+    |
+264 |     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |                             ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+264 -     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+264 +     let _ = WRITEBACK_ORDER.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |
+
+warning: `ext4_probe` (bin "ext4_probe") generated 1 warning (run `cargo fix --bin "ext4_probe" -p ext4_probe` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.74s
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.aCkXgplS6q)
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> /home/rc/wt/wt-fs-io-class/tools/oscomp/tests/../../../os/src/fs/qos.rs:264:29
+    |
+264 |     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |                             ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+264 -     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+264 +     let _ = WRITEBACK_ORDER.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |
+
+warning: `ext4_probe` (bin "ext4_probe") generated 1 warning (run `cargo fix --bin "ext4_probe" -p ext4_probe` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.99s
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.aCkXgplS6q)
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> /home/rc/wt/wt-fs-io-class/tools/oscomp/tests/../../../os/src/fs/qos.rs:264:29
+    |
+264 |     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |                             ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+264 -     let _ = WRITEBACK_ORDER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+264 +     let _ = WRITEBACK_ORDER.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    |
+
+warning: `ext4_probe` (bin "ext4_probe") generated 1 warning (run `cargo fix --bin "ext4_probe" -p ext4_probe` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.00s
+Page-cache none policy bypasses buffered reads and loads fault pages
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 12
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 13
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 14
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 15
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+/dense: inode 15, 8388608 bytes match
+/dense: 32 KiB read in 8 requests, 64 sector reads
+/dense: one warm 4 KiB read, 0 sector reads
+/dense: read -> mmap 0 sector reads, mmap -> read 0 sector reads
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+/dense: 64 KiB coalesced into 1 device request
+Writable EXT4 persistence roundtrip passed (65659 bytes)
+fsync full-range persistence passed (8229 bytes)
+background EXT4 page writeback persistence passed (16421 bytes)
+Page-cache batch and range writeback preserve concurrent dirtying
+Page-cache load failure discards the placeholder and permits retry
+Page-cache dirty classes, quotas and background writeback passed
+QoS per-layer ablation switches and global fallback passed
+/dense: inode 15, 8388608 bytes match
+/dense: 32 KiB read in 8 requests, 64 sector reads
+/dense: one warm 4 KiB read, 0 sector reads
+/dense: read -> mmap 0 sector reads, mmap -> read 0 sector reads
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+/dense: 64 KiB coalesced into 1 device request
+debugfs 1.47.0 (5-Feb-2023)
+/sparse: inode 12, 8292 bytes match
+debugfs 1.47.0 (5-Feb-2023)
+/unwritten: inode 13, 8292 bytes match
+debugfs 1.47.0 (5-Feb-2023)
+/tree: inode 14, 49152 bytes match

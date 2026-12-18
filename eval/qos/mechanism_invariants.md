@@ -2,6 +2,7 @@
 
 - 基线：`feat/fs-io-class` @ `6cc0d88d`（2026-12-18 复核）
 - 机制改造提交：`a630a571`（本文件随评估提交一并归档）
+- WP2 续篇锁公平性修正：`25da1ad7`（FIFO ticket SleepMutex；契约/API 不变，见 `WP2_fifo_mutex.md`）
 - 适用范围：HeXiXi OS 内核 `os/src/fs/qos.rs`、`page_cache.rs`、`ext4/native.rs`、`drivers/block/virtio_blk.rs`、`task/sched.rs`、`fs/latency.rs`
 
 > 本文件是“可判定语义”的定义，不是收益声明。每条都给出代码路径与判定用例；未验证的部分明确标为未证。
@@ -121,7 +122,9 @@
 
 ## 9. 已发现边界与风险（必须随结论一起报告）
 
-1. **Ext4 全局 `Ext4Storage::write_lock: SleepMutex`**：所有 ext4 写/元数据事务（含后台回写 flusher 的每页 `write_file_range`）串行化。QEMU 压力中 Critical/Normal fsync 的 `fsync_own_writeback` 占主导（数十 ms 级），而块软件排队只占很小一部分（<0.2ms 级）。这块全局锁等待不在现有跨层优先级覆盖范围，可能吞掉脏页/块层带来的收益；见 `results/matrix_summary.md` 与原始日志。
+1. **Ext4 全局 `Ext4Storage::write_lock: SleepMutex`**：所有 ext4 写/元数据事务（含后台回写 flusher 的每页 `write_file_range`）串行化。QEMU 压力中 `fsync_own_writeback` 占主导，而块软件排队只占很小一部分（<0.2ms 级）。这块全局锁等待不在现有跨层优先级覆盖范围，可能吞掉脏页/块层带来的收益；见 `results/matrix_summary.md` 与原始日志。
+   - **2026-12-18 续篇修复**：原 `SleepMutex` 的 try-acquire + `wake_one` 没有 handoff 保护，后台回写循环释放后立即重新 `lock()` 可以从被唤醒的 Critical fsync 手中抢锁（barging），将 fsync 饥饿到 100ms 级。`25da1ad7` 改为 FIFO ticket lock（`next_ticket`/`serving`、blocking 取票按序进入、`try_lock` 不插队、释放 `serving+=1` + `wake_all`；`lock_interruptible` 被中断后等到轮次、drop guard 再返回 EINTR）。契约/API 不变，所有 SleepMutex 使用者生效。同协议 QEMU：A1 Critical fsync p50 103.15→18.81ms、p99 951.99→64.02ms；A4 p50 46.28→13.89ms、A0 29.09→11.68ms。但完整机制 A1 仍差于 A4/A0（p99 64.02 vs 24.76/24.21ms），核心负结果未变。
+   - **剩余代价**：FIFO 后 dirty 开启的 A1/A2/A3 仍比 dirty 关闭的 A4/A0 差约 35% p50 / 150%+ p99，且 A1 每轮 `dirty_throttle_background` ~6170 次（A4 ~29 次），Background 自限流在调用线程内同步执行 Ext4 事务仍是主要额外锁竞争者。尝试把 Background 自限流借忙让出 handoff 给 worker 导致严重退化（A1 仅7样本、p50≈2.55s），已回退；`results/wp2btry/`、`WP2_fifo_mutex.md` §4。
 2. **fsync 刷新语义**：`flush_range(0,MAX)` 刷整个 inode 的所有脏页。把后台大文件与 Critical 小记录放同一 inode 时，每次 fsync 按 POSIX 语义会刷后台全部脏页（本次校准 calib-a1 中出现 68 s）；主矩阵因此用分离 inode。fsync 前台优先只解决“等后台预约”的问题，不能绕过全 inode 刷脏的语义。
 3. **owner class 是最近写者而非 CPU 时间的确定性 owner**：并发同页时按最后标脏顺序，属于可接受的近似；不提供按字节归属。Block 请求 class 与页 owner 可能不同（见 §1）。
 4. **配额是软上限**：先标脏后节流、回写失败/让位可能超限；不能宣称硬上限或硬实时保证。

@@ -63,3 +63,9 @@ RV64 QEMU（基线内核，SMP=2，内存 1G 除另注；测试脚本在 `tools/
 - **重复与区间**：每个实验组独立启动/轮次 ≥3；轮次间交错组别减少时间漂移；原始样本合并后报告分位数并给 deterministic percentile bootstrap 95% CI（2000 次重采样，seed=20261218）；同时给出逐轮值便于看稳定性。
 - **异常值**：不剔除原始样本；如需汇总说明，以每轮 p50/p99 与全部 max 同时呈现，不以最佳轮次代替整体。
 - **初步门槛（预注册，不可事后改）**：相对最强局部基线 A4/A0，Critical fsync 至少一个尾部分位（p99 或 p999）下降 ≥15%，总吞吐下降 ≤10%，Background 持续有进展，且无正确性失败，才认为机制有效性达标。若样本不足/不显著，结论为“未证/负结果”，不得改写门槛。本次为**短跑校准级**（见 `results/matrix_summary.md`），不满足正式主实验的 ≥1000 样本/组门槛时只报告为“初步 QEMU 短跑”，不当作最终证明。
+
+## 6. 续篇（2026-12-18 晚）：FIFO SleepMutex 修正
+
+- 追加代码提交：`25da1ad781359363fa48ff810bb5ae730361ad1c`（`crates/hx-sync/src/sleep_mutex.rs`）：SleepMutex 改为 FIFO ticket lock，修复 Ext4 全局 `write_lock` 上的抢锁饥饿。
+- 最终实验内核：`~/wt/qos-eval/wp2/kernel-rv-smp`，sha256 `050a00645e22e142e8ec140807fad1066d63b06ffd819119a03618d01cb3d88c`；SMP+LOCKDEP 构建 sha256 `016e88406a86c5d6fb262883191dc329c0d9f1e4df788d562d177223692445d9`。构建/回归原始日志见 `raw/wp2/`。
+- 最终同协议矩阵（FIFO 内核）覆盖先前主结果；`results/a630_pre_fifo/` 保留前序（`a630a571`）结果用于对比。结论仍是负向（A1 差于 A4/A0），详见 `WP2_fifo_mutex.md` 与 `evidence_ledger.md` C19/C11。
