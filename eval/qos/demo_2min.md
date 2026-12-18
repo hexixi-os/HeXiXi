@@ -32,8 +32,8 @@ python3 eval/qos/experiments/parse_experiments.py eval/qos/raw/exp eval/qos/resu
 
 **0:25–0:55｜压力下发生什么**
 - 打开 `results/matrix_summary.md`（或 `results/charts/critical_fsync_tail.svg` / `tradeoff.svg`）。
-- 指出：72MiB 后台写、盘限速 2MiB/s、SMP=2/256MiB、5 轮交错；Critical 小写入+fsync。对比 A0（全关，灰）A4（去 dirty，蓝）A1（完整，红）。
-- 口播关键数字：“最终 FIFO 内核下，A1 Critical fsync p50/p99 = 18.81/64.02 ms，弱于 A4 13.89/24.76 ms 和 A0 11.68/24.21 ms；A1 后台吞吐 8.03 MiB/s，低于 A4 13.18 / A0 13.20；A1 最长无进展 3.0s vs 0.35s。完整链路没有带来收益，这是负结果。”
+- 指出：72MiB 后台写、盘限速 2MiB/s、SMP=2/256MiB、A0/A4/A1 各 10 轮交错（A2/A3 3轮）；Critical 小写入+fsync。对比 A0（全关，灰）A4（去 dirty，蓝）A1（完整，红）。
+- 口播关键数字：“最终 FIFO 内核 10 轮正式扩样下，A1 Critical fsync p50/p99/p999 = 15.42/63.72/200.03 ms（n=2078），弱于 A4 10.43/24.01/37.19 ms（n=1465）和 A0 9.41/22.53/113.06 ms（n=1377）；A1 后台吞吐 8.80 MiB/s，低于 A4 13.28 / A0 13.27；A1 最长无进展 3.0s vs 0.35s。完整链路没有带来收益，这是负结果。”
 
 **0:55–1:20｜为什么（机制归因/模型）**
 - 打开 `results/h1_lock_wait_summary.md`。
@@ -41,11 +41,11 @@ python3 eval/qos/experiments/parse_experiments.py eval/qos/raw/exp eval/qos/resu
 
 **1:20–1:40｜我们真正修好了什么**
 - 打开 `WP2_fifo_mutex.md` 前后对比表。
-- 口播：“定位到 `SleepMutex` 允许运行中后台循环反复抢锁（barging），把 Critical fsync 饥饿到 103/952ms。改成 FIFO ticket lock（释放时按票交接）后，同协议 A1 p50/p99 分别降到 18.81/64.02ms（−82%/−93%）；所有组绝对延迟大幅下降，SMP+LOCKDEP 回归通过。这是可复现的公平性工程修复，但不是跨层机制收益。”
+- 口播：“定位到 `SleepMutex` 允许运行中后台循环反复抢锁（barging），把 Critical fsync 饥饿到 103/952ms。改成 FIFO ticket lock（释放时按票交接）后，5 轮同协议 A1 p50/p99 分别降到 18.81/64.02ms（−82%/−93%），10 轮扩样为 15.42/63.72ms；所有组绝对延迟大幅下降，SMP+LOCKDEP 回归通过。这是可复现的公平性工程修复，但不是跨层机制收益。”
 
 **1:40–2:00｜代价、失败与结论**
 - 指向 `results/h2try/matrix_summary.md` 与 `WP2_H2_sleep_handoff.md`。
-- 口播：“按模型尝试 H2：后台写者超限时真正睡眠、worker 刷脏。A1 p99 进一步 64.02→25.37ms，但仍差于 A4 21.48ms，且后台吞吐 3.57 vs 13.25 MiB/s（−73%），未过预注册 ≥15% 尾收益/≤10% 吞吐损失门，已回退。结论：不能说跨层分级已有收益；可说的是 FIFO 锁公平性修复、LWW owner/预留/回写语义与可观测消融方法。下一步若继续，必须从根因（Ext4 全局写锁分片/取消或新协调机制）突破，而不是继续调优先级。”
+- 口播：“按模型尝试 H2：后台写者超限时真正睡眠、worker 刷脏。A1 p99 从 5 轮 FIFO 的 64.02 降到 25.37ms，但仍差于 A4 21.48ms，且后台吞吐 3.57 vs 13.25 MiB/s（−73%），未过预注册 ≥15% 尾收益/≤10% 吞吐损失门，已回退。结论：不能说跨层分级已有收益；可说的是 FIFO 锁公平性修复、LWW owner/预留/回写语义与可观测消融方法。下一步若继续，必须从根因（Ext4 全局写锁分片/取消或新协调机制）突破，而不是继续调优先级。”
 - 收尾展示 `evidence_ledger.md` 与 `raw/`，强调“每个数字能追到提交、脚本、原始日志”。
 
 ## 备用证据（若被问）

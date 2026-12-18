@@ -230,10 +230,10 @@ def main():
               f"后台 {c0['bg_threads']} 线程 SCHED_BATCH 覆盖 {c0['region_mb']} MiB 文件，Critical 约每 {c0['period_us']/1000:g} ms 写 256 B 并 fsync，Normal 约每 50 ms 一次。"
               "各轮交错执行；原始样本见 `matrix_samples.csv`，逐轮指标见 `matrix_runs.csv`。\n")
     md.append('分位数为精确最近秩（raw samples），95% CI 为 pooled bootstrap（2000 次，seed 20261218）；'
-              'p999 仅在 n≥1000 时报告，本次不报告。\n')
+              'p999 仅在 n≥1000 时报告，n<1000 的组以 — 表示不报告。\n')
     md.append('\n## 分组汇总（各轮合并原始样本）\n')
-    md.append('| 组 | 消融 mask | 轮数 | Critical 样本数 | Critical fsync p50 µs [95% CI] | p90 µs | p99 µs [95% CI] | max µs | Normal p50 µs | p99 µs | 后台吞吐 MiB/s（均值[范围]） | 后台最长间隔 ms（max） |')
-    md.append('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|')
+    md.append('| 组 | 消融 mask | 轮数 | Critical 样本数 | Critical fsync p50 µs [95% CI] | p90 µs | p99 µs [95% CI] | p999 µs* | max µs | Normal p50 µs | p99 µs | 后台吞吐 MiB/s（均值[范围]） | 后台最长间隔 ms（max） |')
+    md.append('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|')
     for g in groups:
         gr = [r for r in runs if r['group'] == g]
         cfs = [x['fsync_ns'] for r in gr for x in r['raw']['critical']]
@@ -261,10 +261,12 @@ def main():
             fsync_own_writeback_count_mean=statistics.mean(row['fsync_own_writeback_count'] for row in rows),
             reservation_foreground_waits_mean=statistics.mean(row['reservation_foreground_waits'] for row in rows),
         )
-        md.append('| {g} | {mask} | {rounds} | {n} | {p50:.1f} [{ci50:.1f}, {ci50h:.1f}] | {p90:.1f} | {p99:.1f} [{ci99:.1f}, {ci99h:.1f}] | {mx:.1f} | {np50:.1f} | {np99:.1f} | {tp:.2f} [{tplo:.2f}, {tphi:.2f}] | {gap:.1f} |'.format(
+        p999 = cs.get('p999_us')
+        p999_text = f'{p999:.1f}' if p999 is not None else '—'
+        md.append('| {g} | {mask} | {rounds} | {n} | {p50:.1f} [{ci50:.1f}, {ci50h:.1f}] | {p90:.1f} | {p99:.1f} [{ci99:.1f}, {ci99h:.1f}] | {p999} | {mx:.1f} | {np50:.1f} | {np99:.1f} | {tp:.2f} [{tplo:.2f}, {tphi:.2f}] | {gap:.1f} |'.format(
             g=g, mask=gr[0]['config']['mask'], rounds=len(gr), n=cs['n'], p50=cs['p50_us'],
             ci50=ci50[0], ci50h=ci50[1], p90=cs['p90_us'], p99=cs['p99_us'], ci99=ci99[0], ci99h=ci99[1],
-            mx=cs['max_us'], np50=ns['p50_us'], np99=ns['p99_us'], tp=statistics.mean(tp), tplo=min(tp), tphi=max(tp),
+            p999=p999_text, mx=cs['max_us'], np50=ns['p50_us'], np99=ns['p99_us'], tp=statistics.mean(tp), tplo=min(tp), tphi=max(tp),
             gap=max(gaps)))
 
     md.append('\n## 逐轮 Critical fsync p50 / p99（µs）\n')

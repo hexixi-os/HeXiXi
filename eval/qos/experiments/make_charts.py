@@ -2,6 +2,7 @@
 """Generate the three main evidence SVG charts from matrix raw logs/JSON (no third-party deps)."""
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -40,8 +41,10 @@ def main():
     left, top, plot_w, plot_h = 80, 70, 760, 330
     maxv = max(gs[g]['critical_fsync'][k] / 1000 for g in groups for k in ('p50_us', 'p90_us', 'p99_us'))
     ymax = math.ceil(maxv / 100) * 100 or 1
-    body = [f'<text x="20" y="28" font-size="18" font-weight="600">Critical fsync latency under background write pressure (RV64 QEMU, 5/3 interleaved rounds)</text>',
-            f'<text x="20" y="48" font-size="12" fill="#5b6773">exact nearest-rank quantiles of raw samples; A0/A4/A1 5 rounds, A2/A3 3 rounds; lower is better</text>']
+    main_rounds = max(gs[g]['rounds'] for g in groups if g in ('a0', 'a4', 'a1'))
+    extra_rounds = max((gs[g]['rounds'] for g in groups if g not in ('a0', 'a4', 'a1')), default=0)
+    body = [f'<text x="20" y="28" font-size="18" font-weight="600">Critical fsync latency under background write pressure (RV64 QEMU, {main_rounds}/{extra_rounds} interleaved rounds)</text>',
+            f'<text x="20" y="48" font-size="12" fill="#5b6773">exact nearest-rank quantiles of raw samples; A0/A4/A1 {main_rounds} rounds, A2/A3 {extra_rounds} rounds; lower is better</text>']
     for i in range(6):
         v = ymax * i / 5
         y = top + plot_h - plot_h * i / 5
@@ -69,7 +72,8 @@ def main():
 
     # Chart 2: mean per-op fs latency decomposition (log-scale horizontal bars)
     runs = {}
-    for p in sorted(RAW.glob('matrix72-*-r*.log')):
+    log_prefix = os.environ.get('CHART_LOG_PREFIX', 'wp2final')
+    for p in sorted(RAW.glob(f'{log_prefix}-*-r*.log')):
         m = pe.ROUND_RE.search(p.name)
         if not m:
             continue
