@@ -3,6 +3,7 @@
 - 绑定基线：`6cc0d88d9a99484434fb81464dd546015cc7b5ac`（`feat/fs-io-class`）
 - 绑定机制改造：`a630a57158b0648f816caa2b020ea3e0d1c27305`
 - WP2 续篇（SleepMutex FIFO 修正）：`25da1ad781359363fa48ff810bb5ae730361ad1c`
+- H1 验证探针（按 IoClass 记录 Ext4 write_lock 等待）：`fefb1d963662fc6e4734caa37b6be5d85425fa52`
 - 数据日期：2026-12-18（Asia/Shanghai）
 - 所有路径相对 `eval/qos/`，除非另注。结论取值：**已证**（有对应环境原始日志/断言通过）、**候选**（实现与机制观测成立，收益/端到端未证）、**未证/待做**、**废弃/已修订**。
 
@@ -66,6 +67,7 @@
 | C19 | Ext4 全局 `write_lock` 的 SleepMutex 允许运行中任务插队（barging），导致 woken Critical fsync 饥饿 | `crates/hx-sync/src/sleep_mutex.rs`（`lock`, `try_lock`, `lock_interruptible`, `Drop`）；`Ext4Storage::write_lock` 调用点 | **已修复**（`25da1ad7`，FIFO ticket lock；wake_all + serving 序；try_lock 不插队；lock_interruptible 保留最终 EINTR） | `cargo test -p hx-sync` 13通过；宿主 test_ext4 通过；QEMU wp2 普通内核 5 项回归通过；SMP+LOCKDEP 构建 + vfs_abi/sched_advanced/fs_latency 通过；同协议前后矩阵 | `raw/wp2/*`（含 `lockdep_*.log`、`build-rv-smp-lockdep.log`）；`WP2_fifo_mutex.md`；`results/a630_pre_fifo/` vs `results/matrix_summary.md` | 已证（工程修复）：A1 p50 103.15→18.81ms（−81.8%）、p99 951.99→64.02ms（−93.3%）；全部组绝对延迟下降；但核心收益仍负（C11） |
 | C20 | 把 Background 自限流刷脏 handoff 给 worker 的尝试 | `page_cache.rs::throttle_dirty(Background)`（临时修改，已回退） | **失败/已回退**（未进入最终代码） | 3轮 trial `wp2btry-*` | `results/wp2btry/matrix_summary.md`；`raw/wp2b/build-rv-smp.log`；`WP2_fifo_mutex.md` §4 | 负结果：A1 仅7样本、p50≈2.55s、后台3.33MiB/s；说明忙让出 handoff 设计不可行，保留为负证据 |
 | C21 | v1 简化机制模型（“class 优先级叠加即降尾延迟”）；更新为 v2 锁队列/自限流反馈模型 | 无代码改动；文档 `mechanism_model_v2.md`；影响后续 H1/H2 设计与口径 | **v1 假设已证伪/修订；v2 为当前工作模型** | 依据 final FIFO 矩阵 + `a630_pre_fifo` + `fs_latency` 分解：块软件排队 ~40–46µs 均值（不解释毫秒尾），A1 `fsync_own_writeback` 均值 18.18ms vs A4 12.06/A0 11.13；A1 `dirty_throttle_background` 约6170/轮 vs A4 29/A0 45 | `mechanism_model_v2.md`；`results/matrix_summary.md`；`raw/wp2/`；`WP2_fifo_mutex.md` §1/§3 | v2 预测：只要 Ext4 全局 write_lock 由后台同步事务主导，仅调 CPU/块层/FS class 不能使 A1 优于 A4；须先做 H1 归因，再以 H2 的预注册门槛判定；未达则按计划书把主创新降级为条件性机制/工程贡献（FIFO 锁公平性） |
+| C22 | v2 模型 H1 预测：A1 的 Ext4 `write_lock` 等待均值/尾部显著高于 A4，关闭 dirty 后下降；块软件排队仍为 µs 级不解释毫秒尾 | `os/src/fs/ext4/write.rs::lock_write`（所有 `write_lock.lock()` 收口 + 按 `current_io_class` 记录）；`os/src/fs/latency.rs` 新增 `ext4_write_lock_{background,normal,critical}` | 已实现并验证（`fefb1d96`，仅观测、不改调度/锁顺序） | `cargo test -p hx-sched` 29、`hx-sync` 13、宿主 `test_ext4.sh`、wp3 QEMU 5项回归全部通过；H1 同协议 A0/A4/A1 各3轮（72MiB/2MiB/s/SMP2/256M） | `raw/wp3/*`（内核 sha256 `73e9…40d7be`）；`raw/exp/h1-a*-r*.log`；`results/h1/`；`results/h1_lock_wait_summary.md`；`mechanism_model_v2.md` §3 | **H1 通过（模型预测成功）**：Critical write_lock 等待均值 A1 10.96ms > A4 7.01 > A0 4.96；p99 桶下界 33.6 > 16.8 > 8.4ms；Background 5.81>2.47>1.99ms；`fsync_own_writeback` 16.56>10.00>6.81ms；`block_software_queue` 0.035/0.036/0.038ms；dirty_throttle 次数 A1 21868 vs A4 206/A0 376。v2 获得新观测支持；H2 修复未做，机制收益仍未证 |
 
 ## D. 未完成 / 停止门说明（对应计划书）
 

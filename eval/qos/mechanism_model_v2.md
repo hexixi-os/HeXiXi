@@ -84,6 +84,21 @@ W_write_lock ≈ Σ_{j in queue ahead} S_j
 - 预测：A1 的 `write_lock` 等待均值/尾部显著高于 A4；关闭 dirty（A4）后该等待显著下降；A2/A3 与该等待仍相关，而 block 软件队列项保持 ~µs 级。
 - 证伪：若 A1/A4 的 `write_lock` 等待相同而 A1 仍慢，则第一根因不在锁，需要转向设备服务/调度/元数据路径；不得继续宣称锁模型成立。
 
+**H1 执行结果（2026-12-18 晚追加，已通过）**：在 FIFO 内核上仅增加观测（提交 `fefb1d96`：`Ext4Storage::lock_write()` 按调用任务 `IoClass` 记录 `ext4_write_lock_{background,normal,critical}` 直方图），同协议跑 A0/A4/A1 各 3 轮（内核 sha256 `73e9e5a6…40d7be`，日志 `raw/exp/h1-*`、`raw/wp3/`，汇总 `results/h1_lock_wait_summary.md`）。结果完全按预测方向排序：
+
+| 观测（3 轮合并；`sum_ns/count` 为等待>0 的均值） | A0 mask=7 | A4 mask=4 | A1 mask=0 |
+|---|---:|---:|---:|
+| Critical 的 Ext4 write_lock 等待均值 | 4.96 ms | 7.01 ms | **10.96 ms** |
+| Critical write_lock 等待 p99 桶下界 | 8.4 ms | 16.8 ms | **33.6 ms** |
+| Background 的 write_lock 等待均值 | 1.99 ms | 2.47 ms | **5.81 ms** |
+| Normal 的 write_lock 等待均值 | 4.24 ms | 6.55 ms | **7.58 ms** |
+| `fsync_own_writeback` 均值（所有任务） | 6.81 ms | 10.00 ms | **16.56 ms** |
+| `block_software_queue` 均值 | 0.035 ms | 0.036 ms | 0.038 ms |
+| `block_device_service` 均值 | 0.222 ms | 0.247 ms | 0.471 ms |
+| `dirty_throttle` 次数（3 轮合计） | 376 | 206 | **21868** |
+
+H1 在未参与拟合的新观测上证实 v2 的定量方向预测：A1 > A4 > A0 的 write_lock 等待及尾部与 `fsync_own_writeback` 排序一致；块软件排队仍为 ~35–38 µs，不能解释毫秒级尾部；dirty 开的 A1 产生约百倍于 A4 的限流调用。由此可以判定“剩余差异主因是 Ext4 write_lock 等待（含 Background 自限流放大）”而不是块层队列。H2 尚未实施，因此机制收益仍未证，下一步按 H2 预注册门槛尝试解耦。
+
 ### H2（候选修复）：解耦 Background 自限流与 Ext4 事务锁
 - 方向：Background 超限时不要在用户后台线程直接执行同步 Ext4 事务；可以让后台写者进入可被唤醒的睡眠/等待（真正 park，而非忙让出），由内核 worker 批量执行；或显著增大 Background 自限流批大小并确保锁持有者按 FIFO 让位，降低事务到达率 λ。不要重复已失败的 `suspend_current_and_run_next` 忙让出 handoff（`results/wp2btry/`，A1 退化到 p50≈2.55s）。
 - 预测（按计划书预设门不可事后改）：A1 相对最强局部基线 A4 的 Critical fsync p99 或 p999 下降 ≥15%，后台吞吐下降 ≤10%，后台持续进展（最长无进展不显著恶化），无任何正确性回归。

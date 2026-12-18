@@ -26,6 +26,8 @@
 | `results/matrix_runs.csv` / `matrix_samples.csv` / `matrix_summary.json` | 机器可读的逐轮指标 / 原始样本 / 分组汇总 |
 | `results/a630_pre_fifo/` | FIFO 修正前的 `a630a571` 同协议矩阵（用于前后对比，保留原汇总/图表） |
 | `results/wp2try/`、`results/wp2btry/` | FIFO 修正 3 轮 trial 与失败 handoff 尝试的中间结果（负证据） |
+| `results/h1_lock_wait_summary.md`、`results/h1/` | **H1 验证结果**：WP3 内核（`fefb1d96`）按 class 记录 Ext4 `write_lock` 等待；A0/A4/A1 各 3 轮，确认 A1 > A4 > A0 的锁等待排序，v2 模型 H1 预测通过 |
+| `experiments/analyze_h1_locks.py` | 从 h1-* 原始日志聚合 write_lock 等待均值/桶下界/分解指标并生成 H1 汇总 |
 | `results/calib24/` | 早期 24 MiB 工作量校准结果（后台未触及 64 MiB 全局预算，**不是公平主比较**，保留用于说明校准过程） |
 
 ## 一键复跑（在 WSL 仓库内）
@@ -66,3 +68,4 @@ python3 eval/qos/experiments/make_charts.py
 - 本矩阵是**短跑校准证据**（每组 5 轮、数百次 fsync，未达计划书每组 ≥1000 次与真机门槛），不能替代正式主实验。
 - 未完成：真机弱存储、掉电注入、LA64 本轮、观测开销量化、同 inode fsync 前台优先独立增量、A5 显式优先级对照。全部在账本中标“未证/待做”，不以历史数字补齐。另：尝试把 Background 自限流 handoff 给 worker 导致严重退化，已回退（`results/wp2btry/`、`WP2_fifo_mutex.md` §4）。
 - **v2 模型**：见 `mechanism_model_v2.md`。核心更新是显式建模 Ext4 `write_lock` FIFO 排队与 Background 自限流的同步事务放大（A1 `dirty_throttle_background` 约 6170 次/轮 vs A4 约 29 次；块软件排队仅约 40–46 µs 均值，不解释毫秒级尾部）。下一步先做 H1（按 class 的 write_lock 等待归因），再按 H2 判据决定是否重定位主创新；不得把 FIFO 修复的绝对改善当作跨层机制收益。
+- **H1 已验证（模型做出正确预测）**：FIFO 内核上仅增加观测 `fefb1d96`，A0/A4/A1 各3轮：Critical 的 Ext4 write_lock 等待均值 A1 10.96 ms > A4 7.01 ms > A0 4.96 ms；p99 桶下界 33.6 > 16.8 > 8.4 ms；`fsync_own_writeback` 16.56 > 10.00 > 6.81 ms；块软件排队三组均 35–38 µs；`dirty_throttle` 次数 A1 21868 vs A4 206/A0 376。v2 的“锁等待是剩余差异主因、块软件队列不是”预测成立。H2 修复尚未实施，收益仍未证。
