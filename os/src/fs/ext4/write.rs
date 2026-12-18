@@ -1150,7 +1150,7 @@ impl Ext4Storage {
     pub(super) fn create_child(&self, dir_ino: u32, name: &str, spec: CreateSpec) -> SysResult<Inode> {
         self.check_writable()?;
         Self::validate_entry_name(name, true)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let is_dir = spec.kind == FileType::Directory;
         let mode = file_type_mode_bits(spec.kind) | (spec.mode & 0o7777);
@@ -1188,7 +1188,7 @@ impl Ext4Storage {
         if target.is_empty() || target.len() >= 4096 || target.contains(&0) {
             return Err(Errno::EINVAL);
         }
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let hint_group = (dir_ino.saturating_sub(1)) / self.inodes_per_group;
         let mut child = self.alloc_inode_locked(hint_group, 0o120777, uid, gid, false)?;
@@ -1214,7 +1214,7 @@ impl Ext4Storage {
     pub(super) fn link_entry(&self, dir_ino: u32, name: &str, target_ino: u32) -> SysResult<u16> {
         self.check_writable()?;
         Self::validate_entry_name(name, true)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let mut target = self.inode(target_ino).ok_or(Errno::ENOENT)?;
         if target.is_dir() {
@@ -1237,7 +1237,7 @@ impl Ext4Storage {
     ) -> SysResult<(u32, u16, bool)> {
         self.check_writable()?;
         Self::validate_entry_name(name, false)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut dir = self.open_dir_locked(dir_ino)?;
         let mut target = self.lookup_child_uncached(&dir, name).ok_or(Errno::ENOENT)?;
         if is_dir {
@@ -1339,7 +1339,7 @@ impl Ext4Storage {
         if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(Errno::EINVAL);
         }
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut old_dir = self.inode(old_dir_ino).ok_or(Errno::ENOENT)?;
         let mut new_dir = if old_dir_ino == new_dir_ino {
             old_dir.clone()
@@ -1409,7 +1409,7 @@ impl Ext4Storage {
 
     pub(super) fn update_inode_meta(&self, ino: u32, patch: MetaPatch) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         disk.mode = patch.updated_mode(disk.mode, disk.metadata(self.id as u64).kind);
         if let Some(uid) = patch.uid {
@@ -1434,7 +1434,7 @@ impl Ext4Storage {
         keep_size: bool,
     ) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         if !disk.is_file() {
             return Err(Errno::ENODEV);
@@ -1454,9 +1454,34 @@ impl Ext4Storage {
         Ok(disk)
     }
 
+    /// Acquire the global Ext4 write transaction lock and, in the kernel,
+    /// record how long the acquiring task waited for it, split by its I/O
+    /// class. This is the H1 attribution probe for the mechanism model v2:
+    /// block-layer priority cannot hide time spent queued on this lock.
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    fn lock_write(&self) -> hx_sync::SleepMutexGuard<'_, ()> {
+        #[cfg(target_os = "none")]
+        let (class, start) = (crate::fs::qos::current_io_class(), crate::arch::read_ticks());
+        let guard = self.write_lock.lock();
+        #[cfg(target_os = "none")]
+        {
+            let waited = crate::arch::read_ticks().saturating_sub(start);
+            if waited != 0 {
+                use crate::fs::latency::WaitKind;
+                let kind = match class {
+                    crate::fs::qos::IoClass::Background => WaitKind::Ext4WriteLockBackground,
+                    crate::fs::qos::IoClass::Normal => WaitKind::Ext4WriteLockNormal,
+                    crate::fs::qos::IoClass::Critical => WaitKind::Ext4WriteLockCritical,
+                };
+                crate::fs::latency::record(kind, waited);
+            }
+        }
+        guard
+    }
+
     pub(super) fn write_file_range(&self, ino: u32, offset: u64, data: &[u8]) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         self.write_file_at_locked(&mut disk, offset, data)?;
         Ok(disk)
@@ -1464,7 +1489,7 @@ impl Ext4Storage {
 
     pub(super) fn truncate_inode(&self, ino: u32, new_size: u64) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         self.truncate_blocks_locked(&mut disk, new_size)?;
         Ok(disk)
@@ -1474,7 +1499,7 @@ impl Ext4Storage {
         if self.readonly {
             return;
         }
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write();
         let _ = self.free_inode_locked(ino, is_dir);
     }
 
