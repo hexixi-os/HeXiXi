@@ -12,6 +12,7 @@
 |---|---|
 | `WP0_baseline.md` | 基线冻结：环境、提交、构建命令/hash、实际重跑的回归、文档修订清单、统计口径与预注册门槛 |
 | `WP2_fifo_mutex.md` | 负结果归因续篇：Ext4 write_lock 的 SleepMutex 抢锁饥饿定位、FIFO ticket 修正、同协议前后对比与失败 handoff 记录 |
+| `WP2_H2_sleep_handoff.md` | H2 验证（已回退的失败尝试）：Background 超限后真正 park 由 worker 刷脏；A1 p50 18.81→12.95ms、p99 64.02→25.37ms，但仍输 A4/A0 且后台吞吐 −73%，未过预注册门 |
 | `mechanism_model_v2.md` | **根据负结果修订的机制模型 v2**：v1 假设、证伪证据、锁队列/自限流反馈因果模型、H1–H4 可证伪预测与预注册门槛 |
 | `evidence_ledger.md` | “声明 → 位置 → 代码 → 实现状态 → 测试/脚本 → 原始日志 → 结论”账本（WP0 主产物） |
 | `mechanism_invariants.md` | 机制语义、不变量、正反用例、消融开关边界、等待分解定义、已知边界（WP1） |
@@ -27,6 +28,7 @@
 | `results/a630_pre_fifo/` | FIFO 修正前的 `a630a571` 同协议矩阵（用于前后对比，保留原汇总/图表） |
 | `results/wp2try/`、`results/wp2btry/` | FIFO 修正 3 轮 trial 与失败 handoff 尝试的中间结果（负证据） |
 | `results/h1_lock_wait_summary.md`、`results/h1/` | **H1 验证结果**：WP3 内核（`fefb1d96`）按 class 记录 Ext4 `write_lock` 等待；A0/A4/A1 各 3 轮，确认 A1 > A4 > A0 的锁等待排序，v2 模型 H1 预测通过 |
+| `results/h2try/`、`raw/exp/h2try-*`、`raw/wp4/` | **H2 验证结果**：wp4 内核（`420dca7c…7d09ac`）临时实现睡眠 handoff；A1 p99 64.02→25.37ms 但仍差于 A4 21.48/A0 20.85，后台吞吐 3.57 vs 13.25 MiB/s，未过门并已回退代码 |
 | `experiments/analyze_h1_locks.py` | 从 h1-* 原始日志聚合 write_lock 等待均值/桶下界/分解指标并生成 H1 汇总 |
 | `results/calib24/` | 早期 24 MiB 工作量校准结果（后台未触及 64 MiB 全局预算，**不是公平主比较**，保留用于说明校准过程） |
 
@@ -69,3 +71,4 @@ python3 eval/qos/experiments/make_charts.py
 - 未完成：真机弱存储、掉电注入、LA64 本轮、观测开销量化、同 inode fsync 前台优先独立增量、A5 显式优先级对照。全部在账本中标“未证/待做”，不以历史数字补齐。另：尝试把 Background 自限流 handoff 给 worker 导致严重退化，已回退（`results/wp2btry/`、`WP2_fifo_mutex.md` §4）。
 - **v2 模型**：见 `mechanism_model_v2.md`。核心更新是显式建模 Ext4 `write_lock` FIFO 排队与 Background 自限流的同步事务放大（A1 `dirty_throttle_background` 约 6170 次/轮 vs A4 约 29 次；块软件排队仅约 40–46 µs 均值，不解释毫秒级尾部）。下一步先做 H1（按 class 的 write_lock 等待归因），再按 H2 判据决定是否重定位主创新；不得把 FIFO 修复的绝对改善当作跨层机制收益。
 - **H1 已验证（模型做出正确预测）**：FIFO 内核上仅增加观测 `fefb1d96`，A0/A4/A1 各3轮：Critical 的 Ext4 write_lock 等待均值 A1 10.96 ms > A4 7.01 ms > A0 4.96 ms；p99 桶下界 33.6 > 16.8 > 8.4 ms；`fsync_own_writeback` 16.56 > 10.00 > 6.81 ms；块软件排队三组均 35–38 µs；`dirty_throttle` 次数 A1 21868 vs A4 206/A0 376。v2 的“锁等待是剩余差异主因、块软件队列不是”预测成立。H2 修复尚未实施，收益仍未证。
+- **H2 已验证但未过收益门（已回退）**：睡眠 handoff 内核 wp4 上 A0/A4/A1 各 3 轮：A1 Critical fsync p50/p99 = 12.95/25.37ms（相对 FIFO A1 18.81/64.02 大降，方向符合 v2），但仍差于 A4 11.20/21.48、A0 11.00/20.85，未达“至少一个尾部分位改善≥15%”；A1 后台吞吐仅 3.57 vs A4 13.25 MiB/s（−73%，远超 ≤10% 门）。按计划书 H2 判失败并已回退 `page_cache.rs` 临时修改；主创新重定位为条件性/负机制研究 + 工程贡献（FIFO 锁公平性、LWW 语义、观测与消融方法），停止继续堆功能。
