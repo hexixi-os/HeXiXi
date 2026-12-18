@@ -31,6 +31,7 @@ smoltcp = { version = "=0.8.2", default-features = false, features = [
 
 [features]
 shared_zero_page = []
+process_probe = []
 lockdep = ["hx-sync/lockdep"]
 smp = ["hx-arch/smp"]
 oscomp_runner = []

@@ -66,6 +66,23 @@ class OfficialMatrixTests(unittest.TestCase):
                 self.assertTrue(matrix_failed([row], strict=True))
                 self.assertFalse(matrix_failed([row], strict=False))
 
+    def test_strict_iperf_requires_six_unique_successes(self):
+        names = ["BASIC_UDP", "BASIC_TCP", "PARALLEL_UDP", "PARALLEL_TCP", "REVERSE_UDP", "REVERSE_TCP"]
+        lines = [f"====== iperf {case} end: success ======\r\n".encode() for case in names]
+        def failed(results):
+            serial = self.start + b"".join(results) + self.end + self.result + self.shutdown
+            row, _ = inspect_serial(serial.replace(b"basic-", b"iperf-"), "iperf-musl", 0, False)
+            self.assertEqual(row["status"], "complete")
+            row.update(group="iperf-musl", judge={"status": "unavailable"})
+            return matrix_failed([row], strict=True)
+
+        self.assertFalse(failed(lines))
+        self.assertTrue(failed(lines[:-1]))
+        self.assertTrue(failed(lines + lines[:1]))
+        self.assertTrue(failed(lines[:-1] + lines[:1]))
+        self.assertTrue(failed(lines[:-1] + [lines[-1].replace(b"success", b"fail")]))
+        self.assertTrue(failed(lines[:-1] + [lines[-1].replace(b"iperf", b"netperf")]))
+
     def test_matrix_allows_complete_group_without_a_public_judge(self):
         row = {"group": "ltp-musl", "status": "complete", "judge": {"status": "unavailable"}}
         self.assertFalse(matrix_failed([row], strict=True))

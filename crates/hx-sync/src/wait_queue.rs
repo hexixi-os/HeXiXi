@@ -316,7 +316,9 @@ impl WaitQueue {
     pub fn wake_all(&self, events: PollEvents) {
         const BATCH_SIZE: usize = 8;
 
-        let max_id = self.inner.lock().next_id;
+        // Snapshot the registration boundary with the first batch. Later
+        // batches must not pick up registrations made by wake callbacks.
+        let mut boundary = None;
         let mut min_id = 0u64;
 
         loop {
@@ -327,6 +329,7 @@ impl WaitQueue {
 
             {
                 let mut state = self.inner.lock();
+                let max_id = *boundary.get_or_insert(state.next_id);
                 let mut i = 0usize;
                 while i < state.entries.len() {
                     let entry_id = state.entries[i].id;
@@ -451,6 +454,37 @@ mod tests {
         fn poll_generations(&self) -> (u64, u64) {
             (self.in_gen.load(Ordering::Acquire), 0)
         }
+    }
+
+    #[test]
+    fn broadcast_excludes_registrations_from_previous_batch() {
+        let _machine = crate::hooks::test_mock::acquire_mock_machine();
+        struct RegisterOnWake {
+            queue: WaitQueue,
+            next: Arc<CountingWaker>,
+            token: std::sync::Mutex<Option<WaitToken>>,
+        }
+        impl WakeCallback for RegisterOnWake {
+            fn wake(&self, events: PollEvents) {
+                *self.token.lock().unwrap() = Some(self.queue.register_oneshot(events, self.next.clone()));
+            }
+        }
+        let queue = WaitQueue::new();
+        let late = CountingWaker::new();
+        let first = Arc::new(RegisterOnWake {
+            queue: queue.clone(), next: late.clone(), token: std::sync::Mutex::new(None),
+        });
+        let _first = queue.register_oneshot(PollEvents::IN, first.clone());
+        let earlier = CountingWaker::new();
+        let _tokens: Vec<_> = (0..16)
+            .map(|_| queue.register_oneshot(PollEvents::IN, earlier.clone()))
+            .collect();
+        queue.wake_all(PollEvents::IN);
+        assert_eq!(earlier.hits.load(Ordering::SeqCst), 16);
+        assert_eq!(late.hits.load(Ordering::SeqCst), 0);
+        queue.wake_all(PollEvents::IN);
+        assert_eq!(late.hits.load(Ordering::SeqCst), 1);
+        assert!(queue.is_empty());
     }
 
     #[test]

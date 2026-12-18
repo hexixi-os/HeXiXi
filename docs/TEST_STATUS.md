@@ -2,6 +2,8 @@
 
 [构建环境](BUILD.md) · [专项回归命令](DEVELOPMENT.md) · [官方盘评测与已知限制](oscomp-evaluation.md)
 
+[进程模块改造验收](PROCESS_ACCEPTANCE.md)：双架构功能回归、故障注入、官方 basic / iperf 子项及配对性能测量。
+
 ## 官方盘基线
 
 以下为 2025 初赛原盘的历史成绩。PR-42 使用 QEMU 11.1.3、1 GiB 内存和 `--legacy-image --strict`。四核串行复测的 20 组均正常结束。单核 LTP 每组跑完 1,394 项，表中统计退出码为 0 的用例数。

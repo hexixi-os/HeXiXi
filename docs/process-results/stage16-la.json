@@ -1,0 +1,231 @@
+{
+  "arch": "loongarch64",
+  "smp": 1,
+  "counts": {
+    "fork_exit": 128,
+    "fork_exec": 64,
+    "open_close": 2048,
+    "dup3_replace": 8192,
+    "flock_handoff": 256
+  },
+  "runs": [
+    {
+      "pair": 0,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 71617090,
+        "fork_exec": 80378340,
+        "open_close": 91984690,
+        "dup3_replace": 97807790,
+        "flock_handoff": 115649420
+      }
+    },
+    {
+      "pair": 0,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 59982460,
+        "fork_exec": 78296440,
+        "open_close": 101801970,
+        "dup3_replace": 116824970,
+        "flock_handoff": 121962100
+      }
+    },
+    {
+      "pair": 1,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 59850370,
+        "fork_exec": 80768920,
+        "open_close": 106141760,
+        "dup3_replace": 111193530,
+        "flock_handoff": 123204870
+      }
+    },
+    {
+      "pair": 1,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 72906110,
+        "fork_exec": 84018480,
+        "open_close": 96366030,
+        "dup3_replace": 97937460,
+        "flock_handoff": 115553110
+      }
+    },
+    {
+      "pair": 2,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 75931880,
+        "fork_exec": 84987810,
+        "open_close": 96867570,
+        "dup3_replace": 100484560,
+        "flock_handoff": 119818910
+      }
+    },
+    {
+      "pair": 2,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 60790840,
+        "fork_exec": 79014370,
+        "open_close": 103716490,
+        "dup3_replace": 117978000,
+        "flock_handoff": 123098100
+      }
+    },
+    {
+      "pair": 3,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 62981240,
+        "fork_exec": 84821360,
+        "open_close": 112711780,
+        "dup3_replace": 111488290,
+        "flock_handoff": 127335670
+      }
+    },
+    {
+      "pair": 3,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 75756470,
+        "fork_exec": 85839880,
+        "open_close": 96775660,
+        "dup3_replace": 109620050,
+        "flock_handoff": 123659350
+      }
+    },
+    {
+      "pair": 4,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 77699610,
+        "fork_exec": 88932290,
+        "open_close": 95653230,
+        "dup3_replace": 103748990,
+        "flock_handoff": 115575760
+      }
+    },
+    {
+      "pair": 4,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 60018270,
+        "fork_exec": 77875420,
+        "open_close": 108486210,
+        "dup3_replace": 113558800,
+        "flock_handoff": 127527440
+      }
+    },
+    {
+      "pair": 5,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 61966580,
+        "fork_exec": 79873610,
+        "open_close": 107611120,
+        "dup3_replace": 110268630,
+        "flock_handoff": 121988680
+      }
+    },
+    {
+      "pair": 5,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 75436280,
+        "fork_exec": 90009880,
+        "open_close": 102364130,
+        "dup3_replace": 103960560,
+        "flock_handoff": 113968960
+      }
+    },
+    {
+      "pair": 6,
+      "kernel": "base",
+      "elapsed_ns": {
+        "fork_exit": 72252070,
+        "fork_exec": 81321800,
+        "open_close": 93559310,
+        "dup3_replace": 98190620,
+        "flock_handoff": 116825290
+      }
+    },
+    {
+      "pair": 6,
+      "kernel": "candidate",
+      "elapsed_ns": {
+        "fork_exit": 60960450,
+        "fork_exec": 79839280,
+        "open_close": 101847540,
+        "dup3_replace": 110213830,
+        "flock_handoff": 123386710
+      }
+    }
+  ],
+  "qemu": "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)",
+  "kernel_sha256": {
+    "base": "75e91d7f168198cb9996527a345c77bbcf938fd71c66597f714fa45964f85e87",
+    "candidate": "a1671ee61eb95bb2f15dcb95ca88edfb3a1f944d14dc6e1f46088557cb723cae"
+  },
+  "image_sha256": "28c6557c7f94cd0c2ead3f7b4ec63a1ce7a58f1e057b8dd87cb99d89b5c16ad5",
+  "init_sha256": "58a54c1c85bf769015f5e6dadd62c65392f1529020c5f4c524b0b868452f5053",
+  "summary": {
+    "fork_exit": {
+      "base": {
+        "median_ns": 589345.9375,
+        "mad_ns": 17682.265625
+      },
+      "candidate": {
+        "median_ns": 474928.4375,
+        "mad_ns": 6315.46875
+      },
+      "delta_pct": -19.41
+    },
+    "fork_exec": {
+      "base": {
+        "median_ns": 1327934.53125,
+        "mad_ns": 57281.40625
+      },
+      "candidate": {
+        "median_ns": 1247488.75,
+        "mad_ns": 14525.625
+      },
+      "delta_pct": -6.06
+    },
+    "open_close": {
+      "base": {
+        "median_ns": 47053.7255859375,
+        "mad_ns": 348.046875
+      },
+      "candidate": {
+        "median_ns": 51827.03125,
+        "mad_ns": 1184.2138671875
+      },
+      "delta_pct": 10.14
+    },
+    "dup3_replace": {
+      "base": {
+        "median_ns": 12266.181640625,
+        "mad_ns": 326.754150390625
+      },
+      "candidate": {
+        "median_ns": 13609.410400390625,
+        "mad_ns": 155.57373046875
+      },
+      "delta_pct": 10.95
+    },
+    "flock_handoff": {
+      "base": {
+        "median_ns": 451755.546875,
+        "mad_ns": 4593.2421875
+      },
+      "candidate": {
+        "median_ns": 481269.0234375,
+        "mad_ns": 4750.7421875
+      },
+      "delta_pct": 6.53
+    }
+  }
+}

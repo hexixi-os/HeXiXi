@@ -16,6 +16,9 @@ FEATURES :=
 ifeq ($(SHARED_ZERO_PAGE),1)
 FEATURES += shared_zero_page
 endif
+ifeq ($(PROCESS_PROBE),1)
+FEATURES += process_probe
+endif
 ifeq ($(LOCKDEP),1)
 FEATURES += lockdep
 endif
