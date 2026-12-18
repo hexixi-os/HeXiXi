@@ -12,6 +12,7 @@
 |---|---|
 | `WP0_baseline.md` | 基线冻结：环境、提交、构建命令/hash、实际重跑的回归、文档修订清单、统计口径与预注册门槛 |
 | `WP2_fifo_mutex.md` | 负结果归因续篇：Ext4 write_lock 的 SleepMutex 抢锁饥饿定位、FIFO ticket 修正、同协议前后对比与失败 handoff 记录 |
+| `mechanism_model_v2.md` | **根据负结果修订的机制模型 v2**：v1 假设、证伪证据、锁队列/自限流反馈因果模型、H1–H4 可证伪预测与预注册门槛 |
 | `evidence_ledger.md` | “声明 → 位置 → 代码 → 实现状态 → 测试/脚本 → 原始日志 → 结论”账本（WP0 主产物） |
 | `mechanism_invariants.md` | 机制语义、不变量、正反用例、消融开关边界、等待分解定义、已知边界（WP1） |
 | `experiments/qos_pressure.c` | RV64 QEMU 压力负载：Critical（latency_nice=-20）/Normal/N 个 Background（SCHED_BATCH），写小记录+fsync 与 24–72 MiB 后台写 |
@@ -64,3 +65,4 @@ python3 eval/qos/experiments/make_charts.py
 - **收益仍未证，最新短跑仍是负结果**：FIFO 后完整链路 A1 的 Critical fsync 尾部仍明显差于最强局部基线 A4（p50 18.81 vs 13.89 ms，p99 64.02 vs 24.76 ms）和 A0；后台吞吐 8.03 vs 13.18–13.20 MiB/s，后台最长无进展 3.0 s vs 0.36 s（详见 `results/matrix_summary.md`）。同次 A2/A3 仍在 ~19.8 ms p50、61.6–78.9 ms p99，提示 dirty 分桶层开启与剩余代价同现。剩余首要边界仍是 `Ext4Storage::write_lock` 串行化下的后台自限流同步事务开销；跨层优先级不能绕过。
 - 本矩阵是**短跑校准证据**（每组 5 轮、数百次 fsync，未达计划书每组 ≥1000 次与真机门槛），不能替代正式主实验。
 - 未完成：真机弱存储、掉电注入、LA64 本轮、观测开销量化、同 inode fsync 前台优先独立增量、A5 显式优先级对照。全部在账本中标“未证/待做”，不以历史数字补齐。另：尝试把 Background 自限流 handoff 给 worker 导致严重退化，已回退（`results/wp2btry/`、`WP2_fifo_mutex.md` §4）。
+- **v2 模型**：见 `mechanism_model_v2.md`。核心更新是显式建模 Ext4 `write_lock` FIFO 排队与 Background 自限流的同步事务放大（A1 `dirty_throttle_background` 约 6170 次/轮 vs A4 约 29 次；块软件排队仅约 40–46 µs 均值，不解释毫秒级尾部）。下一步先做 H1（按 class 的 write_lock 等待归因），再按 H2 判据决定是否重定位主创新；不得把 FIFO 修复的绝对改善当作跨层机制收益。
