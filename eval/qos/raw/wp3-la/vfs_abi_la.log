@@ -1,0 +1,2 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+VFS ABI 回归通过，日志 /home/rc/wt/wt-fs-io-class/eval/qos/raw/wp3-la/vfs_abi_la.qemu.log

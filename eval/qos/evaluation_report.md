@@ -21,7 +21,7 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 |---|---|
 | 宿主 | WSL2 Ubuntu 24.04，Linux 6.18.33.2-microsoft-standard-WSL2，x86_64，8 逻辑 CPU，15.6 GiB RAM |
 | 编译器/工具 | rustc 1.64.0-nightly (nightly-2022-08-05)，stable（宿主测试），1.98.1（LA64 构建用）；riscv64-linux-gnu-gcc 13.3.0；mke2fs/e2fsck 1.47.0 |
-| QEMU | RV64 8.2.2（本轮全部 QEMU 结果）；LA64 10.1.0 未本轮复跑 |
+| QEMU | RV64 8.2.2（本轮全部性能/QEMU 矩阵结果）；LA64 10.1.0 本轮仅做构建与 `vfs_abi`(SMP=2) 回归（见 §3），未跑 LA64 压力矩阵 |
 | 基线内核 | SMP=1 构建，sha256 `25a4a591…72d47`（1,678,976 bytes） |
 | WP1/FIFO 内核 | SMP=1，FIFO 修正版 sha256 `050a0064…b3d88c`（1,683,208 bytes） |
 | H1/WP3 内核 | SMP=1，sha256 `73e9e5a6…40d7be`（1,683,240 bytes，含 H1 观测；当前 HEAD） |
@@ -40,7 +40,8 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 - FIFO 修正（`25da1ad7`）后同样全部通过（`raw/wp2/`）；另构建 SMP+`LOCKDEP=1` 内核并在 QEMU 跑 `vfs_abi`、`sched_advanced`、`fs_latency` 通过（`raw/wp2/lockdep_*`）。
 - H1 观测探针（`fefb1d96`）后全部通过（`raw/wp3/`）。
 - H2 内核 wp4 仅跑压力 trial（`raw/wp4/`、`results/h2try/`）；临时实现已回退，非最终代码。
-- 未完成：真实掉电/强制重置持久性（仅宿主 ext4 重挂载、正常关机与 QEMU 正常退出）；LA64 本轮复跑；真实 SD/eMMC 真机；同 inode fsync 前台优先；A5 显式 ioprio 对照。
+- **LA64 本轮验证**：`make kernel-la`（1.98.1，含 FIFO SleepMutex + H1 观测 + LWW/QoS 代码）构建通过（sha256 `eb337f26…4d519`，`raw/wp3-la/build-la.log`）；QEMU 10.1.0 SMP=2 `test_vfs_abi.sh loongarch64` 通过（含 `/proc/io_qos`、`/proc/fs_latency` 旧字段与新 sched ABI 检查，`raw/wp3-la/vfs_abi_la.qemu.log`）。`test_fs_latency.sh` 的 LA64 交叉 gcc 未安装，无法跑该 LA64 测试；**LA64 压力矩阵未跑**，性能/负结果结论仍只在 RV64 QEMU 成立。
+- 未完成：真实掉电/强制重置持久性（仅宿主 ext4 重挂载、正常关机与 QEMU 正常退出）；LA64 压力矩阵/性能复跑；真实 SD/eMMC 真机；同 inode fsync 前台优先；A5 显式 ioprio 对照。
 
 ## 4. 主要实验结果
 
@@ -116,7 +117,7 @@ T_fsync ≈ W_res(inode预约) + W_write_lock(Ext4全局事务锁 FIFO) + T_own_
 - **唯一强正结果**：FIFO ticket SleepMutex 工程/公平性修复（A1 p99 −93.3%、全组绝对延迟下降），有同协议前后数据与全套回归（含 SMP+LOCKDEP QEMU）。
 - **机制语义/方法正结果**：LWW owner、配额/代际不变量、消融 bit、9+3 类等待分解、H1 per-class Ext4 lock 等待探针；H1 证实 v2 预测。
 - **负结果/已回退**：A1 完整链路收益未证且为负；wp2btry 忙让出失败；H2 睡眠 handoff 失败；旧 24MiB 校准不公平仅存档。
-- **未完成**：真机弱存储、掉电注入、LA64 本轮、同 inode fsync 前台优先、A5 ioprio、A2/A3 未达每组≥1000（仅3轮/504与609，主组 A0/A4/A1 已各10轮/1377/1465/2078 达标）、旧页缓存/低内存/ELF 性能数字复核（已标历史待复核）、观测开销正式统计。
+- **未完成**：真机弱存储、掉电注入、LA64 压力矩阵（仅构建+`vfs_abi` QEMU 回归通过，见§3）、同 inode fsync 前台优先、A5 ioprio、A2/A3 未达每组≥1000（仅3轮/504与609，主组 A0/A4/A1 已各10轮/1377/1465/2078 达标）、旧页缓存/低内存/ELF 性能数字复核（已标历史待复核）、观测开销正式统计。
 - **已发现待修问题**：后台大文件 inode 最后引用由用户线程 close 触发同步刷脏与 worker 并发时退出可能长时间不返回（压测 teardown 现象；实验 harness 通过 main 持 fd + 结束 unlink 规避；根因/是否存在于基线未定）。
 
 ## 7. 结论与对外口径
