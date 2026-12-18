@@ -1,0 +1,78 @@
+# 证据账本（声明 → 代码 → 测试 → 原始数据 → 结论）
+
+- 绑定基线：`6cc0d88d9a99484434fb81464dd546015cc7b5ac`（`feat/fs-io-class`）
+- 绑定机制改造：`a630a57158b0648f816caa2b020ea3e0d1c27305`
+- 数据日期：2026-12-18（Asia/Shanghai）
+- 所有路径相对 `eval/qos/`，除非另注。结论取值：**已证**（有对应环境原始日志/断言通过）、**候选**（实现与机制观测成立，收益/端到端未证）、**未证/待做**、**废弃/已修订**。
+
+## A. 本轮结论总览
+
+| 主张 | 结论 | 依据 |
+|---|---|---|
+| 基线可复现、固定提交/构建/QEMU/工具链 | 已证 | §B1；`WP0_baseline.md`；`raw/baseline-6cc0d88d/env.txt`、`build-rv-smp.log`、`baseline-kernel.sha256` |
+| 基线回归（宿主 + RV64 QEMU）全部通过 | 已证（范围见 §B） | `raw/baseline-6cc0d88d/*.log` |
+| 改造后回归（宿主 + RV64 QEMU SMP=2）全部通过 | 已证 | `raw/wp1/*.log`（a630a571 内核 sha256 `82b3…a72f`） |
+| 逐层消融开关（CPU / 块层 / 脏页+回写优先）真实生效，且不改变 IoClass 派生 | 已证（宿主断言 + QEMU 行为） | `raw/wp1/test_ext4.log`（`QoS per-layer ablation switches and global fallback passed`）；`raw/exp/matrix72-*.log` 的 `ablation_mask` 与各层计数差异 |
+| 脏页 owner LWW、写净/截断清除、三计数一致性、三类配额/驱逐顺序 | 已证（宿主不变量） | `raw/wp1/test_ext4.log`：`Page-cache dirty classes, quotas and background writeback passed`；`tools/oscomp/tests/ext4_probe.rs` |
+| 回写窗口新写不丢脏（代际校验） | 已证（宿主） | `raw/wp1/test_ext4.log`：`Page-cache batch and range writeback preserve concurrent dirtying` |
+| fsync 全范围真实刷脏（宿主 ext4 重挂载） | 已证（宿主） | `raw/wp1/test_ext4.log`：`fsync full-range persistence passed` |
+| 新增等待分解、限流/预留/回写顺序计数在压力下变化 | 已证（QEMU 短跑，计数非零/增长） | `results/matrix_runs.csv`、`results/matrix_summary.md` 机制计数表；原始 `/proc` 快照在 `raw/exp/matrix72-a1-r1.log` 等 |
+| 跨层延迟分级相对局部基线带来 Critical fsync 尾部收益（≥15% 等） | **未证；当前 QEMU 短跑为负结果** | §C：A1 p99 952 ms vs A4 277 ms vs A0 271 ms，A1 更差；且样本量未达正式门槛 |
+| fsync 前台优先的独立增量 | **未证/待做** | 主矩阵用分离 inode，未隔离该机制；需同 inode 竞争专用实验与等待分解，见 `mechanism_invariants.md` §4/§9 |
+| 真实弱存储（真机 SD/eMMC）有效性与稳定性 | **未证/待做**（无硬件） | §D 未完成清单 |
+| 掉电/强制重置后已返回 fsync 记录不丢失 | **未证/待做**（只做正常重挂载与 QEMU 正常退出） | §D；不得用正常关机替代掉电 |
+| 观测“低开销” | **废弃（未量化）**；采样可关闭为已证 | `vfs_abi_test`/`fs_latency` 只验证开关与字段；无开销测量日志 |
+| LA64 本轮复跑、页缓存 −67.9%、低内存、共享零页、fork 643× 等历史数字 | **待复核**（仅历史文档；未在本次重跑，不进主结论） | `项目创新.md` §9.2/9.3 已标注；旧日志未绑定本次提交 |
+
+## B. 回归原始日志对照
+
+| 测试 | 基线 6cc0d88d | 改造后 a630a571（最终内核） |
+|---|---|---|
+| `cargo test -p hx-sched`（16+9+4=29） | `raw/baseline-6cc0d88d/cargo-test-hx-sched.log` 通过 | `raw/wp1/cargo-test-hx-sched.log` 通过 |
+| `cargo test -p hx-sync`（13） | `raw/baseline-6cc0d88d/cargo-test-hx-sync.log` 通过 | `raw/wp1/cargo-test-hx-sync.log` 通过 |
+| 宿主 `test_ext4.sh`（含 dirty QoS） | `raw/baseline-6cc0d88d/test_ext4.log` exit0 | `raw/wp1/test_ext4.log` exit0 + 新增 ablation 测试通过 |
+| QEMU `test_fs_latency.sh`（SMP=2） | `raw/baseline-6cc0d88d/fs_latency.qemu.log` fs-latency-ok | `raw/wp1/fs_latency.qemu.log` fs-latency-ok；新增分解摘要可见 |
+| QEMU `test_sched_policy.sh`（SMP=2） | `raw/baseline-6cc0d88d/sched_policy.qemu.log` sched-policy-ok | `raw/wp1/sched_policy.qemu.log` sched-policy-ok |
+| QEMU `test_sched_advanced.sh`（SMP=2） | `raw/baseline-6cc0d88d/sched_advanced.qemu.log` sched-advanced-ok | `raw/wp1/sched_advanced.qemu.log` sched-advanced-ok |
+| QEMU `test_vfs_abi.sh riscv64`（SMP=2） | `raw/baseline-6cc0d88d/vfs_abi_smp2.qemu.log` 通过 | `raw/wp1/vfs_abi_smp2.qemu.log` 通过（验证 `/proc/io_qos`、`/proc/fs_latency` 旧字段 512B 兼容） |
+| QEMU `test_basic_abi.sh` | `raw/baseline-6cc0d88d/basic_abi.qemu.log` 通过 | `raw/wp1/basic_abi.qemu.log` 通过 |
+
+> 基线宿主日志在工作树 `~/wt/qos-eval/wt-baseline`（detached 6cc0d88d）重建；基线内核构建/哈希见 `raw/baseline-6cc0d88d/build-rv-smp.log` 与 `baseline-kernel.sha256`。改造后宿主编译版本/完整回归结果与最终内核 `82b3…a72f` 对应（`raw/wp1/build-rv-smp.log`）。
+
+## C. 机制级声明逐条账本
+
+| ID | 声明（来源） | 对应代码路径 | 实现状态 | 测试/脚本 | 原始数据/日志 | 结论 |
+|---|---|---|---|---|---|---|
+| C1 | 调度策略 + `latency_nice<0` 派生 Critical/Normal/Background（`项目创新.md` §2.4/§4.1；`计划书` §3.1） | `os/src/fs/qos.rs::IoClass::from_sched`、`current_io_class` | 已实现；`latency_nice` 为自定义扩展非 Linux ABI | 宿主 `ext4_probe`；QEMU sched_policy/vfs_abi；矩阵 `/proc/io_qos` 计数 | `raw/wp1/sched_policy.qemu.log`、`raw/wp1/test_ext4.log`；`results/matrix_runs.csv` critical_requests 每轮数百 | 已证（派生与记账）；收益候选 |
+| C2 | 脏页 owner 历史最高、不可降级（旧文档 `项目创新.md` §4.1/§4.3） | `page_cache.rs::InodePages::mark_dirty` | **已修订**：2026-12-18 改为 last-writer-wins，写净/截断清除；低等级覆盖迁移计数 | 宿主 `ext4_probe::check_dirty_qos`（迁移序列、`dirty_owner_downgrades`、clean 后新周期） | `raw/wp1/test_ext4.log`；代码 `a630a571` | 废弃旧规则；新规则已证（宿主） |
+| C3 | `dirty_budget=D`，`bg_limit=D/4`，`critical_reserve=D/8`，Normal `D−reserve`（`项目创新.md` §4.3；`计划书` §3.1/WP1） | `page_cache.rs::dirty_budget/background_dirty_limit/critical_dirty_reserve/throttle_dirty` | 已实现（软上限：先标脏后节流，单次可瞬时超 1 页） | 宿主 `check_dirty_qos` 配额/驱逐断言；QEMU `fs_latency`+矩阵 | `raw/wp1/test_ext4.log`；`raw/exp/matrix72-*/proc/page_cache`（D=16384, bg=4096, reserve=2048）；`/proc/fs_latency` 在 24MB 早期校准中 `dirty_throttle background=1576`，72MB 矩阵 A1 均值 7716 | 已证（实现/触发）；收益候选 |
+| C4 | Background 超限只回写自己、不驱逐 Normal/Critical；Normal 不驱逐 Critical；Critical 按 B→N→C 驱逐 | `page_cache.rs::throttle_dirty` / `writeback_class_some` | 已实现 | 宿主 `check_dirty_qos` 三段断言（全部通过） | `raw/wp1/test_ext4.log` | 已证（host 确定性测试）；QEMU 负载仅观测 background 自限流为主 |
+| C5 | 后台回写 worker 按 Background→Normal→Critical 分批，有界批 16 页 | `page_cache.rs::background_writeback_step/background_worker_entry` | 已实现（SCHED_BATCH 普通内核任务） | 宿主 `check_dirty_qos` 三步顺序断言；QEMU `background_worker_passes` 非零 | `raw/wp1/test_ext4.log`；`results/matrix_runs.csv` background_worker_passes | 已证（host 顺序 + QEMU 活跃计数） |
+| C6 | 逐页 writeback 预约 + fsync 前台优先，fsync 最多等后台当前页 | `page_cache.rs::Writeback::reserve/try_reserve_background`、`flush_dirty_batch_for` | 已实现（启用时每页预约；前台 waiter 使后台页边界让位；RAII 释放）；**独立收益未证** | QEMU 矩阵 `reservation_*` 计数；宿主配额/回写测试；无确定性同 inode 竞争测试 | `results/matrix_runs.csv`：A1 reservation fg waits 3.6/轮、bg yields 1.2/轮；A0/A4 dirty-off 时 global throttle 使 fg waits 140/117、yields 195/88 | 候选（有界条件代码/计数器成立；收益未证） |
+| C7 | 写回窗口新写不会误清脏（代际校验） | `page_cache.rs::writeback_page`（快照 generation，完成后 generation 相等才 `remove_dirty`） | 已实现 | 宿主 `check_redirty_during_writeback`（batch 与 range 两路） | `raw/wp1/test_ext4.log`：`Page-cache batch and range writeback preserve concurrent dirtying` | 已证（host） |
+| C8 | fsync/fdatasync/msync 覆盖范围：脏页 + 可写 MAP_SHARED，先数据后 FLUSH | `ext4/native.rs::sync_data/sync_range`、`page_cache.rs::flush_range`、`virtio_blk.rs::flush` | 已实现；FLUSH 只等硬件在途、不等软件队列；依赖页写回先 `submit_and_wait` 完成 | 宿主 `check_fsync_full_range_persists`、`check_background_writeback_persists`；QEMU `test_fs_latency` fsync 通过；无掉电 | `raw/wp1/test_ext4.log`；`raw/wp1/fs_latency.qemu.log` | 已证（正常重挂载/QEMU）；掉电持久性未证 |
+| C9 | 15 类/5 类等待分解与计数：`dirty_throttle_*`、`reservation_*`、`writeback_recent_order`、`block_software_queue`、`block_device_service`、`fsync_wait_writeback`、`fsync_own_writeback`、`fsync_device_flush` | `qos.rs`、`latency.rs`、`virtio_blk.rs`、`ext4/native.rs`、`page_cache.rs` | 已实现；旧 `/proc/fs_latency` 前 512B 兼容通过 `vfs_abi_smp2` | QEMU 回归 + 矩阵；原始 `/proc` 前后快照 | `raw/wp1/vfs_abi_smp2.qemu.log`、`raw/wp1/fs_latency.qemu.log`；`raw/exp/matrix72-a1-r*.log`（`fsync_own_writeback`/`block_device_service` 摘要可见） | 已证（字段可读/压力下非零变化）；无开销测量 |
+| C10 | 三级块队列：Critical 优先、连续 8 个让位、Normal:Background 4:1、Background inflight 上限、Critical/Normal 64KiB、Background 16KiB 拆分、FLUSH 只等硬件在途 | `virtio_blk.rs::pump_locked/read_blocks/write_blocks/flush` | 已实现（代码核对；策略常量 `MAX_CRITICAL_STREAK=8`、`FRONT_PER_BACK=4`、`max_request_bytes`） | 基线+改造后 `sched_policy` `vfs_abi` 回归；矩阵 `/proc/io_qos` 各类请求计数变化；无专门确定性队列单测 | `results/matrix_runs.csv`（background/critical/foreground_requests）；`raw/wp1/*.qemu.log` | 候选（实现/计数成立；未证明延迟收益） |
+| C11 | 同一语义贯穿 CPU→块层→脏页→回写，跨层机制相对局部基线有统计显著尾延迟收益（`计划书` §2.3/§3.1；`项目创新.md` §0/§4） | 上述组合 + `task/sched.rs::slice_ns` | 机制已实现，消融可分层 | QEMU 5 轮交错 A0/A4/A1 + 3 轮补充 A2(mask1 去CPU提示)/A3(mask2 去块层)（另 24MiB 校准归档） | `results/matrix_summary.md`：A1 Critical fsync p50=103.1ms、p99=952.0ms；A4 p50=46.3ms、p99=276.6ms；A0 p50=29.1ms、p99=271.0ms；A2 p50=85.0ms、p99=635.6ms（3轮/139样本）；A3 p50=103.3ms、p99=563.4ms（3轮/117样本）；A1 后台 9.25MiB/s、最长无进展1840ms vs A4 13.26MiB/s/454ms、A0 13.30MiB/s/376ms | **未证（负结果）**：完整链路更差，不能对外称收益；A2/A3 仍远差于 A0/A4，说明仅开 dirty 层（A1/A2/A3 共有）就伴随恶化，而关 dirty 的 A0/A4 明显更好（CPU/块层开关未能恢复）；样本 151/287/331（A2/A3 仅 139/117）未达每组≥1000，属短跑校准 |
+| C12 | 后台持续进展、不被 Critical 饿死（`计划书` WP1/§2.3；`机制` §6） | `virtio_blk` 让位/配额 + dirty worker；消融 dirty 时批间让位 | 已实现；**无硬实时上界证明** | QEMU 矩阵后台 bytes/max_gap；回归中的 background_worker_passes | `results/matrix_summary.md` 后台吞吐/最长间隔；`results/matrix_runs.csv` | 部分证：短跑中后台始终有进展，但 A1 最长 1.84s 无进展（比基线差）；不主张有界保证 |
+| C13 | `sched_group`(1050)、`latency_nice` 等为自定义扩展，不是主线 Linux ABI；工具/文档按兼容性边界说明 | `qos.rs` 注释、`syscall/process.rs`、`项目创新.md` 修订 | 已修订文档（§0/§2.1/§3.1） | 文档核对；`vfs_abi` sched-attr ABI 回归 | 本文档；`raw/wp1/vfs_abi_smp2.qemu.log` | 已证（文档口径）；不属于 Linux ABI 兼容范围 |
+| C14 | EEVDF-lite/CBS/准入/RT throttling/组权重等工程机制存在并有回归 | `crates/hx-sched`、`os/src/task/{sched,manager,groups}.rs` | 已实现 | `cargo test -p hx-sched`；QEMU `sched_policy`/`sched_advanced` | `raw/baseline-6cc0d88d/`、`raw/wp1/` 对应日志 | 已证（工程贡献，不作为领域首创/独立创新点） |
+| C15 | 16 分片动态页缓存、readahead/合并读、按需 ELF/CoW/共享零页、Buddy/SLUB/Per-CPU 帧缓存等 | `page_cache.rs`、`mm/*`、`fs/ext4/*` 等 | 已实现（历史）；本次只做宿主 `test_ext4.sh` 的页缓存结构与 ext4 回归 | 宿主 `test_ext4.sh` 通过；未重跑旧性能对照 | `raw/wp1/test_ext4.log`；`项目创新.md` §9.2/9.3 标历史 | 工程回归部分已证（当前提交）；旧收益数字待复核，不进入主结论 |
+| C16 | “低开销/低锁竞争/完整 QoS”等未量化措辞 | `项目创新.md` 多处 | **已修订**：删除或标“未量化”；采样开关可关闭有测试，开销无测量 | 文档 diff；`vfs_abi` 校验开关字段 | `WP0_baseline.md` §4；`项目创新.md` §0/§10.1 | 废弃原措辞；观测开销未证 |
+| C17 | 未移植进程生命周期阶段（vfork/共享地址空间/exec off-task/SIGCHLD auto-reap 等） | `docs/MERGE_PROCESS_LIFECYCLE_20261218.md` | 仍未移植 | 文档与测试清单 | `项目创新.md` §10.1 保留；未在本次声称完成 | 未完成（不变） |
+| C18 | 真机弱存储、掉电注入、LA64 本轮、观测开销测量 | — | 未执行 | — | 无原始日志 | **未证/待做** |
+
+## D. 未完成 / 停止门说明（对应计划书）
+
+| 计划书项 | 状态 | 说明 |
+|---|---|---|
+| WP0 冻结基线/证据账本/高风险文档修正/统计口径 | **完成** | 本目录 `WP0_baseline.md`、本账本、`项目创新.md` 修订；原始日志见 `raw/` |
+| WP1 机制语义、消融、等待分解、不变量测试 | **基本完成**（代码/文档/宿主测试） | `mechanism_invariants.md`；三个消融 bit；9 类直方图+计数；宿主 LWW/配额/代际/消融边界测试；QEMU 压力计数 |
+| WP1 观测开关开销测量 | 未做 | 不称“低开销” |
+| WP2A QEMU 对照（A0/A4/A1，另补 A2/A3 3 轮） | **仅短跑校准**（最终同全局预算 72MiB；A0/A4/A1 各 5 轮，A2/A3 各 3 轮） | 结果负向；样本未达每组≥1000，不做正式主结论；A2/A3 补充轮已并入 `results/matrix_summary.md`；A5 未做 |
+| WP2B 正确性/耐久性/掉电 | 部分 | host 持久性/并发/不变量通过；掉电/强制重置未做；压测发现 inode teardown 长挂起待修（`mechanism_invariants.md` §9.7） |
+| WP2C 真机弱存储 | 未做 | 无可用板卡/硬件 |
+| WP3 工程贡献数据复核（−67.9% 等） | 未做 | 旧数字标待复核，不进主结论 |
+| WP4 相关工作表、3 张主图、2 分钟演示、答辩材料 | 部分 | `项目创新.md` 已按 1 主候选+1 支撑+N 工程收束；待补官方文献逐条对照表、图表/录屏；矩阵 CSV 可直接作图 |
+
+> **停止/调整判断（按 §2.3 预设门，不事后改标准）**：A1 相对最强局部基线 A4/A0 的 Critical fsync p99 没有下降 15%，实际显著上升；总吞吐（后台写入进展）下降；且未通过 ≥1000 样本/组正式门槛。因此本轮**不成立“跨层分级已有收益”**，按计划书应保留负结果、弱化创新主张，定位为“候选机制 + 可验证证据设施 + 工程贡献”；在修复/解释 Ext4 全局写锁主导的 fsync 长尾前，不继续扩大功能或宣称收益。
