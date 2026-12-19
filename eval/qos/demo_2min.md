@@ -32,7 +32,7 @@ python3 eval/qos/experiments/parse_experiments.py eval/qos/raw/exp eval/qos/resu
 
 **0:25–0:55｜压力下发生什么**
 - 打开 `results/matrix_summary.md`（或 `results/charts/critical_fsync_tail.svg` / `tradeoff.svg`）。
-- 指出：72MiB 后台写、盘限速 2MiB/s、SMP=2/256MiB、A0/A4/A1 各 10 轮交错（A2/A3 3轮）；Critical 小写入+fsync。对比 A0（全关，灰）A4（去 dirty，蓝）A1（完整，红）。
+- 指出：72MiB 后台写、盘限速 2MiB/s、SMP=2/256MiB、A0/A4/A1/A2/A3 各 10 轮交错；Critical 小写入+fsync。对比 A0（全关，灰）A4（去 dirty，蓝）A1（完整，红）。
 - 口播关键数字：“最终 FIFO 内核 10 轮正式扩样下，A1 Critical fsync p50/p99/p999 = 15.42/63.72/200.03 ms（n=2078），弱于 A4 10.43/24.01/37.19 ms（n=1465）和 A0 9.41/22.53/113.06 ms（n=1377）；A1 后台吞吐 8.80 MiB/s，低于 A4 13.28 / A0 13.27；A1 最长无进展 3.0s vs 0.35s。完整链路没有带来收益，这是负结果。”
 
 **0:55–1:20｜为什么（机制归因/模型）**

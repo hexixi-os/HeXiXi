@@ -28,7 +28,7 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 | H2/wp4 内核 | sha256 `420dca7c…7d09ac`（临时，已回退） |
 | 压力负载 | `experiments/qos_pressure.c`：Critical 线程 `SCHED_OTHER+latency_nice=-20`（约每 20ms 写 256B+fsync 独立小文件）；Normal 约每 50ms 写+fsync；1 个 Background 线程 `SCHED_BATCH` 覆盖写 72 MiB 后台文件。三者使用分离 inode（同 inode fsync 会按语义刷整个 inode，校准中出现单次 68s，故主实验分离 inode） |
 | QEMU 参数 | `-machine virt -smp 2 -m 256M -drive ...,throttling.bps-write=2097152`（写限速 2 MiB/s）；warmup 1500ms + 测量 5000ms |
-| 轮次 | 最终矩阵 **A0/A4/A1 各 10 轮** + A2/A3 各 3 轮交错（5 轮中间结果存档 `results/fifo5round/`）；H1/H2/stats0 各 3 轮交错；原始样本逐条保留 |
+| 轮次 | 最终矩阵 **A0/A4/A1/A2/A3 各 10 轮**交错（5 轮中间结果存档 `results/fifo5round/`）；H1/H2/stats0 各 3 轮交错；原始样本逐条保留 |
 | 统计 | 精确 nearest-rank 分位数；95% CI 为 pooled bootstrap（2000次，seed 20261218）；直方图为 2 的幂桶下界估计，只用于机制归因，不当主指标；异常值不剔除 |
 
 **工作负载公平性说明**：早期 24MiB 后台工作量（`results/calib24/`）小于全局 dirty 预算 64MiB，A0/A4 未触发全局节流，不是公平主比较；主矩阵改用 72MiB 使 A0/A4/A1 均进入同一 dirty 预算/压力区。主矩阵使用分离 inode，故不检验同 inode fsync 前台优先（H4 未做）。
@@ -58,12 +58,12 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 | A0 全关 | 7 | 10 | 1377 | 9.41 [8.98,9.75] | 22.53 [21.81,24.21] | 113.06 | 115.8 | 13.27 | 352 |
 | A4 去 dirty | 4 | 10 | 1465 | 10.43 [10.17,10.69] | 24.01 [22.94,24.76] | 37.19 | 48.4 | 13.28 | 355 |
 | A1 完整 | 0 | 10 | 2078 | **15.42 [15.04,15.81]** | **63.72 [54.68,66.70]** | **200.03** | 1689.0 | **8.80** | 3008 |
-| A2 去 CPU 提示 | 1 | 3 | 504 | 19.79 [18.97,20.32] | 78.95 [69.25,348.70] | — | 811.0 | 10.53 | 2509 |
-| A3 去块层 | 2 | 3 | 609 | 19.88 [19.27,20.49] | 61.65 [57.72,64.31] | — | 67.6 | 8.09 | 5405 |
+| A2 去 CPU 提示 | 1 | 10 | 1955 | 13.48 [13.16,13.76] | 69.86 [66.86,119.13] | 748.83 | 811.0 | 9.48 | 2861 |
+| A3 去块层 | 2 | 10 | 1947 | 15.02 [14.67,15.40] | 59.07 [55.43,62.57] | 1081.88 | 1144.0 | 9.77 | 5405 |
 
-（*A0/A4/A1 n≥1000 按预注册可报 p999；A2/A3 n<1000 不报。A1 有一个 1.69s 离群 max，不剔除也不影响 p99/p999 结论。）
+（*五组 n 均≥1000，按预注册全部可报 p999。A1 有一个 1.69s 离群 max，不剔除也不影响 p99/p999 结论。）
 
-修复前后 5 轮同协议：A1 p50 103.15→18.81 ms（−81.8%）、p99 951.99→64.02 ms（−93.3%）；A4 p50 46.28→13.89、A0 29.09→11.68 ms（`results/a630_pre_fifo/` vs `results/fifo5round/`）。**正式 10 轮扩样仍为负：相对最强局部基线 A4，A1 p50 高约 47.8%、p99 高约 165.4%、p999 高约 438%；相对 A0 p50 +63.8%、p99 +182.8%；后台吞吐 −33.7%（8.80 vs 13.28），最长无进展约 8.5 倍；A2/A3 仍与 A1 同档且差于 A4/A0。** 10 轮下 A0/A4/A1 均达每组≥1000 样本/≥5 轮门槛（A1 n=2078，A0 1377，A4 1465）；A2/A3 未达不报 p999。仍无真机/掉电/LA64，故属 QEMU 正式扩样证据。
+修复前后 5 轮同协议：A1 p50 103.15→18.81 ms（−81.8%）、p99 951.99→64.02 ms（−93.3%）；A4 p50 46.28→13.89、A0 29.09→11.68 ms（`results/a630_pre_fifo/` vs `results/fifo5round/`）。**正式 10 轮扩样仍为负：相对最强局部基线 A4，A1 p50 高约 47.8%、p99 高约 165.4%、p999 高约 438%；相对 A0 p50 +63.8%、p99 +182.8%；后台吞吐 −33.7%（8.80 vs 13.28），最长无进展约 8.5 倍；A2/A3（10轮）p50 13.48/15.02ms、p99 69.86/59.07ms、p999 748.83/1081.88ms，仍差于 A0/A4（A3 p99 略低于 A1 但仍显著高于 A4，且 p50/p999 更差）。** 五组均达每组≥1000 样本/≥5 轮门槛（n=1377/1465/2078/1955/1947）。仍无真机/掉电/LA64 压力矩阵，故属 QEMU 正式扩样证据。
 
 ### 4.3 H1 归因（`fefb1d96`）：v2 模型预测通过
 
@@ -117,7 +117,7 @@ T_fsync ≈ W_res(inode预约) + W_write_lock(Ext4全局事务锁 FIFO) + T_own_
 - **唯一强正结果**：FIFO ticket SleepMutex 工程/公平性修复（A1 p99 −93.3%、全组绝对延迟下降），有同协议前后数据与全套回归（含 SMP+LOCKDEP QEMU）。
 - **机制语义/方法正结果**：LWW owner、配额/代际不变量、消融 bit、9+3 类等待分解、H1 per-class Ext4 lock 等待探针；H1 证实 v2 预测。
 - **负结果/已回退**：A1 完整链路收益未证且为负；wp2btry 忙让出失败；H2 睡眠 handoff 失败；旧 24MiB 校准不公平仅存档。
-- **未完成**：真机弱存储、掉电注入、LA64 压力矩阵（仅构建+`vfs_abi` QEMU 回归通过，见§3）、同 inode fsync 前台优先、A5 ioprio、A2/A3 未达每组≥1000（仅3轮/504与609，主组 A0/A4/A1 已各10轮/1377/1465/2078 达标）、旧页缓存/低内存/ELF 性能数字复核（已标历史待复核）、观测开销正式统计。
+- **未完成**：真机弱存储、掉电注入、LA64 压力矩阵（仅构建+`vfs_abi` QEMU 回归通过，见§3）、同 inode fsync 前台优先、A5 ioprio、旧页缓存/低内存/ELF 性能数字复核（已标历史待复核）、观测开销正式统计。
 - **已发现待修问题**：后台大文件 inode 最后引用由用户线程 close 触发同步刷脏与 worker 并发时退出可能长时间不返回（压测 teardown 现象；实验 harness 通过 main 持 fd + 结束 unlink 规避；根因/是否存在于基线未定）。
 
 ## 7. 结论与对外口径
@@ -131,4 +131,4 @@ T_fsync ≈ W_res(inode预约) + W_write_lock(Ext4全局事务锁 FIFO) + T_own_
 - 一键复跑：`README.md` §一键复跑（宿主测试、内核构建、QEMU 回归、压力矩阵、parser/图表）。
 - 证据账本：`evidence_ledger.md`（C1–C23、WP0/WP1/WP2/WP3/WP4 状态）。
 - 语义与不变量：`mechanism_invariants.md`；模型：`mechanism_model_v2.md`；相关工作：`related_work.md`；工程贡献：`WP3_engineering_contributions.md`；演示：`demo_2min.md`。
-- 原始日志：`raw/baseline-6cc0d88d/`、`raw/wp1/`、`raw/wp2/`、`raw/wp2b/`、`raw/wp3/`、`raw/wp4/`、`raw/exp/`；结果：`results/matrix_summary.md`（最终 FIFO 5+3 轮）及 `results/a630_pre_fifo/`、`h1/`、`h2try/`、`stats0/`、`observation_overhead.md`、`charts/*.svg`。
+- 原始日志：`raw/baseline-6cc0d88d/`、`raw/wp1/`、`raw/wp2/`、`raw/wp2b/`、`raw/wp3/`、`raw/wp4/`、`raw/wp3-la/`、`raw/exp/`；结果：`results/matrix_summary.md`（最终 FIFO 五组各 10 轮）及 `results/a630_pre_fifo/`、`fifo5round/`、`h1/`、`h2try/`、`stats0/`、`observation_overhead.md`、`charts/*.svg`。
