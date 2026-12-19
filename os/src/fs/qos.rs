@@ -43,7 +43,13 @@ pub(crate) const CRITICAL_MAX_REQUEST: usize = FOREGROUND_MAX_REQUEST;
 pub(crate) const ABLATE_CPU_SCHED: usize = 1 << 0;
 pub(crate) const ABLATE_BLOCK_QOS: usize = 1 << 1;
 pub(crate) const ABLATE_DIRTY_QOS: usize = 1 << 2;
-pub(crate) const ABLATE_ALL: usize = ABLATE_CPU_SCHED | ABLATE_BLOCK_QOS | ABLATE_DIRTY_QOS;
+/// WP2/H4 independent ablation: keep dirty reservation/class-ordered
+/// writeback but make background batches hold the inode writeback reservation
+/// for a whole batch (foreground fsync/msync waits the batch instead of one
+/// page). Used only by the H4 foreground-priority experiment.
+pub(crate) const ABLATE_FSYNC_PRIORITY: usize = 1 << 3;
+pub(crate) const ABLATE_ALL: usize =
+    ABLATE_CPU_SCHED | ABLATE_BLOCK_QOS | ABLATE_DIRTY_QOS | ABLATE_FSYNC_PRIORITY;
 
 static ABLATION_MASK: AtomicUsize = AtomicUsize::new(0);
 
@@ -74,6 +80,13 @@ pub(crate) fn block_class_enabled() -> bool {
 /// Dirty reservation, class-ordered writeback and fsync foreground priority.
 pub(crate) fn dirty_class_enabled() -> bool {
     ablation_mask() & ABLATE_DIRTY_QOS == 0
+}
+
+/// Per-page background yielding / fsync foreground priority active. Disabled
+/// implicitly when the whole dirty layer is ablated (bit 2), or explicitly by
+/// the independent H4 bit 3.
+pub(crate) fn fsync_priority_enabled() -> bool {
+    ablation_mask() & (ABLATE_DIRTY_QOS | ABLATE_FSYNC_PRIORITY) == 0
 }
 
 /// Class the block layer should *schedule with*. Accounting still uses the
@@ -295,7 +308,7 @@ pub(crate) fn snapshot() -> Vec<u8> {
             "background_throttled={}\n",
             "foreground_max_request={}\nbackground_max_request={}\ncritical_max_request={}\n",
             "background_worker_passes={}\n",
-            "ablation_mask={}\ncpu_class_enabled={}\nblock_class_enabled={}\ndirty_class_enabled={}\n",
+            "ablation_mask={}\ncpu_class_enabled={}\nblock_class_enabled={}\ndirty_class_enabled={}\nfsync_priority_enabled={}\n",
             "dirty_throttle_background={}\ndirty_throttle_normal={}\ndirty_throttle_critical={}\n",
             "critical_over_budget={}\ndirty_owner_downgrades={}\n",
             "reservation_foreground_immediate={}\nreservation_foreground_waits={}\n",
@@ -315,6 +328,7 @@ pub(crate) fn snapshot() -> Vec<u8> {
         usize::from(cpu_class_enabled()),
         usize::from(block_class_enabled()),
         usize::from(dirty_class_enabled()),
+        usize::from(fsync_priority_enabled()),
         DIRTY_THROTTLE_BACKGROUND.load(Ordering::Relaxed),
         DIRTY_THROTTLE_NORMAL.load(Ordering::Relaxed),
         DIRTY_THROTTLE_CRITICAL.load(Ordering::Relaxed),

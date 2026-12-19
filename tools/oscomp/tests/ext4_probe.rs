@@ -846,7 +846,7 @@ fn check_qos_ablation() {
     use std::sync::Mutex;
 
     assert_eq!(qos::ablation_mask(), 0, "host tests must start with the full mechanism");
-    assert!(!qos::set_ablation_mask(0b1000), "unknown ablation bits must be rejected");
+    assert!(!qos::set_ablation_mask(0b10000), "unknown ablation bits must be rejected");
     assert_eq!(qos::ablation_mask(), 0);
 
     let order = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -915,6 +915,13 @@ fn check_qos_ablation() {
     assert_eq!(page_cache::background_writeback_step(3), 3);
     assert_eq!(*order.lock().unwrap(), vec![50, 10, 30]);
     assert_eq!(page_cache::dirty_total_pages(), 0);
+    // H4 independent bit3: dirty reservation/class order stay enabled while
+    // fsync foreground priority is disabled (background batch holds reservation).
+    assert!(qos::set_ablation_mask(qos::ABLATE_FSYNC_PRIORITY));
+    assert!(qos::dirty_class_enabled());
+    assert!(!qos::fsync_priority_enabled());
+    assert!(qos::set_ablation_mask(0));
+    assert!(qos::fsync_priority_enabled());
 
     // Block-layer ablation only flattens the scheduling class and request cap;
     // class derivation itself is still available to the dirty layer.

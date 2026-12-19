@@ -1269,12 +1269,13 @@ impl InodePageCache {
         };
         let mut flushed = 0usize;
         let mut scratch = alloc::vec![0u8; PAGE_SIZE];
-        // With the dirty-class mechanism enabled, the reservation is acquired
-        // per page so a foreground fsync overtakes a background batch after at
-        // most one page. When the mechanism is ablated, a background batch
+        // With fsync foreground priority enabled (dirty layer on, H4 bit3
+        // clear), the reservation is acquired per page so a foreground fsync
+        // overtakes a background batch after at most one page. When priority
+        // is ablated (or the whole dirty layer is off), a background batch
         // holds one reservation for the whole batch: the foreground fsync must
         // wait for it, reproducing the pre-priority behaviour.
-        let batch_reservation = if !qos::dirty_class_enabled() && !foreground_priority {
+        let batch_reservation = if !qos::fsync_priority_enabled() && !foreground_priority {
             match self.writeback.try_reserve_background() {
                 Some(reservation) => Some(reservation),
                 None => return 0,
