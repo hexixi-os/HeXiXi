@@ -75,6 +75,8 @@
 
 | C26 | LA64 双架构编译与 QEMU 回归（FIFO+H1+LWW/QoS 代码） | `make kernel-la`（toolchain 1.98.1，`target=loongarch64-unknown-none-softfloat`）；`raw/wp3-la/` | 本轮已执行（LA64 构建通过 + `vfs_abi` SMP=2 QEMU 通过）；压力矩阵未跑（交叉 gcc 缺，`test_fs_latency.sh` LA64 未执行） | `make kernel-la LA_KERNEL_OUT=~/wt/qos-eval/wp3/kernel-la`；`KERNEL=... QEMU_SMP=2 bash tools/oscomp/test_vfs_abi.sh loongarch64 ...` | `raw/wp3-la/build-la.log`（内核 sha256 `eb337f26…4d519`）；`raw/wp3-la/vfs_abi_la.log` / `vfs_abi_la.qemu.log` | **已证（LA64 编译 + VFS ABI/SMP=2 回归）**；LA64 性能/QoS 负结果未验证，不把 RV64 数值外推 LA64 |
 
+| C27 | 追加既有回归批量（改变 SleepMutex/延迟分级/观测后不破坏其他子系统） | 既有 `tools/oscomp/test_*`；wp3 最终内核；未改业务代码 | 已执行：宿主 wait_events + RV64 QEMU fork_cow/mmap_vma/overlay_fs/sched_affinity/smp/pipe_wait/elf_demand/page_cache_reclaim 全部通过；host_exec_files 既有编译失败（process-lifecycle 待移植） | `QEMU_SMP=2 ARCH=riscv64 KERNEL=~/wt/qos-eval/wp3/kernel-rv-smp bash tools/oscomp/test_...` | `raw/wp3/regress/*.log`（9个通过项 + host_exec_files 失败日志） | **已证（追加回归通过）**；host_exec_files 属已知待移植测试，不列通过项；不代表全部旧矩阵（如 persistent_fs/net_abi/elf_dynamic 等未跑） |
+
 ## D. 未完成 / 停止门说明（对应计划书）
 
 | 计划书项 | 状态 | 说明 |

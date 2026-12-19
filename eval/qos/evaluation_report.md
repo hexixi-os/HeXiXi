@@ -40,6 +40,7 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 - FIFO 修正（`25da1ad7`）后同样全部通过（`raw/wp2/`）；另构建 SMP+`LOCKDEP=1` 内核并在 QEMU 跑 `vfs_abi`、`sched_advanced`、`fs_latency` 通过（`raw/wp2/lockdep_*`）。
 - H1 观测探针（`fefb1d96`）后全部通过（`raw/wp3/`）。
 - H2 内核 wp4 仅跑压力 trial（`raw/wp4/`、`results/h2try/`）；临时实现已回退，非最终代码。
+- **追加 RV64 回归批量（wp3 最终内核，2026-12-19）**：`test_wait_events_host.sh`、`test_fork_cow.sh`、`test_mmap_vma.sh`、`test_overlay_fs.sh`、`test_sched_affinity.sh`、`test_smp.sh`、`test_pipe_wait.sh`、`test_elf_demand.sh`、`test_page_cache_reclaim.sh` 全部 exit 0（`raw/wp3/regress/*.log`）。`test_exec_files_host.sh` 编译失败（测试引用已不存在的 `files::ExecFiles`，属 process-lifecycle 待移植/既有测试陈旧项，与本轮改动无关，不作为通过项）。
 - **LA64 本轮验证**：`make kernel-la`（1.98.1，含 FIFO SleepMutex + H1 观测 + LWW/QoS 代码）构建通过（sha256 `eb337f26…4d519`，`raw/wp3-la/build-la.log`）；QEMU 10.1.0 SMP=2 `test_vfs_abi.sh loongarch64` 通过（含 `/proc/io_qos`、`/proc/fs_latency` 旧字段与新 sched ABI 检查，`raw/wp3-la/vfs_abi_la.qemu.log`）。`test_fs_latency.sh` 的 LA64 交叉 gcc 未安装，无法跑该 LA64 测试；**LA64 压力矩阵未跑**，性能/负结果结论仍只在 RV64 QEMU 成立。
 - 未完成：真实掉电/强制重置持久性（仅宿主 ext4 重挂载、正常关机与 QEMU 正常退出）；LA64 压力矩阵/性能复跑；真实 SD/eMMC 真机；同 inode fsync 前台优先；A5 显式 ioprio 对照。
 

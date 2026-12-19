@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 0.35s
+pipe-wait-test-ok (riscv64) /home/rc/oscomp-work/pipe-wait.log
