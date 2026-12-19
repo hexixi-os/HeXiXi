@@ -41,6 +41,8 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 - H1 观测探针（`fefb1d96`）后全部通过（`raw/wp3/`）。
 - H2 内核 wp4 仅跑压力 trial（`raw/wp4/`、`results/h2try/`）；临时实现已回退，非最终代码。
 - **追加 RV64 回归批量（wp3 最终内核，2026-12-19）**：`test_wait_events_host.sh`、`test_fork_cow.sh`、`test_mmap_vma.sh`、`test_overlay_fs.sh`、`test_sched_affinity.sh`、`test_smp.sh`、`test_pipe_wait.sh`、`test_elf_demand.sh`、`test_page_cache_reclaim.sh` 全部 exit 0（`raw/wp3/regress/*.log`）。`test_exec_files_host.sh` 编译失败（测试引用已不存在的 `files::ExecFiles`，属 process-lifecycle 待移植/既有测试陈旧项，与本轮改动无关，不作为通过项）。
+- **持久化附加回归（wp3 最终内核）**：`test_persistent_fs.sh riscv64`（QEMU_SMP=2）通过（`raw/wp3/persistent/`，四阶段 blank/write/verify/readonly 日志与 `run.log`）。
+- **fsync 强制杀死+重启验证（2026-12-19）**：`WP2B_durability.md`，3/3 PASS（1464/1573/1549 条已 ACK 512B 记录在 SIGKILL QEMU 后重启全部有效且连续，e2fsck rc=0，杀后未 ACK 记录可缺失）。**注意：host 写缓存未丢弃，不等同真实掉电**；仅覆盖 append+逐条 fsync 单配置。
 - **LA64 本轮验证**：`make kernel-la`（1.98.1，含 FIFO SleepMutex + H1 观测 + LWW/QoS 代码）构建通过（sha256 `eb337f26…4d519`，`raw/wp3-la/build-la.log`）；QEMU 10.1.0 SMP=2 `test_vfs_abi.sh loongarch64` 通过（含 `/proc/io_qos`、`/proc/fs_latency` 旧字段与新 sched ABI 检查，`raw/wp3-la/vfs_abi_la.qemu.log`）。`test_fs_latency.sh` 的 LA64 交叉 gcc 未安装，无法跑该 LA64 测试；**LA64 压力矩阵未跑**，性能/负结果结论仍只在 RV64 QEMU 成立。
 - 未完成：真实掉电/强制重置持久性（仅宿主 ext4 重挂载、正常关机与 QEMU 正常退出）；LA64 压力矩阵/性能复跑；真实 SD/eMMC 真机；同 inode fsync 前台优先；A5 显式 ioprio 对照。
 
@@ -98,6 +100,10 @@ HeXiXi OS 面向 1～4 核、128 MiB～1 GiB、弱存储的轻量边缘/终端�
 ### 4.5 观测采样开销（WP1 遗留项，部分完成）
 
 `results/observation_overhead.md`：在 A1 压力下用 `/proc/sys/kernel/sched_latency_stats` 切换采样，3 轮 on/off 交替：Critical fsync p50 +9.1%、p90 +17.2%、p99 +2.0%、max −15.6%、后台吞吐 −6.5%、Normal p50 +11.2%；off 时 `block_queue` 累计计数冻结（240→243 仅初始化期间），on 最终 7400。另跑 3 轮 **stats off 矩阵**（`results/stats0/matrix_summary.md`）：A1 p50/p99=19.71/64.50 ms vs 采样 on 最终矩阵 18.81/64.02 ms（方向不一致）；A4 off 13.43/22.51 vs on 13.89/24.76；A0 off 10.22/23.78 vs on 11.68/24.21。**A1 仍显著差于 A4/A0，主结论对采样状态稳健。** 因样本小/宿主噪声，本轮既不声称精确开销上界，也继续不引用“低开销”作为已证结论；只确认开关可关闭且不改变结论。
+
+### 4.6 强制杀死 QEMU 后 fsync 持久性（WP2B 部分完成）
+
+`WP2B_durability.md` / `raw/wp3/crash/`：guest 每条 512B 记录（magic/seq/payload/CRC）append 后 `fsync`，仅 fsync 返回成功后打印 `CRASH_ACK seq=N`；host 以 `timeout -s KILL 8s` 强制杀死 QEMU，再在同一 raw 盘上重启校验，同时对副本跑 `e2fsck -fy`。3 轮结果：ACK 条数/重启校验 valid = 1464/1464、1573/1573、1549/1549，e2fsck rc 均 0，verify rc 均 0，**所有已 ACK 记录无丢失/无校验损坏**；紧接最后 ACK 的下一条未 ACK 记录不保证存在（符合承诺边界）。**边界：SIGKILL QEMU 仍保留宿主页缓存，未做丢弃未持久写缓存的真实掉电/故障注入；仅 append+单配置，未覆盖覆盖写/truncate/shared mapping/并发写者。因此只算“突发杀死+重启”已证，真实掉电持久性仍标未证。**
 
 ## 5. 机制模型 v2（负结果修订）
 

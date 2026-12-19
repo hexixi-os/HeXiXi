@@ -77,6 +77,9 @@
 
 | C27 | 追加既有回归批量（改变 SleepMutex/延迟分级/观测后不破坏其他子系统） | 既有 `tools/oscomp/test_*`；wp3 最终内核；未改业务代码 | 已执行：宿主 wait_events + RV64 QEMU fork_cow/mmap_vma/overlay_fs/sched_affinity/smp/pipe_wait/elf_demand/page_cache_reclaim 全部通过；host_exec_files 既有编译失败（process-lifecycle 待移植） | `QEMU_SMP=2 ARCH=riscv64 KERNEL=~/wt/qos-eval/wp3/kernel-rv-smp bash tools/oscomp/test_...` | `raw/wp3/regress/*.log`（9个通过项 + host_exec_files 失败日志） | **已证（追加回归通过）**；host_exec_files 属已知待移植测试，不列通过项；不代表全部旧矩阵（如 persistent_fs/net_abi/elf_dynamic 等未跑） |
 
+| C28 | fsync 持久性：强制杀死 QEMU 后重启，已返回 fsync 的数据不丢失 | `experiments/fsync_crash.c`、`experiments/run_crash_test.sh`；guest `pwrite` 512B(校验和)+`fsync`→ACK；host `timeout -s KILL 8s` 杀 QEMU、同一 raw 盘重启校验、副本 e2fsck | 已执行（wp3 最终内核，3 轮）：全部已 ACK 记录在重启后校验有效且连续，e2fsck rc=0；`WP2B_durability.md` | 3 轮独立干净盘副本；每轮 kill/verify/e2fsck | `raw/wp3/crash/summary.txt`、`crash-r{1,2,3}-{killed,verify,e2fsck}.log` | **已证（突发杀死+重启，append+逐条 fsync，3轮）**：ACK 1464/1573/1549 条→valid 1464/1573/1549，bad_at=acked+1，e2fsck rc=0。**仍非真实掉电**：宿主写缓存未丢弃；未覆盖覆盖写/truncate/shared mapping/并发写者/真实设备 |
+| C29 | 持久化 EasyFS 双启动回归 | 既有 `tools/oscomp/test_persistent_fs.sh`；wp3 最终内核；QEMU_SMP=2 | 已执行并通过（`raw/wp3/persistent/`：blank/write/verify/readonly 四阶段） | `KERNEL=... QEMU_SMP=2 bash tools/oscomp/test_persistent_fs.sh riscv64 <logdir>` | `raw/wp3/persistent/run.log` 与 `riscv64-{blank,write,verify,readonly}.log` | **已证（既有回归通过）**；归工程/兼容性质量，不证明性能创新 |
+
 ## D. 未完成 / 停止门说明（对应计划书）
 
 | 计划书项 | 状态 | 说明 |

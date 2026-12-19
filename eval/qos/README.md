@@ -13,6 +13,7 @@
 | `WP0_baseline.md` | 基线冻结：环境、提交、构建命令/hash、实际重跑的回归、文档修订清单、统计口径与预注册门槛 |
 | `WP2_fifo_mutex.md` | 负结果归因续篇：Ext4 write_lock 的 SleepMutex 抢锁饥饿定位、FIFO ticket 修正、同协议前后对比与失败 handoff 记录 |
 | `WP2_H2_sleep_handoff.md` | H2 验证（已回退的失败尝试）：Background 超限后真正 park 由 worker 刷脏；A1 p50 18.81→12.95ms、p99 64.02→25.37ms，但仍输 A4/A0 且后台吞吐 −73%，未过预注册门 |
+| `WP2B_durability.md` | WP2B 持久性：强制 SIGKILL QEMU+重启校验 3/3 通过（所有已 ACK 的 fsync 记录有效）；明确非真实掉电（宿主缓存未丢弃）与覆盖边界 |
 | `mechanism_model_v2.md` | **根据负结果修订的机制模型 v2**：v1 假设、证伪证据、锁队列/自限流反馈因果模型、H1–H4 可证伪预测与预注册门槛 |
 | `evaluation_report.md` | **评估报告**（问题、方法、对照、结果、权衡、局限、结论、DoD 对照） |
 | `related_work.md` | WP4 相关工作对照表与引用（EEVDF/CBS/RT/cgroup/ioprio/BFQ/mq-deadline/dirty writeback/页缓存/Buddy/SLUB/CoW/blk-mq/Lockdep 等） |
@@ -82,3 +83,4 @@ python3 eval/qos/experiments/make_charts.py
 - **WP3/WP4 已补**：`evaluation_report.md`、`related_work.md`、`WP3_engineering_contributions.md`、`demo_2min.md` 与 `results/charts/*.svg` 已生成；旧 −67.9%/643× 等历史数字按计划书标待复核与口径警告，不进主结论。
 - **LA64 本轮**：`make kernel-la` 构建通过（sha256 `eb337f26…4d519`，`raw/wp3-la/build-la.log`）；QEMU 10.1.0 SMP=2 `test_vfs_abi.sh loongarch64` 通过（`raw/wp3-la/vfs_abi_la.qemu.log`）。LA64 压力矩阵未跑（`test_fs_latency.sh` LA64 缺 `loongarch64-linux-gnu-gcc`）；性能结论仅 RV64。
 - **追加既有回归（wp3 最终内核）**：`raw/wp3/regress/` 记录了 `test_wait_events_host.sh`、`test_fork_cow.sh`、`test_mmap_vma.sh`、`test_overlay_fs.sh`、`test_sched_affinity.sh`、`test_smp.sh`、`test_pipe_wait.sh`、`test_elf_demand.sh`、`test_page_cache_reclaim.sh` 全部通过；`test_exec_files_host.sh` 既有编译失败（`files::ExecFiles` 缺失，process-lifecycle 待移植），不列为通过项。
+- **持久化附加**：`test_persistent_fs.sh riscv64`（SMP=2）通过（`raw/wp3/persistent/`）；强制杀死 QEMU+重启 fsync 验证 3/3 PASS（`raw/wp3/crash/`、`WP2B_durability.md`）：1464/1573/1549 条已 ACK 记录全部有效连续、e2fsck rc=0；明确**非真实掉电**（host 缓存未丢弃、仅 append+逐条 fsync）。
