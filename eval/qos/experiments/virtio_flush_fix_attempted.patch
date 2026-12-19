@@ -1,0 +1,49 @@
+--- os/src/drivers/block/virtio_blk.rs	2026-12-19 21:39:24.493142452 +0800
++++ /mnt/d/workspace/core/tmp/edit/virtio_blk.rs	2026-12-19 21:29:18.184648800 +0800
+@@ -159,7 +159,11 @@
+ /// requests Normal gets FRONT_PER_BACK dispatches per admitted Background
+ /// request while a background slot is available.
+ fn pump_locked(queue: &mut Queue) {
+-    if queue.flushing || queue.driver.is_none() {
++    // While a FLUSH owns `flushing`, no new request may be added by
++    // submit_and_wait, but requests accepted before the FLUSH barrier must
++    // still drain. `service_queue` also pumps those while the driver is still
++    // owned by flush(); once the driver is taken, driver.is_none() stops us.
++    if queue.driver.is_none() {
+         return;
+     }
+     loop {
+@@ -561,11 +565,14 @@
+             return Ok(());
+         }
+ 
+-        // Exclude new submissions and stop pumping software queues: an explicit
+-        // FLUSH drains only requests already submitted to the hardware ring. It
+-        // never waits for requests still queued in software. Then take
+-        // exclusive ownership for the synchronous FLUSH API without holding a
+-        // spinlock.
++        // Exclude new submissions. Requests accepted before this FLUSH barrier
++        // must still be drained from the software priority queues (pump_locked
++        // is allowed while flushing, as long as we still own the driver).
++        // Waiting for hardware `pending` alone is not enough: a concurrent
++        // writer (e.g. background writeback) can have a request queued in
++        // software while the hardware ring is empty. Sending FLUSH ahead of
++        // that request lets fsync return before its data is durable (found by
++        // the volatile-write-cache crash injection, WP2B).
+         loop {
+             let generation = self.progress.load(Ordering::Acquire);
+             {
+@@ -581,7 +588,12 @@
+             let generation = self.progress.load(Ordering::Acquire);
+             {
+                 let mut queue = self.queue.lock();
+-                if queue.pending == 0 {
++                pump_locked(&mut queue);
++                if queue.pending == 0
++                    && queue.pending_critical.is_empty()
++                    && queue.pending_front.is_empty()
++                    && queue.pending_back.is_empty()
++                {
+                     break queue.driver.take().unwrap();
+                 }
+             }

@@ -21,11 +21,11 @@
 | 新增等待分解、限流/预留/回写顺序计数在压力下变化 | 已证（QEMU 短跑，计数非零/增长） | `results/matrix_runs.csv`、`results/matrix_summary.md` 机制计数表；原始 `/proc` 快照在 `raw/exp/wp2final-a1-r1.log` 等（旧 `matrix72-*` 存档） |
 | Ext4 `SleepMutex` 抢锁饥饿（既有公平性缺陷）修复 | 已证（QEMU 前后同协议对比） | `25da1ad7` + `WP2_fifo_mutex.md`：A1 p50 103.15→18.81 ms、p99 951.99→64.02 ms；A4 p50 46.28→13.89、A0 29.09→11.68 ms；全部回归通过（含 SMP+LOCKDEP QEMU） |
 | 跨层延迟分级相对局部基线带来 Critical fsync 尾部收益（≥15% 等） | **未证；FIFO 修正后正式10轮 QEMU 扩样仍为负结果** | §C/C25：A1 p50/p99/p999=15.42/63.72/200.03ms（n=2078）vs A4 10.43/24.01/37.19（n=1465）、A0 9.41/22.53/113.06（n=1377）；A1后台8.80 vs 13.28/13.27 MiB/s；前序存档 `results/a630_pre_fifo/`、5轮 `results/fifo5round/` |
-| fsync 前台优先的独立增量 | **未证/待做** | 主矩阵用分离 inode，未隔离该机制；需同 inode 竞争专用实验与等待分解，见 `mechanism_invariants.md` §4/§9 |
+| fsync 前台优先的独立增量 | **未证/失败（H4）** | 主矩阵分离 inode 不检验；新增共享同 inode `msync` H4：full p99 1833.75ms vs priooff 176.28ms、dirtyoff 135.79ms（各3轮；full n=38）；无≥15%尾部收益且尾变差。见 `H4_same_inode.md`、`results/h4_same_inode_summary.md` |
 | 真实弱存储（真机 SD/eMMC）有效性与稳定性 | **未证/待做**（无硬件） | §D 未完成清单 |
-| 掉电/强制重置后已返回 fsync 记录不丢失 | **未证/待做**（只做正常重挂载与 QEMU 正常退出） | §D；不得用正常关机替代掉电 |
+| 掉电/强制重置后已返回 fsync 记录不丢失 | **未证，且易失写缓存注入发现既有缺陷** | 旧直杀 QEMU 3/3 仅宿主缓存仍在的弱证据；新增 LD_PRELOAD 易失写缓存注入：wp3 2/16 FAIL、基线1/8 FAIL（ACK后数据丢失）；修复尝试 v1/v2 未合入（v2易失测试20/20但A1严重停顿）。见 `WP2B_powerloss_sim.md` |
 | 观测“低开销” | **废弃（未量化，不称低开销）**；采样可关闭、主结论对采样状态稳健为已证 | `vfs_abi_test`/`fs_latency` 验证开关/字段；`results/observation_overhead.md`、`results/stats0/` 显示 on/off 差异小但噪声/方向不一致，不报精确开销上界 |
-| LA64 本轮复跑、页缓存 −67.9%、低内存、共享零页、fork 643× 等历史数字 | **待复核**（仅历史文档；未在本次重跑，不进主结论） | `项目创新.md` §9.2/9.3 已标注；旧日志未绑定本次提交 |
+| LA64 压力/历史数字重采 | **已补：LA64 3轮 pilot + 页缓存/低内存/ELF/CoW 当前侧重采** | `WP3_la64_pressure.md`（A1仍差于A0/A4）；`results/pagecache_remeasure.md`（−67.8%复现、同容量 adaptive −16.4%、busybox 150取代239）；`results/historical_remeasure.md`；旧优化前基线未重建、旧643×/12.5×delta不重新认证 |
 
 ## B. 回归原始日志对照
 
@@ -80,6 +80,12 @@
 | C28 | fsync 持久性：强制杀死 QEMU 后重启，已返回 fsync 的数据不丢失 | `experiments/fsync_crash.c`、`experiments/run_crash_test.sh`；guest `pwrite` 512B(校验和)+`fsync`→ACK；host `timeout -s KILL 8s` 杀 QEMU、同一 raw 盘重启校验、副本 e2fsck | 已执行（wp3 最终内核，3 轮）：全部已 ACK 记录在重启后校验有效且连续，e2fsck rc=0；`WP2B_durability.md` | 3 轮独立干净盘副本；每轮 kill/verify/e2fsck | `raw/wp3/crash/summary.txt`、`crash-r{1,2,3}-{killed,verify,e2fsck}.log` | **已证（突发杀死+重启，append+逐条 fsync，3轮）**：ACK 1464/1573/1549 条→valid 1464/1573/1549，bad_at=acked+1，e2fsck rc=0。**仍非真实掉电**：宿主写缓存未丢弃；未覆盖覆盖写/truncate/shared mapping/并发写者/真实设备 |
 | C29 | 持久化 EasyFS 双启动回归 | 既有 `tools/oscomp/test_persistent_fs.sh`；wp3 最终内核；QEMU_SMP=2 | 已执行并通过（`raw/wp3/persistent/`：blank/write/verify/readonly 四阶段） | `KERNEL=... QEMU_SMP=2 bash tools/oscomp/test_persistent_fs.sh riscv64 <logdir>` | `raw/wp3/persistent/run.log` 与 `riscv64-{blank,write,verify,readonly}.log` | **已证（既有回归通过）**；归工程/兼容性质量，不证明性能创新 |
 
+| C30 | A5 显式 ioprio 对照：是否有可用显式 I/O class 接口与自动派生比较 | 不修改内核；检索 `ioprio` 实现 + QEMU `ioprio_probe.c` 调用 syscall 30/31 | 已核查：内核/用户均无 ioprio 实现；QEMU rc=-1 errno=38 ENOSYS | `experiments/ioprio_probe.c` / `run_ioprio_probe.sh`；RV64 QEMU wp3 SMP2 | `raw/wp3/ioprio/`；`A5_ioprio_scope.md` | **未做（范围结论）**：完整实现需新 syscall ABI/字段/块层；计划书 §2.2 排除新可见接口；不得宣称统一接口比 ioprio 更优。若未来做见文档最小范围建议 |
+| C31 | H4：同 inode fsync/msync 前台优先独立增量 | 新增 qos 消融 bit3（只关每页前台优先，dirty预留/类顺序保留）；`qos_h4_msync.c` 共享同 inode 尾页 mmap+msync；`analyze_h4.py` | 已执行：full vs priooff vs dirtyoff 各3轮；wp5 内核 sha256 `3fdb3cf0…dd4a14` | RV64 QEMU SMP2/256M/2MiB/s/72MiB inode，warmup1500+测量5000ms | `raw/exp/h4-*-r*.log`；`results/h4_same_inode_summary.md` | **失败**：full p50/p99=91.62/1833.75ms（n38）vs priooff 133.08/176.28（n114）vs dirtyoff 15.00/135.79（n230）；full尾恶化~10×、完成数大减，无≥15%尾部改善；bit3仅留作负结果消融开关 |
+| C32 | LA64 压力矩阵（第二架构复验负结果方向） | 新增 Rust `user/src/bin/qos_pressure_rs.rs`（user_lib 无 libc）；`run_pressure_la64.sh` | 已执行 A0/A4/A1 各3轮（kernel-la sha256 `eb337f26…4d519`；QEMU LA64 10.1.0 SMP2/256M/2MiB/s） | 负载同 RV64 qos_pressure（72MiB/5s等）；LA64 负载未 dump /proc/io_qos，机制计数未采 | `raw/exp/la64-*.log`；`results/la64/matrix_summary.md`；`raw/wp5-la/build-pressure-rs.log` | **3轮 pilot 方向一致负结果**：A0 p50/p99=9.20/15.60ms（n74），A4=11.24/248.49（n186，第三轮离群），A1=16.76/44.70（n169）；A1仍差于A0/A4前两轮；n<1000不报p999；不替代 RV64正式样本 |
+| C33 | 旧页缓存/低内存/ELF/CoW 历史数字重采 | 编译期 PAGE_CACHE_POLICY/FIXED_256 变体（fixed none/lru/adaptive、dyn adaptive；dyn lru用wp3）；`analyze_pagecache.py`；fw stats kernel；free_frames probe；mem_bench | 已执行：page cache 5变体×4场景；1GiB free_frames；reclaim；ELF/fork 5次重复（wp6 stats kernel sha256 ac7e2e3a…e58d5） | RV64 QEMU 8.2.2：page cache 128M/32M ext4/1core；ELF/fork 256M/1core | `raw/wp6/pagecache/`、`raw/wp6/build/`、`raw/wp6/mem/`、`raw/wp6/elf/`；`results/pagecache_remeasure.md`、`results/historical_remeasure.md` | **已重采当前侧**：−67.9%复现为−67.8%（28680→9224），同容量 adaptive −16.4%（23976 vs 28680，mixed32 −15.4%）；busybox旧239/1192→本轮150/1098/150；free_frames 257059=1004.14MiB（旧1008.8）；ELF264帧/18扇区/7.23ms（旧当前268/28/3.3ms）；CoW fork中位9.90ms/293帧/1页（旧当前12.2ms/1页）。**旧优化前基线未重建，643×/12.5×/509→1008.8旧delta不重新认证** |
+| C34 | 易失写缓存-丢数据故障注入（真实掉电语义近似，无需真机） | `volatile_cache.c` LD_PRELOAD 易失缓存；`run_crash_test_vol.sh`；正控制 `unsynced_probe.c`；尝试修复 `virtio_blk.rs` v1/v2（最终回退） | 已执行：wp3 16轮 FAIL2（ACK1151→valid511；ACK1153→valid263）；基线8轮 FAIL1（ACK1187→valid727）；v1 30/30易失轮但reclaim超时；v2 20/20易失轮+5回归通过但wp6 A1 5样本p50≈1.17s/max14.65s（优先级反转），拒绝合入 | QEMU RV64 SMP2/256M；LD_PRELOAD易失shim；`timeout -s KILL`；debugfs/e2fsck | `raw/wp6/powerloss*/`、`raw/wp6/regress/`、`raw/wp6/*build*`、`results/wp6final/`、`experiments/virtio_flush_fix_attempted.patch`；`WP2B_powerloss_sim.md` | **发现既有缺陷（未修）**：fsync ACK 后掉电语义可丢数据，wp3与基线均复现→非QoS引入；疑似 VirtIO FLUSH 未先排空software queues；修复尝试因回归/严重性能回退未合入；**不得声称fsync/掉电持久已证**；正控制证明shim确会丢未fsync写（shim size0/data0 vs no-shim size512/data1） |
+
 ## D. 未完成 / 停止门说明（对应计划书）
 
 | 计划书项 | 状态 | 说明 |
@@ -87,10 +93,10 @@
 | WP0 冻结基线/证据账本/高风险文档修正/统计口径 | **完成** | 本目录 `WP0_baseline.md`、本账本、`项目创新.md` 修订；原始日志见 `raw/` |
 | WP1 机制语义、消融、等待分解、不变量测试 | **基本完成**（代码/文档/宿主测试） | `mechanism_invariants.md`；三个消融 bit；9 类直方图+计数；宿主 LWW/配额/代际/消融边界测试；QEMU 压力计数 |
 | WP1 观测开关开销测量 | **部分完成** | `results/observation_overhead.md`（A1 on/off 3轮）+ `results/stats0/`（敏感性）；样本小/噪声大，不称“低开销”，不报精确上界；开关可关闭且主结论稳健 |
-| WP2A QEMU 对照（五组各10轮正式扩样） | **正式样本量 QEMU 扩样（仍为负结果）** | A0/A4/A1/A2/A3 各10轮，n=1377/1465/2078/1955/1947 均≥1000且p999全部可报；A1仍显著差于A4/A0；A2/A3虽个别p99略低于A1（A3 59.07 vs 63.72ms）但p50/p999/吞吐更差或同档，仍远差于A0/A4；A5/真机/掉电/LA64压力矩阵未做；前序 `a630_pre_fifo`、5轮 `fifo5round`、trial `wp2try`、失败 `wp2btry` 存档 |
-| WP2B 正确性/耐久性/掉电 | 部分 | host 持久性/并发/不变量通过；掉电/强制重置未做；压测发现 inode teardown 长挂起待修（`mechanism_invariants.md` §9.7） |
+| WP2A QEMU 对照（五组各10轮正式扩样） | **正式样本量 QEMU 扩样（仍为负结果）** | A0/A4/A1/A2/A3 各10轮，n=1377/1465/2078/1955/1947 均≥1000且p999全部可报；A1仍显著差于A4/A0；A2/A3仍远差于A0/A4；A5未实现（范围核查）；LA64 3轮 pilot方向一致（C32）；真机未做；前序 `a630_pre_fifo`、5轮 `fifo5round`、trial `wp2try`、失败 `wp2btry` 存档 |
+| WP2B 正确性/耐久性/掉电 | **发现未修关键缺陷** | host 持久性/并发/不变量通过；易失写缓存注入 C34：wp3 2/16、基线1/8 fsync ACK后数据丢失；修复尝试v1/v2未合入（回归超时/严重停顿）；真实设备掉电未做；inode teardown 长挂起旧观察待修 |
 | WP2C 真机弱存储 | 未做 | 无可用板卡/硬件 |
-| WP3 工程贡献数据复核（−67.9% 等） | **文档整理完成；历史数据未本轮重跑** | `WP3_engineering_contributions.md`：逐子系统旧问题→新机制→前后对比→公平性→测试/提交；−67.9% 指出动态容量 vs 固定256页物理内存额度不同，只能表述“允许更多内存时收益”，不得证明 adaptive/分片同容量更优；643× 按需 ELF 标“只测首访、非完整冷启动”；旧数字均标历史/待复核 |
+| WP3 工程贡献数据复核（−67.9% 等） | **当前侧重采已做；旧优化前基线未重建** | `results/pagecache_remeasure.md`、`results/historical_remeasure.md`：−67.8%复现、同容量 adaptive −16.4%新证据、busybox旧数字废弃；free_frames 1004.14MiB；ELF/CoW当前侧重采；643×/12.5×/509→1008.8旧delta不重新认证；`WP3_engineering_contributions.md`历史表需按新数据解读 |
 | WP4 相关工作表、3 张主图、2 分钟演示、答辩材料 | **文档/图表主体完成；正式录屏待做** | `related_work.md`（14 类官方来源/已有→采用→改动→证据支持 + 按证据强度排序）；`evaluation_report.md`；`demo_2min.md`；`results/charts/{critical_fsync_tail,wait_decomposition,tradeoff}.svg` 由 parser+make_charts 从原始数据自动生成；`项目创新.md` 已按 1 主候选+1 支撑+N工程收束；Q&A/录屏可在已有脚本上补演 |
 
 > **停止/调整判断（按 §2.3 预设门，不事后改标准）**：A1 相对最强局部基线 A4/A0 的 Critical fsync p99 没有下降 15%，实际显著上升；总吞吐（后台写入进展）下降；且未通过 ≥1000 样本/组正式门槛。因此本轮**不成立“跨层分级已有收益”**，按计划书应保留负结果、弱化创新主张，定位为“候选机制 + 可验证证据设施 + 工程贡献”；在修复/解释 Ext4 全局写锁主导的 fsync 长尾前，不继续扩大功能或宣称收益。

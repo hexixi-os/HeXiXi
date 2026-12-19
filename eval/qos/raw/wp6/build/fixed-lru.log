@@ -1,0 +1,22 @@
+make -C os env
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+(rustup target list | grep "riscv64gc-unknown-none-elf (installed)") || rustup target add riscv64gc-unknown-none-elf
+riscv64gc-unknown-none-elf (installed)
+command -v rust-objcopy >/dev/null 2>&1 || cargo install cargo-binutils --version 0.3.3
+rustup component add rust-src
+info: component rust-src is up to date
+rustup component add llvm-tools-preview
+info: component llvm-tools-preview is up to date
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+make -C os kernel-bin OSCOMP=1
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+make -C ../user oscomp-runner
+make[2]: Entering directory '/home/rc/wt/wt-fs-io-class/user'
+cargo rustc --locked --release --target-dir target --bin oscomp_runner -- -C opt-level=s -C strip=symbols
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+make[2]: Leaving directory '/home/rc/wt/wt-fs-io-class/user'
+   Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
+    Finished release [optimized + debuginfo] target(s) in 2m 13s
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+cp target/riscv64gc-unknown-none-elf/release/os.bin "/home/rc/wt/qos-eval/pagecache/kernel-fixed-lru"
+/home/rc/wt/qos-eval/pagecache/kernel-fixed-lru: 1679008 bytes

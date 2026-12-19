@@ -24,3 +24,11 @@
 2. **按需 ELF 643×**：原始“冷启动 3.3ms”只加载首访页/少量扇区，**不能把延迟降低等同于完整启动完成**；需比较相同完成标准（如程序运行到相同里程碑）下的总工作与延迟。共享零页/CoW 也需相同内存与完成标准基线。
 3. **微基准附录**：getpid、缺页、malloc、唤醒次数等旧微基准只是工程优化历史，不能单独证明创新；本轮未重跑，保留在 `项目创新.md` 历史章节并标待复核。
 4. **改造历史**：关键设计文档（`docs/文件系统延迟分级设计方案.md` 等）、提交链、`6cc0d88d`/`a630a571`/`25da1ad7`/`fefb1d96`、风险与修正（LWW 语义修订、FIFO 锁修正、H2 失败回退）均可在仓库 `git log` 与 `eval/qos/` 查到。**已修正的 bug（如 sync_range 溢出、SleepMutex barging）是正确性/工程质量，不作为性能创新。**
+
+## 2026-12-19 重采更新（取代上表“未重跑”的旧状态）
+
+- 详见 `results/pagecache_remeasure.md`、`results/historical_remeasure.md`。
+- **页缓存**：固定256页 lru mixed128 28680 → 动态16分片 adaptive 9224，**−67.8%**（复现原−67.9%；旧绝对28672→9216，本轮各+8 sectors首部计数）。**同容量公平对照本轮已做**：fixed256 adaptive mixed128 23976 vs fixed256 lru 28680 = **−16.4%**（mixed32 21672 vs25608 = −15.4%），所以 adaptive 扫描旁路本身在同容量下确有收益；但 dynamic lru 与 dynamic adaptive 均9224，−67.8%的额外大头来自动态容量（15126–15183页 vs 256页），仍不能归因于分片/adaptive算法创新。BusyBox旧239/1192过时：本轮 fixed lru/adaptive/dyn=150，fixed none=1098。
+- **低内存**：当前 wp5 1GiB boot `free_frames`=257059页=**1004.14MiB**（旧文档1008.8；差−4.69MiB），旧509MiB基线未重建；`page_cache_reclaim`当前 warm_cap15126/warm_res2099/active2018/after_cap276/direct_reclaims4，旧具体数字已过时。
+- **ELF/CoW**：当前侧重采 ELF first_call 264帧/18扇区/7.23ms（旧当前268/28/3.3ms，帧扇区近似、时间差约2.2×）；fork-cow-leaf fork中位9.90ms、extra_peak_frames293、total_copies1（旧当前“1页/+1.1MiB/12.2ms”基本复现：1.14MiB、fork_us9.9ms；fork_exec_us26.4ms）。旧优化前基线未重建，**643×/12.5×/509→1008.8旧delta不重新认证**。
+- 新增正确性发现：易失写缓存故障注入显示既有 fsync/FLUSH 持久性缺陷（wp3 2/16、基线1/8 FAIL），详见 `WP2B_powerloss_sim.md`；与性能工程贡献分开列报，不得用旧 fsync 持久性通过项背书。

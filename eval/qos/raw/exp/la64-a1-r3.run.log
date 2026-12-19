@@ -1,0 +1,7 @@
+tag=la64-a1-r3 qemu_exit=0 log=/home/rc/wt/wt-fs-io-class/eval/qos/raw/exp/la64-a1-r3.log
+QOS_CONFIG,mask=0,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_SUMMARY,critical,samples=55,errors=0
+QOS_SUMMARY,normal,samples=18,errors=0
+QOS_SUMMARY,background,bytes=74711040,errors=0,max_gap_ns=67994170
+QOS_SUMMARY,setup_errors=0,actual_ms=6513,measure_start_offset_ms=1505
+QOS_DONE

@@ -1,0 +1,4 @@
+ioprio_set rc=-1 errno=38 (Function not implemented)
+ioprio_get rc=-1 errno=38 (Function not implemented)
+ioprio_probe_done
+[kernel] Idle process exit with exit_code 0 ...

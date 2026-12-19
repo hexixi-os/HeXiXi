@@ -67,8 +67,19 @@ static void emit(const char *s, size_t n)
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    int fd = open(PATH, O_CREAT | O_EXCL | O_RDWR, 0644);
-    if (fd < 0 && errno == EEXIST) {
+    // The image ships an empty /crash.dat so the directory entry/inode are
+    // already persisted before the first boot. An empty file -> writer mode;
+    // a non-empty file from a previous boot -> verify mode.
+    int fd = open(PATH, O_RDWR);
+    int writer = 0;
+    if (fd >= 0) {
+        struct stat pre;
+        if (fstat(fd, &pre) == 0 && pre.st_size == 0) writer = 1;
+    } else if (errno == ENOENT) {
+        fd = open(PATH, O_CREAT | O_EXCL | O_RDWR, 0644);
+        if (fd >= 0) writer = 1;
+    }
+    if (!writer) {
         // verify mode
         int vfd = open(PATH, O_RDONLY);
         if (vfd < 0) {

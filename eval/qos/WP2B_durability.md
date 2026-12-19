@@ -1,5 +1,7 @@
 # WP2B：fsync 持久性——QEMU 强制杀死 + 重启验证（2026-12-19）
 
+> **⚠ 结论已被 `WP2B_powerloss_sim.md` 修正（2026-12-19 晚）**：直接 SIGKILL QEMU 时宿主页缓存仍保留未 FLUSH 写入；本文 3/3 PASS 只算“宿主缓存仍在的突发杀死+重启”弱证据，**不能证明丢弃未持久写缓存后的 fsync 持久性**。LD_PRELOAD 易失写缓存注入发现 wp3 2/16、基线 1/8 已 ACK 数据丢失（既有 fsync/FLUSH 缺陷）；请以 `WP2B_powerloss_sim.md` 为准。
+
 - 内核：最终 wp3 `~/wt/qos-eval/wp3/kernel-rv-smp`（sha256 `73e9e5a6…40d7be`，FIFO SleepMutex + H1 观测 + LWW/QoS 代码）
 - 工具：`experiments/fsync_crash.c`（guest）、`experiments/run_crash_test.sh`（host）
 - 原始记录：`raw/wp3/crash/`（`summary.txt`、每轮 `*-killed.log`、`*-verify.log`、`*-e2fsck.log`）
