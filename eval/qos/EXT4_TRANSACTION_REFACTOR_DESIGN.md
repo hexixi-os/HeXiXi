@@ -87,3 +87,31 @@
 2. Critical `Barrier` 不被后续 Normal/Background 大批 job 越过（连续批上限测试）。
 3. 同一 inode 顺序写/truncate/update meta 交替提交：结果与串行参考模型一致。
 4. `create_child` 等目录/分配器 job 与数据写并发提交压力下宿主 `e2fsck`/重挂载一致；worker 持锁期间调用者不持锁（assert 计数）。
+## 7. J0 Rust 结构草案（下一步编码入口）
+
+```rust
+enum JobKind {
+    WriteRange { ino: u32, offset: u64, data: alloc::boxed::Box<[u8]> },
+    Truncate { ino: u32, size: u64 },
+    UpdateMeta { ino: u32, patch: MetaPatch },
+    Create { dir: u32, name: String, spec: CreateSpec },
+    // ... 其余入口按 §6 清单
+    Barrier { ino: u32 },
+}
+struct Ext4Job {
+    order: u64,
+    class: IoClass,
+    kind: JobKind,
+    result: Arc<JobResult>,
+}
+struct JobResult {
+    result: IrqSpinLock<Option<SysResult<()>>>,
+    waiters: WaitQueue,
+}
+// submit(): 分配 order/JobResult → 入队 → 唤醒 worker → 在 JobResult.waiters 上等待；
+// worker 取出 job 后执行完成，写 result，wake_all；调用者等待区间不持任何 Ext4 锁/reservation。
+```
+
+首批迁移只选 `WriteRange`（由 `write_file_range` 调用点提交）并保持其余路径 J0 暂走原直接调用；验证“等待期间调用者不持锁”与行为一致后再逐个迁移 §6 其余入口。worker 启动方式需复用内核现有 `kthread`/background task 机制（实现前先确认其 API 与退出/抢占/锁序级别）。
+
+J0 的宿主测试可在 `tools/oscomp/tests/ext4_probe.rs` 增加对队列顺序/结果唤醒/重复完成/barriers 的确定性测试；内核集成验证需 QEMU `test_ext4.sh`、`fs_latency`、`vfs_abi`、`page_cache_reclaim` 与 A1 压力。
