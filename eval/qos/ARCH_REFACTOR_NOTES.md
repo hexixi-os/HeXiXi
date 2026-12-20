@@ -32,6 +32,12 @@
 
 所有 v4/v5 实验改动已 `git checkout` 回退；无新 commit，最终 HEAD `4ee4d4c5` 保持干净。
 
+### v6：本地 fork virtio-drivers + 异步有序 FLUSH（wp10）
+
+- 把 `virtio-drivers 0.7.0` 通过 `[patch.crates-io]` 本地 fork，增加 `flush_blocks_nb` / `complete_flush_blocks`，在 `os` 队列中把 FLUSH 当作带顺序号的普通请求：先 FIFO 排空 order<F 的旧请求（忽略 class share/background limit），再提交 FLUSH，新请求（order>F）在软件队列等 FLUSH 完成；不再使用原同步 `driver.flush()` 独占 driver、不设置 `flushing`。
+- 编译成功（wp10 内核 `534bf4a2…f78014`）；A1 5秒窗口仍只有 **2 个 Critical 样本**：Critical pwrite **8.74s**、Normal **12.83s**，`fsync_wait_writeback`≈8.73s；`block_software_queue`仅0.32s、`block_device_service`均值~0.8ms——不是块队列 FLUSH 卡住，而是写者在持有 inode writeback reservation 时被卡住，导致 reservation 等待再次秒级。
+- 结论：**仅改块层 FLUSH 顺序即使做到异步有序请求，也不够**；`InodePageCache::writeback.reserve()` 的持有范围（跨 `writeback_page`→块提交/完成）必须先拆分/释放，且它与 Ext4 全局锁的嵌套也要同时改。vendor/fork 改动已全部回退，未合入。
+
 ## 得到的硬约束（下一轮设计必须同时满足）
 
 1. **FLUSH 不得等整条 Background software queue**（v2/v3 失败）。
