@@ -1,0 +1,47 @@
+# 架构级重构工作记录（2026-12-20 起）
+
+> 本文件记录按已定路线推进中的失败实验与下一阶段约束，避免重复无效修法。**仓库最终源码/主结果仍是提交 `4ee4d4c5` 的状态；本文件记录的 v2–v5 修复尝试均未合入，fsync 掉电持久性仍未修，跨层机制收益仍未证。**
+
+## 已确认的前提
+
+- 易失写缓存注入（`WP2B_powerloss_sim.md`）发现：最终 wp3 约 1/8 轮、基线约 1/8–1/12 轮出现 fsync ACK 后数据丢失；不是 journal 恢复问题（无 journal ext4 仍 3/20 FAIL）。正控制证明 shim 确实丢弃未 FLUSH 写。
+- 原 wp3 A1（dirty 开）Critical fsync p50≈15ms；任何修复必须保持这一点，不能引入秒级 head-of-line。
+
+## 失败修复尝试（全部未合入，二进制/log 仅在临时区，已从最终仓库清理）
+
+### v2：Flush 等所有 software queues 排空（先 flushing 再 pump）
+
+- 易失写缓存 20/20 PASS；五功能回归通过。
+- 但 wp6 A0/A4/A1 3轮敏感性：A1 仅 5 个 Critical 样本，p50≈1.17s、max≈14.65s；A1 后台吞吐看似13.87MiB/s（Critical被长时间拖住）。**不可接受**。
+
+### v3：允许 service_queue 在 flushing 时继续 pump
+
+- `page_cache_reclaim` 回归通过；A1 5秒窗口仅 2个Critical样本。
+- 观察：`fsync_own_writeback`≈333ms，其中 Critical 等 `ext4_write_lock`≈313ms；**锁持有的写者在 flushing 期间被挂起 → 头阻塞**。
+
+### v4：块请求顺序号/FLUSH 屏障（phase1 不设 flushing，只等 cutoff<旧请求；phase2 再停新提交）
+
+- wp8 A1 5秒窗口仅 2个样本；Critical pwrite 出现 8.76s、Normal pwrite 12.81s；
+- `fsync_wait_writeback`≈8.76s 成为主项（写者持有 inode writeback reservation 等待块 I/O/FLUSH）。**仍不可接受**。
+
+### v5：Ext4 层有序 FLUSH（给 `sync_device` 包 `write_lock`，`sync_device_ordered`）
+
+- wp9 A1 5秒窗口仅 2个样本；Critical pwrite 7.7s、Normal 12.1s；
+- `fsync_wait_writeback`最大≈6.5s，`sync_device`等待锁/设备≈1.2s，`ext4_write_lock`等待也达秒级。
+- **把设备 FLUSH 放全局 `write_lock` 下会把所有 Ext4 写者/ reservation 持有者一起锁死。**
+
+所有 v4/v5 实验改动已 `git checkout` 回退；无新 commit，最终 HEAD `4ee4d4c5` 保持干净。
+
+## 得到的硬约束（下一轮设计必须同时满足）
+
+1. **FLUSH 不得等整条 Background software queue**（v2/v3 失败）。
+2. **不得在持有 inode writeback reservation 时等待块 I/O/flush 完成**（v4 失败；原 wp3 已有此问题，只是 H1 中不显著）。
+3. **不得在持有 Ext4 全局 `write_lock` 时发设备 FLUSH 或等长时间块 I/O**（v5 失败；也是 H1 锁等待的根源）。
+4. FLUSH 只应等待**屏障之前已接受的写请求**（顺序号/队列屏障思路正确），但必须与 2/3 的锁/release 解耦同步改，不能单独改块层。
+
+## 下一步（第一阶段联合重构，先于收益实验）
+
+- 重新审视 `Ext4Storage::write_file_range` / `write_file_at_locked`：目前 `_guard = lock_write()` 覆盖整个 `write_file_at_locked`，其中 `write_at`→`VirtIOBlock::submit_and_wait` 同步等待块 I/O。需要把“事务数据/元数据修改”和“等待块完成”分段：引入 per-inode/extent 锁或显式事务两阶段/完成队列，让等待块 I/O/flush 时不持有全局锁与 inode reservation。
+- 页缓存 `InodePageCache::flush_range` 当前先 `writeback.reserve()` 后逐页 `writeback_page`（flusher 内部又取全局锁）；需改为按页/范围 reservation，并在提交块写后释放 reservation 再完成设备 FLUSH（或让写完成回调释放）。
+- 在这两项解耦后，再接 v4 的顺序号屏障：有序 FLUSH 可等 barrier-before 请求，但不再阻塞持锁/持 reservation 的新提交；也不得让 FLUSH 等待整条 Background 队列。
+- 验收门：易失写缓存 ≥20–30 轮 PASS；A1 fsync p50 回到 ~15ms 量级（不劣化为数十/数百ms）；全部功能回归通过。之后再谈 dirty 异步 worker/配额、per-inode/range reservation，最后预注册完整复验。
