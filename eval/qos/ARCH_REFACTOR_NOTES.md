@@ -71,3 +71,11 @@
 - 在 v8 基础上再把 Background 的同步 self-throttle 也移除：三个 class 超预算时都只 `wake_background_writer()`，不再在调用线程同步 `writeback_class_some`；Background 只受 worker 回写推进。
 - 编译成功（wp13 内核 `b08d0565…f6266`）；A1 5秒窗口仍只有 **4 个 Critical / 4 个 Normal 样本**，仍远差于 wp3 的约200样本。说明即使调用线程不做 dirty 同步回写，**后台回写 worker 本身仍通过全局 Ext4 `write_lock` 与 Critical/Normal 小文件 fsync 争用**（与 H1 根因一致）；必须真正拆 Ext4 全局写锁才能继续。
 - 本轮全部回退，未合入；无代码级正结果。
+
+### v10：v6 + 64-stripe inode data-write locks（wp14）
+
+- 保持 `write_lock` 作为元数据/分配器全局锁；在 `Ext4Storage` 增加 64 个 `inode_write_locks: SleepMutex<()>`；
+- `write_file_range` 改为：持有 inode stripe 锁 → 每个数据块只用全局 `write_lock` 做 `ensure_block_mapped_locked`（alloc/extent/bitmap）→ **释放全局锁后做 4KiB `write_block`** → 最后短持全局锁 `write_inode_locked`；
+- 目标是至少把后台 worker 的文件数据块写入从全局 `write_lock` 关键区移出（数据块写是此前 H1 的主要等待持有段）。
+- 编译成功（wp14 内核 `89f55459…20e503`）；A1 5秒窗口仍只有 **2 个 Critical / 1 个 Normal 样本**，没有改善。
+- 说明仅移出 4KiB 数据块还不够：`ensure_block_mapped_locked`（分配器/块组描述符/位图/扩展树块元数据）与 `write_inode_locked` 仍在全局锁下同步写块，且 inode stripe 锁与 kernel writeback worker/foreground throttle 的 nested reservation 也仍可能产生等待；需要继续把 allocator/metadata block I/O 也从全局锁临界区拆出（或用独立 metadata lock + 细粒度分配器锁），并检查 inode reservation 的等待环。改动全部回退，未合入。
