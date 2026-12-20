@@ -55,3 +55,35 @@
 - 单 worker 可能把 Ext4 吞吐限制在单线程；用有界批处理/异步块提交缓解，必要时按 inode hash 分片（但需保证 allocator/group descriptor/inode table 元数据共享仍由一个 metadata worker 串行）。
 - 所有调用路径都需迁移到 job API，漏改路径（create/unlink/truncate/update meta/fallocate）会破坏一致性；J0 要逐项枚举并加测试。
 - barrier/优先级必须防 Background 饥饿且防 Critical 被 Background 大批次头阻塞；宿主顺序测试 + QEMU 矩阵共同验证。
+
+## 6. J0 调用路径清单（待迁移为 Ext4Job）
+
+`os/src/fs/ext4/write.rs` 中当前取全局 `write_lock` 的入口（每个都要有对应 job 类型；不得漏改直接子路径）：
+
+| 入口 | 当前关键动作 | 建议 job |
+|---|---|---|
+| `write_file_range`（page-cache flusher / 整页回退） | 取 `write_lock` → `write_file_at_locked`（逐块 alloc/extent/data write/inode write） | `DataWrite(ino, offset, bytes)` 或按页子 job；J0 先包原函数 |
+| `truncate_inode` | 取锁 → `truncate_blocks_locked` / `write_inode_locked` | `Truncate(ino, size)` |
+| `update_inode_meta` | 取锁 → 修改 inode 元数据 → `write_inode_locked` | `UpdateMeta(ino, patch)` |
+| `fallocate_inode` | 取锁 → 分配/映射/写 inode | `Fallocate(ino, ...)` |
+| `create_child` | 取锁 → 分配 inode/目录项/写 inode；可能写目录块 | `Create(dir, name, spec)` |
+| `create_symlink` | 取锁 → 分配 inode/目录项 + 直接 `write_file_at_locked(child,0,target)` | `CreateSymlink`（内部子写必须同为 job 顺序） |
+| `link_entry` / `unlink_entry` | 取锁 → 修改目录项/inode link_count → 元数据写 | `Link/Unlink(dir,name)` |
+| `rename_entry` | 取锁 → `exchange_entries_locked` 等多块目录写 | `Rename(...)` |
+| `reclaim_unlinked_inode` | 取锁 → `free_inode_locked` | `ReclaimInode(ino)` |
+| `InodePageCache::flush_range` / `flush_dirty_batch_for`（page_cache.rs） | `writeback.reserve()` + 逐页 `writeback_page` → flusher → `write_file_range` | J1/J2：`FlushRange(ino, start,end)` + `Barrier(ino)` job；调用线程只提交等待 |
+| `throttle_dirty(Normal/Critical/Background)`（page_cache.rs） | 调用线程同步 `writeback_class_some`（会取 reservation + write_lock） | J3：`EvictPages(class, budget)` job + 有界配额；调用线程不执行回写 |
+
+### J0 顺序/线性化规则
+
+- 单一 job 队列保留全局接受顺序 `order: u64`；worker 普通执行按优先级（Critical→Normal→Background，Background 有连续批/配额限制），但 `Barrier(ino)` 必须按 order 等待其之前所有已接受 job 完成；barrier 之后的新 job 不等待/不插队。
+- user job 的缓冲区生命周期：数据必须复制/钉住到 job 拥有；不能借用调用者栈并在调用者被调度走后失效。
+- job 结果通过每 job 的 `WaitQueue` 返回（仿 VirtIO `Request`），调用者在等待时不持任何 Ext4 锁/reservation；取消/中断路径只能标记 job 结果，不能在 worker 仍访问缓冲区时释放。
+- 同 inode 所有 job 由 worker 顺序执行；J0 暂不并行，因此不需要 stripe 锁（v10/v11 的错误就是过早引入 stripe）。
+
+### J0 验收用例（最小）
+
+1. `DataWrite` + `Barrier`：barrier 返回前所有先前数据 job 已完成；barrier 后提交的 job 不阻塞 barrier。
+2. Critical `Barrier` 不被后续 Normal/Background 大批 job 越过（连续批上限测试）。
+3. 同一 inode 顺序写/truncate/update meta 交替提交：结果与串行参考模型一致。
+4. `create_child` 等目录/分配器 job 与数据写并发提交压力下宿主 `e2fsck`/重挂载一致；worker 持锁期间调用者不持锁（assert 计数）。
