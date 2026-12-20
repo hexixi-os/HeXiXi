@@ -65,3 +65,9 @@
 - 编译成功（wp12 内核 `a0192fc2…818d4`）；A1 5秒窗口仍只有 **5 个 Critical 样本 / 4 个 Normal 样本**，与 v7 相同，远差于 wp3（约200样本）。
 - 说明即使去掉前台同步驱逐，**Background 调用线程的同步 dirty self-throttle 仍会持有 Ext4 全局 `write_lock` 做回写**，把 Critical/Normal 的小 `pwrite/fsync` 阻塞在全局锁上（v7 已见 Critical/Normal 锁等待数秒；前台不再驱逐后仍是同一全局锁争用）。因此下一步必须同时把 **Background 的 dirty throttle 也改成异步 worker/有界队列+配额**（不能简单永远 park——H2 已证吞吐崩坏），并在此基础上拆 `write_lock`；单独做前台异步不够。
 - 改动全部回退，未合入。
+
+### v9：v6 + 所有 class 的 dirty throttle 都改为异步 wake worker（wp13）
+
+- 在 v8 基础上再把 Background 的同步 self-throttle 也移除：三个 class 超预算时都只 `wake_background_writer()`，不再在调用线程同步 `writeback_class_some`；Background 只受 worker 回写推进。
+- 编译成功（wp13 内核 `b08d0565…f6266`）；A1 5秒窗口仍只有 **4 个 Critical / 4 个 Normal 样本**，仍远差于 wp3 的约200样本。说明即使调用线程不做 dirty 同步回写，**后台回写 worker 本身仍通过全局 Ext4 `write_lock` 与 Critical/Normal 小文件 fsync 争用**（与 H1 根因一致）；必须真正拆 Ext4 全局写锁才能继续。
+- 本轮全部回退，未合入；无代码级正结果。
