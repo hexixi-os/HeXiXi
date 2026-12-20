@@ -79,3 +79,10 @@
 - 目标是至少把后台 worker 的文件数据块写入从全局 `write_lock` 关键区移出（数据块写是此前 H1 的主要等待持有段）。
 - 编译成功（wp14 内核 `89f55459…20e503`）；A1 5秒窗口仍只有 **2 个 Critical / 1 个 Normal 样本**，没有改善。
 - 说明仅移出 4KiB 数据块还不够：`ensure_block_mapped_locked`（分配器/块组描述符/位图/扩展树块元数据）与 `write_inode_locked` 仍在全局锁下同步写块，且 inode stripe 锁与 kernel writeback worker/foreground throttle 的 nested reservation 也仍可能产生等待；需要继续把 allocator/metadata block I/O 也从全局锁临界区拆出（或用独立 metadata lock + 细粒度分配器锁），并检查 inode reservation 的等待环。改动全部回退，未合入。
+
+### v11 对照：v10 锁拆分单独使用（不接 v6 异步 FLUSH）（wp15）
+
+- 目的：隔离 v10 锁拆分本身对 A1 性能的影响；其余均为 HEAD 原版（原同步 VirtIO FLUSH）。
+- 结果：wp15 A1 5秒窗口仍只有 **2 个 Critical / 2 个 Normal 样本**；Critical pwrite **14.70s**、Normal 9.81s；`fsync_wait_writeback`≈9.77s（这不是 v6 引入的等待，原 wp3 下同数值通常为毫秒级）。`fsync_device_flush`仅43ms、`ext4_write_lock`等待也不是主项。
+- 说明我们的最小 inode stripe 锁拆分本身在不完整语义下**恶化了 inode reservation 的等待环**（后台 worker / 前台 throttle 与 write_file_range 的 stripe 锁+reservation 嵌套；未做完整锁序/所有 inode 变更路径覆盖）。这不是可继续叠加的基座。必须先把“谁持有 inode reservation、谁调用 write_file_range、stripe lock 顺序、后台 worker 是否与前台同 inode”梳理清楚并做完整事务设计，不能以局部替换 write_file_range 作为锁拆分第一步。
+- wp15 改动已全部回退；最终源码/HEAD 仍为 `f4997833` 注释提交状态（行为同 `4ee4d4c5`）。
