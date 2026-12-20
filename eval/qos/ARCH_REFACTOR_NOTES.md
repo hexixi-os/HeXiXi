@@ -51,3 +51,10 @@
 - 页缓存 `InodePageCache::flush_range` 当前先 `writeback.reserve()` 后逐页 `writeback_page`（flusher 内部又取全局锁）；需改为按页/范围 reservation，并在提交块写后释放 reservation 再完成设备 FLUSH（或让写完成回调释放）。
 - 在这两项解耦后，再接 v4 的顺序号屏障：有序 FLUSH 可等 barrier-before 请求，但不再阻塞持锁/持 reservation 的新提交；也不得让 FLUSH 等待整条 Background 队列。
 - 验收门：易失写缓存 ≥20–30 轮 PASS；A1 fsync p50 回到 ~15ms 量级（不劣化为数十/数百ms）；全部功能回归通过。之后再谈 dirty 异步 worker/配额、per-inode/range reservation，最后预注册完整复验。
+
+### v7：v6 + 前台 throttle 不再阻塞等 inode reservation（wp11）
+
+- 在 v6 基础上，`flush_dirty_batch_for(foreground_priority=true)` 改用不等待的 `try_reserve_foreground`：Critical/Normal 因超 dirty 预算做驱逐时，若 inode 的 writeback reservation 正被占用就直接放弃本轮同步驱逐，留给后台 writer，不再调用阻塞 `reserve()`。
+- 编译成功（wp11 内核 `4393a595…39d9b`）；A1 5秒窗口仅 **5 个 Critical 样本**（pwrite 常见 1.45–1.57s，fsync约97ms），仍远差于 wp3（每5秒约200样本/fsync p50约15ms）。
+- `fsync_wait_writeback` 已降到0（说明该等待确实被消除），但等待转移到 **Ext4 全局 `write_lock`**：ext4_write_lock_critical 合计4.44s/max1.08s、normal4.66s/max1.17s。说明前台 throttle 即使不再等 reservation，只要还执行同步 `writeback_class_some`（其 flusher 取全局 write_lock），仍会在全局锁上阻塞秒级。
+- 结论：**必须去掉前台调用线程的同步 throttle 驱逐（改异步 worker+有界队列/配额），并同时拆 Ext4 全局锁；仅把 reserve 改成非阻塞不够。** 改动已全部回退（vendor/fork/Cargo/page_cache/virtio 均恢复），未合入；本轮无代码级正结果。
