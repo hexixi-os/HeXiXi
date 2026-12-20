@@ -58,3 +58,10 @@
 - 编译成功（wp11 内核 `4393a595…39d9b`）；A1 5秒窗口仅 **5 个 Critical 样本**（pwrite 常见 1.45–1.57s，fsync约97ms），仍远差于 wp3（每5秒约200样本/fsync p50约15ms）。
 - `fsync_wait_writeback` 已降到0（说明该等待确实被消除），但等待转移到 **Ext4 全局 `write_lock`**：ext4_write_lock_critical 合计4.44s/max1.08s、normal4.66s/max1.17s。说明前台 throttle 即使不再等 reservation，只要还执行同步 `writeback_class_some`（其 flusher 取全局 write_lock），仍会在全局锁上阻塞秒级。
 - 结论：**必须去掉前台调用线程的同步 throttle 驱逐（改异步 worker+有界队列/配额），并同时拆 Ext4 全局锁；仅把 reserve 改成非阻塞不够。** 改动已全部回退（vendor/fork/Cargo/page_cache/virtio 均恢复），未合入；本轮无代码级正结果。
+
+### v8：v6 + 前台 throttle 完全异步（只 wake worker，不再同步驱逐）（wp12）
+
+- 在 v6 基础上，将 `throttle_dirty(Normal/Critical)` 的同步 `writeback_class_some` 驱逐循环全部移除；超预算时仅 `wake_background_writer()` 并记 `dirty_throttle_*`，由后台 worker 处理。Background 仍保留同步 self-throttle（尚未改）。
+- 编译成功（wp12 内核 `a0192fc2…818d4`）；A1 5秒窗口仍只有 **5 个 Critical 样本 / 4 个 Normal 样本**，与 v7 相同，远差于 wp3（约200样本）。
+- 说明即使去掉前台同步驱逐，**Background 调用线程的同步 dirty self-throttle 仍会持有 Ext4 全局 `write_lock` 做回写**，把 Critical/Normal 的小 `pwrite/fsync` 阻塞在全局锁上（v7 已见 Critical/Normal 锁等待数秒；前台不再驱逐后仍是同一全局锁争用）。因此下一步必须同时把 **Background 的 dirty throttle 也改成异步 worker/有界队列+配额**（不能简单永远 park——H2 已证吞吐崩坏），并在此基础上拆 `write_lock`；单独做前台异步不够。
+- 改动全部回退，未合入。
