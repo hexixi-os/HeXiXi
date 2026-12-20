@@ -115,3 +115,8 @@ struct JobResult {
 首批迁移只选 `WriteRange`（由 `write_file_range` 调用点提交）并保持其余路径 J0 暂走原直接调用；验证“等待期间调用者不持锁”与行为一致后再逐个迁移 §6 其余入口。worker 启动方式需复用内核现有 `kthread`/background task 机制（实现前先确认其 API 与退出/抢占/锁序级别）。
 
 J0 的宿主测试可在 `tools/oscomp/tests/ext4_probe.rs` 增加对队列顺序/结果唤醒/重复完成/barriers 的确定性测试；内核集成验证需 QEMU `test_ext4.sh`、`fs_latency`、`vfs_abi`、`page_cache_reclaim` 与 A1 压力。
+## 8. J0 worker 启动点确认
+
+- `os/src/fs/mod.rs::start_background_worker()` 已用 `crate::task::spawn_kernel_worker(crate::task::INITPROC.clone(), entry)` 启动页缓存 background worker；`spawn_kernel_worker` 用 `TaskControlBlock::new_kernel_thread` 创建内核线程并加入 `KERNEL_WORKERS`/运行队列。
+- J0 可在同一启动阶段再启动一个 `ext4_txn_worker_entry`，或让现有 background worker 主循环在两次 writeback pass 之间调用 `ext4::txn::run_one()`；优先选择独立 worker（避免页缓存回写阻塞 Ext4 job 队列，但需确保两 worker 间锁序/锁持有仍满足 §2）。
+- `Ext4Storage` 内队列可用 `IrqSpinLock<VecDeque<Arc<Ext4Job>>>`（短临界区只改队列，不持锁等待 I/O），`WaitQueue` 用于 worker/提交者等待；job 完成后 `wake_all`。`spawn_kernel_worker` 是安全启动入口，先例见 `page_cache::background_worker_entry`。
