@@ -90,6 +90,30 @@ def main():
     q.done(f["order"])
     assert q.dispatchable()["order"] == b["order"]
     print("deterministic barrier case OK")
+    # two barriers + jobs between them: F1 must precede C, C must precede F2
+    q = Queue()
+    a = q.submit("background")
+    b = q.submit("background")
+    f1 = q.submit("critical", barrier=True)
+    c = q.submit("normal")
+    f2 = q.submit("critical", barrier=True)
+    seq = []
+    while q.jobs:
+        j = q.dispatchable()
+        seq.append(j["order"])
+        q.done(j["order"])
+    assert seq == [a["order"], b["order"], f1["order"], c["order"], f2["order"]], seq
+    # no barrier: critical priority over older normal/background
+    q = Queue()
+    n = q.submit("normal")
+    bg = q.submit("background")
+    cr = q.submit("critical")
+    assert q.dispatchable()["order"] == cr["order"]
+    q.done(cr["order"])
+    assert q.dispatchable()["order"] == n["order"]
+    q.done(n["order"])
+    assert q.dispatchable()["order"] == bg["order"]
+    print("multi-barrier and critical-priority cases OK")
 
 
 if __name__ == "__main__":
