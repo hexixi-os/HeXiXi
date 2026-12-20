@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use super::sched::ReadyKey;
 use hx_sched::QueueEntry;
 use hx_sync::IrqSpinGuard;
@@ -33,6 +33,9 @@ pub struct TaskControlBlock {
     pub(super) linux_thread: bool,
     pub(super) kernel_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
+    /// Temporary block-I/O class override while a kernel worker executes a job
+    /// captured at submission. 0 = derive from `sched`; 1/2/3 = B/N/C.
+    pub(crate) io_class_override: AtomicU8,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
     pub(super) ready_affinity: AtomicUsize,
     // Lockdep level 3: the task's replaceable binding, not its scheduler state.
@@ -277,6 +280,7 @@ impl TaskControlBlock {
             linux_thread: false,
             kernel_thread: true,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
+            io_class_override: AtomicU8::new(0),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(None, 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
@@ -373,6 +377,7 @@ impl TaskControlBlock {
             linux_thread,
             kernel_thread: false,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
+            io_class_override: AtomicU8::new(0),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {

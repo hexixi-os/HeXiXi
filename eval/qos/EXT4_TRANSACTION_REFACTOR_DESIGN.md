@@ -1,5 +1,19 @@
 # Ext4 事务/锁重构设计草案（2026-12-20，v1）
 
+> **实现状态（2026-12-20 晚）**：J0/J1/J2 已落地并验证，完整报告见
+> [`J0_J1_J2_REPORT.md`](J0_J1_J2_REPORT.md)。
+> - J0：`os/src/fs/ext4/txn.rs` 实现 `Ext4Job`/`JobResult(WaitQueue)`/有界队列/单 worker，
+>   通过 `spawn_kernel_worker` 启动；已迁移 `write_file_range` 及 §6 表内全部 `write.rs`
+>   变更入口（Truncate/UpdateMeta/Fallocate/Create/CreateSymlink/Link/Unlink/Rename/ReclaimInode）。
+> - J1：单 worker 串行化后移除 worker 全部 `write_lock` 临界区，块 I/O 不再持旧全局写锁；
+>   同时修复了 `write_at` 先标脏后发布 `live_size` 导致后台回写丢页尾记录的真实竞态。
+> - J2：`sync_device_barrier` 的 per-inode barrier（无同 inode 旧 job 时用快路径预留
+>   barrier order 直接发起 ordered FLUSH，否则入队 Barrier job）+ 本地 virtio-drivers fork
+>   的有序异步 FLUSH（只排空旧写请求，不阻塞旧读）。
+> - 最终验证：host/lockdep 与 11 项 QEMU 回归通过；易失写缓存 30/30 PASS；
+>   5 轮正式矩阵 A1 Critical fsync p50 16.85 ms（p99 71.31 ms），同时间基线 27.73/80.11 ms。
+> - 未做：J3（dirty throttle 异步化）、J4（细粒度并行/range reservation）。
+
 > 背景：v2–v11（见 `ARCH_REFACTOR_NOTES.md`）证明，在“调用线程持 Ext4 全局 `write_lock` 或 inode writeback reservation 等块 I/O/FLUSH”的现有结构上，局部替换块层或拆一条 inode 锁都会把等待转移到别处，甚至制造秒级等待环。任何新方案必须先满足下列不变量，再写内核代码。
 
 ## 1. 现有结构的问题（已实测）

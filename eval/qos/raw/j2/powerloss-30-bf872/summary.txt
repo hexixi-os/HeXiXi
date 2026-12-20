@@ -1,0 +1,60 @@
+round=1 kill_rc=137 acked_count=743 acked_max=743 verified_valid=743 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=743 bad_at=744 filesize=380416
+round=2 kill_rc=137 acked_count=690 acked_max=690 verified_valid=691 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=691 bad_at=692 filesize=353792
+round=3 kill_rc=137 acked_count=655 acked_max=655 verified_valid=656 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=656 bad_at=657 filesize=335872
+round=4 kill_rc=137 acked_count=750 acked_max=750 verified_valid=750 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=750 bad_at=751 filesize=384000
+round=5 kill_rc=137 acked_count=756 acked_max=756 verified_valid=756 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=756 bad_at=757 filesize=387072
+round=6 kill_rc=137 acked_count=816 acked_max=816 verified_valid=816 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=816 bad_at=817 filesize=417792
+round=7 kill_rc=137 acked_count=812 acked_max=812 verified_valid=812 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=812 bad_at=813 filesize=415744
+round=8 kill_rc=137 acked_count=837 acked_max=837 verified_valid=838 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=838 bad_at=839 filesize=429056
+round=9 kill_rc=137 acked_count=688 acked_max=688 verified_valid=688 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=688 bad_at=689 filesize=352256
+round=10 kill_rc=137 acked_count=749 acked_max=749 verified_valid=749 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=749 bad_at=750 filesize=383488
+round=11 kill_rc=137 acked_count=710 acked_max=710 verified_valid=710 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=710 bad_at=711 filesize=363520
+round=12 kill_rc=137 acked_count=805 acked_max=805 verified_valid=805 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=805 bad_at=806 filesize=412160
+round=13 kill_rc=137 acked_count=721 acked_max=721 verified_valid=721 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=721 bad_at=722 filesize=369664
+round=14 kill_rc=137 acked_count=807 acked_max=807 verified_valid=808 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=808 bad_at=809 filesize=413696
+round=15 kill_rc=137 acked_count=812 acked_max=812 verified_valid=813 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=813 bad_at=814 filesize=416256
+round=16 kill_rc=137 acked_count=755 acked_max=755 verified_valid=755 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=755 bad_at=756 filesize=386560
+round=17 kill_rc=137 acked_count=731 acked_max=731 verified_valid=731 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=731 bad_at=732 filesize=374272
+round=18 kill_rc=137 acked_count=784 acked_max=784 verified_valid=784 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=784 bad_at=785 filesize=401408
+round=19 kill_rc=137 acked_count=840 acked_max=840 verified_valid=840 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=840 bad_at=841 filesize=430080
+round=20 kill_rc=137 acked_count=808 acked_max=0 verified_valid=808 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=808 bad_at=809 filesize=413696
+round=21 kill_rc=137 acked_count=722 acked_max=722 verified_valid=723 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=723 bad_at=724 filesize=370176
+round=22 kill_rc=137 acked_count=785 acked_max=785 verified_valid=785 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=785 bad_at=786 filesize=401920
+round=23 kill_rc=137 acked_count=786 acked_max=786 verified_valid=787 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=787 bad_at=788 filesize=402944
+round=24 kill_rc=137 acked_count=808 acked_max=808 verified_valid=809 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=809 bad_at=810 filesize=414208
+round=25 kill_rc=137 acked_count=771 acked_max=771 verified_valid=772 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=772 bad_at=773 filesize=395264
+round=26 kill_rc=137 acked_count=753 acked_max=753 verified_valid=754 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=754 bad_at=755 filesize=386048
+round=27 kill_rc=137 acked_count=792 acked_max=792 verified_valid=792 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=792 bad_at=793 filesize=405504
+round=28 kill_rc=137 acked_count=720 acked_max=720 verified_valid=720 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=720 bad_at=721 filesize=368640
+round=29 kill_rc=137 acked_count=744 acked_max=744 verified_valid=744 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=744 bad_at=745 filesize=380928
+round=30 kill_rc=137 acked_count=769 acked_max=769 verified_valid=770 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=770 bad_at=771 filesize=394240

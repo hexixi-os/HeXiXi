@@ -1,13 +1,16 @@
 //! Writable EXT4 disk operations: CRC32C metadata checksums, block/inode bitmap allocation,
 //! extent tree growth/truncation, directory entry updates, and inode persistence.
 //!
-//! All mutating operations serialize metadata updates under `Ext4Storage::write_lock` (Level 1),
-//! strictly above `PageCache` (Level 3) and `BlockDevice` (Level 5).
+//! All mutating operations execute sequentially on the single owned EXT4
+//! transaction worker (`ext4::txn`); worker bodies no longer hold the old
+//! global `write_lock` across block I/O.  The lock remains only as a dormant
+//! compatibility field (J1 single-owner serialization replaces it).
 
 use super::{
     le16, le32, read_at, write_at, BlockMapping, Ext4Storage, Inode, EXTENT_MAGIC,
     EXT4_EXTENTS_FL,
 };
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use hx_abi::{Errno, SysResult};
@@ -1147,10 +1150,28 @@ impl Ext4Storage {
         Ok(dir)
     }
 
-    pub(super) fn create_child(&self, dir_ino: u32, name: &str, spec: CreateSpec) -> SysResult<Inode> {
+    pub(super) fn create_child(
+        self: &Arc<Self>,
+        dir_ino: u32,
+        name: &str,
+        spec: CreateSpec,
+    ) -> SysResult<Inode> {
         self.check_writable()?;
         Self::validate_entry_name(name, true)?;
-        let _guard = self.lock_write();
+        match self.submit_txn_job(super::txn::JobKind::Create {
+            storage: Arc::downgrade(self),
+            dir: dir_ino,
+            name: name.into(),
+            spec,
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn create_child_locked_job(&self, dir_ino: u32, name: &str, spec: CreateSpec) -> SysResult<Inode> {
+        self.check_writable()?;
+        Self::validate_entry_name(name, true)?;
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let is_dir = spec.kind == FileType::Directory;
         let mode = file_type_mode_bits(spec.kind) | (spec.mode & 0o7777);
@@ -1176,6 +1197,32 @@ impl Ext4Storage {
     }
 
     pub(super) fn create_symlink(
+        self: &Arc<Self>,
+        dir_ino: u32,
+        name: &str,
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> SysResult<Inode> {
+        self.check_writable()?;
+        Self::validate_entry_name(name, true)?;
+        if target.is_empty() || target.len() >= 4096 || target.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        match self.submit_txn_job(super::txn::JobKind::CreateSymlink {
+            storage: Arc::downgrade(self),
+            dir: dir_ino,
+            name: name.into(),
+            target: target.into(),
+            uid,
+            gid,
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn create_symlink_locked_job(
         &self,
         dir_ino: u32,
         name: &str,
@@ -1188,7 +1235,6 @@ impl Ext4Storage {
         if target.is_empty() || target.len() >= 4096 || target.contains(&0) {
             return Err(Errno::EINVAL);
         }
-        let _guard = self.lock_write();
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let hint_group = (dir_ino.saturating_sub(1)) / self.inodes_per_group;
         let mut child = self.alloc_inode_locked(hint_group, 0o120777, uid, gid, false)?;
@@ -1211,10 +1257,28 @@ impl Ext4Storage {
         Ok(child)
     }
 
-    pub(super) fn link_entry(&self, dir_ino: u32, name: &str, target_ino: u32) -> SysResult<u16> {
+    pub(super) fn link_entry(
+        self: &Arc<Self>,
+        dir_ino: u32,
+        name: &str,
+        target_ino: u32,
+    ) -> SysResult<u16> {
         self.check_writable()?;
         Self::validate_entry_name(name, true)?;
-        let _guard = self.lock_write();
+        match self.submit_txn_job(super::txn::JobKind::Link {
+            storage: Arc::downgrade(self),
+            dir: dir_ino,
+            name: name.into(),
+            target_ino,
+        })? {
+            super::txn::JobValue::Links(links) => Ok(links),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn link_entry_locked_job(&self, dir_ino: u32, name: &str, target_ino: u32) -> SysResult<u16> {
+        self.check_writable()?;
+        Self::validate_entry_name(name, true)?;
         let mut dir = self.open_dir_for_insert_locked(dir_ino, name)?;
         let mut target = self.inode(target_ino).ok_or(Errno::ENOENT)?;
         if target.is_dir() {
@@ -1230,6 +1294,25 @@ impl Ext4Storage {
     /// Removes a directory entry and decrements target's link count.
     /// Returns `(target_ino, new_link_count, is_dir)`.
     pub(super) fn unlink_entry(
+        self: &Arc<Self>,
+        dir_ino: u32,
+        name: &str,
+        is_dir: bool,
+    ) -> SysResult<(u32, u16, bool)> {
+        self.check_writable()?;
+        Self::validate_entry_name(name, false)?;
+        match self.submit_txn_job(super::txn::JobKind::Unlink {
+            storage: Arc::downgrade(self),
+            dir: dir_ino,
+            name: name.into(),
+            is_dir,
+        })? {
+            super::txn::JobValue::Unlink { ino, links, is_dir } => Ok((ino, links, is_dir)),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn unlink_entry_locked_job(
         &self,
         dir_ino: u32,
         name: &str,
@@ -1237,7 +1320,6 @@ impl Ext4Storage {
     ) -> SysResult<(u32, u16, bool)> {
         self.check_writable()?;
         Self::validate_entry_name(name, false)?;
-        let _guard = self.lock_write();
         let mut dir = self.open_dir_locked(dir_ino)?;
         let mut target = self.lookup_child_uncached(&dir, name).ok_or(Errno::ENOENT)?;
         if is_dir {
@@ -1323,6 +1405,36 @@ impl Ext4Storage {
     }
 
     pub(super) fn rename_entry(
+        self: &Arc<Self>,
+        old_dir_ino: u32,
+        old_name: &str,
+        new_dir_ino: u32,
+        new_name: &str,
+        flags: u32,
+    ) -> SysResult<Option<(u32, u16, bool)>> {
+        self.check_writable()?;
+        if old_name.is_empty() || new_name.is_empty() || old_name == "." || old_name == ".."
+            || new_name == "." || new_name == ".."
+        {
+            return Err(Errno::EINVAL);
+        }
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
+            return Err(Errno::EINVAL);
+        }
+        match self.submit_txn_job(super::txn::JobKind::Rename {
+            storage: Arc::downgrade(self),
+            old_dir: old_dir_ino,
+            old_name: old_name.into(),
+            new_dir: new_dir_ino,
+            new_name: new_name.into(),
+            flags,
+        })? {
+            super::txn::JobValue::Rename(result) => Ok(result),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn rename_entry_locked_job(
         &self,
         old_dir_ino: u32,
         old_name: &str,
@@ -1339,7 +1451,6 @@ impl Ext4Storage {
         if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(Errno::EINVAL);
         }
-        let _guard = self.lock_write();
         let mut old_dir = self.inode(old_dir_ino).ok_or(Errno::ENOENT)?;
         let mut new_dir = if old_dir_ino == new_dir_ino {
             old_dir.clone()
@@ -1407,9 +1518,24 @@ impl Ext4Storage {
         Ok(displaced)
     }
 
-    pub(super) fn update_inode_meta(&self, ino: u32, patch: MetaPatch) -> SysResult<Inode> {
+    pub(super) fn update_inode_meta(
+        self: &Arc<Self>,
+        ino: u32,
+        patch: MetaPatch,
+    ) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.lock_write();
+        match self.submit_txn_job(super::txn::JobKind::UpdateMeta {
+            storage: Arc::downgrade(self),
+            ino,
+            patch,
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn update_inode_meta_locked_job(&self, ino: u32, patch: MetaPatch) -> SysResult<Inode> {
+        self.check_writable()?;
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         disk.mode = patch.updated_mode(disk.mode, disk.metadata(self.id as u64).kind);
         if let Some(uid) = patch.uid {
@@ -1427,6 +1553,26 @@ impl Ext4Storage {
     }
 
     pub(super) fn fallocate_inode(
+        self: &Arc<Self>,
+        ino: u32,
+        offset: u64,
+        length: u64,
+        keep_size: bool,
+    ) -> SysResult<Inode> {
+        self.check_writable()?;
+        match self.submit_txn_job(super::txn::JobKind::Fallocate {
+            storage: Arc::downgrade(self),
+            ino,
+            offset,
+            length,
+            keep_size,
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn fallocate_inode_locked_job(
         &self,
         ino: u32,
         offset: u64,
@@ -1434,7 +1580,6 @@ impl Ext4Storage {
         keep_size: bool,
     ) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.lock_write();
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         if !disk.is_file() {
             return Err(Errno::ENODEV);
@@ -1458,6 +1603,7 @@ impl Ext4Storage {
     /// record how long the acquiring task waited for it, split by its I/O
     /// class. This is the H1 attribution probe for the mechanism model v2:
     /// block-layer priority cannot hide time spent queued on this lock.
+    #[allow(dead_code)]
     #[cfg_attr(feature = "lockdep", track_caller)]
     fn lock_write(&self) -> hx_sync::SleepMutexGuard<'_, ()> {
         #[cfg(target_os = "none")]
@@ -1479,28 +1625,78 @@ impl Ext4Storage {
         guard
     }
 
-    pub(super) fn write_file_range(&self, ino: u32, offset: u64, data: &[u8]) -> SysResult<Inode> {
+    /// Submit a WriteRange job and sleep on its result.  No EXT4 write lock or
+    /// inode lock is held while the caller waits; the owned job buffer keeps
+    /// the data alive until the single transaction worker completes it.
+    pub(super) fn write_file_range(
+        self: &Arc<Self>,
+        ino: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.lock_write();
+        match self.submit_txn_job(super::txn::JobKind::WriteRange {
+            storage: Arc::downgrade(self),
+            ino,
+            offset,
+            data: data.to_vec().into_boxed_slice(),
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// Worker side of WriteRange: the old synchronous implementation, still
+    /// taking the global write transaction lock for the duration of this job.
+    pub(super) fn write_file_range_locked_job(
+        &self,
+        ino: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> SysResult<Inode> {
+        self.check_writable()?;
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         self.write_file_at_locked(&mut disk, offset, data)?;
         Ok(disk)
     }
 
-    pub(super) fn truncate_inode(&self, ino: u32, new_size: u64) -> SysResult<Inode> {
+    pub(super) fn truncate_inode(
+        self: &Arc<Self>,
+        ino: u32,
+        new_size: u64,
+    ) -> SysResult<Inode> {
         self.check_writable()?;
-        let _guard = self.lock_write();
+        match self.submit_txn_job(super::txn::JobKind::Truncate {
+            storage: Arc::downgrade(self),
+            ino,
+            size: new_size,
+        })? {
+            super::txn::JobValue::Inode(inode) => Ok(inode),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn truncate_inode_locked_job(&self, ino: u32, new_size: u64) -> SysResult<Inode> {
+        self.check_writable()?;
         let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         self.truncate_blocks_locked(&mut disk, new_size)?;
         Ok(disk)
     }
 
-    pub(super) fn reclaim_unlinked_inode(&self, ino: u32, is_dir: bool) {
+    pub(super) fn reclaim_unlinked_inode(self: &Arc<Self>, ino: u32, is_dir: bool) {
         if self.readonly {
             return;
         }
-        let _guard = self.lock_write();
+        let _ = self.submit_txn_job(super::txn::JobKind::ReclaimInode {
+            storage: Arc::downgrade(self),
+            ino,
+            is_dir,
+        });
+    }
+
+    pub(super) fn reclaim_unlinked_inode_locked_job(&self, ino: u32, is_dir: bool) -> SysResult<()> {
         let _ = self.free_inode_locked(ino, is_dir);
+        Ok(())
     }
 
     fn lookup_child_uncached(&self, dir: &Inode, name: &str) -> Option<Inode> {

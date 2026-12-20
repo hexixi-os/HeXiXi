@@ -30,6 +30,10 @@ pub(crate) fn start_background_worker() {
         crate::task::INITPROC.clone(),
         page_cache::background_worker_entry as *const () as usize,
     );
+    crate::task::spawn_kernel_worker(
+        crate::task::INITPROC.clone(),
+        ext4::txn::ext4_txn_worker_entry as *const () as usize,
+    );
 }
 pub use executable::{open_executable, open_dentry_executable, Executable};
 pub(crate) use executable::open_inode_executable;

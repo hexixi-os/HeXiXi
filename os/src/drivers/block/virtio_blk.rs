@@ -96,6 +96,7 @@ impl Transport for BlockTransport {
 enum DmaData {
     Read(NonNull<[u8]>),
     Write(NonNull<[u8]>),
+    Flush,
 }
 
 // Allocated in directly mapped RAM. The queue lock serializes software access to
@@ -114,6 +115,8 @@ struct InFlight {
     data: DmaData,
     background: bool,
     dispatched_tick: usize,
+    order: u64,
+    flush: bool,
 }
 
 // A request waiting in the software scheduler. Its caller remains blocked
@@ -129,6 +132,8 @@ struct Pending {
     account_class: IoClass,
     enqueued_tick: usize,
     throttled: bool,
+    order: u64,
+    flush: bool,
 }
 
 struct Queue {
@@ -146,6 +151,8 @@ struct Queue {
     pending_back: VecDeque<Pending>,
     critical_streak: usize,
     front_streak: usize,
+    next_order: u64,
+    active_flush_order: Option<u64>,
 }
 
 // The driver owns global DMA rings. Software either holds the queue lock or
@@ -158,49 +165,144 @@ unsafe impl Send for Queue {}
 /// dispatches while Normal or Background work is waiting. Among non-critical
 /// requests Normal gets FRONT_PER_BACK dispatches per admitted Background
 /// request while a background slot is available.
+fn pending_is_write(p: &Pending) -> bool {
+    p.flush || matches!(p.data, DmaData::Write(_))
+}
+
+fn inflight_is_write(f: &InFlight) -> bool {
+    f.flush || matches!(f.data, DmaData::Write(_))
+}
+
+/// Pop the oldest *write* accepted before `limit`.  Reads do not affect FLUSH
+/// durability ordering and must not delay a foreground fsync behind unrelated
+/// readahead/demand reads still waiting in the software queue.
+fn pop_oldest_write_before(queue: &mut Queue, limit: u64) -> Option<Pending> {
+    let mut best_order = u64::MAX;
+    let mut which = 0usize;
+    let mut best_index = 0usize;
+    for (i, p) in queue.pending_critical.iter().enumerate() {
+        if p.order < limit && pending_is_write(p) && p.order < best_order {
+            best_order = p.order;
+            which = 0;
+            best_index = i;
+        }
+    }
+    for (i, p) in queue.pending_front.iter().enumerate() {
+        if p.order < limit && pending_is_write(p) && p.order < best_order {
+            best_order = p.order;
+            which = 1;
+            best_index = i;
+        }
+    }
+    for (i, p) in queue.pending_back.iter().enumerate() {
+        if p.order < limit && pending_is_write(p) && p.order < best_order {
+            best_order = p.order;
+            which = 2;
+            best_index = i;
+        }
+    }
+    if best_order == u64::MAX {
+        return None;
+    }
+    match which {
+        0 => queue.pending_critical.remove(best_index),
+        1 => queue.pending_front.remove(best_index),
+        _ => queue.pending_back.remove(best_index),
+    }
+}
+
+fn pop_pending_flush(queue: &mut Queue, order: u64) -> Option<Pending> {
+    for (which, deque) in [
+        (0usize, &mut queue.pending_critical),
+        (1usize, &mut queue.pending_front),
+        (2usize, &mut queue.pending_back),
+    ] {
+        let _ = which;
+        if let Some(index) = deque
+            .iter()
+            .position(|p| p.flush && p.order == order)
+        {
+            return deque.remove(index);
+        }
+    }
+    None
+}
+
 fn pump_locked(queue: &mut Queue) {
     if queue.flushing || queue.driver.is_none() {
         return;
     }
     loop {
-        let background_limited = queue.background_in_flight >= queue.background_limit;
-        if background_limited {
-            if let Some(pending) = queue.pending_back.front_mut() {
-                if !pending.throttled {
-                    pending.throttled = true;
-                    qos::record_background_throttled();
-                }
-            }
-        }
-        let critical_ready = !queue.pending_critical.is_empty();
-        let front_ready = !queue.pending_front.is_empty();
-        let back_ready = !queue.pending_back.is_empty() && !background_limited;
-        if !critical_ready && !front_ready && !back_ready {
+        // A dispatched FLUSH owns the device ordering point: newer requests
+        // wait in software until its completion clears active_flush_order.
+        if queue.active_flush_order.is_some() {
             break;
         }
-        // A Critical burst yields as soon as lower-class work is waiting.
-        // The yielded slot follows the existing Normal:Background share so
-        // neither Normal nor Background can be starved by sustained Critical I/O.
-        let critical_yield = critical_ready
-            && queue.critical_streak >= MAX_CRITICAL_STREAK
-            && (front_ready || back_ready);
-        let choose_critical = critical_ready && !critical_yield;
-        let choose_background = if choose_critical {
-            false
-        } else if front_ready && back_ready {
-            queue.front_streak >= FRONT_PER_BACK
+        let pending_flush = queue
+            .pending_critical
+            .iter()
+            .chain(queue.pending_front.iter())
+            .chain(queue.pending_back.iter())
+            .filter(|p| p.flush)
+            .map(|p| p.order)
+            .min();
+        let pending = if let Some(f_order) = pending_flush {
+            // FLUSH barrier: drain every older *write* (including another
+            // FLUSH) in FIFO order so prior data is durable.  Older reads do
+            // not need to finish before FLUSH; leave them for after it.
+            if let Some(pending) = pop_oldest_write_before(queue, f_order) {
+                pending
+            } else {
+                let older_inflight_write = queue
+                    .in_flight
+                    .iter()
+                    .flatten()
+                    .any(|f| f.order < f_order && inflight_is_write(f));
+                if older_inflight_write {
+                    break;
+                }
+                let Some(flush) = pop_pending_flush(queue, f_order) else { break; };
+                flush
+            }
         } else {
-            !front_ready
-        };
-        let pending = if choose_critical {
-            queue.pending_critical.pop_front().unwrap()
-        } else if choose_background {
-            queue.pending_back.pop_front().unwrap()
-        } else {
-            queue.pending_front.pop_front().unwrap()
+            let background_limited = queue.background_in_flight >= queue.background_limit;
+            if background_limited {
+                if let Some(pending) = queue.pending_back.front_mut() {
+                    if !pending.throttled {
+                        pending.throttled = true;
+                        qos::record_background_throttled();
+                    }
+                }
+            }
+            let critical_ready = !queue.pending_critical.is_empty();
+            let front_ready = !queue.pending_front.is_empty();
+            let back_ready = !queue.pending_back.is_empty() && !background_limited;
+            if !critical_ready && !front_ready && !back_ready {
+                break;
+            }
+            let critical_yield = critical_ready
+                && queue.critical_streak >= MAX_CRITICAL_STREAK
+                && (front_ready || back_ready);
+            let choose_critical = critical_ready && !critical_yield;
+            let choose_background = if choose_critical {
+                false
+            } else if front_ready && back_ready {
+                queue.front_streak >= FRONT_PER_BACK
+            } else {
+                !front_ready
+            };
+            if choose_critical {
+                queue.pending_critical.pop_front().unwrap()
+            } else if choose_background {
+                queue.pending_back.pop_front().unwrap()
+            } else {
+                queue.pending_front.pop_front().unwrap()
+            }
         };
         let background = pending.class.is_background();
         let critical = pending.class.is_critical();
+        let flush = pending.flush;
+        let order = pending.order;
         let result = unsafe {
             let driver = queue.driver.as_mut().unwrap();
             let req = &mut *pending.request.req.get();
@@ -212,6 +314,7 @@ fn pump_locked(queue: &mut Queue) {
                 DmaData::Write(buf) => {
                     driver.write_blocks_nb(pending.sector, req, buf.as_ref(), resp)
                 }
+                DmaData::Flush => driver.flush_blocks_nb(req, resp),
             }
         };
         match result {
@@ -225,27 +328,33 @@ fn pump_locked(queue: &mut Queue) {
                     data: pending.data,
                     background,
                     dispatched_tick: crate::arch::read_ticks(),
+                    order,
+                    flush,
                 });
                 queue.pending += 1;
-                if background {
+                if flush {
+                    queue.active_flush_order = Some(order);
+                } else if background {
                     queue.background_in_flight += 1;
                     queue.critical_streak = 0;
                     queue.front_streak = 0;
+                    qos::record_block_request(pending.account_class);
                 } else if critical {
                     queue.critical_streak = queue.critical_streak.saturating_add(1);
+                    qos::record_block_request(pending.account_class);
                 } else {
                     queue.critical_streak = 0;
                     queue.front_streak = queue.front_streak.saturating_add(1);
+                    qos::record_block_request(pending.account_class);
                 }
-                qos::record_block_request(pending.account_class);
             }
             Err(Error::QueueFull) => {
-                if critical {
-                    queue.pending_critical.push_front(pending);
-                } else if background {
-                    queue.pending_back.push_front(pending);
-                } else {
+                if flush || (!critical && !background) {
                     queue.pending_front.push_front(pending);
+                } else if critical {
+                    queue.pending_critical.push_front(pending);
+                } else {
+                    queue.pending_back.push_front(pending);
                 }
                 break;
             }
@@ -295,6 +404,8 @@ impl VirtIOBlock {
                 pending_back: VecDeque::with_capacity(queue_size),
                 critical_streak: 0,
                 front_streak: 0,
+                next_order: 0,
+                active_flush_order: None,
             }, 5, "VirtIO block queue"),
             progress: AtomicUsize::new(0),
             queue_waiters: WaitQueue::new(),
@@ -345,12 +456,13 @@ impl VirtIOBlock {
                 in_flight,
                 pending,
                 background_in_flight,
+                active_flush_order,
                 ..
             } = &mut *queue;
             let driver = driver.as_mut().unwrap();
             driver.ack_interrupt();
             while let Some(token) = driver.peek_used() {
-                let InFlight { request, data, background, dispatched_tick } = in_flight[usize::from(token)]
+                let InFlight { request, data, background, dispatched_tick, order, flush } = in_flight[usize::from(token)]
                     .take()
                     .expect("VirtIO used an unsubmitted block token");
                 // The used ring transfers ownership back to the driver. The buffers are
@@ -365,6 +477,9 @@ impl VirtIOBlock {
                         DmaData::Write(buf) => {
                             driver.complete_write_blocks(token, req, buf.as_ref(), resp)
                         }
+                        DmaData::Flush => {
+                            driver.complete_flush_blocks(token, req, resp)
+                        }
                     }
                 };
                 crate::fs::latency::record(
@@ -375,14 +490,15 @@ impl VirtIOBlock {
                 if background {
                     *background_in_flight = (*background_in_flight).saturating_sub(1);
                 }
+                if flush && *active_flush_order == Some(order) {
+                    *active_flush_order = None;
+                }
                 *request.result.lock() = Some(result);
                 request.waiters.wake_one(PollEvents::IN);
                 completed += 1;
             }
         }
-        if !queue.flushing {
-            pump_locked(&mut queue);
-        }
+        pump_locked(&mut queue);
         drop(queue);
         if completed > 0 {
             self.notify_progress();
@@ -440,6 +556,8 @@ impl VirtIOBlock {
                         class,
                         qos::block_class_enabled(),
                     );
+                    let order = queue.next_order;
+                    queue.next_order = queue.next_order.wrapping_add(1);
                     let pending = Pending {
                         request: Arc::clone(&request),
                         sector,
@@ -448,6 +566,8 @@ impl VirtIOBlock {
                         account_class: class,
                         enqueued_tick: crate::arch::read_ticks(),
                         throttled: false,
+                        order,
+                        flush: false,
                     };
                     if effective.is_critical() {
                         queue.pending_critical.push_back(pending);
@@ -474,6 +594,61 @@ impl VirtIOBlock {
             crate::fs::latency::WaitKind::BlockQueue,
             crate::arch::read_ticks().saturating_sub(start),
         );
+        result.map_err(block_errno)
+    }
+
+    /// Submit a FLUSH as an ordered virtqueue request.  Unlike the old
+    /// synchronous `driver.flush()`, this never stops normal submissions and
+    /// never takes the driver out of the queue: pump_locked dispatches every
+    /// request accepted before this FLUSH (order < flush order), waits for
+    /// older in-flight requests to complete, then issues the FLUSH descriptor
+    /// and holds newer requests in software until it completes.
+    fn submit_flush(&self) -> SysResult<()> {
+        if !self.supports_flush {
+            return Ok(());
+        }
+        let request = Arc::new(Request {
+            req: UnsafeCell::new(BlkReq::default()),
+            resp: UnsafeCell::new(BlkResp::default()),
+            result: IrqSpinLock::new_leveled(None, 5, "VirtIO block flush"),
+            waiters: WaitQueue::new(),
+        });
+        let mut enqueued = false;
+        loop {
+            let generation = self.progress.load(Ordering::Acquire);
+            {
+                let mut queue = self.queue.lock();
+                if !enqueued {
+                    let order = queue.next_order;
+                    queue.next_order = queue.next_order.wrapping_add(1);
+                    queue.pending_front.push_back(Pending {
+                        request: Arc::clone(&request),
+                        sector: 0,
+                        data: DmaData::Flush,
+                        class: IoClass::Normal,
+                        account_class: IoClass::Normal,
+                        enqueued_tick: crate::arch::read_ticks(),
+                        throttled: false,
+                        order,
+                        flush: true,
+                    });
+                    enqueued = true;
+                }
+                pump_locked(&mut queue);
+            }
+            if request.result.lock().is_some() {
+                break;
+            }
+            self.wait_for(&request.waiters, || request.result.lock().is_some());
+            if request.result.lock().is_some() {
+                break;
+            }
+            // If another FLUSH owns active order, wait for progress as well.
+            if generation == self.progress.load(Ordering::Acquire) {
+                self.wait_for_progress(generation);
+            }
+        }
+        let result = request.result.lock().take().unwrap();
         result.map_err(block_errno)
     }
 
@@ -557,46 +732,7 @@ impl BlockDevice for VirtIOBlock {
     }
 
     fn flush(&self) -> SysResult<()> {
-        if !self.supports_flush {
-            return Ok(());
-        }
-
-        // Exclude new submissions and stop pumping software queues: an explicit
-        // FLUSH drains only requests already submitted to the hardware ring. It
-        // never waits for requests still queued in software. Then take
-        // exclusive ownership for the synchronous FLUSH API without holding a
-        // spinlock.
-        loop {
-            let generation = self.progress.load(Ordering::Acquire);
-            {
-                let mut queue = self.queue.lock();
-                if !queue.flushing {
-                    queue.flushing = true;
-                    break;
-                }
-            }
-            self.wait_for_progress(generation);
-        }
-        let mut driver = loop {
-            let generation = self.progress.load(Ordering::Acquire);
-            {
-                let mut queue = self.queue.lock();
-                if queue.pending == 0 {
-                    break queue.driver.take().unwrap();
-                }
-            }
-            self.wait_for_progress(generation);
-        };
-        let result = driver.flush();
-        {
-            let mut queue = self.queue.lock();
-            driver.ack_interrupt();
-            queue.driver = Some(driver);
-            queue.flushing = false;
-            pump_locked(&mut queue);
-        }
-        self.notify_progress();
-        result.map_err(block_errno)
+        self.submit_flush()
     }
 }
 

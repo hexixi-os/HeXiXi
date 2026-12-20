@@ -395,6 +395,15 @@ fn check_writable_roundtrip(image_path: &std::ffi::OsStr) {
     let file_inode = dir
         .create("big.bin", CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
         .unwrap();
+    let j0_probe = b"J0 WriteRange lock-free submit probe";
+    let j0_updated = ext4::txn::host_check_write_submission(
+        &fs,
+        u32::try_from(file_inode.ino()).unwrap(),
+        0,
+        j0_probe,
+    )
+    .unwrap();
+    assert_eq!(j0_updated.size, j0_probe.len() as u64);
     let payload: Vec<u8> = (0..(64 * 1024 + 123)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
     assert_eq!(file_inode.write_at(0, &payload).unwrap(), payload.len());
     file_inode.sync_data().unwrap();
@@ -945,6 +954,202 @@ fn page_cache_writeback_and_load_failure() {
     check_dirty_qos();
 }
 
+/// Deterministic J0 bounds, ordering, barrier, result-wakeup and duplicate
+/// completion checks run by the host probe (no kernel scheduler required).
+fn check_txn_queue() {
+    use ext4::txn::{JobKind, JobResult, JobValue, TxnQueue};
+    use hx_sync::{PollEvents, WakeCallback};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn dummy_job(queue: &TxnQueue, class: fs::qos::IoClass) -> Arc<JobResult> {
+        let result = Arc::new(JobResult::new());
+        let job = JobKind::WriteRange {
+            storage: std::sync::Weak::<ext4::Ext4Storage>::new(),
+            ino: 0,
+            offset: 0,
+            data: Box::new([]),
+        };
+        assert!(queue.try_submit(class, job, Arc::clone(&result)).is_some());
+        result
+    }
+
+    fn wait_completed(result: &JobResult) {
+        assert!(matches!(result.value(), Some(Ok(JobValue::Inode(_))) | Some(Err(_))));
+    }
+
+    let q = TxnQueue::with_capacity(8);
+    let normal = dummy_job(&q, fs::qos::IoClass::Normal);
+    let background = dummy_job(&q, fs::qos::IoClass::Background);
+    let critical = dummy_job(&q, fs::qos::IoClass::Critical);
+    assert!(q.run_one());
+    assert!(critical.is_complete(), "Critical job did not overtake queued older classes");
+    assert!(!normal.is_complete() && !background.is_complete());
+    wait_completed(&critical);
+    assert!(q.run_one());
+    assert!(normal.is_complete());
+    assert!(!background.is_complete());
+    assert!(q.run_one());
+    assert!(background.is_complete());
+
+    // Fairness: a queued Background job cannot be starved by a continuous
+    // Critical stream; it runs after at most four foreground dispatches.
+    let q = TxnQueue::with_capacity(16);
+    let bg = dummy_job(&q, fs::qos::IoClass::Background);
+    let crits: Vec<_> = (0..8)
+        .map(|_| dummy_job(&q, fs::qos::IoClass::Critical))
+        .collect();
+    let mut before_bg = 0usize;
+    while !bg.is_complete() {
+        assert!(q.run_one());
+        if !bg.is_complete() {
+            before_bg += 1;
+        }
+    }
+    assert!(
+        before_bg <= 4,
+        "Background job was starved for {before_bg} foreground jobs"
+    );
+    assert_eq!(crits.iter().filter(|job| job.is_complete()).count(), before_bg);
+    while q.run_one() {}
+
+    // Barrier drains every older job in strict order, independent of class.
+    let q = TxnQueue::with_capacity(8);
+    let a = dummy_job(&q, fs::qos::IoClass::Background);
+    let f1_result = Arc::new(JobResult::new());
+    assert!(q
+        .try_submit(
+            fs::qos::IoClass::Critical,
+            JobKind::Barrier { storage: None, ino: 1 },
+            Arc::clone(&f1_result),
+        )
+        .is_some());
+    let c = dummy_job(&q, fs::qos::IoClass::Normal);
+    let f2_result = Arc::new(JobResult::new());
+    assert!(q
+        .try_submit(
+            fs::qos::IoClass::Critical,
+            JobKind::Barrier { storage: None, ino: 1 },
+            Arc::clone(&f2_result),
+        )
+        .is_some());
+    for expected in [
+        &a,
+        &f1_result,
+        &c,
+        &f2_result,
+    ] {
+        assert!(q.run_one());
+        assert!(expected.is_complete());
+    }
+    assert!(!q.run_one());
+
+    // Per-inode barriers do not head-of-line block unrelated inodes, while a
+    // same-inode job accepted after the barrier stays behind it.
+    let q = TxnQueue::with_capacity(8);
+    let unrelated_result = Arc::new(JobResult::new());
+    let unrelated_job = JobKind::WriteRange {
+        storage: std::sync::Weak::<ext4::Ext4Storage>::new(),
+        ino: 2,
+        offset: 0,
+        data: Box::new([]),
+    };
+    assert!(q
+        .try_submit(
+            fs::qos::IoClass::Background,
+            unrelated_job,
+            Arc::clone(&unrelated_result),
+        )
+        .is_some());
+    let inode_barrier = Arc::new(JobResult::new());
+    assert!(q
+        .try_submit(
+            fs::qos::IoClass::Critical,
+            JobKind::Barrier {
+                storage: Some(std::sync::Weak::<ext4::Ext4Storage>::new()),
+                ino: 1,
+            },
+            Arc::clone(&inode_barrier),
+        )
+        .is_some());
+    let same_inode_after = Arc::new(JobResult::new());
+    let same_inode_job = JobKind::WriteRange {
+        storage: std::sync::Weak::<ext4::Ext4Storage>::new(),
+        ino: 1,
+        offset: 0,
+        data: Box::new([]),
+    };
+    assert!(q
+        .try_submit(
+            fs::qos::IoClass::Critical,
+            same_inode_job,
+            Arc::clone(&same_inode_after),
+        )
+        .is_some());
+    assert!(q.run_one());
+    assert!(inode_barrier.is_complete());
+    assert!(!unrelated_result.is_complete(), "barrier waited on an unrelated inode");
+    assert!(!same_inode_after.is_complete(), "same-inode job crossed its barrier");
+    assert!(q.run_one());
+    assert!(same_inode_after.is_complete());
+    assert!(!unrelated_result.is_complete());
+    assert!(q.run_one());
+    assert!(unrelated_result.is_complete());
+
+    // Bound: a third job cannot be accepted by a capacity-2 queue until the
+    // worker removes one; completion does not affect capacity accounting.
+    let q = TxnQueue::with_capacity(2);
+    let first = dummy_job(&q, fs::qos::IoClass::Normal);
+    let second = dummy_job(&q, fs::qos::IoClass::Normal);
+    let third_result = Arc::new(JobResult::new());
+    let third = JobKind::WriteRange {
+        storage: std::sync::Weak::<ext4::Ext4Storage>::new(),
+        ino: 0,
+        offset: 0,
+        data: Box::new([]),
+    };
+    assert!(q
+        .try_submit(fs::qos::IoClass::Normal, third, Arc::clone(&third_result))
+        .is_none());
+    assert_eq!(q.pending_len(), 2);
+    assert!(q.run_one());
+    assert!(first.is_complete() || second.is_complete());
+    let third = JobKind::WriteRange {
+        storage: std::sync::Weak::<ext4::Ext4Storage>::new(),
+        ino: 0,
+        offset: 0,
+        data: Box::new([]),
+    };
+    assert!(q
+        .try_submit(fs::qos::IoClass::Normal, third, Arc::clone(&third_result))
+        .is_some());
+    assert_eq!(q.pending_len(), 2);
+
+    // Result wakeup happens once; duplicate completion must not overwrite the
+    // first published value or wake a second time.
+    struct CountWake(AtomicUsize);
+    impl WakeCallback for CountWake {
+        fn wake(&self, _events: PollEvents) {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+    let result = Arc::new(JobResult::new());
+    let wake_counter = Arc::new(CountWake(AtomicUsize::new(0)));
+    let token = result
+        .waiters
+        .register_oneshot(PollEvents::all(), Arc::clone(&wake_counter) as Arc<dyn WakeCallback>);
+    assert!(!result.is_complete());
+    assert!(result.complete(Ok(JobValue::Unit)));
+    assert!(result.is_complete());
+    assert!(matches!(result.value(), Some(Ok(JobValue::Unit))));
+    assert_eq!(wake_counter.0.load(AtomicOrdering::SeqCst), 1);
+    assert!(!result.complete(Err(Errno::EIO)));
+    assert!(matches!(result.value(), Some(Ok(JobValue::Unit))));
+    assert_eq!(result.completion_count(), 2);
+    assert_eq!(wake_counter.0.load(AtomicOrdering::SeqCst), 1);
+    drop(token);
+    println!("Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed");
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if page_cache::policy_name() == "none" {
@@ -964,6 +1169,7 @@ fn main() {
     let [image, path, reference] = args.as_slice() else {
         panic!("usage: ext4_probe IMAGE PATH EXPECTED_FILE");
     };
+    check_txn_queue();
     DISK.set(HostFile::open(image).unwrap()).unwrap();
     let ext4 = ext4::Ext4Fs::new().expect("missing EXT4 superblock");
     let path = path.to_str().unwrap();

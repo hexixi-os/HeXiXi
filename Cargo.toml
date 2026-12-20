@@ -18,3 +18,8 @@ exclude = ["user", "easy-fs-fuse"]
 debug = true
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+# Local fork adds async FLUSH request support so the block layer can submit
+# FLUSH as an ordered virtqueue request instead of stopping all submissions.
+virtio-drivers = { path = "third_party/virtio-drivers" }

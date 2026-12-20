@@ -130,6 +130,15 @@ impl IoClass {
             Self::Critical => 3,
         }
     }
+
+    pub(crate) const fn from_order_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Background),
+            2 => Some(Self::Normal),
+            3 => Some(Self::Critical),
+            _ => None,
+        }
+    }
 }
 
 /// Largest single device request for a class. Large requests are split
@@ -155,10 +164,33 @@ pub(crate) fn max_request_bytes(class: IoClass) -> usize {
 pub(crate) fn current_io_class() -> IoClass {
     crate::task::current_task()
         .map(|task| {
+            let override_code = task.io_class_override.load(Ordering::Relaxed);
+            if let Some(class) = IoClass::from_order_code(override_code) {
+                return class;
+            }
             let inner = task.inner_exclusive_access();
             IoClass::from_sched(inner.sched.policy, inner.sched.latency_nice)
         })
         .unwrap_or(IoClass::Normal)
+}
+
+/// Install the submitting task's I/O class while the EXT4 worker runs a job.
+/// The previous encoded override (0 when none) is returned for restoration.
+#[cfg(target_os = "none")]
+pub(crate) fn enter_worker_io_class(class: IoClass) -> u8 {
+    crate::task::current_task()
+        .map(|task| {
+            task.io_class_override
+                .swap(class.order_code(), Ordering::Relaxed)
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "none")]
+pub(crate) fn restore_worker_io_class(previous: u8) {
+    if let Some(task) = crate::task::current_task() {
+        task.io_class_override.store(previous, Ordering::Relaxed);
+    }
 }
 
 #[cfg(not(target_os = "none"))]

@@ -20,6 +20,8 @@ use hx_vfs_core::{CacheAccess, Dentry, DirEntry, FileSystem, FileType};
 
 #[path = "ext4/native.rs"]
 mod native;
+#[path = "ext4/txn.rs"]
+pub(crate) mod txn;
 #[path = "ext4/write.rs"]
 mod write;
 
@@ -230,6 +232,8 @@ pub struct Ext4Storage {
     group_desc_offset: u64,
     group_desc_size: usize,
     write_lock: SleepMutex<()>,
+    /// Serialized J0 transaction queue for this filesystem instance.
+    txn: Arc<txn::TxnQueue>,
     active_inodes: IrqSpinLock<BTreeMap<u32, Weak<Ext4Inode>>>,
     lookup_cache: IrqSpinLock<VecDeque<(u32, String, Inode)>>,
     directory_cache: IrqSpinLock<VecDeque<(u32, Arc<Vec<DirectoryEntry>>)>>,
@@ -318,7 +322,7 @@ impl Ext4Storage {
             f_flags: if readonly { 1 } else { 0 },
             ..StatFs::default()
         };
-        Ok(Self {
+        let storage = Self {
             device,
             id: super::page_cache::new_fs_id(),
             readonly,
@@ -340,10 +344,13 @@ impl Ext4Storage {
             group_desc_offset: (first_data_block + 1) * block_size as u64,
             group_desc_size: desc_size,
             write_lock: SleepMutex::new_leveled((), 1, "EXT4 write transaction"),
+            txn: Arc::new(txn::TxnQueue::new()),
             active_inodes: IrqSpinLock::new(BTreeMap::new()),
             lookup_cache: IrqSpinLock::new(VecDeque::new()),
             directory_cache: IrqSpinLock::new(VecDeque::new()),
-        })
+        };
+        txn::register_queue(&storage.txn);
+        Ok(storage)
     }
 
     pub(super) fn intern_inode(self: &Arc<Self>, inode: Inode) -> Arc<Ext4Inode> {
@@ -361,7 +368,7 @@ impl Ext4Storage {
         self.active_inodes.lock().get(&ino).and_then(Weak::upgrade)
     }
 
-    pub(super) fn sync_all_inodes(&self) -> SysResult<()> {
+    pub(super) fn sync_all_inodes(self: &Arc<Self>) -> SysResult<()> {
         let nodes: Vec<Arc<Ext4Inode>> = {
             let mut table = self.active_inodes.lock();
             table.retain(|_, weak| weak.strong_count() > 0);
@@ -371,7 +378,7 @@ impl Ext4Storage {
             node.sync_dirty_pages()?;
         }
         if !self.readonly {
-            self.sync_device()?;
+            self.sync_device_barrier(0)?;
         }
         Ok(())
     }

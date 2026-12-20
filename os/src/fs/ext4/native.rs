@@ -59,7 +59,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn sync(&self) -> SysResult<()> {
-        self.sync_all_inodes()
+        self.storage.sync_all_inodes()
     }
 
     fn is_read_only(&self) -> bool {
@@ -430,6 +430,19 @@ impl Inode for Ext4Inode {
             .checked_add(buf.len() as u64)
             .ok_or(Errno::EFBIG)?;
         if let Some(cache) = &self.cache {
+            // Publish the new size before marking any cached page dirty. The
+            // background writeback worker may run immediately after pin_dirty
+            // (on another CPU); if it reads the old live_size it writes only the
+            // old prefix of the page and then clears the dirty bit, losing the
+            // tail bytes (e.g. the last record of a full page) on the next
+            // fsync. Keeping the size update ordered before pin_dirty closes
+            // that window.
+            let old_live_size = self.live_size.load(Ordering::Acquire);
+            let old_inode_size = self.inode.lock().size;
+            let prev = self.live_size.fetch_max(end, Ordering::AcqRel);
+            if end > prev {
+                self.inode.lock().size = end;
+            }
             let mut pos = offset as u64;
             let mut src = buf;
             let mut used_cache = true;
@@ -438,19 +451,37 @@ impl Inode for Ext4Inode {
                 let in_page = (pos % PAGE_SIZE as u64) as usize;
                 let count = src.len().min(PAGE_SIZE - in_page);
                 let full_overwrite = in_page == 0 && count == PAGE_SIZE;
-                if !cache.write_cached_page(page_idx, in_page, &src[..count], full_overwrite)? {
-                    used_cache = false;
-                    break;
+                match cache.write_cached_page(page_idx, in_page, &src[..count], full_overwrite) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        used_cache = false;
+                        break;
+                    }
+                    Err(err) => {
+                        self.live_size.store(old_live_size, Ordering::Release);
+                        self.inode.lock().size = old_inode_size;
+                        return Err(err);
+                    }
                 }
                 pos += count as u64;
                 src = &src[count..];
             }
             if used_cache {
-                let prev = self.live_size.fetch_max(end, Ordering::AcqRel);
-                if end > prev {
-                    self.inode.lock().size = end;
-                }
                 return Ok(buf.len());
+            }
+            // Fallback below bypasses the cache; restore the pre-publication
+            // state if it fails so a failed write never reports a larger file.
+            match self.storage.write_file_range(self.ino, offset as u64, buf) {
+                Ok(updated) => {
+                    self.live_size.store(updated.size, Ordering::Release);
+                    *self.inode.lock() = updated;
+                    return Ok(buf.len());
+                }
+                Err(err) => {
+                    self.live_size.store(old_live_size, Ordering::Release);
+                    self.inode.lock().size = old_inode_size;
+                    return Err(err);
+                }
             }
         }
         let updated = self.storage.write_file_range(self.ino, offset as u64, buf)?;
@@ -499,7 +530,7 @@ impl Inode for Ext4Inode {
             if !self.storage.readonly {
                 #[cfg(target_os = "none")]
                 let flush_start = crate::arch::read_ticks();
-                self.storage.sync_device()?;
+                self.storage.sync_device_barrier(self.ino)?;
                 #[cfg(target_os = "none")]
                 crate::fs::latency::record(
                     crate::fs::latency::WaitKind::FsyncDeviceFlush,
@@ -539,7 +570,7 @@ impl Inode for Ext4Inode {
             }
             #[cfg(target_os = "none")]
             let flush_start = crate::arch::read_ticks();
-            let result = self.storage.sync_device();
+            let result = self.storage.sync_device_barrier(self.ino);
             #[cfg(target_os = "none")]
             crate::fs::latency::record(
                 crate::fs::latency::WaitKind::FsyncDeviceFlush,

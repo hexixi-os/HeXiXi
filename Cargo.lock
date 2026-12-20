@@ -291,8 +291,6 @@ checksum = "3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b"
 [[package]]
 name = "virtio-drivers"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5d7090928f7da26bb732fde821ed8206339277930b52a35998e3b0ab1d8776d"
 dependencies = [
  "bitflags 2.13.2",
  "log",

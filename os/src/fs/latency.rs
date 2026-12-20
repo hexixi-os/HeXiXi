@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
 
-const KINDS: usize = 12;
+const KINDS: usize = 13;
 const BUCKETS: usize = 64;
 
 /// Filesystem wait categories, rendered in index order by `/proc/fs_latency`.
@@ -34,6 +34,7 @@ pub(crate) enum WaitKind {
     Ext4WriteLockBackground,
     Ext4WriteLockNormal,
     Ext4WriteLockCritical,
+    Ext4SyncDeviceWorker,
 }
 
 impl WaitKind {
@@ -51,6 +52,7 @@ impl WaitKind {
             Self::Ext4WriteLockBackground => 9,
             Self::Ext4WriteLockNormal => 10,
             Self::Ext4WriteLockCritical => 11,
+            Self::Ext4SyncDeviceWorker => 12,
         }
     }
 }
@@ -68,6 +70,7 @@ const NAMES: [&str; KINDS] = [
     "ext4_write_lock_background",
     "ext4_write_lock_normal",
     "ext4_write_lock_critical",
+    "ext4_sync_device_worker",
 ];
 
 struct LatencyStats {
