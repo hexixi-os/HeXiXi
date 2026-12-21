@@ -42,7 +42,7 @@ pub struct ProcessControlBlock {
     pub(super) cached_user_token: AtomicUsize,
     inner: IrqSpinLock<ProcessControlBlockInner>,
     // Lock order: ProcessInner (L2) -> address space (L3) -> TaskInner (L6).
-    memory_set: IrqSpinLock<ProcessMemory>,
+    memory_set: Arc<IrqSpinLock<ProcessMemory>>,
 }
 
 const ADDRESS_SPACE_LOCK_LEVEL: u8 = 3;
@@ -314,13 +314,13 @@ impl ProcessControlBlock {
             pid: pid_handle,
             group_exited: AtomicBool::new(false),
             cached_user_token: AtomicUsize::new(memory_set.token()),
-            memory_set: IrqSpinLock::new_leveled(ProcessMemory {
+            memory_set: Arc::new(IrqSpinLock::new_leveled(ProcessMemory {
                 space: memory_set,
                 shm_attachments: Vec::new(),
                 brk_base: 0,
                 brk: 0,
                 mmap_top: MMAP_BASE,
-            }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space"),
+            }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space")),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
@@ -668,6 +668,7 @@ impl ProcessControlBlock {
         share_sighand: bool,
         share_files: bool,
         share_fs: bool,
+        share_mm: bool,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
         pid: Option<PidHandle>,
@@ -686,26 +687,33 @@ impl ProcessControlBlock {
         let files = super::current_task().unwrap().inherit_files(share_files)?;
         #[cfg(target_arch = "riscv64")]
         let trap_frame = crate::mm::frame_alloc().ok_or(Errno::ENOMEM)?;
-        let memory = {
+        let memory = if share_mm {
+            // Cross-group CLONE_VM shares the exact address-space binding;
+            // the group's Arc owns it, not any one thread/PCB.
+            self.memory_set.clone()
+        } else {
             let mut parent_memory = self.memory_exclusive_access();
-            ProcessMemory {
+            Arc::new(IrqSpinLock::new_leveled(ProcessMemory {
                 space: parent_memory.space.fork()?,
                 shm_attachments: parent_memory.shm_attachments.clone(),
                 brk_base: parent_memory.brk_base,
                 brk: parent_memory.brk,
                 mmap_top: parent_memory.mmap_top,
-            }
+            }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space"))
         };
         let pid = Arc::new(pid.unwrap_or_else(pid_alloc));
-        for attachment in &memory.shm_attachments {
-            crate::syscall::sysvipc::shm_attach_id(attachment.id);
+        if !share_mm {
+            let memory_guard = memory.lock();
+            for attachment in &memory_guard.shm_attachments {
+                crate::syscall::sysvipc::shm_attach_id(attachment.id);
+            }
         }
         // create child process pcb
         let child = Arc::new(Self {
             pid,
             group_exited: AtomicBool::new(false),
-            cached_user_token: AtomicUsize::new(memory.space.token()),
-            memory_set: IrqSpinLock::new_leveled(memory, ADDRESS_SPACE_LOCK_LEVEL, "Process address space"),
+            cached_user_token: AtomicUsize::new(if share_mm { self.cached_user_token.load(Ordering::Acquire) } else { memory.lock().space.token() }),
+            memory_set: memory,
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
@@ -788,7 +796,12 @@ impl ProcessControlBlock {
         drop(child_inner);
         let mut task_inner = task.inner_exclusive_access();
         task_inner.signal_mask = signal_mask;
-        task_inner.alt_stack = alt_stack;
+        task_inner.alt_stack = if share_mm { Default::default() } else { alt_stack };
+        if share_mm {
+            if let Some(res) = task_inner.res.as_mut() {
+                res.set_owns_stack(false);
+            }
+        }
         task_inner.sched = sched;
         crate::task::apply_sched_change(&mut task_inner, &sched);
         task_inner.set_child_tid = set_child_tid;

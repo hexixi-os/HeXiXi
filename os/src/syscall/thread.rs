@@ -179,11 +179,6 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         crate::mm::prepare_user_write(token, args.pidfd as *mut i32).ok_or(Errno::EFAULT)?;
         return Err(Errno::EOPNOTSUPP);
     }
-    // Process clone uses a CoW address space. Report unsupported VM sharing
-    // with EINVAL so libc can select its existing clone compatibility path.
-    if flags & CLONE_VM != 0 && flags & CLONE_THREAD == 0 {
-        return Err(Errno::EINVAL);
-    }
     if flags & (CLONE_INTO_CGROUP | CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID) != 0
     {
         return Err(Errno::EOPNOTSUPP);
@@ -255,7 +250,7 @@ fn clone_task(
             return Err(Errno::EFAULT);
         }
     }
-    if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
+    if flags & CLONE_THREAD == 0 {
         const FORK_ALLOWED: usize = CLONE_VM
             | CLONE_FS
             | CLONE_FILES
@@ -297,6 +292,7 @@ fn clone_task(
             flags & CLONE_SIGHAND != 0,
             flags & CLONE_FILES != 0,
             flags & CLONE_FS != 0,
+            flags & CLONE_VM != 0,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,

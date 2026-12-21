@@ -256,6 +256,10 @@ impl TaskUserRes {
         );
     }
 
+    pub(super) fn set_owns_stack(&mut self, owns: bool) {
+        self.owns_stack = owns;
+    }
+
     pub(super) fn map_user_stack(memory: &mut MemorySet, ustack_bottom: usize, required: usize) -> bool {
         memory.prepare_image_stack(ustack_bottom, required)
     }
