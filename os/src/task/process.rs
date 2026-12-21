@@ -461,12 +461,15 @@ impl ProcessControlBlock {
         envs: Vec<Vec<u8>>,
     ) -> SysResult<()> {
         const AUXV_ENTRIES: usize = 16;
+        // Validate/prepare the image before checking the group handoff
+        // precondition: a bad ELF must return ENOEXEC even when siblings are
+        // alive (Stage 6A reversible exec preparation).
+        let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
         if self.inner_exclusive_access().tasks.iter().flatten().count() != 1
             || super::current_task().unwrap().linux_tid() != self.getpid()
         {
             return Err(Errno::EBUSY); // EBUSY
         }
-        let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
         let new_token = memory_set.token();
         let heap_start = 0x2000_0000.max(elf.stack_base + USER_STACK_SIZE + PAGE_SIZE);
         // A fixed-address interpreter can already occupy the usual heap start.
