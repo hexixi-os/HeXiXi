@@ -678,12 +678,10 @@ impl ProcessControlBlock {
         let fs_context = super::current_task().unwrap().inherit_fs_context(share_fs);
         let source_sighand = self.inner_exclusive_access().sighand.clone().ok_or(Errno::EAGAIN)?;
         let sighand = Sighand::inherit(&source_sighand, share_sighand, clear_sighand);
+        // Fork from the calling thread, even when it is not the group leader
+        // or siblings exist. The child copies only the caller's user context;
+        // other threads are not recreated in the new process image.
         let parent = self.inner_exclusive_access();
-        if parent.tasks.iter().flatten().count() != 1
-            || super::current_task().unwrap().linux_tid() != self.getpid()
-        {
-            return Err(Errno::EAGAIN); // EAGAIN
-        }
         let kstack = try_kstack_alloc().ok_or(Errno::ENOMEM)?;
         let files = super::current_task().unwrap().inherit_files(share_files)?;
         #[cfg(target_arch = "riscv64")]
@@ -762,7 +760,7 @@ impl ProcessControlBlock {
         // 子进程继承父进程的工作目录
         let parent_cpu_limit = parent.resource_limits[0];
         let (ustack_base, parent_cx, signal_mask, alt_stack, cpu_affinity, sched, parent_group) = {
-            let parent_task = parent.get_task(0);
+            let parent_task = super::current_task().unwrap();
             let thread = parent_task.inner_exclusive_access();
             (thread.res.as_ref().unwrap().ustack_base(), *thread.get_trap_cx(),
              thread.signal_mask, thread.alt_stack, thread.cpu_affinity, thread.sched.for_fork(),

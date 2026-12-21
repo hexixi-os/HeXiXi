@@ -274,14 +274,20 @@ fn clone_task(
             return Err(Errno::EOPNOTSUPP);
         }
         let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
+            // Validate before allocating/publishing.  The validated direct
+            // write handle must not be reused after fork: the parent page is
+            // then CoW-write-protected and sharing the old frame with the
+            // child would leak the TID copyout into the child.  Re-resolve
+            // the write after fork through the CoW fault path below.
             let token = current_task().unwrap().get_user_token();
-            match crate::mm::prepare_user_write(token, ptid as *mut i32) {
-                Some(word) => Some(word),
-                None => return Err(Errno::EFAULT),
+            if crate::mm::prepare_user_write(token, ptid as *mut i32).is_none() {
+                return Err(Errno::EFAULT);
             }
+            Some(ptid as *mut i32)
         } else {
             None
         };
+        let token = current_task().unwrap().get_user_token();
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
         let child_pid = crate::task::current_process().fork(
             stack,
@@ -296,8 +302,12 @@ fn clone_task(
             pid,
         )?;
         if child_pid > 0 {
-            if let Some(word) = parent_tid {
-                word.write(child_pid as i32);
+            if let Some(va) = parent_tid {
+                // This runs after the CoW snapshot is installed. Fault the
+                // parent page writable again so the child keeps its sentinel.
+                if let Some(word) = crate::mm::prepare_user_write(token, va) {
+                    word.write(child_pid as i32);
+                }
             }
             if flags & CLONE_VFORK != 0 {
                 crate::task::suspend_current_and_run_next();
