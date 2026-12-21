@@ -97,8 +97,11 @@
 - `process_fork`/`process_probe` 的根因是独立 `feat/process-lifecycle` 分支（旧 `Mm` 接口，
   合并文档明确列 Stage 3–18 未移植）与当前 PR-43~69 `ProcessMemory` 架构的代际差异；
   完整完成需要把 Stage 3–18 移植到当前地址空间架构（不在 Ext4 事务 worker 范围，独立
-  大改）。本轮已把可独立完成的 `host_exec_files`、LA64 C 工具链和 C 回归补齐；这两项
-  仍诚实列为未完成。
+  大改）。为核实并非测试本身失效，已在独立 worktree 的 `aad4270d` 参考分支上构建并
+  运行两项回归：`process_fork` **PASS**、`PROCESS_PROBE=1` 的 `process_probe` **PASS**
+  （日志 `eval/qos/raw/process-lifecycle-branch/`）。这证明它们在其目标分支有效，但在
+  当前 `ProcessMemory` 分支尚未移植，不能计入当前内核通过项。本轮已把可独立完成的
+  `host_exec_files`、LA64 C 工具链和 C 回归补齐；这两项仍诚实列为未完成。
 - 原有 J0/J1/J2 的 11 项回归在 dtime/truncate 修复前跑过一次 11/11 PASS；修复只触及
   host/inode 字段发布，最终内核另外通过了上述扩展回归、矩阵与强测试。
 
