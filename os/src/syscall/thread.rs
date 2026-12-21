@@ -138,7 +138,10 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
         || (flags & CLONE_SIGHAND != 0 && flags & (CLONE_VM | CLONE_CLEAR_SIGHAND) != CLONE_VM)
         || flags & CLONE_THREAD != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0
         || flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0
+        || flags & 0x0800_0000usize != 0 && flags & 0x40000usize != 0
+        || flags & CLONE_NEWPID != 0 && flags & CLONE_PARENT != 0
         || flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0
+        || flags & CLONE_PIDFD != 0 && flags & CLONE_DETACHED != 0
         || flags & (CLONE_THREAD | CLONE_PARENT) != 0 && args.exit_signal != 0
         || args.exit_signal > 64
         || args.set_tid_size > 1
@@ -193,17 +196,28 @@ pub fn sys_clone3(ptr: *const u8, size: usize) -> SysResult {
 /// musl 的 __clone 在子线程里需要：sp = stack 参数、tp = tls 参数、a0 = 0。
 pub fn sys_clone_thread(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> SysResult {
     let exit_signal = flags & 0xff;
-    if exit_signal > 64 || exit_signal != 0 && flags & CLONE_THREAD != 0 {
+    let flags = flags & !0xff;
+    const CLEAR_SIGHAND: usize = 1 << 32;
+    // Legacy clone: reject unknown high/low bits and ABI-multiplexing conflicts
+    // before looking at any resource. Known but unsupported sharing bits are
+    // classified as EOPNOTSUPP in clone_task below (matching Linux).
+    if flags & !(0xffff_ff00usize | CLEAR_SIGHAND) != 0
+        || flags & 0x1000usize != 0 && flags & CLONE_PARENT_SETTID != 0
+        || exit_signal > 64
+        || flags & CLONE_THREAD != 0 && flags & (0x10000000usize | 0x20000000usize) != 0
+        || flags & CLONE_FS != 0 && flags & (0x20000usize | 0x10000000usize) != 0
+        || flags & 0x0800_0000usize != 0 && flags & 0x40000usize != 0
+        || flags & 0x2000_0000usize != 0 && flags & 0x8000usize != 0
+        || flags & 0x1000usize != 0 && flags & 0x40_0000usize != 0
+        || flags & CLONE_THREAD != 0 && (exit_signal != 0 || flags & CLONE_SIGHAND == 0)
+        || flags & CLONE_SIGHAND != 0 && flags & (CLONE_VM | CLEAR_SIGHAND) != CLONE_VM
+    {
         return Err(Errno::EINVAL);
     }
-    // Honor the signal on the VM/FS sharing and vfork paths. Keep the historic
-    // waitable-child convention for the older CoW paths.
-    let exit_signal = if flags & (CLONE_VM | CLONE_FS | CLONE_VFORK) != 0 {
-        exit_signal
-    } else {
-        17
-    };
-    clone_task(flags & !0xff, stack, ptid, tls, ctid, exit_signal, None)
+    // clone's low byte is the requested exit notification for every path.
+    // fork()/vfork() glue passes SIGCHLD explicitly; never overwrite a
+    // caller-requested signal 0/10/64 with the historic default.
+    clone_task(flags, stack, ptid, tls, ctid, exit_signal, None)
 }
 
 fn clone_task(
@@ -232,6 +246,15 @@ fn clone_task(
     {
         return Err(Errno::EINVAL);
     }
+    if stack >= crate::mm::USER_END {
+        return Err(Errno::EINVAL);
+    }
+    if flags & 0x100_0000 != 0 {
+        let token = current_task().unwrap().get_user_token();
+        if crate::mm::prepare_user_write(token, ctid as *mut i32).is_none() {
+            return Err(Errno::EFAULT);
+        }
+    }
     if flags & CLONE_THREAD == 0 && (flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0) {
         const FORK_ALLOWED: usize = CLONE_VM
             | CLONE_FS
@@ -244,7 +267,7 @@ fn clone_task(
             | CLONE_CHILD_SETTID
             | CLONE_CHILD_CLEARTID;
         if flags & !FORK_ALLOWED != 0 {
-            return Err(Errno::EINVAL);
+            return Err(Errno::EOPNOTSUPP);
         }
         // Do not extend the legacy vfork fallback to new sharing combinations.
         if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
@@ -282,11 +305,10 @@ fn clone_task(
         }
         return Ok(child_pid);
     }
-    if flags & GROUP != GROUP
-        || flags & !THREAD_FLAGS != 0
-        || stack == 0
-        || stack >= crate::mm::USER_END
-    {
+    if flags & !THREAD_FLAGS != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if flags & GROUP != GROUP || stack == 0 || stack >= crate::mm::USER_END {
         return Err(Errno::EINVAL);
     }
     let task = current_task().unwrap();

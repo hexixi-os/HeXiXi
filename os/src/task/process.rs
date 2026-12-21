@@ -519,6 +519,7 @@ impl ProcessControlBlock {
         }
         drop(task_inner);
         let mut exec_sighand = Sighand::empty();
+        let mut reclassify_parent = None;
         let (uid, euid, gid, egid, old_sighand) = {
             let mut pinner = self.inner_exclusive_access();
             pinner.suid = pinner.euid;
@@ -537,12 +538,19 @@ impl ProcessControlBlock {
             pinner.cmdline = Some(args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
                 .take(PAGE_SIZE).collect::<Vec<_>>().into());
             pinner.legacy_thread_exit = true;
+            // Successful exec moves a non-SIGCHLD clone into the normal
+            // wait class; wake __WCLONE waiters so they return ECHILD/retry.
+            if pinner.exit_signal != 17 {
+                pinner.exit_signal = 17;
+                reclassify_parent = pinner.parent.as_ref().and_then(|p| p.upgrade());
+            }
             pinner.execed = true;
             Arc::get_mut(&mut exec_sighand).unwrap().reset_from(pinner.sighand().unwrap());
             let old_sighand = pinner.sighand.replace(exec_sighand);
             (pinner.uid, pinner.euid, pinner.gid, pinner.egid, old_sighand)
         };
         drop(old_sighand);
+        super::family::wake_parent(reclassify_parent);
         crate::syscall::fs::notify_file_closes(self, files_id, close_fds, false);
         // ---- 构造 Linux 进程启动栈 ----
         // 低地址 -> 高地址：argc | argv[..] | NULL | envp[..] | NULL | auxv | 字符串/程序头/随机数
