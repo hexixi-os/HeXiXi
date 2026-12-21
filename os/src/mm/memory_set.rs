@@ -208,6 +208,37 @@ impl MemorySet {
         self.vmas.insert(range, permissions, backing, LockMode::Unlocked);
     }
 
+    /// Reserve the complete image stack range but fault in only a bounded top
+    /// working set.  Used for unpublished exec images and the boot process.
+    pub(crate) fn prepare_image_stack(&mut self, bottom: usize, required: usize) -> bool {
+        if bottom % PAGE_SIZE != 0 || required > crate::config::USER_STACK_SIZE {
+            return false;
+        }
+        let Some(top) = bottom.checked_add(crate::config::USER_STACK_SIZE).filter(|top| *top <= USER_END) else {
+            return false;
+        };
+        let range = VirtPageNum(bottom / PAGE_SIZE)..VirtPageNum(top / PAGE_SIZE);
+        if !self.vacant(&range) {
+            return false;
+        }
+        self.insert_vma(
+            range,
+            MapPermission::R | MapPermission::W | MapPermission::U,
+            VmaBacking::ImageStack,
+        );
+        let initial = required.max(4 * PAGE_SIZE).min(crate::config::USER_STACK_SIZE);
+        let first = top - initial;
+        for page in first / PAGE_SIZE..top / PAGE_SIZE {
+            if !matches!(
+                self.prepare_page_fault(VirtPageNum(page), MapPermission::W, false),
+                PreparedFault::Done(PageFault::Resolved)
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn check_future(&self, range: &Range<VirtPageNum>, limit: Option<usize>) -> SysResult<()> {
         if self.future_lock == LockMode::Unlocked {
             return Ok(());

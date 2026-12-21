@@ -476,12 +476,13 @@ impl ProcessControlBlock {
         self.flush_tty();
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
         let task = self.inner_exclusive_access().get_task(0);
+        let stack_required = fixed_bytes + string_bytes;
         #[cfg(target_arch = "riscv64")]
-        TaskUserRes::map_user_stack(&mut memory_set, elf.stack_base);
+        assert!(TaskUserRes::map_user_stack(&mut memory_set, elf.stack_base, stack_required));
         #[cfg(not(target_arch = "riscv64"))]
         let trap_cx_ppn = {
             let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
-            TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid)
+            TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid, stack_required)
         };
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;

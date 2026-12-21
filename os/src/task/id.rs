@@ -242,23 +242,27 @@ impl TaskUserRes {
     fn alloc_user_res(&self) {
         let process = self.process.upgrade().unwrap();
         #[cfg(target_arch = "riscv64")]
-        Self::map_user_stack(&mut process.memory_exclusive_access().space, self.ustack_base);
+        assert!(Self::map_user_stack(
+            &mut process.memory_exclusive_access().space,
+            self.ustack_base,
+            PAGE_SIZE,
+        ));
         #[cfg(not(target_arch = "riscv64"))]
-        Self::map_user_res(&mut process.memory_exclusive_access().space, self.ustack_base, self.tid);
-    }
-
-    pub(super) fn map_user_stack(memory: &mut MemorySet, ustack_bottom: usize) {
-        let ustack_top = ustack_bottom + USER_STACK_SIZE;
-        memory.insert_framed_area(
-            ustack_bottom.into(),
-            ustack_top.into(),
-            MapPermission::R | MapPermission::W | MapPermission::U,
+        let _ = Self::map_user_res(
+            &mut process.memory_exclusive_access().space,
+            self.ustack_base,
+            self.tid,
+            PAGE_SIZE,
         );
     }
 
+    pub(super) fn map_user_stack(memory: &mut MemorySet, ustack_bottom: usize, required: usize) -> bool {
+        memory.prepare_image_stack(ustack_bottom, required)
+    }
+
     #[cfg(not(target_arch = "riscv64"))]
-    pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize, tid: usize) -> PhysPageNum {
-        Self::map_user_stack(memory, ustack_bottom);
+    pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize, tid: usize, required: usize) -> PhysPageNum {
+        assert!(Self::map_user_stack(memory, ustack_bottom, required));
         let trap_cx_bottom = trap_cx_bottom_from_tid(tid);
         let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
         memory.insert_framed_area(

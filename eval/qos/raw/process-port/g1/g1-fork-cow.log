@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 1.44s
+fork COW 回归通过，日志 /home/rc/oscomp-work/fork-cow.log
