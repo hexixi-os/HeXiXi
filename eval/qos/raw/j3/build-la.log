@@ -1,10 +1,7 @@
 cd user && RUSTC_BOOTSTRAP=user_lib cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --bin oscomp_runner -- -C opt-level=s -C strip=symbols
-    Finished `release` profile [optimized + debuginfo] target(s) in 0.54s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.21s
 cd os && RUSTC_BOOTSTRAP=1 cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --features "oscomp_runner    " -- -C strip=symbols
 warning: unused config key `unstable.sparse-registry` in `/home/rc/.cargo/config.toml`
-   Compiling hx-driver-core v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-driver-core)
-   Compiling virtio-drivers v0.7.0 (/home/rc/wt/wt-fs-io-class/third_party/virtio-drivers)
-   Compiling hx-vfs-core v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-vfs-core)
 warning: hiding a lifetime that's elided elsewhere is confusing
    --> third_party/virtio-drivers/src/transport/pci/bus.rs:241:25
     |
@@ -80,6 +77,65 @@ warning: function `duplicate_completion_count` is never used
 1135 | pub(crate) fn duplicate_completion_count() -> usize {
      |               ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-warning: `os` (bin "os") generated 7 warnings (run `cargo fix --bin "os" -p os` to apply 1 suggestion)
-    Finished `release` profile [optimized + debuginfo] target(s) in 1m 16s
+warning: associated items `exec_draft` and `uninstalled` are never used
+  --> os/src/task/files.rs:38:8
+   |
+26 | impl FileBinding {
+   | ---------------- associated items in this implementation
+...
+38 |     fn exec_draft(table: Table) -> Arc<Self> {
+   |        ^^^^^^^^^^
+...
+46 |     fn uninstalled(&mut self) -> &mut Table {
+   |        ^^^^^^^^^^^
+
+warning: method `exec_capacity` is never used
+   --> os/src/task/files.rs:258:8
+    |
+104 | impl Table {
+    | ---------- method in this implementation
+...
+258 |     fn exec_capacity(&self, shared: bool) -> ExecFdCapacity {
+    |        ^^^^^^^^^^^^^
+
+warning: struct `ExecFdCapacity` is never constructed
+   --> os/src/task/files.rs:268:19
+    |
+268 | pub(super) struct ExecFdCapacity {
+    |                   ^^^^^^^^^^^^^^
+
+warning: struct `ExecFiles` is never constructed
+   --> os/src/task/files.rs:275:19
+    |
+275 | pub(super) struct ExecFiles {
+    |                   ^^^^^^^^^
+
+warning: associated items `prepare`, `draft_table`, `reserve`, `finish`, and `into_closed` are never used
+   --> os/src/task/files.rs:281:19
+    |
+280 | impl ExecFiles {
+    | -------------- associated items in this implementation
+281 |     pub(super) fn prepare(files: &Files, shared: bool) -> SysResult<Self> {
+    |                   ^^^^^^^
+...
+295 |     fn draft_table(&mut self) -> &mut Table {
+    |        ^^^^^^^^^^^
+...
+302 |     pub(super) fn reserve(&mut self, capacity: ExecFdCapacity) -> SysResult<()> {
+    |                   ^^^^^^^
+...
+312 |     pub(super) fn finish(
+    |                   ^^^^^^
+...
+345 |     pub(super) fn into_closed(self) -> Vec<Description> {
+    |                   ^^^^^^^^^^^
+
+warning: function `reserve_empty` is never used
+   --> os/src/task/files.rs:350:4
+    |
+350 | fn reserve_empty<T>(buffer: &mut Vec<T>, capacity: usize) -> SysResult<()> {
+    |    ^^^^^^^^^^^^^
+
+warning: `os` (bin "os") generated 13 warnings (run `cargo fix --bin "os" -p os` to apply 1 suggestion)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 20s
 cp target/loongarch64-unknown-none-softfloat/release/os "/home/rc/wt/qos-eval/j3/kernel-la"

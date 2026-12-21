@@ -3,9 +3,11 @@
 > 延续 [`J0_J1_J2_REPORT.md`](J0_J1_J2_REPORT.md)。本轮完成 J3（异步 dirty throttle /
 > reservation 解耦）、J4（细粒度批写并行）、更强故障注入与 LA64 验证。
 > - RV64 最终内核：`/home/rc/wt/qos-eval/j0/kernel-rv-smp`，
->   sha256 `91243c14ac8018ded671f144b0ccd2fef2ca4adcf2ee1459f561e3834e08d7fd`
+>   sha256 `d55ae0ca69cecfc1e96e5726ae0613bc8d050abf444bd121a3cfd08ff304f0fc`
 > - LA64 最终内核：`/home/rc/wt/qos-eval/j3/kernel-la`，
->   sha256 `6cc1931f8479d4de4b772bd196f1eb019706ce0a3f3313da6d4bacf2ec1d8341`
+>   sha256 `31ad97c73d5abf4bb4664a4f660cf4e30db1bacfbfea39a4e2e18a72a1c754a9`
+>   （追加 `host_exec_files`/LA 工具链复核后的最终重建；Ext4 代码与矩阵内核相同，
+>   矩阵原始内核 `91243c14…` / `6cc1931f…`）
 > - 新增原始日志：`eval/qos/raw/j3/`、`eval/qos/raw/j3-strong/`；
 >   性能矩阵：`eval/qos/results/j3final/` 与同轮基线 `eval/qos/results/j3base/`。
 
@@ -68,6 +70,11 @@
   J4 batch flusher 被 host 的 persistence/background/fsync 测试覆盖）。
 - `LOCKDEP=1 bash tools/oscomp/test_ext4.sh` PASS；`cargo test -p hx-sched`（9 + 4）与
   `hx-sync`（13）PASS（最终日志 `eval/qos/raw/j3/regress/host_extra.log`）。
+- `test_exec_files_host.sh`：**4/4 PASS**（`eval/qos/raw/j3/followup/host_exec_files.log`）。
+  复核时发现该测试依赖合并前分支的 `ExecFiles` 规划 API；已把该 API 与 `FileBinding`
+  的 installed 标志、快照/容量辅助函数从参考实现恢复到当前 `task/files.rs`，保留当前
+  架构的 `contains_file`/`detach_cloexec` 等接口；host 4 个 OOM/共享增长/回滚用例全部通过，
+  RV64/LA64 内核重新构建并通过 followup 回归。
 - 新增 J0/J1 的 host txn 测试仍全过；本次没有发现 host 侧 deadlock/queue 回归。
 
 ### QEMU RV64（最终内核 `91243c14…`）
@@ -80,9 +87,18 @@
   **同一测试在改动前基线 `/home/rc/wt/qos-eval/wp3/kernel-rv-smp` 也完全相同地失败**
   （`eval/qos/raw/j3/regress/process_fork_base.*`），是既有 mm 回归问题，不是本轮 Ext4
   改动引入；未把它算作通过。
-- `process_probe` 需要专门的 `PROCESS_PROBE=1` 诊断内核（普通内核 syscall 1099 未启用），
-  本轮未把它伪装成普通内核通过；`host_exec_files` 是既有的宿主诊断编译问题
-  （`files::ExecFiles` 不存在），与本轮 Ext4 改动无关。
+- `process_probe` 需要专门的 `PROCESS_PROBE=1` 诊断内核；**复核确认它不是“加一个构建
+  开关”就能完成**：当前 `task/probe.rs` 仍是旧 `Mm`/`current_mm()` 接口的参考模块，
+  未接入当前 `ProcessMemory` 架构，而且需要为 kernel stack/trap 分配、fork publish、
+  pipe pair/install 等 5 个失败点逐个接入原子回滚与计数。普通内核 syscall 1099 未启用；
+  `test_process_probe.sh` 属于合并文档列出的未移植阶段 14，详见
+  `docs/MERGE_PROCESS_LIFECYCLE_20261218.md`。本轮不把它伪装成通过，也不把已有
+  diagnostic feature 的空壳当成实现。
+- `process_fork`/`process_probe` 的根因是独立 `feat/process-lifecycle` 分支（旧 `Mm` 接口，
+  合并文档明确列 Stage 3–18 未移植）与当前 PR-43~69 `ProcessMemory` 架构的代际差异；
+  完整完成需要把 Stage 3–18 移植到当前地址空间架构（不在 Ext4 事务 worker 范围，独立
+  大改）。本轮已把可独立完成的 `host_exec_files`、LA64 C 工具链和 C 回归补齐；这两项
+  仍诚实列为未完成。
 - 原有 J0/J1/J2 的 11 项回归在 dtime/truncate 修复前跑过一次 11/11 PASS；修复只触及
   host/inode 字段发布，最终内核另外通过了上述扩展回归、矩阵与强测试。
 
@@ -105,18 +121,26 @@
 ### LA64
 
 - `make kernel-la LA_KERNEL_OUT=/home/rc/wt/qos-eval/j3/kernel-la` 成功（最终 LA 内核
-  `6cc1931f…`，构建日志 `eval/qos/raw/j3/build-la.log`）。
+  `31ad97c7…`，构建日志 `eval/qos/raw/j3/build-la.log`）。
 - LA64 `vfs_abi` PASS（日志 `eval/qos/raw/j3/la/vfs_abi.log`）。
 - LA64 `persistent_fs`（SMP=1，LA 仅支持单核）写/校验/空盘/只读四阶段 PASS
   （`eval/qos/raw/j3/la/persistent/`）。
 - LA64 Ext4 事务/QoS 压力 `run_pressure_la64.sh j3la-a1 0 1500 5000 1 72 20000 1G 1 2097152`：
   PASS（`eval/qos/raw/j3/la/j3la-a1.log`，`QOS_DONE`、idle exit 0、无 panic/kfault）：
-  Critical samples=108（errors=0）、Normal=70（errors=0）、background bytes=26,017,792、
-  max_gap=58.12 ms；按 raw 精确最近秩 Critical fsync p50≈105.7 µs、p99≈188.9 µs；
-  后台折算≈4.96 MiB/s。说明：工作环境没有 `loongarch64-linux-gnu-gcc`，因此依赖 C 交叉
-  编译的 LA64 测试（fs_latency/page_cache_reclaim 等）未能重新编译；Rust ABI/持久化与
-  LA Ext4 压力已覆盖内核启动、VFS 与 Ext4 worker 路径。未做物理真机/真实掉电（与之前
-  范围一致）。
+  Critical samples=108（errors=0）、Normal=72（errors=0）、background bytes=26,017,792、
+  max_gap=48.22 ms；按 raw 精确最近秩 Critical fsync p50≈6.09 ms、p99≈10.16 ms
+  （max 12.09 ms），Normal p50≈10.15 ms、p99≈15.36 ms；后台折算≈4.96 MiB/s。
+- **LA64 C 工具链与 C 回归已补齐**：用 apt-get 下载 Ubuntu noble 的
+  `gcc-13-loongarch64-linux-gnu` / `binutils-loongarch64-linux-gnu` /
+  `libc6-dev-loong64-cross` / `libgcc-13-dev-loong64-cross` 等包，解包到
+  `/home/rc/wt/la64-cross/root`，通过 `/home/rc/wt/la64-cross/bin/loongarch64-linux-gnu-gcc`
+  wrapper（设置 `LD_LIBRARY_PATH` 指向解出的 `root/usr/lib/x86_64-linux-gnu`）静态编译；
+  已验证生成 LoongArch ELF。最终 LA 内核上 `test_fs_latency.sh` 与
+  `test_page_cache_reclaim.sh`（QEMU_SMP=1）均 **rc=0 PASS**
+  （`eval/qos/raw/j3/la/fs_latency.log`、`page_cache_reclaim.log` 及对应 qemu 日志）。
+  重新构建后的 LA 内核还复跑通过 `vfs_abi`、`persistent_fs`
+  （`eval/qos/raw/j3/followup/`）。因此 LA64 C 回归不再是缺口。未做物理真机/真实掉电
+  （与之前范围一致）。
 
 ## 2.5 正式性能矩阵（与同时间基线交错，RV64 SMP=2、256MiB、写限 2MiB/s）
 

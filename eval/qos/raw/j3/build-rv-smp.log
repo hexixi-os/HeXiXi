@@ -13,7 +13,7 @@ make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
 make -C ../user oscomp-runner
 make[2]: Entering directory '/home/rc/wt/wt-fs-io-class/user'
 cargo rustc --locked --release --target-dir target --bin oscomp_runner -- -C opt-level=s -C strip=symbols
-    Finished release [optimized + debuginfo] target(s) in 0.11s
+    Finished release [optimized + debuginfo] target(s) in 0.03s
 make[2]: Leaving directory '/home/rc/wt/wt-fs-io-class/user'
    Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
 warning: unused import: `self`
@@ -74,8 +74,80 @@ warning: associated function `capacity` is never used
 352 |     pub(crate) fn capacity(&self) -> usize {
     |                   ^^^^^^^^
 
-warning: `os` (bin "os") generated 9 warnings
-    Finished release [optimized + debuginfo] target(s) in 1m 56s
+warning: fields `slots` and `closes` are never read
+   --> os/src/task/files.rs:269:5
+    |
+268 | pub(super) struct ExecFdCapacity {
+    |                   -------------- fields in this struct
+269 |     slots: usize,
+    |     ^^^^^
+270 |     closes: usize,
+    |     ^^^^^^
+    |
+    = note: `ExecFdCapacity` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: struct `ExecFiles` is never constructed
+   --> os/src/task/files.rs:275:19
+    |
+275 | pub(super) struct ExecFiles {
+    |                   ^^^^^^^^^
+
+warning: function `reserve_empty` is never used
+   --> os/src/task/files.rs:350:4
+    |
+350 | fn reserve_empty<T>(buffer: &mut Vec<T>, capacity: usize) -> SysResult<()> {
+    |    ^^^^^^^^^^^^^
+
+warning: associated function `exec_draft` is never used
+  --> os/src/task/files.rs:38:8
+   |
+38 |     fn exec_draft(table: Table) -> Arc<Self> {
+   |        ^^^^^^^^^^
+
+warning: associated function `uninstalled` is never used
+  --> os/src/task/files.rs:46:8
+   |
+46 |     fn uninstalled(&mut self) -> &mut Table {
+   |        ^^^^^^^^^^^
+
+warning: associated function `exec_capacity` is never used
+   --> os/src/task/files.rs:258:8
+    |
+258 |     fn exec_capacity(&self, shared: bool) -> ExecFdCapacity {
+    |        ^^^^^^^^^^^^^
+
+warning: associated function `prepare` is never used
+   --> os/src/task/files.rs:281:19
+    |
+281 |     pub(super) fn prepare(files: &Files, shared: bool) -> SysResult<Self> {
+    |                   ^^^^^^^
+
+warning: associated function `draft_table` is never used
+   --> os/src/task/files.rs:295:8
+    |
+295 |     fn draft_table(&mut self) -> &mut Table {
+    |        ^^^^^^^^^^^
+
+warning: associated function `reserve` is never used
+   --> os/src/task/files.rs:302:19
+    |
+302 |     pub(super) fn reserve(&mut self, capacity: ExecFdCapacity) -> SysResult<()> {
+    |                   ^^^^^^^
+
+warning: associated function `finish` is never used
+   --> os/src/task/files.rs:312:19
+    |
+312 |     pub(super) fn finish(
+    |                   ^^^^^^
+
+warning: associated function `into_closed` is never used
+   --> os/src/task/files.rs:345:19
+    |
+345 |     pub(super) fn into_closed(self) -> Vec<Description> {
+    |                   ^^^^^^^^^^^
+
+warning: `os` (bin "os") generated 20 warnings
+    Finished release [optimized + debuginfo] target(s) in 2m 02s
 make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
 cp target/riscv64gc-unknown-none-elf/release/os.bin "/home/rc/wt/qos-eval/j0/kernel-rv-smp"
 /home/rc/wt/qos-eval/j0/kernel-rv-smp: 1732432 bytes
