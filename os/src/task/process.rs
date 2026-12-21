@@ -290,6 +290,19 @@ impl ProcessControlBlock {
         self.cached_user_token.load(Ordering::Acquire)
     }
 
+    /// Recycle an address space only when this PCB is its final owner.
+    /// CLONE_VM cross-group children hold an Arc clone; their exit must not
+    /// clear the parent's VMAs/pages or detach the shared shm segments.
+    pub(crate) fn recycle_memory_if_exclusive(&self) -> Vec<ShmAttachment> {
+        let mut memory = self.memory_exclusive_access();
+        if Arc::strong_count(&self.memory_set) == 1 {
+            memory.space.recycle_data_pages();
+            core::mem::take(&mut memory.shm_attachments)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn flush_tty(&self) {
         let bytes = match self.inner.try_lock() {
             Some(mut inner) if !inner.tty_line_buf.is_empty() => {

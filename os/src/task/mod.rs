@@ -433,11 +433,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let mut process_inner = process.inner_exclusive_access();
         process_inner.cmdline = None;
         // deallocate other data in user space i.e. program code/data section
-        let old_shm = {
-            let mut memory = process.memory_exclusive_access();
-            memory.space.recycle_data_pages();
-            core::mem::take(&mut memory.shm_attachments)
-        };
+        let old_shm = process.recycle_memory_if_exclusive();
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);
