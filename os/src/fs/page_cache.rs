@@ -151,6 +151,20 @@ pub(crate) fn dirty_total_pages() -> usize {
         .saturating_add(dirty_critical_pages())
 }
 
+fn dirty_over_for_class(class: IoClass) -> bool {
+    if !qos::dirty_class_enabled() {
+        return dirty_total_pages() > dirty_budget();
+    }
+    match class {
+        IoClass::Background => dirty_background_pages() > background_dirty_limit(),
+        IoClass::Normal => {
+            dirty_background_pages().saturating_add(dirty_foreground_pages())
+                > noncritical_dirty_limit()
+        }
+        IoClass::Critical => dirty_total_pages() > dirty_budget(),
+    }
+}
+
 #[cfg(all(feature = "page_cache_none", feature = "page_cache_adaptive"))]
 compile_error!("select at most one optional page cache policy");
 
@@ -867,6 +881,29 @@ impl Drop for WritebackReservation<'_> {
     }
 }
 
+/// Offload hook used by Ext4-owned page caches.  All Ext4 metadata/data
+/// mutations are serialized by the single transaction worker, so flush and
+/// page-cache truncate operations for Ext4 files are submitted as jobs and run
+/// there without holding the old inode writeback reservation across block I/O.
+/// Non-Ext4 caches leave this None and keep the local reservation behaviour.
+pub(crate) trait CacheTxnOps: Send + Sync {
+    fn in_worker(&self) -> bool;
+    fn submit_flush_range(
+        &self,
+        cache: Weak<InodePageCache>,
+        start_page: u64,
+        end_page: u64,
+    ) -> SysResult<()>;
+    fn submit_evict(
+        &self,
+        cache: Weak<InodePageCache>,
+        max_pages: usize,
+        class: Option<IoClass>,
+        foreground_priority: bool,
+    ) -> usize;
+    fn submit_truncate(&self, cache: Weak<InodePageCache>, first_drop_page: u64);
+}
+
 /// Unified [`hx_vfs_core::PageCacheView`] implementation backed by the global `lru`/`adaptive`/`none`
 /// physical frame page cache (`docs/ARCHITECTURE.md` §3.5).
 pub struct InodePageCache {
@@ -876,6 +913,14 @@ pub struct InodePageCache {
     flusher: Option<Box<dyn Fn(u64, &[u8]) -> SysResult<()> + Send + Sync>>,
     pages: IrqSpinLock<InodePages>,
     writeback: Writeback,
+    /// Optional multi-page flusher used only inside the Ext4 transaction
+    /// owner.  Slot i corresponds to page_indices[i] and data[i*PAGE_SIZE..].
+    batch_flusher: Option<
+        Box<dyn Fn(&[u64], &[u8]) -> SysResult<()> + Send + Sync>,
+    >,
+    txn_offload: Option<Arc<dyn CacheTxnOps>>,
+    /// Weak self-reference used when submitting offload jobs from `&self`.
+    self_ref: IrqSpinLock<Option<Weak<InodePageCache>>>,
 }
 
 impl InodePageCache {
@@ -891,6 +936,9 @@ impl InodePageCache {
             flusher: None,
             pages: IrqSpinLock::new_leveled(InodePages::default(), 3, "PageCache inode pages"),
             writeback: Writeback::default(),
+            batch_flusher: None,
+            txn_offload: None,
+            self_ref: IrqSpinLock::new_leveled(None, 3, "PageCache self reference"),
         }
     }
 
@@ -900,6 +948,45 @@ impl InodePageCache {
     ) -> Self {
         self.flusher = Some(Box::new(flusher));
         self
+    }
+
+    pub(crate) fn with_txn_offload(mut self, ops: Arc<dyn CacheTxnOps>) -> Self {
+        self.txn_offload = Some(ops);
+        self
+    }
+
+    pub(crate) fn with_batch_flusher(
+        mut self,
+        flusher: impl Fn(&[u64], &[u8]) -> SysResult<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.batch_flusher = Some(Box::new(flusher));
+        self
+    }
+
+    pub(crate) fn bind_self(&self, cache: &Arc<InodePageCache>) {
+        *self.self_ref.lock() = Some(Arc::downgrade(cache));
+    }
+
+    pub(crate) fn inode_id_value(&self) -> u32 {
+        self.inode_id
+    }
+
+    pub(crate) fn dirty_matching_count(&self, class: Option<IoClass>) -> usize {
+        self.pages
+            .lock()
+            .dirty
+            .iter()
+            .filter(|(_, entry)| class.map_or(true, |wanted| entry.class == wanted))
+            .count()
+    }
+
+    fn offloaded(&self) -> Option<(Arc<dyn CacheTxnOps>, Weak<InodePageCache>)> {
+        let ops = self.txn_offload.as_ref()?.clone();
+        if ops.in_worker() {
+            return None;
+        }
+        let weak = self.self_ref.lock().clone()?;
+        Some((ops, weak))
     }
 
     fn key(&self, page_idx: u64) -> FilePageKey {
@@ -1048,7 +1135,68 @@ impl InodePageCache {
                 }
             }
         }
+        drop(pages);
+        wake_dirty_evict_waiters();
         Ok(wrote)
+    }
+
+    fn writeback_pages_batch(
+        &self,
+        indices: &[u64],
+        batch_flusher: &dyn Fn(&[u64], &[u8]) -> SysResult<()>,
+    ) -> SysResult<usize> {
+        const MAX_BATCH: usize = 8;
+        let count = indices.len().min(MAX_BATCH);
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut scratch = alloc::vec![0u8; count * PAGE_SIZE];
+        let mut generations: Vec<Option<u64>> = Vec::with_capacity(count);
+        let mut active: Vec<u64> = Vec::with_capacity(count);
+        for &page_idx in indices.iter().take(count) {
+            let (generation, frame) = {
+                let pages = self.pages.lock();
+                let frame = pages.tracked.get(&page_idx)
+                    .and_then(|entry| entry.frame.upgrade());
+                (pages.dirty_entry(page_idx).map(|entry| entry.generation), frame)
+            };
+            if let Some(frame) = frame.or_else(|| existing(self.key(page_idx))) {
+                let start = active.len() * PAGE_SIZE;
+                unsafe {
+                    copy_live_bytes(
+                        frame.ppn.bytes_ptr(),
+                        scratch.as_mut_ptr().add(start),
+                        PAGE_SIZE,
+                    );
+                }
+                active.push(page_idx);
+                generations.push(generation);
+            }
+        }
+        if active.is_empty() {
+            return Ok(0);
+        }
+        batch_flusher(&active, &scratch[..active.len() * PAGE_SIZE])?;
+        for (slot, &page_idx) in active.iter().enumerate() {
+            let generation = generations[slot];
+            let cached = existing(self.key(page_idx));
+            let mut pages = self.pages.lock();
+            if pages.dirty_entry(page_idx).map(|entry| entry.generation) == generation {
+                if generation.is_some() {
+                    if let Some(removed) = pages.remove_dirty(page_idx) {
+                        qos::record_writeback_page(removed.class);
+                    }
+                }
+                if let Some(entry) = pages.tracked.get_mut(&page_idx) {
+                    Self::release_clean_pin(entry, cached.as_ref());
+                    if entry.frame.strong_count() == 0 {
+                        pages.tracked.remove(&page_idx);
+                    }
+                }
+            }
+        }
+        wake_dirty_evict_waiters();
+        Ok(active.len())
     }
 
     /// Writes `src` into a cached page when caching is enabled, marking it dirty and
@@ -1118,6 +1266,33 @@ impl InodePageCache {
         // wait; the common fast path (no excess) is not a wait at all.
         #[allow(unused_mut)]
         let mut throttled = false;
+        if self.txn_offload.is_some() {
+            #[cfg(target_os = "none")]
+            {
+                // J3: the submitting task only wakes the background eviction
+                // worker and sleeps on a threshold WaitQueue.  It never runs
+                // writeback itself, and no reservation/lock is held while
+                // waiting.  The dirty budget is still enforced as bounded
+                // backpressure (Background waits at its own cap; Normal keeps
+                // the Critical reserve; Critical waits only at the global cap).
+                if dirty_over_for_class(class) {
+                    throttled = true;
+                    wake_background_writer();
+                    DIRTY_EVICT_WAITERS.wait_until_uninterruptible(|| !dirty_over_for_class(class));
+                }
+                if throttled {
+                    qos::record_dirty_throttle(class);
+                    if class.is_critical() {
+                        qos::record_critical_over_budget();
+                    }
+                    crate::fs::latency::record(
+                        crate::fs::latency::WaitKind::DirtyThrottle,
+                        crate::arch::read_ticks().saturating_sub(start),
+                    );
+                }
+                return;
+            }
+        }
         if !qos::dirty_class_enabled() {
             // Ablated dirty layer: no class reserve and no class ordering.
             // Keep one global dirty budget so the cache cannot pin unbounded
@@ -1264,18 +1439,36 @@ impl InodePageCache {
         if max_pages == 0 || current_irq_depth() != 0 {
             return 0;
         }
+        if let Some((ops, weak)) = self.offloaded() {
+            let pending = self.dirty_matching_count(class);
+            if pending == 0 {
+                return 0;
+            }
+            return ops.submit_evict(weak, max_pages.min(pending), class, foreground_priority);
+        }
+        self.flush_dirty_batch_inner(max_pages, class, foreground_priority, true)
+    }
+
+    /// Core batch implementation.  `reserve == false` is only used inside the
+    /// single Ext4 transaction worker, where all Ext4 cache flush/truncate jobs
+    /// are already serialized and must not hold the writeback reservation
+    /// across block I/O.
+    pub(crate) fn flush_dirty_batch_inner(
+        &self,
+        max_pages: usize,
+        class: Option<IoClass>,
+        foreground_priority: bool,
+        reserve: bool,
+    ) -> usize {
         let Some(flusher) = &self.flusher else {
             return 0;
         };
         let mut flushed = 0usize;
         let mut scratch = alloc::vec![0u8; PAGE_SIZE];
-        // With fsync foreground priority enabled (dirty layer on, H4 bit3
-        // clear), the reservation is acquired per page so a foreground fsync
-        // overtakes a background batch after at most one page. When priority
-        // is ablated (or the whole dirty layer is off), a background batch
-        // holds one reservation for the whole batch: the foreground fsync must
-        // wait for it, reproducing the pre-priority behaviour.
-        let batch_reservation = if !qos::fsync_priority_enabled() && !foreground_priority {
+        let batch_reservation = if reserve
+            && !qos::fsync_priority_enabled()
+            && !foreground_priority
+        {
             match self.writeback.try_reserve_background() {
                 Some(reservation) => Some(reservation),
                 None => return 0,
@@ -1283,6 +1476,37 @@ impl InodePageCache {
         } else {
             None
         };
+        if !reserve {
+            if let Some(batch) = &self.batch_flusher {
+                let mut flushed = 0usize;
+                while flushed < max_pages {
+                    let indices: Vec<u64> = {
+                        let pages = self.pages.lock();
+                        pages
+                            .dirty
+                            .iter()
+                            .filter(|(_, entry)| {
+                                class.map_or(true, |wanted| entry.class == wanted)
+                            })
+                            .map(|(&index, _)| index)
+                            .take((max_pages - flushed).min(8))
+                            .collect()
+                    };
+                    if indices.is_empty() {
+                        break;
+                    }
+                    match self.writeback_pages_batch(&indices, batch.as_ref()) {
+                        Ok(0) => break,
+                        Ok(done) => flushed += done,
+                        Err(_) => break,
+                    }
+                }
+                if flushed > 0 {
+                    DIRTY_WRITEBACKS.fetch_add(flushed, Ordering::Relaxed);
+                }
+                return flushed;
+            }
+        }
         for _ in 0..max_pages {
             let page_idx = {
                 let pages = self.pages.lock();
@@ -1291,14 +1515,14 @@ impl InodePageCache {
                     .map(|(&index, _)| index)
             };
             let Some(page_idx) = page_idx else { break; };
-            let reservation = if batch_reservation.is_some() {
+            let reservation = if !reserve || batch_reservation.is_some() {
                 None
             } else if foreground_priority {
                 Some(self.writeback.reserve())
             } else {
                 self.writeback.try_reserve_background()
             };
-            if batch_reservation.is_none() && reservation.is_none() {
+            if reserve && batch_reservation.is_none() && reservation.is_none() {
                 break;
             }
             let _writeback = reservation;
@@ -1321,6 +1545,68 @@ impl InodePageCache {
             DIRTY_WRITEBACKS.fetch_add(flushed, Ordering::Relaxed);
         }
         flushed
+    }
+
+    pub(crate) fn flush_range_inner(
+        &self,
+        start_page: u64,
+        end_page: u64,
+        reserve: bool,
+    ) -> SysResult<()> {
+        let _writeback = reserve.then(|| self.writeback.reserve());
+        #[cfg(target_os = "none")]
+        let own_start = crate::arch::read_ticks();
+        if let Some(flusher) = &self.flusher {
+            let indices: BTreeSet<u64> = {
+                let pages = self.pages.lock();
+                pages.dirty.range(start_page..end_page).map(|(&index, _)| index)
+                    .chain(
+                        pages.tracked.range(start_page..end_page)
+                            .filter(|(_, entry)| entry.writable_mapping || entry.unsynced.is_some())
+                            .map(|(&index, _)| index),
+                    )
+                    .collect()
+            };
+            if !indices.is_empty() {
+                if !reserve {
+                    if let Some(batch) = &self.batch_flusher {
+                        for chunk in indices.iter().copied().collect::<Vec<_>>().chunks(8) {
+                            self.writeback_pages_batch(chunk, batch.as_ref())?;
+                        }
+                    } else {
+                        let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+                        for index in indices {
+                            self.writeback_page(index, &mut scratch, flusher)?;
+                        }
+                    }
+                } else {
+                    let mut scratch = alloc::vec![0u8; PAGE_SIZE];
+                    for index in indices {
+                        self.writeback_page(index, &mut scratch, flusher)?;
+                    }
+                }
+            }
+        } else {
+            self.pages.lock().discard_dirty_range(start_page, end_page);
+        }
+        #[cfg(target_os = "none")]
+        crate::fs::latency::record(
+            crate::fs::latency::WaitKind::FsyncOwnWriteback,
+            crate::arch::read_ticks().saturating_sub(own_start),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn truncate_from_inner(&self, first_drop_page: u64, reserve: bool) {
+        let _writeback = reserve.then(|| self.writeback.reserve());
+        let retired = {
+            let mut pages = self.pages.lock();
+            pages.truncate_dirty_from(first_drop_page);
+            pages.tracked.split_off(&first_drop_page)
+        };
+        discard_inode_pages(self.fs_id, self.inode_id, first_drop_page);
+        drop(retired);
+        wake_dirty_evict_waiters();
     }
 
     pub(super) fn flush_all(&self) -> SysResult<()> {
@@ -1354,46 +1640,18 @@ impl PageCacheView for InodePageCache {
     }
 
     fn flush_range(&self, start_page: u64, end_page: u64) -> SysResult<()> {
-        let _writeback = self.writeback.reserve();
-        #[cfg(target_os = "none")]
-        let own_start = crate::arch::read_ticks();
-        if let Some(flusher) = &self.flusher {
-            let indices: BTreeSet<u64> = {
-                let pages = self.pages.lock();
-                pages.dirty.range(start_page..end_page).map(|(&index, _)| index)
-                    .chain(
-                        pages.tracked.range(start_page..end_page)
-                            .filter(|(_, entry)| entry.writable_mapping || entry.unsynced.is_some())
-                            .map(|(&index, _)| index),
-                    )
-                    .collect()
-            };
-            if !indices.is_empty() {
-                let mut scratch = alloc::vec![0u8; PAGE_SIZE];
-                for index in indices {
-                    self.writeback_page(index, &mut scratch, flusher)?;
-                }
-            }
-        } else {
-            self.pages.lock().discard_dirty_range(start_page, end_page);
+        if let Some((ops, weak)) = self.offloaded() {
+            return ops.submit_flush_range(weak, start_page, end_page);
         }
-        #[cfg(target_os = "none")]
-        crate::fs::latency::record(
-            crate::fs::latency::WaitKind::FsyncOwnWriteback,
-            crate::arch::read_ticks().saturating_sub(own_start),
-        );
-        Ok(())
+        self.flush_range_inner(start_page, end_page, true)
     }
 
     fn truncate_from(&self, first_drop_page: u64) {
-        let _writeback = self.writeback.reserve();
-        let retired = {
-            let mut pages = self.pages.lock();
-            pages.truncate_dirty_from(first_drop_page);
-            pages.tracked.split_off(&first_drop_page)
-        };
-        discard_inode_pages(self.fs_id, self.inode_id, first_drop_page);
-        drop(retired);
+        if let Some((ops, weak)) = self.offloaded() {
+            ops.submit_truncate(weak, first_drop_page);
+            return;
+        }
+        self.truncate_from_inner(first_drop_page, true);
     }
 
     fn stats(&self) -> Option<PageCacheStats> {
@@ -1413,6 +1671,7 @@ impl Drop for InodePageCache {
 #[cfg(target_os = "none")]
 lazy_static! {
     static ref BACKGROUND_WRITEBACK_WAKE: WaitQueue = WaitQueue::new();
+    static ref DIRTY_EVICT_WAITERS: WaitQueue = WaitQueue::new();
 }
 
 #[cfg(target_os = "none")]
@@ -1429,6 +1688,14 @@ pub(crate) fn wake_background_writer() {
 
 #[cfg(not(target_os = "none"))]
 pub(crate) fn wake_background_writer() {}
+
+#[cfg(target_os = "none")]
+fn wake_dirty_evict_waiters() {
+    DIRTY_EVICT_WAITERS.wake_all(PollEvents::all());
+}
+
+#[cfg(not(target_os = "none"))]
+fn wake_dirty_evict_waiters() {}
 
 /// Kernel background writeback execution context. It runs as a normal task
 /// (so blocking locks and I/O waits are schedulable) whose scheduling policy

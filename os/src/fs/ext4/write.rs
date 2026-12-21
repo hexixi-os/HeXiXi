@@ -337,6 +337,77 @@ impl Ext4Storage {
         Err(Errno::ENOSPC)
     }
 
+    /// Allocate `count` contiguous free blocks and update bitmap/descriptor/
+    /// superblock once.  The caller immediately overwrites every returned block
+    /// with full-block data, so the allocator does not pre-zero them.
+    fn alloc_blocks_contiguous_locked(
+        &self,
+        hint_group: u32,
+        count: usize,
+    ) -> SysResult<Vec<u64>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let groups = self.group_count.max(1);
+        for offset in 0..groups {
+            let group = (hint_group + offset) % groups;
+            let mut desc = self.read_group_desc(group)?;
+            let free = self.desc_free_blocks(&desc) as usize;
+            if free < count {
+                continue;
+            }
+            let bitmap_blk = self.desc_block_bitmap(&desc);
+            if bitmap_blk == 0 {
+                continue;
+            }
+            let mut bitmap = self.read_block(bitmap_blk);
+            let group_start =
+                self.first_data_block + u64::from(group) * u64::from(self.blocks_per_group);
+            let max_in_group = self
+                .blocks_count
+                .saturating_sub(group_start)
+                .min(u64::from(self.blocks_per_group)) as usize;
+            let mut found = None;
+            let mut run_start = 0usize;
+            let mut run_len = 0usize;
+            for bit in 0..max_in_group {
+                let byte = bit / 8;
+                let mask = 1u8 << (bit % 8);
+                let is_free = byte < bitmap.len() && bitmap[byte] & mask == 0;
+                if is_free {
+                    if run_len == 0 {
+                        run_start = bit;
+                    }
+                    run_len += 1;
+                    if run_len >= count {
+                        found = Some(run_start);
+                        break;
+                    }
+                } else {
+                    run_len = 0;
+                }
+            }
+            if let Some(start) = found {
+                for bit in start..start + count {
+                    bitmap[bit / 8] |= 1u8 << (bit % 8);
+                }
+                self.write_block(bitmap_blk, &bitmap)?;
+                let bg_flags = le16(&desc, 18) & !0x0002;
+                put_le16(&mut desc, 18, bg_flags);
+                self.set_desc_free_blocks(&mut desc, free.saturating_sub(count) as u32);
+                self.update_block_bitmap_csum(&mut desc, &bitmap);
+                self.write_group_desc(group, &mut desc)?;
+                self.adjust_sb_free_blocks(-(count as i64))?;
+                let mut out = Vec::with_capacity(count);
+                for bit in start..start + count {
+                    out.push(group_start + bit as u64);
+                }
+                return Ok(out);
+            }
+        }
+        Err(Errno::ENOSPC)
+    }
+
     fn free_block_locked(&self, phys: u64) -> SysResult<()> {
         if phys < self.first_data_block || phys >= self.blocks_count {
             return Ok(());
@@ -520,6 +591,15 @@ impl Ext4Storage {
         put_le16(&mut b, 0, inode.mode);
         put_le16(&mut b, 2, (inode.uid & 0xffff) as u16);
         put_le32(&mut b, 4, (inode.size & 0xffff_ffff) as u32);
+        // ext4_inode.i_dtime is at offset 20.  A deleted/unlinked inode must
+        // carry a non-zero deletion time so e2fsck recognizes an unclean
+        // crash in the middle of reclaim instead of reporting a corrupt
+        // allocated inode with zero dtime.  Reused inodes clear it again.
+        if inode.link_count == 0 {
+            put_le32(&mut b, 20, 1);
+        } else {
+            put_le32(&mut b, 20, 0);
+        }
         put_le16(&mut b, 24, (inode.gid & 0xffff) as u16);
         put_le16(&mut b, 26, inode.link_count);
         put_le32(&mut b, 28, (inode.sectors_512 & 0xffff_ffff) as u32);
@@ -871,13 +951,12 @@ impl Ext4Storage {
         self.write_inode_locked(inode)
     }
 
-    pub(super) fn write_file_at_locked(
+    fn write_file_data_locked(
         &self,
         inode: &mut Inode,
         mut offset: u64,
         mut data: &[u8],
     ) -> SysResult<usize> {
-        self.check_writable()?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -901,8 +980,139 @@ impl Ext4Storage {
         if offset > inode.size {
             inode.size = offset;
         }
-        self.write_inode_locked(inode)?;
         Ok(total)
+    }
+
+    pub(super) fn write_file_at_locked(
+        &self,
+        inode: &mut Inode,
+        offset: u64,
+        data: &[u8],
+    ) -> SysResult<usize> {
+        self.check_writable()?;
+        let total = self.write_file_data_locked(inode, offset, data)?;
+        if total > 0 {
+            self.write_inode_locked(inode)?;
+        }
+        Ok(total)
+    }
+
+    /// Batched worker-side data write: all pages in one job share a single
+    /// inode load and a single final inode-table write instead of rewriting
+    /// the inode metadata block for every 4 KiB page.
+    pub(super) fn write_file_pages_batch_locked(
+        &self,
+        ino: u32,
+        writes: &[(u64, &[u8])],
+    ) -> SysResult<Inode> {
+        self.check_writable()?;
+        let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let block_size = self.block_size;
+        let hint_group = (disk.ino.saturating_sub(1)) / self.inodes_per_group;
+        let mut wrote_any = false;
+        let mut failure = None;
+        let mut i = 0usize;
+        while i < writes.len() {
+            let (offset, data) = writes[i];
+            if offset % block_size as u64 == 0
+                && data.len() >= block_size
+                && data.len() % block_size == 0
+            {
+                let start_logical = (offset / block_size as u64) as u32;
+                let mut j = i;
+                let mut total_blocks = 0usize;
+                while j < writes.len() {
+                    let (next_off, next_data) = writes[j];
+                    if next_off % block_size as u64 != 0
+                        || next_data.len() < block_size
+                        || next_data.len() % block_size != 0
+                        || next_off / block_size as u64
+                            != u64::from(start_logical) + total_blocks as u64
+                    {
+                        break;
+                    }
+                    total_blocks += next_data.len() / block_size;
+                    j += 1;
+                }
+                let all_holes = (0..total_blocks).all(|k| {
+                    matches!(
+                        self.map_block(&disk, u64::from(start_logical) + k as u64),
+                        BlockMapping::Hole
+                    )
+                });
+                if j > i && all_holes && total_blocks <= 16 {
+                    if let Ok(phys) = self.alloc_blocks_contiguous_locked(hint_group, total_blocks)
+                    {
+                        let mut inserted = 0usize;
+                        let mut insert_err = None;
+                        for (k, &block) in phys.iter().enumerate() {
+                            if let Err(err) = self.insert_extent_locked(
+                                &mut disk,
+                                start_logical + k as u32,
+                                block,
+                            ) {
+                                insert_err = Some(err);
+                                break;
+                            }
+                            inserted += 1;
+                            disk.sectors_512 = disk
+                                .sectors_512
+                                .saturating_add((block_size / 512) as u64);
+                        }
+                        if let Some(err) = insert_err {
+                            // Some extents may already reference the allocated
+                            // blocks; never free them without removing extents.
+                            // Leave the failure visible rather than corrupting
+                            // metadata in a rare out-of-space split path.
+                            let _ = inserted;
+                            failure = Some(err);
+                            break;
+                        }
+                        let dev_block = self.device.block_size();
+                        if dev_block == 0 || block_size % dev_block != 0 {
+                            failure = Some(Errno::EINVAL);
+                            break;
+                        }
+                        let sectors_per_fs_block = (block_size / dev_block) as u64;
+                        let mut batch: Vec<(u64, &[u8])> = Vec::with_capacity(total_blocks);
+                        let mut data_slot = 0usize;
+                        for &(_, chunk_data) in &writes[i..j] {
+                            for chunk in chunk_data.chunks(block_size) {
+                                batch.push((
+                                    phys[data_slot].saturating_mul(sectors_per_fs_block),
+                                    chunk,
+                                ));
+                                data_slot += 1;
+                            }
+                        }
+                        if let Err(err) = self.device.write_blocks_batch(&batch) {
+                            failure = Some(err);
+                            break;
+                        }
+                        wrote_any = true;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            match self.write_file_data_locked(&mut disk, offset, data) {
+                Ok(_) => {
+                    wrote_any = true;
+                    i += 1;
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        if wrote_any {
+            let _ = self.write_inode_locked(&disk);
+        }
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        Ok(disk)
     }
 
     fn dir_add_entry_locked(
@@ -1635,6 +1845,9 @@ impl Ext4Storage {
         data: &[u8],
     ) -> SysResult<Inode> {
         self.check_writable()?;
+        if super::txn::in_txn_worker_context() {
+            return self.write_file_range_locked_job(ino, offset, data);
+        }
         match self.submit_txn_job(super::txn::JobKind::WriteRange {
             storage: Arc::downgrade(self),
             ino,

@@ -1,0 +1,26 @@
+   Compiling libc v0.2.160
+   Compiling zerocopy v0.8.63
+   Compiling cfg-if v1.0.5
+   Compiling spin v0.9.9
+   Compiling unicode-width v0.1.14
+   Compiling vec_map v0.8.2
+   Compiling strsim v0.8.0
+   Compiling bitflags v1.3.2
+   Compiling ansi_term v0.12.1
+   Compiling spin v0.7.2
+   Compiling lazy_static v1.5.1
+   Compiling textwrap v0.11.0
+   Compiling easy-fs v0.1.0 (/home/rc/wt/wt-fs-io-class/easy-fs)
+   Compiling getrandom v0.2.17
+   Compiling atty v0.2.14
+   Compiling clap v2.34.0
+   Compiling rand_core v0.6.4
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_chacha v0.3.1
+   Compiling rand v0.8.8
+   Compiling easy-fs-fuse v0.1.0 (/home/rc/wt/wt-fs-io-class/easy-fs-fuse)
+    Finished `release` profile [optimized] target(s) in 6.33s
+src_path = /tmp/tmp.rfyYuSsvNQ/empty/
+target_path = /tmp/tmp.rfyYuSsvNQ/
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+riscv64 EasyFS 回归通过，日志目录 /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/regress/persistent

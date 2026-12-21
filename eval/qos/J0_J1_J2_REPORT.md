@@ -1,5 +1,7 @@
 # Ext4 事务 worker 重构 J0/J1/J2 交付报告（2026-12-20）
 
+> 后续 J3/J4、更强故障注入与 LA64 验证见 [`J3_J4_REPORT.md`](J3_J4_REPORT.md)。
+
 > 实现源码、测试日志与结果均在仓库内。最终内核构建：`/home/rc/wt/qos-eval/j0/kernel-rv-smp`，
 > sha256 `ecead24582d96646d49d38d688222d3e0da742f72891c43f3e842a55b3e86db2`（RV64 SMP=1 构建）。
 > 原始日志：`eval/qos/raw/j2/`；正式矩阵：`eval/qos/results/j2final/`，同轮基线 `eval/qos/results/j2base/`。

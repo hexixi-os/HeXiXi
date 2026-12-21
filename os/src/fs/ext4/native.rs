@@ -184,10 +184,11 @@ impl Ext4Storage {
         });
         if !self.readonly {
             let write_backing = Arc::clone(self);
-            let write_meta = disk_inode;
+            let write_meta = Arc::clone(&disk_inode);
+            let write_live = Arc::clone(&live_size);
             cache = cache.with_flusher(move |page_idx, buf| {
                 let start = page_idx * PAGE_SIZE as u64;
-                let file_size = live_size.load(Ordering::Acquire);
+                let file_size = write_live.load(Ordering::Acquire);
                 let count = file_size.saturating_sub(start).min(PAGE_SIZE as u64) as usize;
                 if count > 0 {
                     let updated = write_backing.write_file_range(ino, start, &buf[..count])?;
@@ -195,8 +196,31 @@ impl Ext4Storage {
                 }
                 Ok(())
             });
+            let batch_backing = Arc::clone(self);
+            let batch_meta = Arc::clone(&disk_inode);
+            cache = cache.with_batch_flusher(move |page_indices, data| {
+                let file_size = live_size.load(Ordering::Acquire);
+                let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(page_indices.len());
+                for (slot, &page_idx) in page_indices.iter().enumerate() {
+                    let start = page_idx * PAGE_SIZE as u64;
+                    let count = file_size.saturating_sub(start).min(PAGE_SIZE as u64) as usize;
+                    if count > 0 {
+                        let begin = slot * PAGE_SIZE;
+                        writes.push((start, &data[begin..begin + count]));
+                    }
+                }
+                if !writes.is_empty() {
+                    let updated = batch_backing.write_file_pages_batch_locked(ino, &writes)?;
+                    *batch_meta.lock() = updated;
+                }
+                Ok(())
+            });
+        }
+        if !self.readonly {
+            cache = cache.with_txn_offload(super::txn::cache_ops(self));
         }
         let arc = Arc::new(cache);
+        arc.bind_self(&arc);
         if !self.readonly {
             page_cache::register_inode_cache(&arc);
         }
@@ -493,6 +517,16 @@ impl Inode for Ext4Inode {
     fn truncate(&self, new_size: usize) -> SysResult<()> {
         self.storage.check_writable()?;
         let new_size_u64 = new_size as u64;
+        let old_live_size = self.live_size.load(Ordering::Acquire);
+        let old_inode = self.inode.lock().clone();
+        // Publish the new in-memory size before releasing/re-dirtying the tail
+        // cache page. The background eviction worker may run a FlushRange/
+        // EvictPages job concurrently with our truncate_inode job (all serialized
+        // on the Ext4 worker but in a different queue slot); if it reads the old
+        // live_size it writes an inode with the old size after our truncate job
+        // and rolls the truncate back on the next fsync.
+        self.live_size.store(new_size_u64, Ordering::Release);
+        self.inode.lock().size = new_size_u64;
         if let Some(cache) = &self.cache {
             // Flush any dirty pages before the new EOF first
             let keep_pages = (new_size_u64 + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
@@ -511,7 +545,14 @@ impl Inode for Ext4Inode {
                 }
             }
         }
-        let updated = self.storage.truncate_inode(self.ino, new_size_u64)?;
+        let updated = match self.storage.truncate_inode(self.ino, new_size_u64) {
+            Ok(updated) => updated,
+            Err(err) => {
+                self.live_size.store(old_live_size, Ordering::Release);
+                *self.inode.lock() = old_inode;
+                return Err(err);
+            }
+        };
         self.live_size.store(updated.size, Ordering::Release);
         *self.inode.lock() = updated;
         #[cfg(target_os = "none")]

@@ -530,11 +530,9 @@ impl VirtIOBlock {
         });
     }
 
-    /// The caller must keep the directly mapped buffer valid and exclusively
-    /// borrowed (for reads) until this function returns.
-    unsafe fn submit_and_wait(&self, sector: usize, data: DmaData, class: IoClass) -> SysResult<()> {
-        #[cfg(target_os = "none")]
-        let start = crate::arch::read_ticks();
+    /// Submit one request and return without waiting for completion. The
+    /// caller must keep the directly mapped buffer valid until wait_request.
+    unsafe fn submit_request(&self, sector: usize, data: DmaData, class: IoClass) -> Arc<Request> {
         let request = Arc::new(Request {
             req: UnsafeCell::new(BlkReq::default()),
             resp: UnsafeCell::new(BlkResp::default()),
@@ -580,6 +578,19 @@ impl VirtIOBlock {
                 }
                 pump_locked(&mut queue);
             }
+            if enqueued {
+                return request;
+            }
+        }
+    }
+
+    fn wait_request(&self, request: &Arc<Request>) -> SysResult<()> {
+        loop {
+            let generation = self.progress.load(Ordering::Acquire);
+            {
+                let mut queue = self.queue.lock();
+                pump_locked(&mut queue);
+            }
             if request.result.lock().is_some() {
                 break;
             }
@@ -587,14 +598,27 @@ impl VirtIOBlock {
             if request.result.lock().is_some() {
                 break;
             }
+            if generation == self.progress.load(Ordering::Acquire) {
+                self.wait_for_progress(generation);
+            }
         }
         let result = request.result.lock().take().unwrap();
+        result.map_err(block_errno)
+    }
+
+    /// The caller must keep the directly mapped buffer valid and exclusively
+    /// borrowed (for reads) until this function returns.
+    unsafe fn submit_and_wait(&self, sector: usize, data: DmaData, class: IoClass) -> SysResult<()> {
+        #[cfg(target_os = "none")]
+        let start = crate::arch::read_ticks();
+        let request = self.submit_request(sector, data, class);
+        let result = self.wait_request(&request);
         #[cfg(target_os = "none")]
         crate::fs::latency::record(
             crate::fs::latency::WaitKind::BlockQueue,
             crate::arch::read_ticks().saturating_sub(start),
         );
-        result.map_err(block_errno)
+        result
     }
 
     /// Submit a FLUSH as an ordered virtqueue request.  Unlike the old
@@ -729,6 +753,62 @@ impl BlockDevice for VirtIOBlock {
             offset += len;
         }
         Ok(())
+    }
+
+    fn write_blocks_batch(&self, requests: &[(u64, &[u8])]) -> SysResult<()> {
+        if self.readonly {
+            return Err(Errno::EROFS);
+        }
+        if requests.len() <= 1 {
+            for &(start_block, buf) in requests {
+                self.write_blocks(start_block, buf)?;
+            }
+            return Ok(());
+        }
+        let class = qos::current_io_class();
+        let max_bytes = qos::max_request_bytes(class);
+        let can_batch = requests.iter().all(|&(start_block, buf)| {
+            buf.len() <= max_bytes
+                && validate_block_range(start_block, buf.len(), SECTOR_SIZE, self.capacity).is_ok()
+                && direct_dma_address(NonNull::from(buf)).is_some()
+        });
+        if !can_batch {
+            for &(start_block, buf) in requests {
+                self.write_blocks(start_block, buf)?;
+            }
+            return Ok(());
+        }
+        let mut inflight = Vec::with_capacity(requests.len());
+        for &(start_block, buf) in requests {
+            #[cfg(target_os = "none")]
+            let start = crate::arch::read_ticks();
+            let request = unsafe {
+                self.submit_request(
+                    start_block as usize,
+                    DmaData::Write(NonNull::from(buf)),
+                    class,
+                )
+            };
+            inflight.push((request, start));
+        }
+        let mut first_err = None;
+        for (request, start) in inflight {
+            let result = self.wait_request(&request);
+            #[cfg(target_os = "none")]
+            crate::fs::latency::record(
+                crate::fs::latency::WaitKind::BlockQueue,
+                crate::arch::read_ticks().saturating_sub(start),
+            );
+            if let Err(err) = result {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn flush(&self) -> SysResult<()> {

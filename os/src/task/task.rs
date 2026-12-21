@@ -36,6 +36,10 @@ pub struct TaskControlBlock {
     /// Temporary block-I/O class override while a kernel worker executes a job
     /// captured at submission. 0 = derive from `sched`; 1/2/3 = B/N/C.
     pub(crate) io_class_override: AtomicU8,
+    /// True only while this task is the EXT4 transaction worker executing a
+    /// job.  Used to let nested page-cache flushers write directly instead of
+    /// submitting a child job to the same single owner queue.
+    pub(crate) txn_job_active: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
     pub(super) ready_affinity: AtomicUsize,
     // Lockdep level 3: the task's replaceable binding, not its scheduler state.
@@ -281,6 +285,7 @@ impl TaskControlBlock {
             kernel_thread: true,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             io_class_override: AtomicU8::new(0),
+            txn_job_active: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(None, 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
@@ -378,6 +383,7 @@ impl TaskControlBlock {
             kernel_thread: false,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             io_class_override: AtomicU8::new(0),
+            txn_job_active: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {

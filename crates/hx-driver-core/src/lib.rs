@@ -64,6 +64,16 @@ pub trait BlockDevice: Send + Sync {
     /// Writes `buf.len() / self.block_size()` contiguous blocks starting at `start_block`.
     fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()>;
 
+    /// Writes a bounded batch of independent block ranges.  The default is the
+    /// old sequential implementation; devices with a virtqueue ring may
+    /// override it to keep multiple write requests in flight at once.
+    fn write_blocks_batch(&self, requests: &[(u64, &[u8])]) -> SysResult<()> {
+        for &(start_block, buf) in requests {
+            self.write_blocks(start_block, buf)?;
+        }
+        Ok(())
+    }
+
     /// Flushes volatile write caches to persistent storage.
     fn flush(&self) -> SysResult<()> {
         Ok(())

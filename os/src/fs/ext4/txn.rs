@@ -10,6 +10,7 @@
 //! submitters whenever it removes a job.
 
 use super::Ext4Storage;
+use super::super::page_cache::{self, CacheTxnOps, InodePageCache};
 use crate::fs::qos::IoClass;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -39,6 +40,7 @@ pub(crate) enum JobValue {
     Links(u16),
     Unlink { ino: u32, links: u16, is_dir: bool },
     Rename(Option<(u32, u16, bool)>),
+    Count(usize),
     Unit,
 }
 
@@ -172,6 +174,24 @@ pub(crate) enum JobKind {
         ino: u32,
         is_dir: bool,
     },
+    /// Ext4 page-cache flush/evict/truncate operations.  These run on the
+    /// single transaction owner; the caller only submits and waits, and no
+    /// inode writeback reservation is held across their block I/O.
+    FlushRange {
+        cache: Weak<InodePageCache>,
+        start: u64,
+        end: u64,
+    },
+    EvictPages {
+        cache: Weak<InodePageCache>,
+        max_pages: usize,
+        class: Option<IoClass>,
+        foreground_priority: bool,
+    },
+    TruncatePages {
+        cache: Weak<InodePageCache>,
+        first_drop_page: u64,
+    },
     /// Ordered fsync barrier.  A global barrier (`ino == 0`, or `storage:
     /// None` for host queue tests) drains every older EXT4 job; a per-inode
     /// barrier drains only older jobs touching that inode and blocks newer
@@ -217,14 +237,17 @@ impl Ext4Storage {
         }
     }
 
-    /// Enqueue a job in this storage's bounded queue and wait for its own
-    /// result.  The caller holds no EXT4 write lock or inode lock while the
-    /// worker runs; the job owns every argument that is not Copy.
-    pub(super) fn submit_txn_job(
+    /// Enqueue a job without waiting.  Callers may pipeline several bounded
+    /// jobs (for example one-page EvictPages jobs) and then wait for each
+    /// result; the single worker still executes them one at a time.
+    pub(super) fn submit_txn_job_async(
         self: &Arc<Self>,
         kind: JobKind,
-    ) -> SysResult<JobValue> {
-        let result = self.txn.submit(crate::fs::qos::current_io_class(), kind);
+    ) -> Arc<JobResult> {
+        self.txn.submit(crate::fs::qos::current_io_class(), kind)
+    }
+
+    pub(super) fn wait_txn_job(self: &Arc<Self>, result: &Arc<JobResult>) -> SysResult<JobValue> {
         #[cfg(target_os = "none")]
         {
             if crate::task::current_task().is_none() {
@@ -244,8 +267,19 @@ impl Ext4Storage {
         }
         #[cfg(not(target_os = "none"))]
         {
-            self.txn.wait_host(&result)
+            self.txn.wait_host(result)
         }
+    }
+
+    /// Enqueue a job in this storage's bounded queue and wait for its own
+    /// result.  The caller holds no EXT4 write lock or inode lock while the
+    /// worker runs; the job owns every argument that is not Copy.
+    pub(super) fn submit_txn_job(
+        self: &Arc<Self>,
+        kind: JobKind,
+    ) -> SysResult<JobValue> {
+        let result = self.submit_txn_job_async(kind);
+        self.wait_txn_job(&result)
     }
 }
 
@@ -426,6 +460,7 @@ impl TxnQueue {
         // class and lose the class priority it had before J0.
         #[cfg(target_os = "none")]
         let previous_class = crate::fs::qos::enter_worker_io_class(job.class);
+        let job_context = enter_txn_job_context();
         let result = match &job.kind {
             JobKind::WriteRange {
                 storage,
@@ -537,6 +572,34 @@ impl TxnQueue {
                     storage.reclaim_unlinked_inode_locked_job(*ino, *is_dir)
                 })
                 .map(|_| JobValue::Unit),
+            JobKind::FlushRange { cache, start, end } => cache
+                .upgrade()
+                .map_or(Err(Errno::EIO), |cache| {
+                    cache.flush_range_inner(*start, *end, false)
+                })
+                .map(|_| JobValue::Unit),
+            JobKind::EvictPages {
+                cache,
+                max_pages,
+                class,
+                foreground_priority,
+            } => cache.upgrade().map_or(Err(Errno::EIO), |cache| {
+                Ok(JobValue::Count(cache.flush_dirty_batch_inner(
+                    *max_pages,
+                    *class,
+                    *foreground_priority,
+                    false,
+                )))
+            }),
+            JobKind::TruncatePages {
+                cache,
+                first_drop_page,
+            } => {
+                if let Some(cache) = cache.upgrade() {
+                    cache.truncate_from_inner(*first_drop_page, false);
+                }
+                Ok(JobValue::Unit)
+            }
             JobKind::Barrier { storage, .. } => {
                 #[cfg(target_os = "none")]
                 let sync_start = crate::arch::read_ticks();
@@ -554,6 +617,7 @@ impl TxnQueue {
                 sync_result.map(|_| JobValue::Unit)
             }
         };
+        leave_txn_job_context(job_context);
         #[cfg(target_os = "none")]
         crate::fs::qos::restore_worker_io_class(previous_class);
         job.result.complete(result);
@@ -667,6 +731,11 @@ fn job_touches_ino(kind: &JobKind, wanted: u32) -> bool {
         JobKind::Rename {
             old_dir, new_dir, ..
         } => *old_dir == wanted || *new_dir == wanted,
+        JobKind::FlushRange { cache, .. }
+        | JobKind::EvictPages { cache, .. }
+        | JobKind::TruncatePages { cache, .. } => cache
+            .upgrade()
+            .map_or(false, |cache| cache.inode_id_value() == wanted),
         JobKind::Barrier { storage: Some(_), ino } => *ino == wanted,
         JobKind::Barrier { storage: None, .. } => false,
     }
@@ -875,6 +944,146 @@ mod kernel {
 
 fn notify_worker() {
     kernel::notify_worker();
+}
+
+#[cfg(target_os = "none")]
+static BOOT_TXN_JOB_DEPTH: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_os = "none"))]
+static HOST_TXN_JOB_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// True only while the current execution context is inside the single Ext4
+/// transaction owner executing a job.  Flushers invoked by FlushRange/EvictPages
+/// use this to call the storage write directly instead of enqueueing a child
+/// job into the same queue (which would deadlock the single owner).
+pub(crate) fn in_txn_worker_context() -> bool {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(task) = crate::task::current_task() {
+            return task.txn_job_active.load(Ordering::Relaxed);
+        }
+        return BOOT_TXN_JOB_DEPTH.load(Ordering::Relaxed) != 0;
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        HOST_TXN_JOB_DEPTH.load(Ordering::Relaxed) != 0
+    }
+}
+
+fn enter_txn_job_context() -> Option<bool> {
+    #[cfg(target_os = "none")]
+    {
+        match crate::task::current_task() {
+            Some(task) => Some(task.txn_job_active.swap(true, Ordering::Relaxed)),
+            None => {
+                BOOT_TXN_JOB_DEPTH.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        HOST_TXN_JOB_DEPTH.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+fn leave_txn_job_context(previous: Option<bool>) {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(previous) = previous {
+            if let Some(task) = crate::task::current_task() {
+                task.txn_job_active.store(previous, Ordering::Relaxed);
+            }
+        } else {
+            BOOT_TXN_JOB_DEPTH.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = previous;
+        HOST_TXN_JOB_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Build the page-cache offload hook for one Ext4Storage instance.
+pub(super) fn cache_ops(storage: &Arc<Ext4Storage>) -> Arc<dyn CacheTxnOps> {
+    Arc::new(Ext4CacheOps {
+        storage: Arc::downgrade(storage),
+    })
+}
+
+struct Ext4CacheOps {
+    storage: Weak<Ext4Storage>,
+}
+
+impl CacheTxnOps for Ext4CacheOps {
+    fn in_worker(&self) -> bool {
+        in_txn_worker_context()
+    }
+
+    fn submit_flush_range(
+        &self,
+        cache: Weak<InodePageCache>,
+        start_page: u64,
+        end_page: u64,
+    ) -> SysResult<()> {
+        let storage = self.storage.upgrade().ok_or(Errno::EIO)?;
+        match storage.submit_txn_job(JobKind::FlushRange {
+            cache,
+            start: start_page,
+            end: end_page,
+        })? {
+            JobValue::Unit => Ok(()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn submit_evict(
+        &self,
+        cache: Weak<InodePageCache>,
+        max_pages: usize,
+        class: Option<IoClass>,
+        foreground_priority: bool,
+    ) -> usize {
+        let Some(storage) = self.storage.upgrade() else {
+            return 0;
+        };
+        // Pipeline bounded multi-page EvictPages jobs: submit the whole batch
+        // before waiting so the worker does not park/wake between jobs.  Each
+        // job writes up to EVICT_JOB_PAGES pages with one shared inode metadata
+        // write, while a Critical FlushRange can still overtake remaining jobs
+        // between dispatches (bounded head-of-line <= one small job).
+        const EVICT_JOB_PAGES: usize = 4;
+        let mut handles = Vec::new();
+        let mut remaining = max_pages;
+        while remaining > 0 {
+            let pages = remaining.min(EVICT_JOB_PAGES);
+            handles.push(storage.submit_txn_job_async(JobKind::EvictPages {
+                cache: cache.clone(),
+                max_pages: pages,
+                class,
+                foreground_priority,
+            }));
+            remaining -= pages;
+        }
+        let mut total = 0usize;
+        for handle in handles {
+            if let Ok(JobValue::Count(count)) = storage.wait_txn_job(&handle) {
+                total = total.saturating_add(count);
+            }
+        }
+        total
+    }
+
+    fn submit_truncate(&self, cache: Weak<InodePageCache>, first_drop_page: u64) {
+        let Some(storage) = self.storage.upgrade() else {
+            return;
+        };
+        let _ = storage.submit_txn_job(JobKind::TruncatePages {
+            cache,
+            first_drop_page,
+        });
+    }
 }
 
 /// Register an Ext4Storage's queue with the single kernel transaction worker.

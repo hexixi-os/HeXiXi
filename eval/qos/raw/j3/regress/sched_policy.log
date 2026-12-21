@@ -1,0 +1,9 @@
+    Finished release [optimized + debuginfo] target(s) in 0.01s
+sched-policy attr ok
+sched-policy nice share ok (nice0=267475062 nice10=25017453)
+sched-policy batch ok
+sched-policy idle share ok (normal=299872509 idle=0)
+sched-policy rt ok
+sched-policy rr ok
+sched-policy-ok
+sched-policy-ok (riscv64) /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/regress/sched_policy.qemu.log

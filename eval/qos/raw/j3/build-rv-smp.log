@@ -1,0 +1,81 @@
+make -C os env
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+(rustup target list | grep "riscv64gc-unknown-none-elf (installed)") || rustup target add riscv64gc-unknown-none-elf
+riscv64gc-unknown-none-elf (installed)
+command -v rust-objcopy >/dev/null 2>&1 || cargo install cargo-binutils --version 0.3.3
+rustup component add rust-src
+info: component rust-src is up to date
+rustup component add llvm-tools-preview
+info: component llvm-tools-preview is up to date
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+make -C os kernel-bin OSCOMP=1
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+make -C ../user oscomp-runner
+make[2]: Entering directory '/home/rc/wt/wt-fs-io-class/user'
+cargo rustc --locked --release --target-dir target --bin oscomp_runner -- -C opt-level=s -C strip=symbols
+    Finished release [optimized + debuginfo] target(s) in 0.11s
+make[2]: Leaving directory '/home/rc/wt/wt-fs-io-class/user'
+   Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
+warning: unused import: `self`
+  --> os/src/fs/ext4/txn.rs:13:32
+   |
+13 | use super::super::page_cache::{self, CacheTxnOps, InodePageCache};
+   |                                ^^^^
+   |
+   = note: `#[warn(unused_imports)]` on by default
+
+warning: function `submitted_count` is never used
+    --> os/src/fs/ext4/txn.rs:1127:15
+     |
+1127 | pub(crate) fn submitted_count() -> u64 {
+     |               ^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` on by default
+
+warning: function `completed_count` is never used
+    --> os/src/fs/ext4/txn.rs:1131:15
+     |
+1131 | pub(crate) fn completed_count() -> u64 {
+     |               ^^^^^^^^^^^^^^^
+
+warning: function `duplicate_completion_count` is never used
+    --> os/src/fs/ext4/txn.rs:1135:15
+     |
+1135 | pub(crate) fn duplicate_completion_count() -> usize {
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: associated function `completion_count` is never used
+   --> os/src/fs/ext4/txn.rs:102:19
+    |
+102 |     pub(crate) fn completion_count(&self) -> u32 {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: associated function `order` is never used
+   --> os/src/fs/ext4/txn.rs:287:19
+    |
+287 |     pub(crate) fn order(&self) -> u64 {
+    |                   ^^^^^
+
+warning: associated function `class` is never used
+   --> os/src/fs/ext4/txn.rs:291:19
+    |
+291 |     pub(crate) fn class(&self) -> IoClass {
+    |                   ^^^^^
+
+warning: associated function `result` is never used
+   --> os/src/fs/ext4/txn.rs:295:19
+    |
+295 |     pub(crate) fn result(&self) -> Arc<JobResult> {
+    |                   ^^^^^^
+
+warning: associated function `capacity` is never used
+   --> os/src/fs/ext4/txn.rs:352:19
+    |
+352 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+
+warning: `os` (bin "os") generated 9 warnings
+    Finished release [optimized + debuginfo] target(s) in 1m 56s
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+cp target/riscv64gc-unknown-none-elf/release/os.bin "/home/rc/wt/qos-eval/j0/kernel-rv-smp"
+/home/rc/wt/qos-eval/j0/kernel-rv-smp: 1732432 bytes
