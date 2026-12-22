@@ -11,6 +11,8 @@ mod groups;
 mod sched;
 mod sched_latency;
 mod processor;
+#[cfg(feature = "process_probe")]
+pub(crate) mod probe;
 mod signal;
 mod switch;
 #[allow(clippy::module_inception)]
@@ -278,6 +280,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
+    #[cfg(feature = "process_probe")]
+    probe::record("exit", task.linux_tid(), 0, wait_status as isize);
     let linux_thread = task.linux_thread.load(core::sync::atomic::Ordering::Acquire);
     let files = task.take_files_binding();
     crate::syscall::lock::clear_record_waiter(task.linux_tid());

@@ -408,6 +408,8 @@ impl Files {
     }
 
     /// The filter is only a metadata/type check; it must not acquire other locks.
+    #[cfg(feature = "process_probe")]
+    pub(super) fn occupied(&self) -> usize { self.0.lock().used }
     pub(crate) fn contains_file(&self, file: &Description) -> bool {
         self.0.lock().slots.iter().any(|slot| match slot {
             Slot::Open { file: current, .. } => Arc::ptr_eq(current, file),

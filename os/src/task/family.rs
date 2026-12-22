@@ -234,6 +234,8 @@ fn finish_claim(
     event: ChildEvent,
     commit: bool,
 ) {
+    #[cfg(feature = "process_probe")]
+    super::probe::record("wait", event.pid, event.seq, if commit { 0 } else { -14 });
     let (retired, waiters) = {
         let mut inner = parent.inner_exclusive_access();
         let Some(idx) = inner.children.iter().position(|entry| Arc::ptr_eq(&entry.process, child)) else {

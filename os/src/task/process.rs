@@ -612,6 +612,8 @@ impl ProcessControlBlock {
         let old_binding = self.replace_memory_binding(new_memory);
         super::processor::replace_current_address_space(active_cpus, new_token);
         self.cached_user_token.store(new_token, Ordering::Release);
+        #[cfg(feature = "process_probe")]
+        super::probe::record("exec", self.getpid(), 0, 0);
         let old_attachments = if Arc::strong_count(&old_binding) == 1 {
             let mut old_memory = old_binding.lock();
             core::mem::take(&mut old_memory.shm_attachments)
@@ -965,6 +967,8 @@ impl ProcessControlBlock {
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         let caller = super::current_task().unwrap();
         self.inner_exclusive_access().children.push(ChildRef::new(Arc::clone(&child), &caller));
+        #[cfg(feature = "process_probe")]
+        super::probe::record("spawn", child.getpid(), 0, 0);
         // add this thread to scheduler
         add_task(task);
         #[cfg(feature = "elf_startup_stats")]

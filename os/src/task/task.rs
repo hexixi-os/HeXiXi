@@ -30,6 +30,8 @@ pub struct TaskControlBlock {
     pub process: Weak<ProcessControlBlock>,
     pub kstack: KernelStack,
     linux_tid: IrqSpinLock<Option<PidHandle>>,
+    #[cfg(feature = "process_probe")]
+    pub(super) probe: super::probe::TaskProbe,
     pub(super) linux_thread: core::sync::atomic::AtomicBool,
     pub(super) kernel_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
@@ -295,6 +297,8 @@ impl TaskControlBlock {
             process: Arc::downgrade(&process),
             kstack,
             linux_tid: IrqSpinLock::new(None),
+            #[cfg(feature = "process_probe")]
+            probe: super::probe::TaskProbe::new(),
             linux_thread: core::sync::atomic::AtomicBool::new(false),
             kernel_thread: true,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
@@ -401,6 +405,8 @@ impl TaskControlBlock {
             process: Arc::downgrade(&process),
             kstack,
             linux_tid: IrqSpinLock::new(linux_tid),
+            #[cfg(feature = "process_probe")]
+            probe: super::probe::TaskProbe::new(),
             linux_thread: core::sync::atomic::AtomicBool::new(linux_thread),
             kernel_thread: false,
             wake_permit: core::sync::atomic::AtomicBool::new(false),

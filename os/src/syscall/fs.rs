@@ -222,10 +222,23 @@ pub fn sys_pipe(pipe: *mut usize, flags: u32) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let output = fd_pair_output(pipe as usize)?;
+    #[cfg(feature = "process_probe")]
+    {
+        if crate::task::probe::fail(crate::task::probe::PAIR) {
+            crate::task::probe::record("cancel", 0, 0, 0);
+            return Err(Errno::ENOMEM);
+        }
+        if crate::task::probe::fail(crate::task::probe::INSTALL) {
+            return Err(Errno::ENOMEM);
+        }
+    }
     let (files, limit) = current_files_and_limit();
     let pair = files.reserve_pair(limit, flags & O_CLOEXEC != 0)?;
     let (pipe_read, pipe_write) = make_pipe_with_flags(flags);
-    write_fd_pair(output, pair.install([pipe_read, pipe_write])?);
+    let installed = pair.install([pipe_read, pipe_write])?;
+    #[cfg(feature = "process_probe")]
+    for fd in installed { crate::task::probe::record("install", fd, 0, 0); }
+    write_fd_pair(output, installed);
     Ok(0)
 }
 

@@ -5,11 +5,11 @@ use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use hx_abi::{Errno, SysResult};
 
-pub(super) const STACK: usize = 1;
+pub(crate) const STACK: usize = 1;
 pub(crate) const CONTEXT: usize = 2;
-pub(super) const PUBLISH: usize = 3;
-pub(super) const PAIR: usize = 4;
-pub(super) const INSTALL: usize = 5;
+pub(crate) const PUBLISH: usize = 3;
+pub(crate) const PAIR: usize = 4;
+pub(crate) const INSTALL: usize = 5;
 
 pub(super) struct TaskProbe {
     id: usize,
@@ -54,7 +54,7 @@ static HISTORY: IrqSpinLock<History> = IrqSpinLock::new_leveled(
     "Process trace",
 );
 
-pub(super) fn record(op: &'static str, object: usize, generation: u64, result: isize) {
+pub(crate) fn record(op: &'static str, object: usize, generation: u64, result: isize) {
     let Some(task) = current_task() else { return };
     let Some(group) = task.process.upgrade() else { return };
     let event = Event {
@@ -100,7 +100,7 @@ pub(crate) fn control(op: usize, arg: usize) -> SysResult {
             .map_err(|_| Errno::EBUSY),
         1 => Ok(super::id::live_ids()),
         2 => Ok(super::id::live_stacks()),
-        3 => Ok(super::current_mm().lock().memory_set.context_count()),
+        3 => Ok(super::manager::PID2PCB.read().len()),
         4 => Ok(super::current_files().occupied()),
         5 => Ok(super::manager::PID2PCB.read().len()),
         6 => Ok(group.inner_exclusive_access().children.len()),

@@ -224,6 +224,14 @@ fn clone_task(
     exit_signal: usize,
     requested_tid: Option<usize>,
 ) -> SysResult {
+    #[cfg(feature = "process_probe")]
+    if crate::task::probe::fail(crate::task::probe::CONTEXT) {
+        return Err(Errno::ENOMEM);
+    }
+    #[cfg(feature = "process_probe")]
+    if flags & CLONE_THREAD == 0 && crate::task::probe::fail(crate::task::probe::PUBLISH) {
+        return Err(Errno::ENOMEM);
+    }
     const CLONE_FILES: usize = 0x400;
     const CLONE_SYSVSEM: usize = 0x40000;
     const GROUP: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
