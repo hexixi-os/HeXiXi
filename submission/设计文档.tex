@@ -188,9 +188,9 @@
 \setcounter{page}{1}
 
 % ---------------------------------------------------------------------------
-\section{概述与作品亮点}
+\section{概述}
 
-\subsection{项目背景与目标}
+\subsection{项目背景}
 
 \noindent\hspace*{2em}TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的，该版本提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立特色功能，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座，适配内嵌评测运行器、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
 
@@ -215,22 +215,13 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日至 22 日 & Stage 3 至 1
 \end{tabularx}
 \end{table}
 
-\subsection{核心亮点}
+\subsection{整体框架}
 
-项目的核心工作围绕一条完整的系统实现链展开，先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
 
-\begin{itemize}
-  \item \textbf{双架构宏内核工程平台。}建立五层 Workspace、无大内核锁的多核并发、\code{PostSwitch}、页缓存与按需内存、VFS/EXT4/Overlay、VirtIO、网络及双架构 HAL，使系统可构建、可运行、可开展系统实验。
-  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、LWW 页 owner、三档配额/回写与消融观测；等待分解把尾部定位到 Ext4 写锁的插队饥饿，FIFO ticket 交接修复了这一公平性缺陷。较早专用内核上完整分级未取得预期净收益，最终快照上则体现为尾延迟改善与后台吞吐下降的权衡（第 3.1、3.2 节）。
-  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径（第 3.2 节）。
-  \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过最终快照的双架构进程/内存专项与代表性跨子系统回归。
-\end{itemize}
 
-\paragraph{版本说明}本文源码位置以代码快照 \code{17731704} 为准。第 3.1 节与第 3.2 节分别给出 QoS 机制研究和 Ext4 事务重构过程中较早专用内核的结果，第 3.2 节同时给出最终快照上重跑的 RV64/LA64 全矩阵；第 4 节汇总最终快照的测试范围与边界。
+TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，将契约与算法基座、架构与同步支持、内核子系统、系统调用接口以及启动装配分开。下面从代码分层、并发与同步、内存与任务、文件与设备几个方面说明整体框架，具体机制的实现与实验在第 2 章展开。
 
-\section{总体架构与核心模块设计}
-
-\subsection{五层 Cargo Workspace}
+\subsubsection*{五层 Cargo Workspace}
 
 项目把契约、算法、架构相关代码、内核服务、装配分开，使能在宿主验证的逻辑不依赖裸机环境。分层的直接收益是，同步/调度/VFS 契约可独立测试，双架构差异集中在 HAL 和目标相关的汇编/陷入代码中，内核主体复用同一套任务、内存与文件系统逻辑。
 
@@ -285,25 +276,54 @@ crate / 目录 & 层 & 职责 \\
 \end{tabularx}
 \end{table}
 
-\subsection{并发、调度与同步设计}
+\subsubsection*{并发、调度与同步设计}
 
 系统并发与资源管理围绕三个设计主题展开，切换后的安全回收、同步原语的语义与公平性、按需资源的回滚与并发正确性。它们也是理解 QoS、Ext4 与进程移植为何相互关联的关键。
 
 \paragraph{（1）切换与回收不能在旧内核栈上完成。}去掉大内核锁后，任务一旦入队、唤醒或释放，就可能被另一 CPU 立即选中。项目以 \code{PostSwitch} 把这类动作延迟到确实切离旧内核栈之后，防止旧栈或栈上对象被提前复用。全局锁按进程树/PID $\rightarrow$ VFS $\rightarrow$ 地址空间 $\rightarrow$ PageCache $\rightarrow$ 文件/信号/凭据 $\rightarrow$ Pipe/Socket $\rightarrow$ WaitQueue/调度 $\rightarrow$ 叶子锁分层，并以 \code{LOCKDEP=1} 检查违反锁序的路径。
 
-\paragraph{（2）同步原语既决定正确性，也决定尾延迟。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区；\code{IrqSpinLock} 只用于短临界区。等待队列把睡眠与唤醒抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll/ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题（第 3.1 节）。
+\paragraph{（2）同步原语既决定正确性，也决定尾延迟。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区；\code{IrqSpinLock} 只用于短临界区。等待队列把睡眠与唤醒抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll/ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题（第 2.1 节）。
 
 \paragraph{（3）按需资源观必须与回滚/并发一起设计。}项目包含按需 ELF、fork CoW、VMA 拆分/\code{mremap}/\code{madvise}、共享零页、按叶页表回收与批量 TLB shootdown；文件侧包含五层 VFS、按需页缓存、可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS。仅正常路径跑通不够，后续进程移植把坏 ELF 的可逆准备、exec sibling 收敛、失败回滚与资源独占释放作为核心不变量。
 
-\subsection{内存、任务、文件与设备基础设计}
+\subsubsection*{内存、任务、文件与设备基础设计}
 
-\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock}/进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件/信号/凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用 Per-CPU RunQueue 与 work stealing 在双架构的多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联（第 3.1 节）。\code{WaitQueue} 既服务任务互斥/睡眠，也服务同步系统调用与异步事件。\code{PostSwitch} 使任务切换后的清理工作延迟到旧内核栈真正退出使用之后，从而支撑细粒度并发而不必恢复全局大锁。
+\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock}/进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件/信号/凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用 Per-CPU RunQueue 与 work stealing 在双架构的多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联（第 2.1 节）。\code{WaitQueue} 既服务任务互斥/睡眠，也服务同步系统调用与异步事件。\code{PostSwitch} 使任务切换后的清理工作延迟到旧内核栈真正退出使用之后，从而支撑细粒度并发而不必恢复全局大锁。
 
 \paragraph{内存管理。}物理页由二元伙伴/页帧分配器和每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea}/VMA 区分文件页、匿名页与镜像栈，页表与驻留页/页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、CoW 和错误地址拒绝；批量解除映射可回收空页表并基于活跃 CPU 位图进行定向或批量 TLB shootdown。按需 ELF、写时复制、共享零页（可选构建特性）与 \code{mlock}/\code{mlockall} 等机制都建立在这套对象模型上，进程生命周期移植进一步让其共享与独占绑定可控。
 
 \paragraph{文件系统、页缓存与设备。}VFS 将 \code{Dentry}/\code{Inode}/\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，Ext4、tmpfs、procfs、devfs 等实现具体文件系统；页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU/Adaptive 策略，支持并发 single-flight 装载、脏页版本/owner 管理与按类回写。块层通过 \code{hx-driver-core} 的 \code{BlockDevice} 契约对接 VirtIO；本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。网络侧基于 \code{smoltcp} 提供 IPv4 TCP/UDP、Unix 域套接字，以及 poll/ppoll 和水平/边沿触发 epoll；网卡中断与轮询状态统一到驱动抽象。
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断、EIOINTC 分发中断，内核以相同的任务、内存与 VFS 主体运行。两个架构只在页表编码、特权级上下文、陷入保存/恢复、时钟与中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的 \code{make} 构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
+
+\subsection{核心亮点}
+
+项目的核心工作围绕一条完整的系统实现链展开，先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
+
+\begin{itemize}
+  \item \textbf{双架构宏内核工程平台。}建立五层 Workspace、无大内核锁的多核并发、\code{PostSwitch}、页缓存与按需内存、VFS/EXT4/Overlay、VirtIO、网络及双架构 HAL，使系统可构建、可运行、可开展系统实验。
+  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、LWW 页 owner、三档配额/回写与消融观测；等待分解把尾部定位到 Ext4 写锁的插队饥饿，FIFO ticket 交接修复了这一公平性缺陷。较早专用内核上完整分级未取得预期净收益，最终快照上则体现为尾延迟改善与后台吞吐下降的权衡（第 2.1、2.2 节）。
+  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径（第 2.2 节）。
+  \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过最终快照的双架构进程/内存专项与代表性跨子系统回归。
+\end{itemize}
+
+\paragraph{版本说明}本文源码位置以代码快照 \code{17731704} 为准。第 2.1 节与第 2.2 节分别给出 QoS 机制研究和 Ext4 事务重构过程中较早专用内核的结果，第 2.2 节同时给出最终快照上重跑的 RV64/LA64 全矩阵；第 3 节汇总最终快照的测试范围与边界。
+\subsection{团队分工}
+
+团队由李子轩、陈怀宇、冯佳豪组成，在指导教师刘真、杨浩的指导下分工协作。根据仓库提交记录，各成员的主要工作如下。
+
+\paragraph{李子轩。}前期主要负责 Linux 用户态兼容和官方盘适配，完成只读 Ext4 驱动、系统调用补齐、线程创建与 futex 基础、信号投递及基础评测脚本，并整理阶段测试结果与文档。
+
+\paragraph{陈怀宇。}负责官方盘测试链与工具脚本，修复 Ext4 多块组和稀疏文件读取问题，在进程语义方向主要完成调用方上下文 fork、共享地址空间、vfork 完成协议、exec 收敛、SIGCHLD 自动回收、凭据快照、陷入槽位和进程诊断等工作。
+
+\paragraph{冯佳豪。}负责内核总体集成与双架构底座，完成五层 Workspace 重构、无大内核锁 SMP、LoongArch64 支持、页缓存与可写 Ext4、VFS、调度及内存管理等模块，并持续维护构建、回归和设计文档。
+
+后期的 QoS 机制研究、Ext4 事务重构、最终矩阵测量和报告整理由全队协作完成。
+\subsection{参考与改进}
+
+本作品以 rCore-Tutorial-v3 教学内核为基础，沿用其教学结构、部分驱动、文件系统与 ABI 入口，仓库保留上游历史与 GPL-3.0 许可证\cite{rcore}。多架构与模块化设计参考了 ArceOS 等公开项目的思路\cite{arceos}，系统依赖 Rust 生态的 smoltcp 和伙伴分配器等公开组件。VirtIO 驱动基于 virtio-drivers 0.7.0 的 MIT 许可实现进行本地修改，保留原版权和许可证；Linux 系统调用手册与内核文档用于对齐系统调用、fsync 与 EXT4 语义\cite{linuxman,ext4doc,virtio}。
+
+在上述基础上，本项目把内核整理为五层 Cargo Workspace，补齐 RISC-V64 与 LoongArch64 双架构、SMP 并发、页缓存与可写 Ext4，并进一步构建跨层 I/O 延迟分级、FIFO 锁公平性修复、Ext4 事务 worker 与 ProcessMemory 上的进程生命周期移植，配套消融、故障注入、自动化回归和证据归档。通用机制本身不作首创声明，本文的增量集中在这些机制的针对性改造与工程整合。
 
 % ---------------------------------------------------------------------------
 \section{关键机制设计与实现}
@@ -361,7 +381,7 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
 
 \paragraph{消融是为了排除全部开关一起开所以有效的叙事。}三个主消融位分别关闭 CPU 调度提示、块层类机制、脏页分类/回写与 \code{fsync} 优先；另有独立 bit3 用于 H4 同 inode 前台优先实验。每位只切断对应层的作用，保留其他层与必要的全局上限，从 A0（全关）、A4（去脏页层）到 A1（全开）形成可比较部署形态。实验页缓存采样可独立开关，用于检查观测自身的开销。
 
-\paragraph{实验设置与评价口径。}以下为较早 QoS 专用内核的结果，最终快照复跑见第 3.2 节。除特别说明外，实验在 RV64 QEMU 上进行（SMP=2、256 MiB 内存），VirtIO 磁盘写限速 2 MiB/s。负载为一个 Critical 线程（普通分时策略与负延迟偏好值）约每 20 ms 向独立小文件写 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 后台文件。每轮预热 1500 ms 后测量 5000 ms；正式矩阵中 A0/A4/A1 各 10 轮交错。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子的 pooled bootstrap（2000 次），p999 仅在 $n\ge1000$ 时报告。限速用于放大回写与锁竞争，结论受此设置约束。
+\paragraph{实验设置与评价口径。}以下为较早 QoS 专用内核的结果，最终快照复跑见第 2.2 节。除特别说明外，实验在 RV64 QEMU 上进行（SMP=2、256 MiB 内存），VirtIO 磁盘写限速 2 MiB/s。负载为一个 Critical 线程（普通分时策略与负延迟偏好值）约每 20 ms 向独立小文件写 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 后台文件。每轮预热 1500 ms 后测量 5000 ms；正式矩阵中 A0/A4/A1 各 10 轮交错。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子的 pooled bootstrap（2000 次），p999 仅在 $n\ge1000$ 时报告。限速用于放大回写与锁竞争，结论受此设置约束。
 
 \paragraph{从尾延迟到锁公平性，FIFO SleepMutex。}
 
@@ -413,7 +433,7 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
   \item \textbf{平台与开销边界。}LA64 3 轮 pilot 的方向与 RV64 负结果一致（A1 p50 16.76 ms，差于 A0 9.20 ms）；这是有限样本的趋势，不是正式双架构等效结论。观测开关小样本对照 p50 +9.1\%、p99 +2.0\%、吞吐 $-6.5\%$，因此不称低开销。A5 \code{ioprio} 因内核未实现而对 QEMU 返回 ENOSYS，未做等价对照。
 \end{itemize}
 
-\paragraph{阶段认识与后续设计。}早期 QoS 专用内核上的完整 A1 相对 A0/A4 没有取得尾延迟收益，后台代价也更大；但等待分解成功把问题定位到 Ext4 写锁竞争、同步回退和回写预约耦合，直接促成 FIFO 修复与 J0 至 J4 事务 worker 重构。该阶段结果解释了为什么需要重构，不是最终系统的性能结论；重构后在最终快照上的复跑见第 3.2 节。
+\paragraph{阶段认识与后续设计。}早期 QoS 专用内核上的完整 A1 相对 A0/A4 没有取得尾延迟收益，后台代价也更大；但等待分解成功把问题定位到 Ext4 写锁竞争、同步回退和回写预约耦合，直接促成 FIFO 修复与 J0 至 J4 事务 worker 重构。该阶段结果解释了为什么需要重构，不是最终系统的性能结论；重构后在最终快照上的复跑见第 2.2 节。
 
 % ---------------------------------------------------------------------------
 \subsection{Ext4 事务 worker，从持久性缺陷到 J0 至 J4}
@@ -471,7 +491,7 @@ const MAX_CRITICAL_STREAK: u8 = 4;
 
 \paragraph{验证结果，耐久性、性能与代价}
 
-\paragraph{验证设置与证据口径。}以下结果属于较早的 J3/J4 专用内核，不是最终集成快照；性能对照的同时间基线是 \code{wp3}。功能验证包括事务队列、调度、同步等宿主测试与所列 RV64、LA64 专项回归；耐久性侧用宿主侧易失写缓存故障注入模拟写已 ACK 但未下盘，在 QEMU 中先执行单文件顺序 \code{append+fsync} 的较弱模型，再执行覆盖原位覆盖、同 inode 同页交错 \code{fsync}、截断/增长、\code{tmp+rename} 及目录 \code{fsync} 的较强模型。每次注入后强制结束并重启，校验所有已 ACK 记录，再用 e2fsck 强制修复检查确认文件系统干净。性能矩阵使用 RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s、5 轮/组交错；A0/A4/A1 同第 3.1 节，后表在同一 A1 配置下比较专用内核与 \code{wp3}。这些是软件故障注入与 QEMU 结果，不是物理掉电、介质损坏或真机证明；LA64 仅完成所列功能与压力回归，没有对应性能矩阵。
+\paragraph{验证设置与证据口径。}以下结果属于较早的 J3/J4 专用内核，不是最终集成快照；性能对照的同时间基线是 \code{wp3}。功能验证包括事务队列、调度、同步等宿主测试与所列 RV64、LA64 专项回归；耐久性侧用宿主侧易失写缓存故障注入模拟写已 ACK 但未下盘，在 QEMU 中先执行单文件顺序 \code{append+fsync} 的较弱模型，再执行覆盖原位覆盖、同 inode 同页交错 \code{fsync}、截断/增长、\code{tmp+rename} 及目录 \code{fsync} 的较强模型。每次注入后强制结束并重启，校验所有已 ACK 记录，再用 e2fsck 强制修复检查确认文件系统干净。性能矩阵使用 RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s、5 轮/组交错；A0/A4/A1 同第 2.1 节，后表在同一 A1 配置下比较专用内核与 \code{wp3}。这些是软件故障注入与 QEMU 结果，不是物理掉电、介质损坏或真机证明；LA64 仅完成所列功能与压力回归，没有对应性能矩阵。
 
 \begin{table}[H]
 \centering
@@ -513,7 +533,7 @@ J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 
 \paragraph{最终集成快照的复跑，尾延迟改善与吞吐代价并存}
 
-\paragraph{复跑设置与证据口径。}被评内核是包含 J0 至 J4 与全部进程改动、源码快照为 \code{17731704} 的当前内核；本轮只重新测量与归档，不改内核功能，结果归档于提交 \code{222659cb}。分组含义同第 3.1 节，两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上 A0/A4/A1 各 5 轮交错，LA64 上各 3 轮 pilot。负载与测量窗口和该节正式矩阵相同，Critical 约每 20 ms 写入 256 B 并 \code{fsync}，Background 以批处理调度策略覆盖写 72 MiB 文件，预热 1500 ms 后测量 5000 ms。分位数由各轮合并后的原始样本按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。旧 \code{wp3} 作为同时间基线交错复跑；这里不是复用较早专用内核的数字。RV64 三组各 5 轮均成功；导出一轮 A1 曾在 110 s 超时，保留失败日志后以 180 s 重跑成功，解析只用成功轮。LA64 三组各 3 轮，每组样本量不足 1000，故不报告 p999、不作正式等效结论。
+\paragraph{复跑设置与证据口径。}被评内核是包含 J0 至 J4 与全部进程改动、源码快照为 \code{17731704} 的当前内核；本轮只重新测量与归档，不改内核功能，结果归档于提交 \code{222659cb}。分组含义同第 2.1 节，两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上 A0/A4/A1 各 5 轮交错，LA64 上各 3 轮 pilot。负载与测量窗口和该节正式矩阵相同，Critical 约每 20 ms 写入 256 B 并 \code{fsync}，Background 以批处理调度策略覆盖写 72 MiB 文件，预热 1500 ms 后测量 5000 ms。分位数由各轮合并后的原始样本按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。旧 \code{wp3} 作为同时间基线交错复跑；这里不是复用较早专用内核的数字。RV64 三组各 5 轮均成功；导出一轮 A1 曾在 110 s 超时，保留失败日志后以 180 s 重跑成功，解析只用成功轮。LA64 三组各 3 轮，每组样本量不足 1000，故不报告 p999、不作正式等效结论。
 
 \begin{table}[H]
 \centering
@@ -534,7 +554,7 @@ A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 
 \end{tabular}
 \end{table}
 
-这张表是全文最重要的更新。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。也就是说，在最终集成实现上，尾延迟目标出现了\textbf{有条件的正向结果}，不再是第 3.1 节早期 QoS 专项内核上A1 三项均差于基线的形态。
+这张表是全文最重要的更新。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。也就是说，在最终集成实现上，尾延迟目标出现了\textbf{有条件的正向结果}，不再是第 2.1 节早期 QoS 专项内核上A1 三项均差于基线的形态。
 
 \textbf{但是收益有明确代价。}A1 后台吞吐 4.61 MiB/s，比 A0/A4 的 13.84/13.83 低约 $66.7\%$；A1 的后台脏页限流次数均值约 448 次/轮，A0/A4 为 0。其回写页以 Background 限额内的 1886/130/301（B/N/C）为主，而 A0/A4 的脏页预算更宽。这个差别正是被研究的策略，严格按类配额限制后台脏页以保护 Critical 尾延迟，因而损失后台写吞吐。A1 的后台最长无进展反而更短（87.5 ms），说明吞吐低不等于后台被饿死；二者必须分开报告。结论只能是尾延迟改善与吞吐权衡并存，不能写成免费加速或综合净收益。
 
@@ -720,6 +740,7 @@ TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可�
 \setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}\setlength{\parskip}{0pt}
 \addcontentsline{toc}{section}{参考资料}
 \bibitem{rcore} rCore OS Team. \emph{rCore-Tutorial-v3，基于 Rust 的 RISC-V 操作系统教程与内核}. \url{https://github.com/rcore-os/rCore-Tutorial-v3}.
+\bibitem{arceos} rCore OS Team. \emph{ArceOS: 组件化操作系统开源项目}. \url{https://github.com/rcore-os/arceos}.
 \bibitem{linuxman} Linux man-pages project. \emph{Linux Programmer's Manual}，包含 \code{clone(2)}, \code{execve(2)}, \code{fsync(2)}, \code{mmap(2)} 等条目. \url{https://www.kernel.org/doc/man-pages/}.
 \bibitem{ext4doc} Linux Kernel Documentation. \emph{ext4 Data Structures and Algorithms}. \url{https://www.kernel.org/doc/html/latest/filesystems/ext4/}.
 \bibitem{virtio} OASIS. \emph{Virtual I/O Device (VIRTIO) Version 1.2 Specification}, 2022. \url{https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html}.
