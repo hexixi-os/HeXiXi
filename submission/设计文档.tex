@@ -140,9 +140,9 @@
 \addcontentsline{toc}{section}{摘要}
 
 \begingroup
-\small
-\setstretch{1.08}
-\setlength{\parskip}{0.22em}
+\normalsize
+\setstretch{1.14}
+\setlength{\parskip}{0.28em}
 TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。名称中 Twin 表示双架构设计，Tail 表示对延迟敏感 I/O 的低尾延迟优化。系统采用五层 Cargo Workspace，将契约/算法基座、架构与同步层、内核子系统、系统调用接口和装配入口解耦，以无大内核锁的 SMP 并发、按需内存与页缓存、VFS、VirtIO、双架构 HAL 支持系统运行。
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable} 为并发基座，通过 \code{PostSwitch} 延迟回收避免跨核内核栈竞态；\code{ProcessMemory} 以 VMA、驻留页和页表分离组织地址空间，支持按需 ELF、CoW、文件/匿名映射和按叶页表回收。文件系统提供五层 VFS、页缓存、可写 EXT4、Overlay、tmpfs 与 EasyFS，设备侧统一 VirtIO 与中断处理。
@@ -154,7 +154,7 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 \noindent\textbf{关键词：}宏内核；RISC-V64；LoongArch64；I/O 延迟分级；Ext4；事务处理；进程管理；操作系统设计
 \endgroup
 
-\vfill
+\vspace{0.8em}
 \begin{table}[H]
 \centering
 \caption{系统主要模块完成情况}
