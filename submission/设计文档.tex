@@ -212,29 +212,7 @@
 
 \paragraph{进程语义不足。}基线覆盖基本任务管理、内存隔离和系统调用，但没有完整实现 Linux 的进程生命周期与异常语义，例如从调用线程上下文 fork、共享地址空间、vfork 完成、阻塞 sibling 的 exec 收敛、SIGCHLD 自动回收以及统一凭据。
 
-\paragraph{验证与观测不足。}基线缺少面向双架构的性能消融、易失写缓存故障注入和可复跑的证据归档，难以区分功能完成、性能收益与失效边界。针对上述不足，本文的主要贡献与对应章节如表~\ref{tab:gaps}所示。
-
-\begin{table}[htbp]
-\centering
-\caption{rCore-Tutorial-v3 的主要不足、TwinTail OS 的主要贡献与对应章节}
-\label{tab:gaps}
-\smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.15cm}|Y|>{\centering\arraybackslash}p{1.15cm}|}
-\hline
-基线的主要不足 & 本项目的主要贡献 & 章节 \\
-\hline
-以 RISC-V 单架构教学内核为主，多核并发与跨架构支持有限 & 五层 Cargo Workspace、RV64 与 LA64 双架构、无大内核锁 SMP、页缓存、VFS 与可写 Ext4 基础 & 1.2 \\
-\hline
-缺少面向尾延迟的 I/O 管理、消融观测与公平性分析 & 线程级 I/O 分类、LWW 脏页 owner、三档配额与回写、等待分解与消融、FIFO ticket SleepMutex & 2.1 \\
-\hline
-教学文件系统不覆盖真实 fsync 与 FLUSH 的持久性语义 & Ext4 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配 & 2.2 \\
-\hline
-Linux 进程生命周期与双架构陷阱上下文不完整 & caller-context fork、共享地址空间、vfork、exec 收敛、SIGCHLD 自动回收、统一凭据、LA64 trap slot & 2.3 \\
-\hline
-缺少双架构回归、故障注入与可复跑的证据体系 & 内嵌评测运行器、宿主与 QEMU 回归、易失写缓存故障注入、消融矩阵与证据归档 & 3、4 \\
-\hline
-\end{tabularx}
-\end{table}
+\paragraph{验证与观测不足。}基线缺少面向双架构的性能消融、易失写缓存故障注入和可复跑的证据归档，难以区分功能完成、性能收益与失效边界。针对上述不足，本文的主要贡献形成相应的工作链。五层 Workspace、双架构、无大内核锁 SMP 与可写 Ext4 基础见第 1.2 节；I/O 延迟分级、消融与 FIFO 锁公平性见第 2.1 节；Ext4 事务 worker 见第 2.2 节；ProcessMemory 上的进程生命周期移植见第 2.3 节；双架构回归、故障注入与消融矩阵见第 3 章和第 4 章。
 
 \subsection{整体框架}
 
@@ -313,6 +291,7 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
 \begin{table}[ht]
 \centering
 \caption{Workspace 主要 crate 与职责}
+\label{tab:crates}
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{2.65cm}|Y|}
 \hline
@@ -339,7 +318,7 @@ crate / 目录 & 所属层次 & 职责 \\
 \end{tabularx}
 \end{table}
 
-表 3 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图 1 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表 3 中。
+表~\ref{tab:crates} 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图~\ref{fig:layers} 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表~\ref{tab:crates} 中。
 
 \subsubsection*{并发、调度与同步设计}
 
