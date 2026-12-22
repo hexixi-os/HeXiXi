@@ -1,10 +1,10 @@
 //! One completion per CLONE_VFORK creation, independent of PID and Mm lifetime.
-use crate::sync::{park_until_termination, register_event, HxWaitQueue, PollEvents, WaitToken};
+use crate::sync::{park_vfork, register_event, HxWaitQueue, PollEvents, WaitToken};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use hx_abi::SysResult;
 
-pub(crate) struct VforkCompletion {
+pub struct VforkCompletion {
     done: AtomicBool,
     waiters: HxWaitQueue,
 }
@@ -45,7 +45,7 @@ impl VforkWait {
         // Register before checking the latch. A racing completion either sets
         // the latch first or provides a wake permit before/after park.
         while !completion.done.load(Ordering::Acquire) {
-            park_until_termination(token)?;
+            park_vfork(token)?;
             token = register_event(&completion.waiters);
         }
         Ok(())

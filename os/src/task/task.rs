@@ -207,6 +207,7 @@ pub struct TaskControlBlockInner {
     /// Parked because the CBS budget was exhausted; waiting for replenishment.
     pub(crate) dl_throttled: bool,
     pub(crate) pending_wakeup: bool,
+    pub(super) vfork_completion: Option<alloc::sync::Arc<super::VforkCompletion>>,
     pub(crate) wait_interruptible: bool,
     pub(crate) wait_tokens: Vec<hx_sync::WaitToken>,
     pub exit_code: Option<i32>,
@@ -327,6 +328,7 @@ impl TaskControlBlock {
                     dl_initialized: false,
                     dl_throttled: false,
                     pending_wakeup: false,
+                    vfork_completion: None,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
                     exit_code: None,
@@ -426,6 +428,7 @@ impl TaskControlBlock {
                     dl_initialized: false,
                     dl_throttled: false,
                     pending_wakeup: false,
+                    vfork_completion: None,
                     wait_interruptible: false,
                     wait_tokens: Vec::new(),
                     exit_code: None,

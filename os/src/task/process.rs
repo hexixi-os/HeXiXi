@@ -726,7 +726,15 @@ impl ProcessControlBlock {
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
-        *task.inner_exclusive_access().get_trap_cx() = trap_cx;
+        {
+            let mut task_inner = task.inner_exclusive_access();
+            *task_inner.get_trap_cx() = trap_cx;
+            let vfork_completion = task_inner.vfork_completion.take();
+            drop(task_inner);
+            if let Some(completion) = vfork_completion {
+                completion.complete();
+            }
+        }
         if promoted {
             task.promote_to_leader();
         }
@@ -744,6 +752,7 @@ impl ProcessControlBlock {
         share_files: bool,
         share_fs: bool,
         share_mm: bool,
+        vfork_completion: Option<Arc<crate::task::VforkCompletion>>,
         set_child_tid: Option<usize>,
         clear_child_tid: Option<usize>,
         pid: Option<PidHandle>,
@@ -880,6 +889,7 @@ impl ProcessControlBlock {
         task_inner.sched = sched;
         crate::task::apply_sched_change(&mut task_inner, &sched);
         task_inner.set_child_tid = set_child_tid;
+        task_inner.vfork_completion = vfork_completion;
         task_inner.clear_child_tid = clear_child_tid.unwrap_or(0);
         let trap_cx = task_inner.get_trap_cx();
         *trap_cx = parent_cx;

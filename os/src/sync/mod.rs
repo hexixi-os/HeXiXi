@@ -52,7 +52,30 @@ pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>
             Err(Errno::ETIMEDOUT)
         };
     }
-    park_with_tokens(tokens, deadline_ns.map(|ns| ns as u64), true)
+    park_with_tokens_mode(tokens, deadline_ns.map(|ns| ns as u64), ParkMode::Interruptible)
+}
+
+/// Park until a wait token is consumed or the task/group is terminated.
+/// Ordinary (non-fatal) signals stay pending and do not abort the wait.
+pub(crate) fn park_until_termination(token: WaitToken) -> SysResult<()> {
+    park_with_tokens_mode(alloc::vec![token], None, ParkMode::Uninterruptible)
+}
+
+pub(crate) fn park_vfork(token: WaitToken) -> SysResult<()> {
+    park_with_tokens_mode(alloc::vec![token], None, ParkMode::Vfork)
+}
+
+#[derive(Clone, Copy)]
+enum ParkMode { Uninterruptible, Interruptible, Vfork }
+impl ParkMode {
+    fn wake_interruptible(self) -> bool { !matches!(self, Self::Uninterruptible) }
+    fn interrupted(self) -> bool {
+        match self {
+            Self::Uninterruptible => false,
+            Self::Interruptible => kernel_check_interrupted(),
+            Self::Vfork => crate::syscall::signal::vfork_wait_cancelled(),
+        }
+    }
 }
 
 pub(crate) fn park_until_timer(deadline_ns: usize, interruptible: bool) -> SysResult<()> {
@@ -60,7 +83,8 @@ pub(crate) fn park_until_timer(deadline_ns: usize, interruptible: bool) -> SysRe
         .unwrap()
         .wake_permit
         .store(false, Ordering::SeqCst);
-    park_with_tokens(Vec::new(), Some(deadline_ns as u64), interruptible)
+    park_with_tokens_mode(Vec::new(), Some(deadline_ns as u64),
+        if interruptible { ParkMode::Interruptible } else { ParkMode::Uninterruptible })
 }
 
 fn kernel_park_current(
@@ -69,13 +93,14 @@ fn kernel_park_current(
     token: WaitToken,
 ) -> SysResult<()> {
     let deadline = timeout_ns.map(|ns| kernel_monotonic_time_ns().saturating_add(ns));
-    park_with_tokens(alloc::vec![token], deadline, interruptible)
+    park_with_tokens_mode(alloc::vec![token], deadline,
+        if interruptible { ParkMode::Interruptible } else { ParkMode::Uninterruptible })
 }
 
-fn park_with_tokens(
+fn park_with_tokens_mode(
     tokens: Vec<WaitToken>,
     deadline: Option<u64>,
-    interruptible: bool,
+    mode: ParkMode,
 ) -> SysResult<()> {
     #[cfg(feature = "lockdep")]
     hx_sync::lockdep::assert_can_block("park");
@@ -93,9 +118,9 @@ fn park_with_tokens(
             "task already has wait registrations"
         );
         inner.wait_tokens = tokens;
-        inner.wait_interruptible = interruptible;
+        inner.wait_interruptible = mode.wake_interruptible();
     }
-    let result = if interruptible && kernel_check_interrupted() {
+    let result = if mode.interrupted() {
         Err(Errno::EINTR)
     } else {
         if let Some(deadline_ns) = deadline {
@@ -108,7 +133,7 @@ fn park_with_tokens(
         if deadline.is_some() {
             crate::timer::remove_timer(crate::task::current_task().unwrap());
         }
-        if interruptible && kernel_check_interrupted() {
+        if mode.interrupted() {
             Err(Errno::EINTR)
         } else if parked && deadline.map_or(false, |end| crate::timer::get_time_ns() as u64 >= end)
         {

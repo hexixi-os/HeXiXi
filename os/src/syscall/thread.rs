@@ -264,10 +264,6 @@ fn clone_task(
         if flags & !FORK_ALLOWED != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        // Do not extend the legacy vfork fallback to new sharing combinations.
-        if flags & CLONE_FILES != 0 && flags & CLONE_VFORK != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
         let parent_tid = if flags & CLONE_PARENT_SETTID != 0 {
             // Validate before allocating/publishing.  The validated direct
             // write handle must not be reused after fork: the parent page is
@@ -284,6 +280,10 @@ fn clone_task(
         };
         let token = current_task().unwrap().get_user_token();
         let pid = requested_tid.map(crate::task::pid_alloc_exact).transpose()?;
+        let (vfork_completion, vfork_wait) = if flags & CLONE_VFORK != 0 {
+            let (completion, wait) = crate::task::VforkCompletion::register();
+            (Some(completion), Some(wait))
+        } else { (None, None) };
         let child_pid = crate::task::current_process().fork(
             stack,
             (flags & CLONE_SETTLS != 0).then_some(tls),
@@ -293,6 +293,7 @@ fn clone_task(
             flags & CLONE_FILES != 0,
             flags & CLONE_FS != 0,
             flags & CLONE_VM != 0,
+            vfork_completion,
             (flags & CLONE_CHILD_SETTID != 0).then_some(ctid),
             (flags & CLONE_CHILD_CLEARTID != 0).then_some(ctid),
             pid,
@@ -305,8 +306,11 @@ fn clone_task(
                     word.write(child_pid as i32);
                 }
             }
-            if flags & CLONE_VFORK != 0 {
-                crate::task::suspend_current_and_run_next();
+        }
+        if let Some(wait) = vfork_wait {
+            if wait.wait().is_err() {
+                crate::task::exit_current_by_signal(9);
+                return Err(Errno::EINTR);
             }
         }
         return Ok(child_pid);

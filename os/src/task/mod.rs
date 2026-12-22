@@ -16,6 +16,8 @@ mod switch;
 #[allow(clippy::module_inception)]
 mod task;
 pub(crate) use task::BufferedIo;
+mod vfork;
+pub use vfork::VforkCompletion;
 
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};
@@ -279,7 +281,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     drop(take_current_task());
     sched::deadline_release(&task);
     groups::leave(&task);
-    let (notify_group, last_thread, status, file, reservation) = {
+    let (notify_group, last_thread, status, file, reservation, _vfork_completion) = {
         let mut process_inner = process.inner_exclusive_access();
         let exec_terminating = task.exec_terminate.load(core::sync::atomic::Ordering::Acquire);
         let notify = (group || tid == 0 && process_inner.legacy_thread_exit && !exec_terminating)
@@ -304,16 +306,20 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         task_inner.user_io_frames.clear();
         let file = task_inner.user_io_file.take();
         let reservation = task_inner.fd_reservation.take();
+        let vfork_completion = task_inner.vfork_completion.take();
         drop(task_inner);
         // Mark the exit and count surviving threads in the same PCB critical section.
         let last_thread = process_inner.thread_count() == 0;
         if !last_thread && linux_thread {
             drop(process_inner.tasks[tid].take());
         }
-        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation)
+        (notify, last_thread, process_inner.group_exit.unwrap_or((exit_code, wait_status)), file, reservation, vfork_completion)
     };
     drop(reservation);
     drop(file);
+    if let Some(completion) = _vfork_completion {
+        completion.complete();
+    }
     if notify_group && !last_thread {
         crate::syscall::signal::terminate_thread_group(&process);
     }
