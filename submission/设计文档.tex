@@ -261,8 +261,8 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
   \draw[-{Latex[length=1.8mm]},draw=ink!70,line width=0.6pt] (\x,-0.34) -- (\x,-0.86);
 }
 \node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
-\node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{L4 装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
-\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{L3 Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
+\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
 \node[comphead,draw=archpinkline,fill=archpink] at (-5.2,-2.76) {进程与调度};
 \node[comphead,draw=archorangeline,fill=archorange] at (-2.6,-2.76) {内存管理};
 \node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
@@ -293,8 +293,8 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.995) {IPv4 TCP 与 UDP};
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-4.545) {Unix 域套接字};
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-5.095) {poll、ppoll、epoll};
-\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{L1 架构与同步基座}\quad \code{hx-arch} 双架构 HAL \quad \code{hx-sync} 锁、等待队列与 PerCpu};
-\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{L0 纯契约与算法基座}\quad \code{hx-abi}\quad \code{hx-mm-types}\quad \code{hx-driver-core}\quad \code{hx-vfs-core}\quad \code{hx-sched}};
+\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{架构与同步基座}\quad \code{hx-arch} 双架构 HAL \quad \code{hx-sync} 锁、等待队列与 PerCpu};
+\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{纯契约与算法基座}\quad \code{hx-abi}\quad \code{hx-mm-types}\quad \code{hx-driver-core}\quad \code{hx-vfs-core}\quad \code{hx-sched}};
 \node[hwbox] at (-5.2,-7.66) {CPU};
 \node[hwbox] at (-2.6,-7.66) {RAM};
 \node[hwbox] at (0,-7.66) {磁盘};
@@ -306,33 +306,33 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
 \node[anchor=west,font=\scriptsize,text=muted] at (6.62,-6.01) {基础支撑};
 \node[anchor=west,font=\scriptsize,text=muted] at (6.62,-7.66) {硬件平台};
 \end{tikzpicture}
-\caption{TwinTail OS 的总体架构。用户态经系统调用进入内核，L4 与 L3 负责装配和 ABI，L2 按五个组件展开，L1 与 L0 提供硬件抽象、同步基座和可在宿主验证的契约。}
+\caption{TwinTail OS 的总体架构。用户态经系统调用进入内核，装配入口与 Linux 系统调用层负责启动和 ABI，核心子系统按五个组件展开，架构与同步基座及契约与算法基座提供硬件抽象、同步原语和可在宿主验证的接口。}
 \label{fig:layers}
 \end{figure}
 
-\begin{table}[htbp]
+\begin{table}[ht]
 \centering
 \caption{Workspace 主要 crate 与职责}
 \smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{0.95cm}|Y|}
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{2.65cm}|Y|}
 \hline
-crate / 目录 & 层 & 职责 \\
+crate / 目录 & 所属层次 & 职责 \\
 \hline
-\code{hx-abi} & L0 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
+\code{hx-abi} & 契约基座 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
 \hline
-\code{hx-mm-types} & L0 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
+\code{hx-mm-types} & 契约基座 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
 \hline
-\code{hx-driver-core} & L0 & 块/字符/网络设备与中断契约；批量块接口 \\
+\code{hx-driver-core} & 契约基座 & 块/字符/网络设备与中断契约；批量块接口 \\
 \hline
-\code{hx-vfs-core} & L0 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
+\code{hx-vfs-core} & 契约基座 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
 \hline
-\code{hx-sched} & L0 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
+\code{hx-sched} & 契约基座 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
 \hline
-\code{hx-arch} & L1 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
+\code{hx-arch} & 架构与同步基座 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
 \hline
-\code{hx-sync} & L1 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
+\code{hx-sync} & 架构与同步基座 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
 \hline
-\code{os} & L2 至 L4 & 内核核心、系统调用接口、启动与评测装配 \\
+\code{os} & 内核子系统与装配 & 内核核心、系统调用接口、启动与评测装配 \\
 \hline
 \code{user} / \code{easy-fs} / \code{easy-fs-fuse} & 工具与测试 & 用户态库与回归、教学盘、持久化数据盘与镜像打包 \\
 \hline
@@ -674,7 +674,6 @@ pub struct ProcessControlBlock {
     pub(crate) group_exited: AtomicBool,
     pub(super) cached_user_token: AtomicUsize,
     inner: IrqSpinLock<ProcessControlBlockInner>,
-    // Lock order: ProcessInner (L2) -> address space (L3) -> TaskInner (L6).
     memory_set: Arc<IrqSpinLock<ProcessMemory>>,
 }
 \end{lstlisting}
