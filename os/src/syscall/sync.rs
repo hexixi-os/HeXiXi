@@ -8,6 +8,7 @@ use hx_abi::{
 mod teaching;
 pub(crate) use teaching::{Condvar, Mutex, Semaphore};
 use crate::task::current_process;
+use crate::task::current_credentials;
 use alloc::sync::Arc;
 
 pub fn sys_sleep(ms: usize) -> SysResult {
@@ -220,7 +221,7 @@ pub fn sys_clock_settime(clockid: i32, tp: *const u8) -> SysResult {
         Ok(ns) => ns,
         Err(err) => return Err(err),
     };
-    if current_process().inner_exclusive_access().euid != 0 {
+    if current_credentials().euid != 0 {
         return Err(Errno::EPERM); // EPERM
     }
     crate::timer::set_realtime_ns(target_ns);

@@ -1,6 +1,7 @@
 //! System V IPC: Shared Memory (`shm*`), Message Queues (`msg*`), and Semaphores (`sem*`).
 
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::task::current_credentials;
 use hx_abi::Errno;
 use hx_abi::SysResult;
 use crate::config::PAGE_SIZE;
@@ -88,7 +89,7 @@ impl IpcCredentials {
     fn current() -> Self {
         let process = current_process();
         let inner = process.inner_exclusive_access();
-        Self { euid: inner.euid, egid: inner.egid, groups: inner.groups.clone() }
+        Self { euid: current_credentials().euid, egid: current_credentials().egid, groups: current_credentials().groups.clone() }
     }
 }
 

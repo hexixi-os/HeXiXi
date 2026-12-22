@@ -1,5 +1,6 @@
 use super::socket::{SocketInput, SocketOutput};
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::task::current_credentials;
 use crate::mm::UserBuffer;
 use crate::sync::IrqSpinLock;
 use crate::task::{current_process, wake_poll_waiters};
@@ -80,7 +81,7 @@ fn current_cred() -> UnixCred {
     let process = current_process();
     let (uid, gid) = {
         let inner = process.inner_exclusive_access();
-        (inner.euid, inner.egid)
+        (current_credentials().euid, current_credentials().egid)
     };
     UnixCred {
         pid: process.getpid() as i32,

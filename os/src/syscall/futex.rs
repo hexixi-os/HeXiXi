@@ -2,6 +2,7 @@ use hx_abi::SysResult;
 use super::user_abi::read_timeout_ns;
 use hx_abi::Errno;
 use crate::mm::{futex_phys_addr, try_read_user, FrameTracker, PhysAddr, PhysAddrExt, UserValue, VirtAddr};
+use crate::task::current_credentials;
 use crate::sync::IrqSpinLock;
 use crate::task::{
     current_process, current_task, current_user_token, park_current_unless_permitted,
@@ -136,8 +137,7 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
     }
     let caller = current_process();
     let (caller_pid, caller_euid) = {
-        let inner = caller.inner_exclusive_access();
-        (caller.getpid(), inner.euid)
+        (caller.getpid(), current_credentials().euid)
     };
     let task = if pid == 0 {
         current_task().unwrap()
@@ -159,8 +159,8 @@ pub(crate) fn sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> 
         let target_inner = target_proc.inner_exclusive_access();
         if caller_euid != 0
             && target_proc.getpid() != caller_pid
-            && caller_euid != target_inner.uid
-            && caller_euid != target_inner.euid
+            && caller_euid != target_inner.leader_cred.uid
+            && caller_euid != target_inner.leader_cred.euid
         {
             return Err(Errno::EPERM);
         }

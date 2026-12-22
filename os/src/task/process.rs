@@ -77,15 +77,6 @@ pub struct ProcessControlBlockInner {
     /// Frozen usage of children whose exit events this group consumed.
     pub(crate) waited_children_cpu: CpuUsage,
     pub(crate) leader_cred: Arc<crate::task::credentials::Credentials>,
-    pub(crate) uid: u32,
-    pub(crate) euid: u32,
-    pub(crate) suid: u32,
-    pub(crate) fsuid: u32,
-    pub(crate) gid: u32,
-    pub(crate) egid: u32,
-    pub(crate) sgid: u32,
-    pub(crate) fsgid: u32,
-    pub(crate) groups: Vec<u32>,
     pub signals: SignalFlags,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
@@ -97,11 +88,7 @@ pub struct ProcessControlBlockInner {
     pub(crate) pdeathsig: u8,
     pub(crate) exit_signal: usize,
     pub(crate) dumpable: u8,
-    pub(crate) keepcaps: bool,
-    pub(crate) no_new_privs: bool,
     pub(crate) timerslack_ns: u64,
-    pub(crate) caps: [[u32; 3]; 2],
-    pub(crate) cap_bounding: [u32; 2],
     /// Interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF): [interval_us, deadline_us]
     pub(crate) itimers: [[u64; 2]; 3],
     /// RLIMIT_CPU soft/hard deadlines in us (0 = unarmed)
@@ -164,27 +151,9 @@ impl ProcessControlBlockInner {
     pub(crate) fn memlock_limit(&self) -> Option<usize> {
         const CAP_IPC_LOCK: u32 = 1 << 14;
         const RLIMIT_MEMLOCK: usize = 8;
-        (self.caps[0][0] & CAP_IPC_LOCK == 0).then_some(self.resource_limits[RLIMIT_MEMLOCK][0])
+        (self.leader_cred.caps[0][0] & CAP_IPC_LOCK == 0).then_some(self.resource_limits[RLIMIT_MEMLOCK][0])
     }
 
-    pub(crate) fn update_uids(&mut self, uid: u32, euid: u32, suid: u32) {
-        let lost_root = [self.uid, self.euid, self.suid].contains(&0)
-            && ![uid, euid, suid].contains(&0);
-        for [effective, permitted, _] in &mut self.caps {
-            if lost_root && !self.keepcaps {
-                *permitted = 0;
-                *effective = 0;
-            } else if self.euid == 0 && euid != 0 {
-                *effective = 0;
-            } else if self.euid != 0 && euid == 0 {
-                *effective = *permitted;
-            }
-        }
-        self.uid = uid;
-        self.euid = euid;
-        self.suid = suid;
-        self.fsuid = euid;
-    }
 
 
     pub fn nofile_limit(&self) -> usize {
@@ -376,15 +345,6 @@ impl ProcessControlBlock {
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
                     leader_cred: crate::task::credentials::Credentials::initial(),
-                    uid: 0,
-                    euid: 0,
-                    suid: 0,
-                    fsuid: 0,
-                    gid: 0,
-                    egid: 0,
-                    sgid: 0,
-                    fsgid: 0,
-                    groups: Vec::new(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -396,11 +356,7 @@ impl ProcessControlBlock {
                     pdeathsig: 0,
                     exit_signal: 17,
                     dumpable: 1,
-                    keepcaps: false,
-                    no_new_privs: false,
                     timerslack_ns: 50_000,
-                    caps: [[u32::MAX, u32::MAX, 0], [0x1ff, 0x1ff, 0]],
-                    cap_bounding: [u32::MAX, 0x1ff],
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,
@@ -643,19 +599,8 @@ impl ProcessControlBlock {
         let mut reclassify_parent = None;
         let (uid, euid, gid, egid, old_sighand) = {
             let mut pinner = self.inner_exclusive_access();
-            pinner.suid = pinner.euid;
-            pinner.sgid = pinner.egid;
-            pinner.fsuid = pinner.euid;
-            pinner.fsgid = pinner.egid;
             pinner.dumpable = 1;
             pinner.leader_cred = exec_cred.clone();
-            pinner.keepcaps = false;
-            if pinner.uid != 0 && pinner.euid != 0 {
-                for [effective, permitted, _] in &mut pinner.caps {
-                    *effective = 0;
-                    *permitted = 0;
-                }
-            }
             pinner.executable = Some(String::from(path));
             pinner.cmdline = Some(args.iter().flat_map(|arg| arg.iter().copied().chain(core::iter::once(0)))
                 .take(PAGE_SIZE).collect::<Vec<_>>().into());
@@ -669,7 +614,7 @@ impl ProcessControlBlock {
             pinner.execed = true;
             Arc::get_mut(&mut exec_sighand).unwrap().reset_from(pinner.sighand().unwrap());
             let old_sighand = pinner.sighand.replace(exec_sighand);
-            (pinner.uid, pinner.euid, pinner.gid, pinner.egid, old_sighand)
+            (exec_cred.uid, exec_cred.euid, exec_cred.gid, exec_cred.egid, old_sighand)
         };
         drop(old_sighand);
         super::family::wake_parent(reclassify_parent);
@@ -863,15 +808,6 @@ impl ProcessControlBlock {
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
                     leader_cred: crate::task::current_credentials(),
-                    uid: parent.uid,
-                    euid: parent.euid,
-                    suid: parent.suid,
-                    fsuid: parent.fsuid,
-                    gid: parent.gid,
-                    egid: parent.egid,
-                    sgid: parent.sgid,
-                    fsgid: parent.fsgid,
-                    groups: parent.groups.clone(),
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -883,11 +819,7 @@ impl ProcessControlBlock {
                     pdeathsig: 0,
                     exit_signal,
                     dumpable: parent.dumpable,
-                    keepcaps: parent.keepcaps,
-                    no_new_privs: parent.no_new_privs,
                     timerslack_ns: parent.timerslack_ns,
-                    caps: parent.caps,
-                    cap_bounding: parent.cap_bounding,
                     itimers: [[0; 2]; 3],
                     cpu_soft_deadline_us: 0,
                     cpu_hard_deadline_us: 0,

@@ -1,6 +1,7 @@
 //! Advisory file locks (`flock` and `fcntl` POSIX/OFD record locks) and per-description owner/lease state.
 
 use crate::sync::{wait_for_event, HxWaitQueue, PollEvents};
+use crate::task::current_credentials;
 use hx_abi::SysResult;
 use super::user_abi::{read_abi, write_abi};
 use hx_abi::{Errno, Flock, SeekFrom};
@@ -524,7 +525,7 @@ pub fn fcntl_owner_sig(file: &Arc<dyn OpenFile>, cmd: usize, arg: usize) -> SysR
             if !matches!(l, F_RDLCK | F_WRLCK | F_UNLCK) {
                 return Err(Errno::EINVAL);
             }
-            let euid = current_process().inner_exclusive_access().euid;
+            let euid = current_credentials().euid;
             let fuid = file.metadata().map_or(0, |meta| meta.uid);
             if euid != 0 && euid != fuid {
                 return Err(Errno::EPERM); // EPERM

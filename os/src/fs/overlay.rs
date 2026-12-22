@@ -2,6 +2,7 @@ use hx_abi::Errno;
 use hx_abi::{OpenFlags, SysResult};
 use super::{ext4::Ext4Source, open_regular, pipe::PipeRingBuffer, symlink::Symlink};
 use crate::config::PAGE_SIZE;
+use crate::task::current_credentials;
 use crate::mm::{
     copy_live_bytes, frame_alloc_charged, ram_end, zero_live_bytes, FrameTracker, PhysPageNumExt,
 };
@@ -97,7 +98,7 @@ fn current_fsuid_fsgid() -> (u32, u32) {
         .and_then(|t| t.process.upgrade())
         .map_or((0, 0), |p| {
             let inner = p.inner_exclusive_access();
-            (inner.fsuid, inner.fsgid)
+            (current_credentials().fsuid, current_credentials().fsgid)
         })
 }
 

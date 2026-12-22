@@ -1,4 +1,5 @@
 use crate::sync::{wait_for_event, PollEvents};
+use crate::task::current_credentials;
 use hx_abi::SysResult;
 use super::user_abi::{abi_bytes, read_abi, write_abi};
 use hx_abi::{Errno, ITimerVal, SignalAction, Timeval, USEC_PER_SEC};
@@ -523,7 +524,7 @@ fn enqueue_process_signal(inner: &mut ProcessControlBlockInner, info: SignalInfo
         return;
     }
     let _ = enqueue(&mut inner.signal_pending, &mut inner.signal_info, info,
-                    Some((inner.uid, usize::MAX)));
+                    Some((inner.leader_cred.uid, usize::MAX)));
     wake_signal_fd_readers(inner, info.signo);
     if interrupts_for_action(action, info.signo) {
         let bit = signal_bit(info.signo);
@@ -604,7 +605,7 @@ fn generate(process: &ProcessControlBlock, target: Option<&Arc<TaskControlBlock>
             return Ok(());
         }
         let limit = if signo >= 32 { inner.resource_limits[RLIMIT_SIGPENDING][0] } else { usize::MAX };
-        let uid = inner.uid;
+        let uid = inner.leader_cred.uid;
         let interrupt = {
             let mut inner = task.inner_exclusive_access();
             let thread = &mut *inner;
@@ -650,13 +651,14 @@ pub fn sys_thread_kill(tgid: Option<i32>, tid: i32, signo: u32) -> SysResult {
     }
     let caller = current_process();
     let (uid, euid, sid, can_kill) = {
-        let cred = caller.inner_exclusive_access();
-        (cred.uid, cred.euid, cred.sid.0, cred.caps[0][0] & (1 << 5) != 0)
+        let c = current_credentials();
+        (c.uid, c.euid, caller.inner_exclusive_access().sid.0, c.caps[0][0] & (1 << 5) != 0)
     };
     if !can_kill && !Arc::ptr_eq(&caller, &process) {
         let target = process.inner_exclusive_access();
-        let matches_uid = [target.uid, target.suid].contains(&uid)
-            || [target.uid, target.suid].contains(&euid);
+        let tc = &target.leader_cred;
+        let matches_uid = [tc.uid, tc.suid].contains(&uid)
+            || [tc.uid, tc.suid].contains(&euid);
         if !matches_uid && !(signo == 18 && target.sid.0 == sid) {
             return Err(Errno::EPERM);
         }

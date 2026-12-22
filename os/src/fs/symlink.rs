@@ -1,6 +1,7 @@
 use hx_abi::SysResult;
 use super::overlay::SymlinkCharge;
 use crate::sync::IrqSpinLock;
+use crate::task::current_credentials;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -34,7 +35,7 @@ impl Symlink {
             .and_then(|t| t.process.upgrade())
             .map_or((0, 0), |p| {
                 let inner = p.inner_exclusive_access();
-                (inner.fsuid, inner.fsgid)
+                (current_credentials().fsuid, current_credentials().fsgid)
             });
         Self {
             target,

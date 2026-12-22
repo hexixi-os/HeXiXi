@@ -1,6 +1,7 @@
 use super::mount::PROC_MAGIC;
 use super::{default_statfs, open_directory_dentry, open_regular, page_cache};
 use crate::config::PAGE_SIZE;
+use crate::task::current_credentials;
 use crate::mm::{VirtPageNum, USER_END};
 use crate::task::files::Files;
 use crate::task::{pid2process, ProcessControlBlock, TaskControlBlock, TaskStatus};
@@ -172,7 +173,7 @@ fn tunable_read(kind: Tunable) -> Vec<u8> {
 fn current_privileged() -> bool {
     let process = crate::task::current_process();
     let inner = process.inner_exclusive_access();
-    inner.euid == 0 || inner.caps[0][0] & (1 << 23) != 0
+    current_credentials().euid == 0 || current_credentials().caps[0][0] & (1 << 23) != 0
 }
 
 fn tunable_write(kind: Tunable, buf: &[u8]) -> SysResult<usize> {

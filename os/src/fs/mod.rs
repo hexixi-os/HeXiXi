@@ -1,5 +1,6 @@
 //! VFS namespace operations shared by system calls and boot.
 
+use crate::task::current_credentials;
 mod devfs;
 mod executable;
 pub mod ext4;
@@ -142,7 +143,7 @@ pub(crate) fn create_spec(parent: &Dentry, kind: FileType, mut mode: u16, rdev: 
         .and_then(|task| task.process.upgrade())
         .map_or((0, 0, true), |process| {
             let inner = process.inner_exclusive_access();
-            (inner.fsuid, inner.fsgid, inner.euid == 0 || inner.egid == meta.gid || inner.groups.contains(&meta.gid))
+            (current_credentials().fsuid, current_credentials().fsgid, current_credentials().euid == 0 || current_credentials().egid == meta.gid || current_credentials().groups.contains(&meta.gid))
         });
     let gid = if meta.mode & 0o2000 != 0 {
         if kind == FileType::Directory {

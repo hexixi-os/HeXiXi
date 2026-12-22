@@ -73,7 +73,7 @@ pub(super) fn publish_child_exit(process: &Arc<ProcessControlBlock>, status: i32
             process.mark_reaped();
             Some(owner.children.remove(idx))
         } else {
-            let uid = state.uid;
+            let uid = state.leader_cred.uid;
             let usage = state.retired_cpu + state.waited_children_cpu;
             state.child_events.publish_exit(status, uid, usage);
             None
@@ -113,7 +113,7 @@ pub(super) fn reparent_children(
                 if !state.is_zombie && state.pdeathsig != 0 {
                     pdeath_targets.push((Arc::clone(child), state.pdeathsig as usize));
                 }
-                state.child_events.snapshot(child.getpid(), state.uid, WEXITED)
+                state.child_events.snapshot(child.getpid(), state.leader_cred.uid, WEXITED)
             };
             // A zombie kept by its old parent now reports to init. Apply
             // init's policy only at adoption, not retroactively on sigaction.
@@ -177,7 +177,7 @@ pub(crate) fn wait_for_child(
             if child.claim.is_some() && options & WNOWAIT == 0 {
                 return None;
             }
-            let event = state.child_events.snapshot(pid, state.uid, options)?;
+            let event = state.child_events.snapshot(pid, state.leader_cred.uid, options)?;
             let delivery = if options & WNOWAIT == 0 && matches!(prepared, Some((true, Ok(())))) {
                 let claim = Claim { owner: Arc::as_ptr(&owner) as usize, seq: event.seq };
                 child.claim = Some(claim);

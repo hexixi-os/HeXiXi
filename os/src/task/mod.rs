@@ -356,7 +356,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         let pdeath_targets = family::reparent_children(&process, &INITPROC);
         let mut process_inner = process.inner_exclusive_access();
         crate::syscall::signal::cancel_alarm(pid, &mut process_inner);
-        let exit_uid = process_inner.uid;
+        let exit_uid = process_inner.leader_cred.uid;
 
         // deallocate user res (including tid/trap_cx/ustack) of all threads
         // it has to be done before we dealloc the whole memory_set

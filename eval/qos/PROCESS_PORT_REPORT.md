@@ -37,8 +37,8 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - Parked exec siblings are re-enqueued through a kernel retire trampoline that
   executes the normal exit path (groups/files/TID cleanup + PostSwitch recycle)
   instead of dropping the TCB from another CPU.
-- Remaining debt: per-task Credentials snapshots coexist with legacy
-  ProcessControlBlockInner credential fields for older permission checks; the
-  legacy mirror is synced on leader updates and has not been removed yet.
+- Per-task Credentials is now the single credential source: legacy
+  ProcessControlBlockInner uid/gid/caps/groups fields and leader update mirror
+  were removed; permission checks read current_credentials() or leader_cred.
 - Broad LA64 filesystem/QoS regression matrix beyond the process-focused suites
   was not rerun in this port.
