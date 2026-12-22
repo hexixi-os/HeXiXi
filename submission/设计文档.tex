@@ -41,7 +41,7 @@
   urlcolor=accent,
   citecolor=accent,
   pdftitle={TwinTail OS 设计文档},
-  pdfauthor={HeXiXi OS 项目组},
+  pdfauthor={TwinTail OS 项目组},
   pdfsubject={操作系统设计赛参赛设计文档}
 }
 
@@ -127,7 +127,7 @@
 \section*{摘要}
 \addcontentsline{toc}{section}{摘要}
 
-TwinTail OS（代码仓沿用 HeXiXi OS）是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。名称中的 Twin 表示 RISC-V64 与 LoongArch64 双架构设计，Tail 表示面向延迟敏感 I/O 的低尾延迟优化目标；系统以类感知 I/O 分级保障尾延迟，并以事务化设计保障持久性。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
+TwinTail OS 是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。名称中的 Twin 表示 RISC-V64 与 LoongArch64 双架构设计，Tail 表示面向延迟敏感 I/O 的低尾延迟优化目标；系统以类感知 I/O 分级保障尾延迟，并以事务化设计保障持久性。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue} 和 \code{Pollable} 组成可睡眠/可唤醒的并发基座，通过 \code{PostSwitch} 把入队、唤醒和回收推迟到切离旧内核栈之后，避免跨 CPU 生命周期竞态。地址空间采用 \code{ProcessMemory} 与 VMA/驻留页/页表分离组织，支持按需 ELF、\code{fork} CoW、文件与匿名映射、共享/独占地址空间、\code{mremap} 和按叶页表回收。文件系统包含五层 VFS、按需页缓存、原生可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS；设备侧统一 VirtIO 块/网络驱动与中断处理。
 
@@ -168,7 +168,7 @@ TwinTail OS（代码仓沿用 HeXiXi OS）是用 Rust 实现、支持 RISC-V64 �
 
 \subsection{项目背景与目标}
 
-HeXiXi OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立“特色功能”，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座：适配内嵌 \code{oscomp_runner}、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
+TwinTail OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立“特色功能”，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座：适配内嵌 \code{oscomp_runner}、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
 
 截至代码快照 \code{17731704}，仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于 \code{feat/fs-io-class}。本项目将“在线仓库提交记录、可重跑脚本、原始日志、被评内核哈希”作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
 
@@ -190,7 +190,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 
 \subsection{作品名称与核心亮点}
 
-作品命名为 \textbf{TwinTail OS}：\textbf{Twin} 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，\textbf{Tail} 表示面向延迟敏感 I/O 的尾延迟优化，指向系统保障 Critical 任务响应、约束后台回写干扰的核心目标。系统以跨层分类协调前台尾延迟与后台回写，并以 Ext4 事务 worker 保障持久性；代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。
+作品命名为 \textbf{TwinTail OS}：\textbf{Twin} 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，\textbf{Tail} 表示面向延迟敏感 I/O 的尾延迟优化，指向系统保障 Critical 任务响应、约束后台回写干扰的核心目标。系统以跨层分类协调前台尾延迟与后台回写，并以 Ext4 事务 worker 保障持久性。
 
 项目的核心工作围绕一条完整的系统实现链展开：先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
 
@@ -258,7 +258,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \draw[arr] (l2.north) -- (l3.south);
 \draw[arr] (l3.north) -- (l4.south);
 \end{tikzpicture}
-\caption{HeXiXi OS 的五层结构。下层提供契约或硬件抽象，上层负责策略、服务与装配。}
+\caption{TwinTail OS 的五层结构。下层提供契约或硬件抽象，上层负责策略、服务与装配。}
 \label{fig:layers}
 \end{figure}
 
@@ -663,7 +663,7 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 % ---------------------------------------------------------------------------
 \section{总结}
 
-HeXiXi OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目形成了“性能分析—机制设计—可观测评价—根据根因重构”的工程闭环：通过等待分解发现并修复 FIFO 锁公平性问题；在早期 QoS 内核上确认完整链路尚未达到目标后，没有停留在调参，而是沿锁竞争与回写耦合的根因完成 Ext4 事务 worker 重构，在最终集成快照上取得了更低的 Critical 尾延迟，并定量说明后台吞吐代价；以故障注入发现持久性缺陷并验证事务协议；在地址空间架构演进后完成 Stage 3--18 移植，并以双架构专项回归确认当前快照。
+TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目形成了“性能分析—机制设计—可观测评价—根据根因重构”的工程闭环：通过等待分解发现并修复 FIFO 锁公平性问题；在早期 QoS 内核上确认完整链路尚未达到目标后，没有停留在调参，而是沿锁竞争与回写耦合的根因完成 Ext4 事务 worker 重构，在最终集成快照上取得了更低的 Critical 尾延迟，并定量说明后台吞吐代价；以故障注入发现持久性缺陷并验证事务协议；在地址空间架构演进后完成 Stage 3--18 移植，并以双架构专项回归确认当前快照。
 
 最终快照的全矩阵给出了比早期更积极的信号：在更完整的 Ext4 事务与进程实现上，类感知分级配置 A1 的尾延迟低于同内核 A0/A4，并在 LA64 pilot 上复现方向；同时后台吞吐下降约三分之二，说明尾延迟保障与后台吞吐之间存在真实的工程权衡。后续工作的目标因此更具体：补做最终快照上的强故障注入，扩大 LA64 样本与基线对照，验证真机边界，并研究能否在不放弃尾延迟收益的前提下降低吞吐代价。通过清晰的版本管理、可复现实验和量化的代价分析，本系统为进一步的性能优化与工程应用提供了可靠基础。
 
