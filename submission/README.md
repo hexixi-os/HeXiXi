@@ -16,7 +16,7 @@
 | 4 | [项目总总结](../eval/qos/PROJECT_SUMMARY.md) | 从 rCore 教学基线到最终快照的完整时间线 |
 | 5 | [系统设计手册](../docs/DESIGN_MANUAL.md)、[构建与运行](../docs/BUILD.md)、[测试状态](../docs/TEST_STATUS.md) | 更细的模块说明、环境、命令和历史实验结果 |
 
-主文档源文件为 [设计文档.tex](设计文档.tex)，使用 XeLaTeX + ctex 编译；生成的主文档为 21 页 A4，正文保持黑白学术技术报告体例，框架与机制图采用彩色矢量分区，并在关键设计处附实际源码节选。作品正式名为 **TwinTail OS**：**Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的低尾延迟优化，并以类感知分级和事务化持久性作为系统特色。按 2026 年华东区域赛技术方案要求，正文设有独立的“参照版本、借鉴来源与增量贡献”章节，封面采用报名信息中的学校、队伍名、成员和指导教师。正文中的图、表和代码清单均为矢量或原生排版，PDF 可检索。
+主文档源文件为 [设计文档.tex](设计文档.tex)，使用 XeLaTeX + ctex 编译；生成的主文档为 20 页 A4，正文保持黑白学术技术报告体例，框架与机制图采用彩色矢量分区，并在关键设计处附实际源码节选。作品正式名为 **TwinTail OS**：**Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的低尾延迟优化，并以类感知分级和事务化持久性作为系统特色。按 2026 年华东区域赛技术方案要求，正文设有独立的“参照版本、借鉴来源与增量贡献”章节，封面采用报名信息中的学校、队伍名、成员和指导教师。正文中的图、表和代码清单均为矢量或原生排版，PDF 可检索。
 
 字体按 Chronix 2025 设计文档的嵌入字体组合设置：中文正文与粗体为 **Noto Serif CJK SC Regular/Bold**，辅助无衬线字体为 **Noto Sans CJK SC Regular**，西文正文为 **Times New Roman**，代码为 **Consolas**，数学符号为 **NewCMMath**。三份 Noto 字体依 SIL OFL 1.1 放在 `submission/fonts/`（许可证同目录）；Times New Roman 与 Consolas 使用 Windows 已安装字体，不随仓库分发。在 `submission/` 目录下执行 `xelatex 设计文档.tex` 两次即可重建（Windows TeX Live 需具备上述系统字体）。
 

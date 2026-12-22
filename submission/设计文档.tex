@@ -13,6 +13,7 @@
 \setmathfont{NewCMMath-Regular.otf}
 \usepackage{xcolor}
 \usepackage{graphicx}
+\usepackage{float}
 \usepackage{array,booktabs,tabularx,longtable}
 \usepackage{enumitem}
 \usepackage{listings}
@@ -138,18 +139,23 @@
 \section*{摘要}
 \addcontentsline{toc}{section}{摘要}
 
-TwinTail OS 是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。名称中的 Twin 表示 RISC-V64 与 LoongArch64 双架构设计，Tail 表示面向延迟敏感 I/O 的低尾延迟优化目标；系统以类感知 I/O 分级保障尾延迟，并以事务化设计保障持久性。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
+\begingroup
+\small
+\setstretch{1.08}
+\setlength{\parskip}{0.22em}
+TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。名称中 Twin 表示双架构设计，Tail 表示对延迟敏感 I/O 的低尾延迟优化。系统采用五层 Cargo Workspace，将契约/算法基座、架构与同步层、内核子系统、系统调用接口和装配入口解耦，以无大内核锁的 SMP 并发、按需内存与页缓存、VFS、VirtIO、双架构 HAL 支持系统运行。
 
-\textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue} 和 \code{Pollable} 组成可睡眠/可唤醒的并发基座，通过 \code{PostSwitch} 把入队、唤醒和回收推迟到切离旧内核栈之后，避免跨 CPU 生命周期竞态。地址空间采用 \code{ProcessMemory} 与 VMA/驻留页/页表分离组织，支持按需 ELF、\code{fork} CoW、文件与匿名映射、共享/独占地址空间、\code{mremap} 和按叶页表回收。文件系统包含五层 VFS、按需页缓存、原生可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS；设备侧统一 VirtIO 块/网络驱动与中断处理。
+\textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable} 为并发基座，通过 \code{PostSwitch} 延迟回收避免跨核内核栈竞态；\code{ProcessMemory} 以 VMA、驻留页和页表分离组织地址空间，支持按需 ELF、CoW、文件/匿名映射和按叶页表回收。文件系统提供五层 VFS、页缓存、可写 EXT4、Overlay、tmpfs 与 EasyFS，设备侧统一 VirtIO 与中断处理。
 
-\textbf{跨层 I/O 分级与 Ext4 事务重构。}针对延迟敏感 \code{fsync} 与后台写回的干扰，我们设计线程级 \code{IoClass}、LWW 脏页 owner 与三档配额/回写，并实现等待分解与独立消融位。通过性能分析定位到 Ext4 写锁上的抢锁饥饿，将 \code{SleepMutex} 改为 FIFO ticket 交接，同协议 A1 的 Critical \code{fsync} p99 由 951.99 ms 降至 64.02 ms。随后以单 owner 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写/连续分配完成 J0--J4 重构。最终代码快照 \code{17731704} 的 RV64 五轮正式矩阵中，A1 的 Critical \code{fsync} p50/p99 为 11.487/17.983 ms，低于同内核 A0 的 12.449/24.229 ms 与 A4 的 12.245/25.230 ms；LA64 三轮实验结果方向一致。该收益以显式后台吞吐配额为代价：A1 后台吞吐为 4.61 MiB/s，A0/A4 为 13.84/13.83 MiB/s，体现按类隔离尾延迟与吞吐之间的设计取舍。
+\textbf{I/O 延迟分级与 Ext4 事务重构。}针对 Critical \code{fsync} 受后台写回干扰的问题，设计线程级 \code{IoClass}、LWW 脏页 owner、三档配额/回写及独立消融与等待分解。定位 Ext4 写锁的抢锁饥饿后，将 \code{SleepMutex} 改为 FIFO ticket 交接，同协议 A1 的 Critical \code{fsync} p99 由 951.99 ms 降至 64.02 ms。随后以单 owner 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配完成 J0--J4 重构。最终代码快照 \code{17731704} 的 RV64 五轮正式矩阵中，A1 的 Critical \code{fsync} p50/p99 为 11.487/17.983 ms，低于同内核 A0 的 12.449/24.229 ms 与 A4 的 12.245/25.230 ms，LA64 三轮实验方向一致；A1 后台吞吐为 4.61 MiB/s，A0/A4 为 13.84/13.83 MiB/s，体现尾延迟与后台吞吐之间的设计取舍。
 
-\textbf{进程语义与系统验证。}我们将 ProcessLifecycle Stage 3--18 移植到 \code{ProcessMemory} 架构，支持 caller-context fork、跨组共享地址空间、vfork、exec 可逆准备与阻塞 sibling 正常退休、按需镜像栈、SIGCHLD auto-reap、单一凭据来源、进程诊断和 LA64 trap slot，并通过双架构进程/内存专项与代表性跨子系统回归。较早 J3/J4 专用内核完成 30/30 易失缓存顺序测试与 15/15 更强故障注入；最终快照完成性能/消融矩阵。2025 初赛官方原盘的历史验证为 24/24 组完成、12 组满分、0 panic。
+\textbf{进程语义与系统验证。}将 ProcessLifecycle Stage 3--18 移植到 \code{ProcessMemory}，支持 caller-context fork、共享地址空间、vfork、exec 可逆准备与阻塞 sibling 正常退休、按需镜像栈、SIGCHLD auto-reap、单一凭据来源、进程诊断和 LA64 trap slot，前者通过双架构进程/内存专项与代表性跨子系统回归。较早 J3/J4 专用内核完成 30/30、15/15 两档易失写缓存故障注入；2025 初赛官方原盘历史验证为 24/24 组完成、12 组满分、0 panic。
 
 \noindent\textbf{关键词：}宏内核；RISC-V64；LoongArch64；I/O 延迟分级；Ext4；事务处理；进程管理；操作系统设计
+\endgroup
 
-\vspace{0.6em}
-\begin{table}[htbp]
+\vfill
+\begin{table}[H]
 \centering
 \caption{系统主要模块完成情况}
 \small
