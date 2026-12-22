@@ -40,8 +40,10 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - Per-task Credentials is now the single credential source: legacy
   ProcessControlBlockInner uid/gid/caps/groups fields and leader update mirror
   were removed; permission checks read current_credentials() or leader_cred.
-- Broad LA64 filesystem/QoS regression matrix beyond the process-focused suites
-  was not rerun in this port.
+- At the g22–g27 port/hardening stage, the broad LA64 filesystem/QoS matrix
+  beyond the process-focused suites had not yet been rerun. The later g28 run
+  below adds a three-round LA64 QoS ablation pilot; it does not replace the
+  earlier process-only scope.
 
 ## Representative cross-subsystem regressions (current HEAD)
 
@@ -51,8 +53,11 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - fs-latency RV64 (fsync/page-cache/dirty throttle probe): PASS
 - Page-cache reclaim RV64: PASS
 - Logs: eval/qos/raw/process-port/g27-vfs-net-ext4-rep/
-- The full long-running Ext4/QoS pressure matrix was not rerun; these are
-  representative current-HEAD regressions.
+- At the g27 stage these were representative current-HEAD regressions; the full
+  QoS pressure/ablation matrix was rerun later on the same code snapshot and
+  is recorded below (g28). Strong fault-injection durability certification on
+  the final snapshot is still pending and remains bound to the earlier J3/J4
+  dedicated kernel.
 
 ## Full QoS matrices rerun (current HEAD)
 

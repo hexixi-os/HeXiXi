@@ -1,6 +1,6 @@
 # QEMU 压力矩阵汇总（自动生成）
 
-样本：RV64 QEMU SMP=2、256 MiB、VIRTIO 盘写限速 2 MiB/s，warmup 1500 ms + 测量 5000 ms；后台 1 线程 SCHED_BATCH 覆盖 72 MiB 文件，Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 一次。各轮交错执行；原始样本见 `matrix_samples.csv`，逐轮指标见 `matrix_runs.csv`。
+样本：QEMU（架构以对应运行脚本、原始日志与结果目录为准）SMP=2、256 MiB、VIRTIO 盘写限速 2 MiB/s，warmup 1500 ms + 测量 5000 ms；后台 1 线程 SCHED_BATCH 覆盖 72 MiB 文件，Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 一次。各轮交错执行；原始样本见 `matrix_samples.csv`，逐轮指标见 `matrix_runs.csv`。
 
 分位数为精确最近秩（raw samples），95% CI 为 pooled bootstrap（2000 次，seed 20261218）；p999 仅在 n≥1000 时报告，n<1000 的组以 — 表示不报告。
 

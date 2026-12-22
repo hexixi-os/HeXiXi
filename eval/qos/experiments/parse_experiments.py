@@ -226,7 +226,7 @@ def main():
     md = []
     md.append('# QEMU 压力矩阵汇总（自动生成）\n')
     c0 = runs[0]['config']
-    md.append(f"样本：RV64 QEMU SMP=2、256 MiB、VIRTIO 盘写限速 2 MiB/s，warmup {c0['warmup_ms']} ms + 测量 {c0['duration_ms']} ms；"
+    md.append(f"样本：QEMU（架构以对应运行脚本、原始日志与结果目录为准）SMP=2、256 MiB、VIRTIO 盘写限速 2 MiB/s，warmup {c0['warmup_ms']} ms + 测量 {c0['duration_ms']} ms；"
               f"后台 {c0['bg_threads']} 线程 SCHED_BATCH 覆盖 {c0['region_mb']} MiB 文件，Critical 约每 {c0['period_us']/1000:g} ms 写 256 B 并 fsync，Normal 约每 50 ms 一次。"
               "各轮交错执行；原始样本见 `matrix_samples.csv`，逐轮指标见 `matrix_runs.csv`。\n")
     md.append('分位数为精确最近秩（raw samples），95% CI 为 pooled bootstrap（2000 次，seed 20261218）；'

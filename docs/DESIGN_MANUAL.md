@@ -6,6 +6,8 @@
 >
 > 仓库地址：[https://github.com/hexixi-os/HeXiXi](https://github.com/hexixi-os/HeXiXi)
 
+> **版本说明（2026-12-22）**：本手册保留基础架构、主要模块与 PR-42 时点的历史测量，适合查阅内核设计细节；其中部分能力、性能数字和状态早于后续 QoS、Ext4 事务 worker J0–J4 与 ProcessLifecycle Stage 3–18 移植。面向当前提交的主线、证据版本与限制请看[参赛设计文档](../submission/设计文档.pdf)和[项目总总结](qos/PROJECT_SUMMARY.md)。冲突时不把本手册的旧数字当作当前 HEAD 结果。
+
 ---
 
 ## 目录
