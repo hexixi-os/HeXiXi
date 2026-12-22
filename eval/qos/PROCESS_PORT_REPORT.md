@@ -1,0 +1,34 @@
+# Process lifecycle Stage 3–18 port to ProcessMemory
+
+Final status: RV64 and LA64 `process_fork_abi` pass; RV64 `PROCESS_PROBE=1
+process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
+
+## Commits
+
+- `e8bd096f` Stage 6 ImageStack demand stack
+- `2d2cbdd9` Stage 11/12 clone exit signals and reset
+- `7ffb7079` Stage 3 fork from calling thread
+- `ca6b4356` Stage 4 Arc-backed shared address space
+- `7064d87c` shared-MM exit does not recycle parent address space
+- `13041e26` Stage 6A reversible exec validation
+- `90986252` Stage 6B/C exec convergence and address-space detach
+- `7cdbeb0f` Stage 5 vfork completion wait
+- `bf316a5e`, `3c204474` Stage 15 per-task credentials and permission compatibility
+- `d12ab3e6`, `91be097e`, `fbfcf9ba` Stage 6C blocked-sibling retirement
+- `61881e46` Stage 10 SIGCHLD auto-reap/adoption
+- `8c67c72f` Stage 14 process_probe diagnostic failpoints
+- `8bcf96e2` final RV64 logs
+- `94450666`, `fdb6f210`, `a1162101` LA64 trap-slot support and lazy trap page mapping
+
+## Evidence
+
+- `eval/qos/raw/process-port/g16-autoreap/`: RV64 complete process_fork pass
+- `eval/qos/raw/process-port/g17-probe/`: RV64 PROCESS_PROBE=1 pass
+- `eval/qos/raw/process-port/g18-final-rv/`: RV64 fork/mmap/process_fork pass
+- `eval/qos/raw/process-port/g20-la-shared-trap/` and `g21-la-final/`: LA64
+  shared trap-slot progress and complete process_fork pass
+
+## Remaining
+
+Broad LA64 regression matrix (all existing filesystem/QoS suites) was not rerun
+in this port; default LA64 kernel build and process_fork_abi pass are recorded.
