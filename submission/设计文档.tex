@@ -58,15 +58,15 @@
 \titlespacing*{\subsection}{0pt}{1.15em}{0.55em}
 \titlespacing*{\subsubsection}{0pt}{0.9em}{0.4em}
 
-\captionsetup{font=small,labelfont=bf,labelsep=colon,skip=6pt}
-\renewcommand{\arraystretch}{1.30}
-\setlength{\arrayrulewidth}{0.65pt}
+\captionsetup{font=small,labelfont=normalfont,labelsep=colon,skip=8pt}
+\renewcommand{\arraystretch}{1.50}
+\setlength{\arrayrulewidth}{1.0pt}
 \newcolumntype{Y}{>{\centering\arraybackslash}X}
 \DeclareRobustCommand{\code}[1]{\texttt{\detokenize{#1}}}
 \DeclareRobustCommand{\pathref}[1]{\nolinkurl{#1}}
 \sloppy
 \newcommand{\tightlist}{\setlength{\itemsep}{0.1em}\setlength{\parskip}{0pt}}
-\newcommand{\smalltable}{\small\renewcommand{\arraystretch}{1.22}}
+\newcommand{\smalltable}{\small\renewcommand{\arraystretch}{2.05}\setlength{\extrarowheight}{1.5pt}}
 \newcommand{\keypoint}[2]{\paragraph{#1}#2}
 
 \lstset{
@@ -143,9 +143,9 @@ TwinTail OS 是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏
 \centering
 \caption{系统主要模块完成情况}
 \small
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.1cm}|Y|}
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.0cm}|Y|}
 \hline
-\textbf{模块} & \textbf{主要实现} \\
+模块 & 主要实现 \\
 \hline
 架构与并发 & RV64/LA64 HAL、SMP 调度与亲和性、八级锁序/Lockdep、\code{PostSwitch}、等待/唤醒与 I/O 多路复用 \\
 任务与进程 & 线程/进程控制块、clone/clone3、信号与 futex、caller-context fork、共享地址空间、vfork、exec、auto-reap、凭据 \\
@@ -179,7 +179,7 @@ TwinTail OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 R
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.55cm}|>{\centering\arraybackslash}p{3.15cm}|Y|}
 \hline
-\textbf{阶段} & \textbf{时间} & \textbf{主要结果与证据} \\
+阶段 & 时间 & 主要结果与证据 \\
 \hline
 适配与工程底座 & 11 月中旬--12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存/按需 ELF/CoW、双架构与 SMP；12 月 3 日官方原盘 24/24 组完成、12 组满分。历史记录见 \code{docs/} 下的《HeXiXi 工作总结》与《官方原盘实测报告》。\\
 QoS 机制研究 & 12 月 9 日--18 日 & 线程级 I/O 分类、LWW owner、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；H2/H4 失败并回退。\\
@@ -220,7 +220,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \footnotesize
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.25cm}|>{\centering\arraybackslash}p{3.05cm}|Y|}
 \hline
-\textbf{部分} & \textbf{来源/基础版本} & \textbf{本项目增量与代码位置} \\
+部分 & 来源/基础版本 & 本项目增量与代码位置 \\
 \hline
 系统底座 & rCore-Tutorial-v3 教学内核（GPL-3.0；合并基点 \code{61152471}） & 五层 Cargo Workspace、无大内核锁并发、RV64/LA64 HAL、SMP、页缓存/按需内存、VFS/网络/设备与评测接入；\pathref{crates/}、\pathref{os/src/} \\
 同步与 I/O 分级 & rCore 基础锁/等待原语；通用同步原语公开语义 & \code{SleepMutex} FIFO ticket、\code{IoClass}/LWW owner/三档配额、消融与等待分解；\pathref{crates/hx-sync/}、\pathref{os/src/fs/qos.rs}、\pathref{os/src/fs/page_cache.rs} \\
@@ -269,7 +269,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{0.95cm}|Y|}
 \hline
-\textbf{crate / 目录} & \textbf{层} & \textbf{职责} \\
+crate / 目录 & 层 & 职责 \\
 \hline
 \code{hx-abi} & L0 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
 \code{hx-mm-types} & L0 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
@@ -389,13 +389,13 @@ loop {
 \caption{最终 FIFO 内核的 QoS 正式矩阵（较早专项内核；每组 10 轮；RV64 SMP=2）}
 \label{tab:qos}
 \smalltable
-\begin{tabular}{|c|r|r|r|r|r|r|}
+\begin{tabular}{|c|c|c|c|c|c|c|}
 \hline
-\textbf{组} & \textbf{配置} & \textbf{p50/ms} & \textbf{p99/ms} & \textbf{p999/ms} & \textbf{后台 MiB/s} & \textbf{最长间隔/ms}\\
+组 & 配置 & p50/ms & p99/ms & p999/ms & 后台 MiB/s & 最长间隔/ms\\
 \hline
 A0 & 全关 mask 7 & 9.41 & 22.53 & 113.06 & 13.27 & 352\\
 A4 & 去 dirty 层 mask 4 & 10.43 & 24.01 & 37.19 & 13.28 & 355\\
-A1 & 全开 mask 0 & \textbf{15.42} & \textbf{63.72} & \textbf{200.03} & \textbf{8.80} & \textbf{3008}\\
+A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 \hline
 \end{tabular}
 \end{table}
@@ -466,7 +466,7 @@ A1 & 全开 mask 0 & \textbf{15.42} & \textbf{63.72} & \textbf{200.03} & \textbf
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.0cm}|Y|}
 \hline
-\textbf{项目} & \textbf{结果与证据口径}\\
+项目 & 结果与证据口径\\
 \hline
 宿主 & \code{test\_ext4.sh} 的 lru/adaptive/none 通过；\code{LOCKDEP=1} 通过；\code{hx-sched}、\code{hx-sync} 与事务队列测试、\code{test\_exec\_files\_host.sh} 4/4 通过。\\
 易失写缓存 & RV64 专用内核（\code{d55ae0ca}）单文件顺序 append+fsync 30/30；更强故障注入 15/15，覆盖 256 槽原位覆盖、同 inode 同页交错 fsync、截断/增长、tmp+rename+目录 fsync。强杀重启后校验所有已 ACK 记录，\code{e2fsck -fy} 后复查 clean。\\
@@ -481,12 +481,12 @@ A1 & 全开 mask 0 & \textbf{15.42} & \textbf{63.72} & \textbf{200.03} & \textbf
 \caption{J3/J4 专用内核与同时间基线的 A1 对照（RV64 SMP=2，2 MiB/s，5 轮/组）}
 \label{tab:j34perf}
 \smalltable
-\begin{tabular}{|c|r|r|r|r|r|}
+\begin{tabular}{|c|c|c|c|c|c|}
 \hline
-\textbf{内核} & \textbf{p50/ms} & \textbf{p99/ms} & \textbf{max/ms} & \textbf{后台 MiB/s} & \textbf{最长间隔/ms}\\
+内核 & p50/ms & p99/ms & max/ms & 后台 MiB/s & 最长间隔/ms\\
 \hline
 \code{wp3} 基线 A1 & 10.03 & 49.93 & 1644.9 & 8.81 & 2469.5\\
-J3/J4 专用内核 A1 & 11.12 & \textbf{17.61} & \textbf{20.6} & \textbf{4.82} & \textbf{68.7}\\
+J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 \hline
 \end{tabular}
 \end{table}
@@ -503,13 +503,13 @@ J3/J4 专用内核 A1 & 11.12 & \textbf{17.61} & \textbf{20.6} & \textbf{4.82} &
 \label{tab:finalrv}
 \footnotesize
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{|c|r|r|r|r|r|r|r|}
+\begin{tabular}{|c|c|c|c|c|c|c|c|}
 \hline
-\textbf{组} & \textbf{n} & \textbf{p50/ms [95\% CI]} & \textbf{p99/ms [95\% CI]} & \textbf{p999/ms} & \textbf{max/ms} & \textbf{后台 MiB/s} & \textbf{间隔/ms}\\
+组 & n & p50/ms [95\% CI] & p99/ms [95\% CI] & p999/ms & max/ms & 后台 MiB/s & 间隔/ms\\
 \hline
 A0 & 1167 & 12.449 [12.053, 12.799] & 24.229 [23.603, 24.984] & 26.054 & 27.053 & 13.84 & 171.8\\
 A4 & 1158 & 12.245 [11.960, 12.491] & 25.230 [24.070, 26.129] & 34.918 & 35.210 & 13.83 & 214.4\\
-A1 & 1186 & \textbf{11.487 [11.222, 11.681]} & \textbf{17.983 [17.650, 18.562]} & \textbf{20.403} & \textbf{21.168} & \textbf{4.61} & \textbf{87.5}\\
+A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 & 4.61 & 87.5\\
 \hline
 \end{tabular}
 \end{table}
@@ -525,13 +525,13 @@ A1 & 1186 & \textbf{11.487 [11.222, 11.681]} & \textbf{17.983 [17.650, 18.562]} 
 \caption{最终代码快照的 LA64 跨架构 pilot（3 轮/组；n<1000，不报 p999、不作正式等效结论）}
 \label{tab:finalla}
 \smalltable
-\begin{tabular}{|c|r|r|r|r|r|r|}
+\begin{tabular}{|c|c|c|c|c|c|c|}
 \hline
-\textbf{组} & \textbf{n} & \textbf{p50/ms} & \textbf{p99/ms} & \textbf{max/ms} & \textbf{后台 MiB/s} & \textbf{间隔/ms}\\
+组 & n & p50/ms & p99/ms & max/ms & 后台 MiB/s & 间隔/ms\\
 \hline
 A0 & 218 & 10.896 & 24.617 & 28.751 & 14.57 & 91.3\\
 A4 & 313 & 13.561 & 30.502 & 31.882 & 14.51 & 92.1\\
-A1 & 326 & \textbf{5.941} & \textbf{8.434} & \textbf{14.433} & \textbf{4.96} & \textbf{48.5}\\
+A1 & 326 & 5.941 & 8.434 & 14.433 & 4.96 & 48.5\\
 \hline
 \end{tabular}
 \end{table}
@@ -585,7 +585,7 @@ LA64 的方向与 RV64 一致：A1 的 p50/p99/max 更低，后台吞吐约低 6
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{4.0cm}|>{\centering\arraybackslash}p{2.05cm}|Y|}
 \hline
-\textbf{检查} & \textbf{架构} & \textbf{结果}\\
+检查 & 架构 & 结果\\
 \hline
 \code{process\_fork\_abi} & RV64、LA64 & 所有 marker 通过（含 caller fork、共享 mm、vfork、exec 收敛/退休、auto-reap、凭据等）\\
 \code{process\_probe}（\code{PROCESS\_PROBE=1}） & RV64、LA64 & 双架构诊断专项通过\\
@@ -611,7 +611,7 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 \smalltable
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.45cm}|Y|Y|}
 \hline
-\textbf{状态} & \textbf{内容} & \textbf{限制/不可推出}\\
+状态 & 内容 & 限制/不可推出\\
 \hline
 已有较强证据 & 当前快照 RV64 全矩阵（5 轮/组：A1 p99 17.983 ms 对 A0/A4 的 24.229/25.230 ms）；双架构进程/内存/probe 与 VFS/网络/Ext4/QoS 代表性回归；FIFO 同协议正结果；较早 J3/J4 专用内核的易失注入 30/30、15/15 & 不同实验的被评内核、时间、范围不同，不能拼成“当前 HEAD 全部已证”；强故障注入尚未在最终快照重跑\\
 有代价的条件性结果 & 最终 RV64 A1 尾延迟低于同内核 A0/A4，但后台吞吐 4.61 对 13.84/13.83 MiB/s（约 $-66.7\%$）；LA64 3 轮 pilot 方向一致（p99 8.434 ms，n=326） & 是尾延迟—吞吐权衡，不是综合净收益；LA64 仅 pilot、无同时间旧基线，不宣称正式等效；H1/H2/H4 的机制归因属于早期 QoS 内核\\
