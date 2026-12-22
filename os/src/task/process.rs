@@ -522,6 +522,7 @@ impl ProcessControlBlock {
         if self.inner_exclusive_access().tasks.iter().flatten().count() != 1 || caller_tid != 0 {
             loop {
                 let mut done = true;
+                let mut to_wake = Vec::new();
                 {
                     let inner = self.inner_exclusive_access();
                     for (idx, slot) in inner.tasks.iter().enumerate() {
@@ -531,11 +532,15 @@ impl ProcessControlBlock {
                             let inner = other.inner_exclusive_access();
                             inner.exit_code.is_some() && !inner.on_cpu
                         };
-                        if idx == 0 && exited_off_cpu { continue; }
                         if exited_off_cpu { continue; }
                         done = false;
                         other.exec_terminate.store(true, core::sync::atomic::Ordering::Release);
+                        to_wake.push(Arc::clone(other));
                     }
+                }
+                for other in to_wake {
+                    other.wake_permit.store(true, core::sync::atomic::Ordering::SeqCst);
+                    crate::task::wake_blocked_task(other);
                 }
                 if done { break; }
                 super::suspend_current_and_run_next();
