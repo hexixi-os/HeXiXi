@@ -132,6 +132,11 @@ pub fn suspend_current_and_run_next() {
 
 pub(crate) fn park_current_unless_permitted() -> bool {
     let task = current_task().unwrap();
+    if task.exec_terminate.load(core::sync::atomic::Ordering::Acquire) {
+        drop(task);
+        exit_current_and_run_next(0);
+        unreachable!("exec sibling retired before parking");
+    }
     let mut task_inner = task.inner_exclusive_access();
     if task.wake_permit.swap(false, core::sync::atomic::Ordering::SeqCst) {
         return false;
