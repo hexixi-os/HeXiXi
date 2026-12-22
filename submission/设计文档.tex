@@ -34,6 +34,15 @@
 \definecolor{light}{HTML}{F5F5F5}
 \definecolor{linegray}{HTML}{8C8C8C}
 \definecolor{warn}{HTML}{333333}
+\definecolor{diagblue}{HTML}{1F5FA8}
+\definecolor{diagteal}{HTML}{087F8C}
+\definecolor{diagamber}{HTML}{AE6A00}
+\definecolor{diagrose}{HTML}{A23B72}
+\definecolor{bgblue}{HTML}{EAF3FF}
+\definecolor{bgiteal}{HTML}{E6F7F5}
+\definecolor{bgamber}{HTML}{FFF4D6}
+\definecolor{bgrose}{HTML}{FDECF3}
+\definecolor{bggray}{HTML}{F1F3F5}
 
 \hypersetup{
   colorlinks=true,
@@ -90,6 +99,7 @@
   aboveskip=0.8em,
   belowskip=0.6em
 }
+\renewcommand{\lstlistingname}{代码}
 
 \pagestyle{fancy}
 \fancyhf{}
@@ -260,14 +270,14 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \begin{tikzpicture}[
   font=\small,
   box/.style={draw=linegray,rounded corners=2mm,align=center,minimum height=1.02cm,text width=13.3cm,fill=white},
-  arr/.style={-{Latex[length=2.2mm]},draw=accent,line width=0.7pt}
+  arr/.style={-{Latex[length=2.2mm]},draw=diagblue,line width=1.0pt}
 ]
-\node[box,fill=light] (l4) {\textbf{L4 装配与入口}\ \ \code{os}：启动、\code{oscomp_runner}、系统配置与模块装配};
-\node[box,below=0.33cm of l4] (l3) {\textbf{L3 Linux 系统调用层}\ \ 进程/线程、文件、网络、IPC、信号、内存 ABI};
-\node[box,below=0.33cm of l3,minimum height=1.28cm] (l2) {\textbf{L2 核心子系统（位于 os crate）}\ \ \code{mm/task/fs/net/drivers/sync/trap}\\[-0.15em]
+\node[box,fill=bgblue,draw=diagblue] (l4) {\textbf{L4 装配与入口}\ \ \code{os}：启动、\code{oscomp_runner}、系统配置与模块装配};
+\node[box,below=0.33cm of l4,fill=bgiteal,draw=diagteal] (l3) {\textbf{L3 Linux 系统调用层}\ \ 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[box,below=0.33cm of l3,minimum height=1.28cm,fill=bgamber,draw=diagamber] (l2) {\textbf{L2 核心子系统（位于 os crate）}\ \ \code{mm/task/fs/net/drivers/sync/trap}\\[-0.15em]
   {\footnotesize 页缓存、EXT4/Overlay/tmpfs、VirtIO、协议栈、\code{ProcessMemory}、调度装配}};
-\node[box,below=0.33cm of l2] (l1) {\textbf{L1 架构与同步基座}\ \ \code{hx-arch}（RV64/LA64 HAL）\quad \code{hx-sync}（锁/等待队列/PerCpu）};
-\node[box,below=0.33cm of l1,fill=light] (l0) {\textbf{L0 纯契约与算法基座}\ \ \code{hx-abi}\ \ \code{hx-mm-types}\ \ \code{hx-driver-core}\ \ \code{hx-vfs-core}\ \ \code{hx-sched}};
+\node[box,below=0.33cm of l2,fill=bgrose,draw=diagrose] (l1) {\textbf{L1 架构与同步基座}\ \ \code{hx-arch}（RV64/LA64 HAL）\quad \code{hx-sync}（锁/等待队列/PerCpu）};
+\node[box,below=0.33cm of l1,fill=bggray,draw=ink] (l0) {\textbf{L0 纯契约与算法基座}\ \ \code{hx-abi}\ \ \code{hx-mm-types}\ \ \code{hx-driver-core}\ \ \code{hx-vfs-core}\ \ \code{hx-sched}};
 \draw[arr] (l0.north) -- (l1.south);
 \draw[arr] (l1.north) -- (l2.south);
 \draw[arr] (l2.north) -- (l3.south);
@@ -354,14 +364,14 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
 \begin{tikzpicture}[
   font=\small,
   n/.style={draw=linegray,rounded corners=1.6mm,align=center,text width=3.15cm,minimum height=1.05cm,fill=white},
-  a/.style={-{Latex[length=2mm]},draw=accent,line width=0.65pt},
-  bit/.style={font=\footnotesize\ttfamily,text=accent}
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt},
+  bit/.style={font=\footnotesize\ttfamily,text=diagblue}
 ]
-\node[n,fill=light] (s) at (0,0) {任务调度策略\\\code{SCHED_*}, \code{latency_nice}};
-\node[n,right=0.92cm of s] (c) {线程级 \code{IoClass}\\Critical / Normal / Background};
-\node[n,right=1.0cm of c] (b) {块层\\类队列、配额、\\请求尺寸上限};
-\node[n,below=1.35cm of c] (d) {页缓存与回写\\LWW owner、三档脏页\\预留与 \code{fsync} 优先};
-\node[n,right=0.92cm of d,fill=light] (dev) {VirtIO Block\\class/序号/有序 FLUSH};
+\node[n,fill=bgblue,draw=diagblue] (s) at (0,0) {任务调度策略\\\code{SCHED_*}\\\code{latency_nice}};
+\node[n,right=0.92cm of s,fill=bgiteal,draw=diagteal] (c) {线程级 \code{IoClass}\\Critical / Normal / Background};
+\node[n,right=1.0cm of c,fill=bgamber,draw=diagamber] (b) {块层\\类队列、配额、\\请求尺寸上限};
+\node[n,below=1.35cm of c,fill=bgrose,draw=diagrose] (d) {页缓存与回写\\LWW owner、三档脏页\\预留与 \code{fsync} 优先};
+\node[n,right=0.92cm of d,fill=bggray,draw=ink] (dev) {VirtIO Block\\class/序号/有序 FLUSH};
 \draw[a] (s) -- (c);
 \draw[a] (c) -- (b);
 \draw[a] (c) -- (d);
@@ -450,13 +460,13 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 \begin{tikzpicture}[
   font=\small,
   b/.style={draw=linegray,rounded corners=1.6mm,align=center,minimum height=1.0cm,fill=white},
-  a/.style={-{Latex[length=2mm]},draw=accent,line width=0.65pt}
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt}
 ]
-\node[b,text width=2.8cm,fill=light] (caller) at (0,0) {系统调用/页缓存\\提交 job 并等待结果};
-\node[b,text width=4.0cm,right=0.85cm of caller] (q) {\textbf{TxnQueue}（容量 64）\\按 class 选队，防饥饿上限\\per-job result 只发布一次};
-\node[b,text width=4.0cm,right=0.85cm of q] (w) {\textbf{单一 Ext4 worker}\\拥有 job 数据、唯一变更者\\恢复提交者 IoClass};
-\node[b,text width=3.05cm,below=1.1cm of q] (fs) {EXT4 数据/元数据\\页缓存 owner、脏页版本};
-\node[b,text width=3.05cm,below=1.1cm of w,fill=light] (blk) {VirtIO Block\\class、请求序号、\\有序 FLUSH};
+\node[b,text width=2.8cm,fill=bgblue,draw=diagblue] (caller) at (0,0) {系统调用/页缓存\\提交 job 并等待结果};
+\node[b,text width=4.0cm,right=0.85cm of caller,fill=bgiteal,draw=diagteal] (q) {\textbf{TxnQueue}（容量 64）\\按 class 选队，防饥饿上限\\per-job result 只发布一次};
+\node[b,text width=4.0cm,right=0.85cm of q,fill=bgamber,draw=diagamber] (w) {\textbf{单一 Ext4 worker}\\拥有 job 数据、唯一变更者\\恢复提交者 IoClass};
+\node[b,text width=3.05cm,below=1.1cm of q,fill=bgrose,draw=diagrose] (fs) {EXT4 数据/元数据\\页缓存 owner、脏页版本};
+\node[b,text width=3.05cm,below=1.1cm of w,fill=bggray,draw=ink] (blk) {VirtIO Block\\class、请求序号、\\有序 FLUSH};
 \draw[a] (caller) -- node[above,font=\footnotesize]{J0} (q);
 \draw[a] (q) -- (w);
 \draw[a] (w) -- (fs);
@@ -468,6 +478,13 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 \end{figure}
 
 \paragraph{J0：单 owner 有界队列。}EXT4 的磁盘布局与日志语义以 Linux 内核文档为参考\cite{ext4doc}。新增 \pathref{os/src/fs/ext4/txn.rs}，定义 \code{Ext4Job}、\code{JobKind}、\code{JobResult}、\code{TxnQueue}。调用线程在 \pathref{write.rs} 等入口构造拥有的 job（参数和写数据拷贝/转移进 job），入队后在各自结果上等待；worker 是唯一执行者。队列上限 64 个待执行 job，满时提交者在 WaitQueue 睡眠、不持队列自旋锁；类调度为 Critical$\rightarrow$Normal$\rightarrow$Background，并以连续越过上限防 Background 被饿死。启动阶段尚无 TCB 时由协作式 \code{run\_one()} 排空，避免不可调度时阻塞。\code{JobResult::complete} 幂等发布首个结果，重复完成只记诊断计数，不覆盖值或重复唤醒。
+
+\begin{lstlisting}[caption={事务队列容量与防饥饿约束（\code{os/src/fs/ext4/txn.rs} 节选）},label={lst:txnq}]
+pub(crate) const JOB_QUEUE_CAPACITY: usize = 64;
+const MAX_BACKGROUND_STREAK: u8 = 4;
+const MAX_FOREGROUND_SKIP_BACKGROUND: u8 = 4;
+const MAX_CRITICAL_STREAK: u8 = 4;
+\end{lstlisting}
 
 \paragraph{J1：锁外块 I/O。}所有需要取旧全局写锁的 Ext4 变更入口均迁入 job：写范围、截断、元数据更新、\code{fallocate}、创建/符号链接/链接/删除/重命名、inode 回收；\pathref{write.rs} 中 10 处 \code{lock\_write()} 临界区被移除。worker 执行块 I/O 时不再持有该全局锁，调用者也不会持锁阻塞。迁移同时修复 \code{Ext4Inode::write\_at} 的发布顺序：先把增长的 \code{live\_size}/inode size 发布，再把页标脏；否则写刚好填满页尾时，后台可能按旧 size 只写前缀并清 dirty，造成 \code{fsync} 后尾部记录丢失。
 
@@ -579,18 +596,34 @@ LA64 的方向与 RV64 一致：A1 的 p50/p99/max 更低，后台吞吐约低 6
 
 项目早期在独立分支完成了 POSIX 进程语义 Stage 1--18；\code{fork}/\code{vfork}/\code{execve} 等用户可见行为遵循 Linux 手册语义\cite{linuxman}。但随后的地址空间重构把进程内存绑定改为 \code{ProcessMemory}：进程控制块以共享的 \code{Arc<IrqSpinLock<ProcessMemory>>} 持有地址空间、共享内存附加、brk 与 mmap 状态，旧 \code{Mm} 接口不再存在。因此旧分支的代码不能直接合并；本阶段在保留当前内存架构的前提下重做进程、exec、vfork、凭据、回收与诊断路径，并同时处理 RV64 与 LA64 的结构差异。
 
+\begin{lstlisting}[caption={\code{ProcessControlBlock} 的所有权与锁边界（\code{os/src/task/process.rs} 节选）},label={lst:pcb}]
+pub struct ProcessControlBlock {
+    // immutable
+    pub pid: Arc<PidHandle>,
+    // Once the wait relation is removed, lookups must not find this process
+    // even before the registry entry can be unlinked outside the PCB locks.
+    reaped: AtomicBool,
+    // mutable
+    pub(crate) group_exited: AtomicBool,
+    pub(super) cached_user_token: AtomicUsize,
+    inner: IrqSpinLock<ProcessControlBlockInner>,
+    // Lock order: ProcessInner (L2) -> address space (L3) -> TaskInner (L6).
+    memory_set: Arc<IrqSpinLock<ProcessMemory>>,
+}
+\end{lstlisting}
+
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[
   font=\small,
   b/.style={draw=linegray,rounded corners=1.6mm,align=center,minimum height=0.95cm,fill=white},
-  a/.style={-{Latex[length=2mm]},draw=accent,line width=0.65pt}
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt}
 ]
-\node[b,text width=3.15cm,font=\footnotesize,fill=light] (pcb) at (0,0) {ProcessControlBlock\\进程身份、线程表、信号\\凭据、等待关系};
-\node[b,text width=4.15cm,font=\footnotesize,right=0.8cm of pcb] (pm) {Arc<IrqSpinLock\\<ProcessMemory>>\\MemorySet + shm\\ + brk/mmap};
-\node[b,text width=3.1cm,right=0.8cm of pm] (vma) {VMA / 驻留页 / 页表\\文件、匿名、ImageStack\\CoW / 按需缺页};
-\node[b,text width=3.1cm,below=1.0cm of pm,fill=light] (la) {LA64 trap slot / trap frame\\与共享地址空间分开管理};
-\draw[a] (pcb) -- node[above,font=\footnotesize]{共享/独占绑定} (pm);
+\node[b,text width=3.15cm,font=\footnotesize,fill=bgblue,draw=diagblue] (pcb) at (0,0) {ProcessControlBlock\\进程身份、线程表、信号\\凭据、等待关系};
+\node[b,text width=4.15cm,font=\footnotesize,right=1.05cm of pcb,fill=bgiteal,draw=diagteal] (pm) {Arc<IrqSpinLock\\<ProcessMemory>>\\MemorySet + shm\\ + brk/mmap};
+\node[b,text width=3.1cm,right=1.05cm of pm,fill=bgamber,draw=diagamber] (vma) {VMA / 驻留页 / 页表\\文件、匿名、ImageStack\\CoW / 按需缺页};
+\node[b,text width=3.1cm,below=1.0cm of pm,fill=bgrose,draw=diagrose] (la) {LA64 trap slot / trap frame\\与共享地址空间分开管理};
+\draw[a] (pcb) -- node[above,font=\footnotesize]{持有} (pm);
 \draw[a] (pm) -- (vma);
 \draw[a,dashed] (pm) -- node[right,font=\footnotesize]{每任务上下文} (la);
 \end{tikzpicture}
