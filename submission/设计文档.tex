@@ -28,6 +28,7 @@
 \usepackage{hyperref}
 \usepackage{microtype}
 \usepackage{setspace}
+\usepackage{indentfirst}
 
 \definecolor{ink}{HTML}{000000}
 \definecolor{accent}{HTML}{222222}
@@ -78,7 +79,7 @@
 \titlespacing*{\subsection}{0pt}{1.15em}{0.55em}
 \titlespacing*{\subsubsection}{0pt}{0.9em}{0.4em}
 \titleformat{\paragraph}[runin]{\normalfont\normalsize\bfseries\color{ink}}{}{0pt}{}
-\titlespacing*{\paragraph}{0pt}{0pt}{0.5em}
+\titlespacing*{\paragraph}{2em}{0pt}{0.5em}
 
 \captionsetup{font=small,labelfont=normalfont,labelsep=space,skip=8pt}
 \renewcommand{\arraystretch}{1.50}
@@ -156,7 +157,7 @@
 \normalsize
 \setstretch{1.14}
 \setlength{\parskip}{0pt}
-\noindent\hspace*{2em}TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。名称中 Twin 表示双架构设计，Tail 表示对延迟敏感 I/O 的低尾延迟优化。系统采用五层 Cargo Workspace，将契约/算法基座、架构与同步层、内核子系统、系统调用接口和装配入口解耦，以无大内核锁的 SMP 并发、按需内存与页缓存、VFS、VirtIO、双架构 HAL 支持系统运行。
+TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。名称中 Twin 表示双架构设计，Tail 表示对延迟敏感 I/O 的低尾延迟优化。系统采用五层 Cargo Workspace，将契约/算法基座、架构与同步层、内核子系统、系统调用接口和装配入口解耦，以无大内核锁的 SMP 并发、按需内存与页缓存、VFS、VirtIO、双架构 HAL 支持系统运行。
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable} 为并发基座，通过 \code{PostSwitch} 延迟回收避免跨核内核栈竞态；\code{ProcessMemory} 以 VMA、驻留页和页表分离组织地址空间，支持按需 ELF、CoW、文件/匿名映射和按叶页表回收。文件系统提供五层 VFS、页缓存、可写 EXT4、Overlay、tmpfs 与 EasyFS，设备侧统一 VirtIO 与中断处理。
 
@@ -204,7 +205,7 @@
 
 \subsection{项目背景}
 
-\noindent\hspace*{2em}TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的。该版本提供了清晰的 RISC-V 教学内核起点，但其目标主要在于展示操作系统的基本原理与分阶段实验，距离可通过官方原盘评测、支持真实持久性语义和低尾延迟保障的双架构内核仍有较大工程距离。结合本项目的开发过程，基线的主要不足可以归纳为以下四个方面。
+TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的。该版本提供了清晰的 RISC-V 教学内核起点，但其目标主要在于展示操作系统的基本原理与分阶段实验，距离可通过官方原盘评测、支持真实持久性语义和低尾延迟保障的双架构内核仍有较大工程距离。结合本项目的开发过程，基线的主要不足可以归纳为以下四个方面。
 
 \paragraph{架构与并发基础不足。}基线以 RISC-V 单架构教学内核为主，多核并发与跨架构支持有限，底层契约、硬件抽象和驱动接口更多服务于分阶段教学。要成为可评测的双架构内核，还需要补齐 LoongArch64 适配、无大内核锁 SMP、可复用的分层基座，以及页缓存、可写 Ext4 与异步块设备路径。
 
