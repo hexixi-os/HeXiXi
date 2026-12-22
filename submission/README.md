@@ -18,6 +18,8 @@
 
 主文档源文件为 [设计文档.tex](设计文档.tex)，使用 XeLaTeX + ctex 编译；生成的主文档为 21 页 A4，采用与往年获奖作品相近的黑白学术技术报告体例：封面、摘要、模块完成情况、目录、分章设计、测试结果与展望。按 2026 年华东区域赛技术方案要求，正文设有独立的“参照版本、借鉴来源与增量贡献”章节，封面采用报名信息中的学校与队伍名。正文中的图、表和代码清单均为矢量或原生排版，PDF 可检索。
 
+字体按 Chronix 2025 设计文档的嵌入字体组合设置：中文正文与粗体为 **Noto Serif CJK SC Regular/Bold**，辅助无衬线字体为 **Noto Sans CJK SC Regular**，西文正文为 **Times New Roman**，代码为 **Consolas**，数学符号为 **NewCMMath**。三份 Noto 字体依 SIL OFL 1.1 放在 `submission/fonts/`（许可证同目录）；Times New Roman 与 Consolas 使用 Windows 已安装字体，不随仓库分发。在 `submission/` 目录下执行 `xelatex 设计文档.tex` 两次即可重建（Windows TeX Live 需具备上述系统字体）。
+
 ## 一页结论
 
 HeXiXi OS 是以 rCore-Tutorial-v3 为教学起点、用 Rust 实现的双架构宏内核。系统形成了五层 Cargo Workspace、无大内核锁的并发架构、进程/内存/文件/网络/设备等核心模块，并把性能分析、机制设计、故障注入与可复现验证贯穿到开发过程中。

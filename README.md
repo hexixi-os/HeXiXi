@@ -79,6 +79,8 @@ bash tools/oscomp/test_vfs_abi.sh
 | [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
 | [QoS 评估报告](eval/qos/evaluation_report.md) · [Ext4 J0–J2](eval/qos/J0_J1_J2_REPORT.md) · [J3–J4](eval/qos/J3_J4_REPORT.md) · [进程移植](eval/qos/PROCESS_PORT_REPORT.md) | 各阶段的详细设计、数据、失败与限制 |
 
+设计文档使用与 Chronix 2025 获奖报告相同的字体组合：Noto Serif CJK SC（思源宋体）、Noto Sans CJK SC、Times New Roman、Consolas 与 NewCMMath；Noto 字体及许可证随 `submission/fonts/` 保留，编译说明见 [参赛材料说明](submission/README.md)。
+
 ## 分支与许可证
 
 - `feat/fs-io-class`：当前开发分支，包含 QoS、Ext4 事务重构与进程移植；具体提交关系以 `git log --decorate` 为准。
