@@ -326,7 +326,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \section{总体架构与核心模块设计}
 
-本节说明完整内核的总体组成，包括五层 Workspace 的代码组织，并发、调度与同步，任务与进程生命周期，内存、文件系统与页缓存，设备、网络，双架构启动与评测支持。关键机制的针对性设计见第 3 章。
+本节说明完整内核的总体组成，包括五层 Workspace 的代码组织，进程管理、并发与同步，内存管理，文件系统与页缓存，信号机制，设备驱动与网络，以及双架构启动与评测支持。关键机制的针对性设计见第 3 章。
 
 \subsection{五层 Cargo Workspace}
 
@@ -364,31 +364,40 @@ crate / 目录 & 所属层次 & 职责 \\
 
 表~\ref{tab:crates} 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图~\ref{fig:layers} 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表~\ref{tab:crates} 中。
 
-\subsection{并发、调度与同步设计}
+\paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
 
-系统并发与资源管理围绕三个设计主题展开，切换后的安全回收、同步原语的语义与公平性、按需资源的回滚与并发正确性。它们也是理解 QoS、Ext4 与进程移植为何相互关联的关键。
+\subsection{进程管理}
 
-\paragraph{（1）切换与回收不能在旧内核栈上完成。}去掉大内核锁后，任务一旦入队、唤醒或释放，就可能被另一 CPU 立即选中。项目以 \code{PostSwitch} 把这类动作延迟到确实切离旧内核栈之后，防止旧栈或栈上对象被提前复用。全局锁按进程树/PID $\rightarrow$ VFS $\rightarrow$ 地址空间 $\rightarrow$ PageCache $\rightarrow$ 文件/信号/凭据 $\rightarrow$ Pipe/Socket $\rightarrow$ WaitQueue/调度 $\rightarrow$ 叶子锁分层，并以 \code{LOCKDEP=1} 检查违反锁序的路径。
+\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock} 和进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件、信号、凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用每 CPU 运行队列与任务窃取，在双架构多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联。
 
-\paragraph{（2）同步原语既决定正确性，也决定尾延迟。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区；\code{IrqSpinLock} 只用于短临界区。等待队列把睡眠与唤醒抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll/ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题（第 3.1 节）。
+\paragraph{进程生命周期。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 和 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。父进程等待与退出回收覆盖 wait4、waitid、SIGCHLD 自动回收、孤儿过继和组退出通知；exec 对阻塞的同伴线程做可逆准备与收敛。
 
-\paragraph{（3）按需资源观必须与回滚/并发一起设计。}项目包含按需 ELF、fork CoW、VMA 拆分/\code{mremap}/\code{madvise}、共享零页、按叶页表回收与批量 TLB shootdown；文件侧包含五层 VFS、按需页缓存、可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS。仅正常路径跑通不够，后续进程移植把坏 ELF 的可逆准备、exec sibling 收敛、失败回滚与资源独占释放作为核心不变量。
+\paragraph{无大内核锁与延迟回收。}去掉大内核锁后，任务一旦入队、唤醒或释放，就可能被另一 CPU 立即选中。项目以 \code{PostSwitch} 把这类动作延迟到确实切离旧内核栈之后，防止旧栈或栈上对象被提前复用。全局锁按进程树、PID、VFS、地址空间、PageCache、文件与信号凭据、Pipe 与 Socket、WaitQueue 与调度、叶子锁的顺序分层，并以运行时锁依赖检查约束逆序获取。
 
-\subsection{内存、任务、文件、设备与网络设计}
+\paragraph{同步原语与等待队列。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区，\code{IrqSpinLock} 只用于短临界区。等待队列把睡眠与唤醒抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll、ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题，相关改进见第 3.1 节。
 
-\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock}/进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件/信号/凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用 Per-CPU RunQueue 与 work stealing 在双架构的多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联（第 3.1 节）。\code{WaitQueue} 既服务任务互斥/睡眠，也服务同步系统调用与异步事件。\code{PostSwitch} 使任务切换后的清理工作延迟到旧内核栈真正退出使用之后，从而支撑细粒度并发而不必恢复全局大锁。
+\paragraph{进程间通信与事件等待。}内核提供私有与共享的 futex、健壮锁列表、SysV 共享内存、信号量集和消息队列，以及 eventfd、timerfd、signalfd、内存文件描述符与文件锁。Pipe 和各事件描述符接入统一的可轮询接口，并进入 poll、ppoll 与水平或边沿触发 epoll，阻塞点由回调式等待队列驱动。
 
-\paragraph{进程生命周期与进程间通信。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 与 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。信号支持屏蔽、递送与返回，futex 与等待队列支撑线程同步，Pipe、Unix 域套接字以及 poll、ppoll、epoll 支撑进程间通信与事件等待。
+\subsection{内存管理}
 
-\paragraph{内存管理。}物理页由二元伙伴/页帧分配器和每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea}/VMA 区分文件页、匿名页与镜像栈，页表与驻留页/页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、CoW 和错误地址拒绝；批量解除映射可回收空页表并基于活跃 CPU 位图进行定向或批量 TLB shootdown。按需 ELF、写时复制、共享零页（可选构建特性）与 \code{mlock}/\code{mlockall} 等机制都建立在这套对象模型上，进程生命周期移植进一步让其共享与独占绑定可控。
+物理页由伙伴分配器与每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea} 与 VMA 区分文件页、匿名页与镜像栈，页表与驻留页、页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、写时复制和非法地址拒绝；批量解除映射可回收空页表，并基于活跃 CPU 位图进行定向或批量 TLB 失效处理。按需 ELF、共享零页、\code{mlock} 与 \code{mlockall} 等机制建立在这套对象模型上。上述按需机制与失败回滚、资源独占释放一起设计，保证坏 ELF 或失败的 fork、exec 不破坏原进程状态。
 
-\paragraph{文件系统与页缓存。}VFS 将 \code{Dentry}/\code{Inode}/\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统；页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU/Adaptive 策略，支持并发 single-flight 装载、脏页版本/owner 管理与按类回写。
+\subsection{文件系统}
 
-\paragraph{设备、网络与平台支撑。}块层通过 \code{hx-driver-core} 的 \code{BlockDevice} 契约对接 VirtIO；本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。网络侧基于 \code{smoltcp} 提供 IPv4 TCP/UDP、Unix 域套接字，以及 poll/ppoll 和水平/边沿触发 epoll；网卡中断与轮询状态统一到驱动抽象。
+VFS 将 \code{Dentry}、\code{Inode}、\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统。页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU、Adaptive 策略，支持并发单次装载、脏页版本与归属管理以及按类回写；写回路径与页缓存在第 3.2 节进一步说明。
 
-\paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断、EIOINTC 分发中断，内核以相同的任务、内存与 VFS 主体运行。两个架构只在页表编码、特权级上下文、陷入保存/恢复、时钟与中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的 \code{make} 构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
+\subsection{信号机制}
 
-% ---------------------------------------------------------------------------
+\paragraph{双层待决与跨架构信号帧。}信号按进程级和线程级两层维护。进程级待决集合接收发往线程组的信号，线程级待决集合与屏蔽字处理定向线程信号和同步异常信号，并按资源限额控制排队数量。返回用户态前，内核检查未屏蔽的待决信号，在用户栈或备用信号栈构造兼容 Linux 的 \code{rt_sigframe}，保存通用寄存器与浮点状态，并把返回地址指向 \code{rt_sigreturn} 跳板。处理函数返回后由 \code{rt_sigreturn} 恢复上下文和信号屏蔽字。
+
+\paragraph{可中断等待与自动回收。}基于等待队列的阻塞系统调用在收到信号时返回中断错误码；若信号处理设置了自动重启标志，内核保存重启上下文，在用户处理完成后恢复参数寄存器并重新执行该系统调用。SIGCHLD 被设为忽略或父进程设置自动回收标志时，退出子进程可直接回收而不留下僵尸；exec 会重置继承的信号状态并唤醒等待的父进程。
+
+\subsection{设备驱动和网络模块}
+
+\paragraph{设备驱动。}块层通过 \code{BlockDevice} 契约对接 VirtIO，本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。字符设备、串口控制台和时钟中断等基础设备由驱动框架接入，外部中断由 PLIC 或 EIOINTC 分发，中断处理与轮询状态统一到设备抽象。
+
+\paragraph{网络协议栈。}网络模块基于 \code{smoltcp} 提供 IPv4 TCP 和 UDP，支持回环与 VirtIO 网卡，并实现流式、数据报与顺序包的 Unix 域套接字。网卡中断触发非阻塞轮询并与进程上下文协作，poll、ppoll 以及水平或边沿触发 epoll 通过统一事件接口等待可读可写事件。
+
 \section{关键机制设计与实现}
 
 \subsection{跨层 I/O 延迟分级与 FIFO 锁公平性}
