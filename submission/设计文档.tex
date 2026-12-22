@@ -380,11 +380,22 @@ crate / 目录 & 层 & 职责 \\
 \paragraph{冯佳豪。}负责内核总体集成与双架构底座，完成五层 Workspace 重构、无大内核锁 SMP、LoongArch64 支持、页缓存与可写 Ext4、VFS、调度及内存管理等模块，并持续维护构建、回归和设计文档。
 
 后期的 QoS 机制研究、Ext4 事务重构、最终矩阵测量和报告整理由全队协作完成。
+
 \subsection{参考与改进}
 
-本作品以 rCore-Tutorial-v3 教学内核为基础，沿用其教学结构、部分驱动、文件系统与 ABI 入口，仓库保留上游历史与 GPL-3.0 许可证\cite{rcore}。多架构与模块化设计参考了 ArceOS 等公开项目的思路\cite{arceos}，系统依赖 Rust 生态的 smoltcp 和伙伴分配器等公开组件。VirtIO 驱动基于 virtio-drivers 0.7.0 的 MIT 许可实现进行本地修改，保留原版权和许可证；Linux 系统调用手册与内核文档用于对齐系统调用、fsync 与 EXT4 语义\cite{linuxman,ext4doc,virtio}。
+本作品以 rCore-Tutorial-v3 教学内核为工程起点。对其他公开内核项目，本项目仅借鉴架构与设计思路，不复制其参赛内核源码。各项参考在 TwinTail OS 中的具体改动如下。
 
-在上述基础上，本项目把内核整理为五层 Cargo Workspace，补齐 RISC-V64 与 LoongArch64 双架构、SMP 并发、页缓存与可写 Ext4，并进一步构建跨层 I/O 延迟分级、FIFO 锁公平性修复、Ext4 事务 worker 与 ProcessMemory 上的进程生命周期移植，配套消融、故障注入、自动化回归和证据归档。通用机制本身不作首创声明，本文的增量集中在这些机制的针对性改造与工程整合。
+\begin{itemize}
+  \tightlist
+  \item \textbf{rCore-Tutorial-v3。}选择其作为工程起点，保留上游提交历史、GPL-3.0 许可证、部分驱动、教学文件系统与 ABI 入口\cite{rcore}。相较最初的教学实现，本项目已将代码整理为五层 Cargo Workspace，补齐 RV64 与 LoongArch64 双架构、SMP、无大内核锁并发、VFS 与页缓存、可写 Ext4 以及较完整的进程生命周期，任务调度、同步原语和写回路径均经过重构。
+  \item \textbf{ArceOS 与 Starry。}参考两者的多 Crate DAG、组件化分层和宿主可测试思路\cite{arceos}。本项目把纯契约与算法下沉为 hx-abi、hx-mm-types、hx-driver-core、hx-vfs-core 与 hx-sched 等独立基座，使同步、调度和 VFS 契约能够脱离裸机在宿主验证。上层只依赖下层接口，再按功能需要装配到内核。
+  \item \textbf{NoAxiom。}参考其双架构硬件抽象与五层 VFS 划分。本项目以 hx-arch 统一 RV64 和 LA64 的平台抽象，将文件系统契约拆为文件系统、目录项、索引节点、打开文件与页缓存视图，并接入可写 Ext4、Overlay、tmpfs 与 EasyFS，形成统一的文件访问路径。
+  \item \textbf{Phoenix 与 Linux。}参考两者将执行流与进程资源对象解耦的设计。本项目让任务控制块专注于调度和陷入上下文，把地址空间、文件描述符表、信号处理状态、文件系统上下文与凭据交给独立对象管理，并据此重做调用线程上下文 fork、共享地址空间、vfork、exec 收敛与退出回收。
+  \item \textbf{Asterinas OSTD。}参考其最小可信边界和 unsafe 收拢思路。本项目将硬件寄存器访问、汇编入口、页表编解码、TLB 失效、PerCpu 与信号帧等集中到 hx-arch 和 hx-sync，纯契约与算法基座不引入 unsafe，上层通过安全接口复用同一套任务、内存与文件系统代码。
+  \item \textbf{DragonOS 与 Linux。}参考两者的宏内核锁序与工程约束。本项目建立八级全局锁序和运行时锁依赖检查，明确进程树、VFS、地址空间、页缓存、文件与等待队列之间的加锁方向，并把关键不变量、模块边界和验证记录纳入设计文档。
+\end{itemize}
+
+除上述内核设计思路外，系统使用 Rust 生态的 smoltcp 与伙伴分配器等公开组件。VirtIO 驱动基于 virtio-drivers 0.7.0 的 MIT 许可实现进行本地修改，保留原版权和许可证。Linux 系统调用手册与内核文档用于对齐系统调用、fsync 与 Ext4 语义\cite{linuxman,ext4doc,virtio}。通用机制本身不作首创声明，本文的主要增量集中在双架构底座上的针对性改造、机制重构与工程整合。
 
 % ---------------------------------------------------------------------------
 \section{关键机制设计与实现}
