@@ -269,7 +269,7 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
             crate::syscall::futex::wake_one(token, clear_child_tid);
         }
     }
-    let linux_thread = task.linux_thread;
+    let linux_thread = task.linux_thread.load(core::sync::atomic::Ordering::Acquire);
     let files = task.take_files_binding();
     crate::syscall::lock::clear_record_waiter(task.linux_tid());
     // Close outside task/PCB locks and before removing the CPU's current task.
@@ -281,7 +281,8 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     groups::leave(&task);
     let (notify_group, last_thread, status, file, reservation) = {
         let mut process_inner = process.inner_exclusive_access();
-        let notify = (group || tid == 0 && process_inner.legacy_thread_exit)
+        let exec_terminating = task.exec_terminate.load(core::sync::atomic::Ordering::Acquire);
+        let notify = (group || tid == 0 && process_inner.legacy_thread_exit && !exec_terminating)
             && process_inner.group_exit.is_none();
         if notify {
             process_inner.group_exit = Some((exit_code, wait_status));

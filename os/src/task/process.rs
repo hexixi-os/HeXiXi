@@ -290,6 +290,20 @@ impl ProcessControlBlock {
         self.cached_user_token.load(Ordering::Acquire)
     }
 
+    /// Replace this PCB's address-space binding (used by exec when the old
+    /// binding may still be shared with other CLONE_VM process groups). The
+    /// caller is the sole live task of this PCB and serializes with its own
+    /// faults; other PCBs hold the old Arc independently.
+    pub(crate) fn replace_memory_binding(
+        &self,
+        new: Arc<IrqSpinLock<ProcessMemory>>,
+    ) -> Arc<IrqSpinLock<ProcessMemory>> {
+        unsafe {
+            let slot = &self.memory_set as *const _ as *mut Arc<IrqSpinLock<ProcessMemory>>;
+            core::mem::replace(&mut *slot, new)
+        }
+    }
+
     /// Recycle an address space only when this PCB is its final owner.
     /// CLONE_VM cross-group children hold an Arc clone; their exit must not
     /// clear the parent's VMAs/pages or detach the shared shm segments.
@@ -461,15 +475,13 @@ impl ProcessControlBlock {
         envs: Vec<Vec<u8>>,
     ) -> SysResult<()> {
         const AUXV_ENTRIES: usize = 16;
-        // Validate/prepare the image before checking the group handoff
-        // precondition: a bad ELF must return ENOEXEC even when siblings are
-        // alive (Stage 6A reversible exec preparation).
+        // Validate/prepare the image before any group handoff side effect: a
+        // bad ELF must return ENOEXEC even with live siblings (Stage 6A).
         let (mut memory_set, elf) = MemorySet::from_exec(source, path)?;
-        if self.inner_exclusive_access().tasks.iter().flatten().count() != 1
-            || super::current_task().unwrap().linux_tid() != self.getpid()
-        {
-            return Err(Errno::EBUSY); // EBUSY
-        }
+        let caller = super::current_task().unwrap();
+        let caller_tid = self.inner_exclusive_access().tasks.iter().position(|slot| {
+            slot.as_ref().map_or(false, |task| Arc::ptr_eq(task, &caller))
+        }).ok_or(Errno::ESRCH)?;
         let new_token = memory_set.token();
         let heap_start = 0x2000_0000.max(elf.stack_base + USER_STACK_SIZE + PAGE_SIZE);
         // A fixed-address interpreter can already occupy the usual heap start.
@@ -491,7 +503,7 @@ impl ProcessControlBlock {
         // 信号投递用的用户页：可执行 stub + 保存的 trap context
         self.flush_tty();
         crate::syscall::signal::setup_signal_pages(&mut memory_set);
-        let task = self.inner_exclusive_access().get_task(0);
+        let task = Arc::clone(&caller);
         let stack_required = fixed_bytes + string_bytes;
         #[cfg(target_arch = "riscv64")]
         assert!(TaskUserRes::map_user_stack(&mut memory_set, elf.stack_base, stack_required));
@@ -502,22 +514,66 @@ impl ProcessControlBlock {
         };
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
-        let (old, old_attachments) = {
-            let mut memory = self.memory_exclusive_access();
-            super::processor::replace_current_address_space(memory_set.active_cpus(), new_token);
-            let old = core::mem::replace(&mut memory.space, memory_set);
-            memory.brk_base = heap_base;
-            memory.brk = heap_base;
-            memory.mmap_top = MMAP_BASE;
-            self.cached_user_token.store(new_token, Ordering::Release);
-            (old, core::mem::take(&mut memory.shm_attachments))
+        // Stage 6B/C: ask every live sibling to leave at its next trap, then
+        // wait until it is off CPU before replacing the image.  The leader's
+        // slot is retained as a dead placeholder until the caller is promoted.
+        if self.inner_exclusive_access().tasks.iter().flatten().count() != 1 || caller_tid != 0 {
+            loop {
+                let mut done = true;
+                {
+                    let inner = self.inner_exclusive_access();
+                    for (idx, slot) in inner.tasks.iter().enumerate() {
+                        if idx == caller_tid { continue; }
+                        let Some(other) = slot else { continue };
+                        let exited_off_cpu = {
+                            let inner = other.inner_exclusive_access();
+                            inner.exit_code.is_some() && !inner.on_cpu
+                        };
+                        if idx == 0 && exited_off_cpu { continue; }
+                        if exited_off_cpu { continue; }
+                        done = false;
+                        other.exec_terminate.store(true, core::sync::atomic::Ordering::Release);
+                    }
+                }
+                if done { break; }
+                super::suspend_current_and_run_next();
+            }
+            let mut inner = self.inner_exclusive_access();
+            let dead_leader = if caller_tid != 0 { inner.tasks[0].take() } else { None };
+            if caller_tid != 0 {
+                inner.tasks[caller_tid] = None;
+                inner.tasks[0] = Some(Arc::clone(&caller));
+            }
+            drop(inner);
+            drop(dead_leader);
+        }
+        let active_cpus = memory_set.active_cpus();
+        let new_memory = Arc::new(IrqSpinLock::new_leveled(ProcessMemory {
+            space: memory_set,
+            shm_attachments: Vec::new(),
+            brk_base: heap_base,
+            brk: heap_base,
+            mmap_top: MMAP_BASE,
+        }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space"));
+        let old_binding = self.replace_memory_binding(new_memory);
+        super::processor::replace_current_address_space(active_cpus, new_token);
+        self.cached_user_token.store(new_token, Ordering::Release);
+        let old_attachments = if Arc::strong_count(&old_binding) == 1 {
+            let mut old_memory = old_binding.lock();
+            core::mem::take(&mut old_memory.shm_attachments)
+        } else {
+            Vec::new()
         };
-        drop(old);
+        drop(old_binding);
         for attachment in old_attachments {
             shm_detach_id(attachment.id, self.getpid());
         }
+        let promoted = self.inner_exclusive_access().tasks.first().and_then(|slot| slot.as_ref()).map_or(false, |leader| Arc::ptr_eq(leader, &task));
         // The new address space already contains the main thread's stack and trap frame.
         let mut task_inner = task.inner_exclusive_access();
+        if promoted {
+            task_inner.res.as_mut().unwrap().tid = 0;
+        }
         task_inner.clear_child_tid = 0;
         task_inner.robust_list = 0;
         task_inner.alt_stack = Default::default();
@@ -671,6 +727,9 @@ impl ProcessControlBlock {
             trap_handler as *const () as usize,
         );
         *task.inner_exclusive_access().get_trap_cx() = trap_cx;
+        if promoted {
+            task.promote_to_leader();
+        }
         Ok(())
     }
 

@@ -42,6 +42,11 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
+    if let Some(task) = crate::task::current_task() {
+        if task.exec_terminate.load(Ordering::Acquire) {
+            crate::task::exit_current_and_run_next(0);
+        }
+    }
     let entered = arch::read_ticks() as u64;
     arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);

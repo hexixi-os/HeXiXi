@@ -241,7 +241,7 @@ fn clone_task(
     {
         return Err(Errno::EINVAL);
     }
-    if stack >= crate::mm::USER_END {
+    if stack >= crate::mm::USER_END || flags & CLONE_VM != 0 && stack == 0 && flags & CLONE_VFORK == 0 {
         return Err(Errno::EINVAL);
     }
     if flags & 0x100_0000 != 0 {

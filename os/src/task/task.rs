@@ -29,8 +29,8 @@ pub struct TaskControlBlock {
     // immutable
     pub process: Weak<ProcessControlBlock>,
     pub kstack: KernelStack,
-    linux_tid: Option<PidHandle>,
-    pub(super) linux_thread: bool,
+    linux_tid: IrqSpinLock<Option<PidHandle>>,
+    pub(super) linux_thread: core::sync::atomic::AtomicBool,
     pub(super) kernel_thread: bool,
     pub(crate) wake_permit: core::sync::atomic::AtomicBool,
     /// Temporary block-I/O class override while a kernel worker executes a job
@@ -40,6 +40,9 @@ pub struct TaskControlBlock {
     /// job.  Used to let nested page-cache flushers write directly instead of
     /// submitting a child job to the same single owner queue.
     pub(crate) txn_job_active: core::sync::atomic::AtomicBool,
+    /// Set by a successful exec candidate on sibling tasks; they exit at the
+    /// next user/kernel safe point instead of running into the replaced image.
+    pub(crate) exec_terminate: core::sync::atomic::AtomicBool,
     /// Lock-free filter for the runqueue. The TCB lock protects the authoritative mask.
     pub(super) ready_affinity: AtomicUsize,
     // Lockdep level 3: the task's replaceable binding, not its scheduler state.
@@ -51,9 +54,17 @@ pub struct TaskControlBlock {
 
 impl TaskControlBlock {
     pub fn linux_tid(&self) -> usize {
-        self.linux_tid
+        self.linux_tid.lock()
             .as_ref()
             .map_or_else(|| self.process.upgrade().unwrap().getpid(), |tid| tid.0)
+    }
+
+    /// A successfully exec'd nonleader becomes the single thread and takes
+    /// over the group leader's TID (the old TID handle is released).
+    pub(crate) fn promote_to_leader(&self) {
+        self.linux_thread.store(false, core::sync::atomic::Ordering::Release);
+        let old = self.linux_tid.lock().take();
+        drop(old);
     }
 
     #[cfg_attr(feature = "lockdep", track_caller)]
@@ -280,12 +291,13 @@ impl TaskControlBlock {
         Some(Self {
             process: Arc::downgrade(&process),
             kstack,
-            linux_tid: None,
-            linux_thread: false,
+            linux_tid: IrqSpinLock::new(None),
+            linux_thread: core::sync::atomic::AtomicBool::new(false),
             kernel_thread: true,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             io_class_override: AtomicU8::new(0),
             txn_job_active: core::sync::atomic::AtomicBool::new(false),
+            exec_terminate: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(None, 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
@@ -378,12 +390,13 @@ impl TaskControlBlock {
         Self {
             process: Arc::downgrade(&process),
             kstack,
-            linux_tid,
-            linux_thread,
+            linux_tid: IrqSpinLock::new(linux_tid),
+            linux_thread: core::sync::atomic::AtomicBool::new(linux_thread),
             kernel_thread: false,
             wake_permit: core::sync::atomic::AtomicBool::new(false),
             io_class_override: AtomicU8::new(0),
             txn_job_active: core::sync::atomic::AtomicBool::new(false),
+            exec_terminate: core::sync::atomic::AtomicBool::new(false),
             ready_affinity: AtomicUsize::new(cpu_affinity),
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
