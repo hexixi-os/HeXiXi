@@ -760,8 +760,15 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             (_, TaskStatus::Blocking) => 'S',
         }
     };
+    // /proc/self selects the group leader's snapshot; /proc/thread-self and
+    // explicit /proc/<pid>/task/<tid> select the addressed live task.
+    let cred = if tid == pid {
+        inner.leader_cred.clone()
+    } else {
+        inner.tasks.iter().flatten().find(|task| task.linux_tid() == tid)?.credentials()
+    };
     let text = if let Some(locked_kb) = locked_kb {
-        let groups = inner
+        let groups = cred
             .groups
             .iter()
             .map(|g| format!("{}", g))
@@ -774,14 +781,14 @@ pub(super) fn snapshot(path: &str) -> Option<Vec<u8>> {
             pid,
             tid,
             parent,
-            inner.uid,
-            inner.euid,
-            inner.suid,
-            inner.fsuid,
-            inner.gid,
-            inner.egid,
-            inner.sgid,
-            inner.fsgid,
+            cred.uid,
+            cred.euid,
+            cred.suid,
+            cred.fsuid,
+            cred.gid,
+            cred.egid,
+            cred.sgid,
+            cred.fsgid,
             groups,
             locked_kb,
             threads

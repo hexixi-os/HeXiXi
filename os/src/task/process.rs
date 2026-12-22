@@ -73,6 +73,7 @@ pub struct ProcessControlBlockInner {
     pub(super) retired_cpu: CpuUsage,
     /// Frozen usage of children whose exit events this group consumed.
     pub(crate) waited_children_cpu: CpuUsage,
+    pub(crate) leader_cred: Arc<crate::task::credentials::Credentials>,
     pub(crate) uid: u32,
     pub(crate) euid: u32,
     pub(crate) suid: u32,
@@ -361,6 +362,7 @@ impl ProcessControlBlock {
                     child_events: ChildEvents::default(),
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
+                    leader_cred: crate::task::credentials::Credentials::initial(),
                     uid: 0,
                     euid: 0,
                     suid: 0,
@@ -569,8 +571,10 @@ impl ProcessControlBlock {
             shm_detach_id(attachment.id, self.getpid());
         }
         let promoted = self.inner_exclusive_access().tasks.first().and_then(|slot| slot.as_ref()).map_or(false, |leader| Arc::ptr_eq(leader, &task));
+        let exec_cred = task.credentials().for_exec();
         // The new address space already contains the main thread's stack and trap frame.
         let mut task_inner = task.inner_exclusive_access();
+        task_inner.credentials = exec_cred.clone();
         if promoted {
             task_inner.res.as_mut().unwrap().tid = 0;
         }
@@ -599,6 +603,7 @@ impl ProcessControlBlock {
             pinner.fsuid = pinner.euid;
             pinner.fsgid = pinner.egid;
             pinner.dumpable = 1;
+            pinner.leader_cred = exec_cred.clone();
             pinner.keepcaps = false;
             if pinner.uid != 0 && pinner.euid != 0 {
                 for [effective, permitted, _] in &mut pinner.caps {
@@ -811,6 +816,7 @@ impl ProcessControlBlock {
                     child_events: ChildEvents::default(),
                     retired_cpu: CpuUsage::default(),
                     waited_children_cpu: CpuUsage::default(),
+                    leader_cred: crate::task::current_credentials(),
                     uid: parent.uid,
                     euid: parent.euid,
                     suid: parent.suid,

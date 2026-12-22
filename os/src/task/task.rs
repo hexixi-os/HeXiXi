@@ -173,6 +173,7 @@ impl SchedAttr {
 pub struct TaskControlBlockInner {
     // Copy the binding before acquiring the FsContext lock or calling VFS.
     fs_context: Option<Arc<FsContext>>,
+    pub(super) credentials: Arc<super::credentials::Credentials>,
     pub res: Option<TaskUserRes>,
     pub trap_cx_ppn: PhysPageNum,
     pub task_cx: TaskContext,
@@ -289,6 +290,7 @@ impl TaskControlBlock {
         let kstack = try_kstack_alloc()?;
         let kstack_top = kstack.get_top();
         let cpu_affinity = crate::arch::online_hart_mask();
+        let credentials = process.inner_exclusive_access().leader_cred.clone();
         Some(Self {
             process: Arc::downgrade(&process),
             kstack,
@@ -303,6 +305,7 @@ impl TaskControlBlock {
             files: IrqSpinLock::new_leveled(None, 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     fs_context: None,
+                    credentials,
                     res: None,
                     trap_cx_ppn: PhysPageNum(0),
                     task_cx: TaskContext::goto_kernel(entry, kstack_top),
@@ -389,6 +392,11 @@ impl TaskControlBlock {
     ) -> Self {
         let trap_cx_ppn = res.trap_cx_ppn();
         let kstack_top = kstack.get_top();
+        let credentials = if linux_tid.is_some() {
+            super::current_credentials()
+        } else {
+            process.inner_exclusive_access().leader_cred.clone()
+        };
         Self {
             process: Arc::downgrade(&process),
             kstack,
@@ -403,6 +411,7 @@ impl TaskControlBlock {
             files: IrqSpinLock::new_leveled(Some(files), 3, "Task file table binding"),
             inner: IrqSpinLock::new_leveled(TaskControlBlockInner {
                     fs_context: Some(fs_context),
+                    credentials,
                     res: Some(res),
                     trap_cx_ppn,
                     task_cx: TaskContext::goto_trap_return(kstack_top),

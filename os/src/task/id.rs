@@ -324,7 +324,12 @@ impl Drop for TaskUserRes {
         if let Some(process) = self.process.upgrade() {
             let mut inner = process.inner_exclusive_access();
             self.release_mappings(&mut process.memory_exclusive_access().space);
-            inner.dealloc_tid(self.tid);
+            // TID 0 is the process leader slot, owned by the process PID
+            // handle. After exec promotion the old leader's retired task and
+            // the promoted caller both carry tid 0; neither may free it here.
+            if self.tid != 0 {
+                inner.dealloc_tid(self.tid);
+            }
         }
     }
 }

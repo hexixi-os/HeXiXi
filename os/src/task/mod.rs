@@ -18,6 +18,8 @@ mod task;
 pub(crate) use task::BufferedIo;
 mod vfork;
 pub use vfork::VforkCompletion;
+pub(crate) mod credentials;
+pub(crate) use credentials::{current_credentials, update_credentials};
 
 use self::id::TaskUserRes;
 use alloc::{sync::Arc, vec::Vec};

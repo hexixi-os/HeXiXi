@@ -14,7 +14,7 @@ use crate::task::family::{
     wait_for_child, wake_parent, ChildEventKind, ChildSelector, WALL, WCLONE, WCONTINUED,
     WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSTOPPED,
 };
-use crate::task::{
+use crate::task::{current_credentials, update_credentials, 
     current_files,
     current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
     migrate_current_if_disallowed, process_ids, set_task_affinity,
@@ -2219,137 +2219,136 @@ fn update_rlimit(
     Ok(())
 }
 
-pub fn sys_getuid() -> SysResult { Ok(current_process().inner_exclusive_access().uid as usize) }
-pub fn sys_geteuid() -> SysResult { Ok(current_process().inner_exclusive_access().euid as usize) }
-pub fn sys_getgid() -> SysResult { Ok(current_process().inner_exclusive_access().gid as usize) }
-pub fn sys_getegid() -> SysResult { Ok(current_process().inner_exclusive_access().egid as usize) }
+pub fn sys_getuid() -> SysResult { Ok(current_credentials().uid as usize) }
+pub fn sys_geteuid() -> SysResult { Ok(current_credentials().euid as usize) }
+pub fn sys_getgid() -> SysResult { Ok(current_credentials().gid as usize) }
+pub fn sys_getegid() -> SysResult { Ok(current_credentials().egid as usize) }
 
 pub fn sys_setuid(uid: u32) -> SysResult {
     if uid == u32::MAX {
         return Err(Errno::EINVAL);
     }
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid == 0 {
-        inner.update_uids(uid, uid, uid);
-        Ok(0)
-    } else if uid == inner.uid || uid == inner.suid {
-        let (ruid, suid) = (inner.uid, inner.suid);
-        inner.update_uids(ruid, uid, suid);
-        Ok(0)
-    } else {
-        Err(Errno::EPERM)
-    }
+    update_credentials(|inner| {
+        if inner.euid == 0 {
+            inner.update_uids(uid, uid, uid);
+            Ok(0)
+        } else if uid == inner.uid || uid == inner.suid {
+            let (ruid, suid) = (inner.uid, inner.suid);
+            inner.update_uids(ruid, uid, suid);
+            Ok(0)
+        } else {
+            Err(Errno::EPERM)
+        }
+    })
 }
 
 pub fn sys_setgid(gid: u32) -> SysResult {
     if gid == u32::MAX {
         return Err(Errno::EINVAL);
     }
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid == 0 {
-        inner.gid = gid;
-        inner.egid = gid;
-        inner.sgid = gid;
-        inner.fsgid = gid;
-        Ok(0)
-    } else if gid == inner.gid || gid == inner.sgid {
-        inner.egid = gid;
-        inner.fsgid = gid;
-        Ok(0)
-    } else {
-        Err(Errno::EPERM)
-    }
+    update_credentials(|inner| {
+        if inner.euid == 0 {
+            inner.gid = gid;
+            inner.egid = gid;
+            inner.sgid = gid;
+            inner.fsgid = gid;
+            Ok(0)
+        } else if gid == inner.gid || gid == inner.sgid {
+            inner.egid = gid;
+            inner.fsgid = gid;
+            Ok(0)
+        } else {
+            Err(Errno::EPERM)
+        }
+    })
 }
 
 pub fn sys_setreuid(ruid: u32, euid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid != 0 {
-        if ruid != u32::MAX && ruid != inner.uid && ruid != inner.euid {
-            return Err(Errno::EPERM);
+    update_credentials(|inner| {
+        if inner.euid != 0 {
+            if ruid != u32::MAX && ruid != inner.uid && ruid != inner.euid {
+                return Err(Errno::EPERM);
+            }
+            if euid != u32::MAX && euid != inner.uid && euid != inner.euid && euid != inner.suid {
+                return Err(Errno::EPERM);
+            }
         }
-        if euid != u32::MAX && euid != inner.uid && euid != inner.euid && euid != inner.suid {
-            return Err(Errno::EPERM);
-        }
-    }
-    let old_ruid = inner.uid;
-    let new_ruid = if ruid == u32::MAX { inner.uid } else { ruid };
-    let new_euid = if euid == u32::MAX { inner.euid } else { euid };
-    let new_suid = if ruid != u32::MAX || (euid != u32::MAX && euid != old_ruid) {
-        new_euid
-    } else {
-        inner.suid
-    };
-    inner.update_uids(new_ruid, new_euid, new_suid);
-    Ok(0)
+        let old_ruid = inner.uid;
+        let new_ruid = if ruid == u32::MAX { inner.uid } else { ruid };
+        let new_euid = if euid == u32::MAX { inner.euid } else { euid };
+        let new_suid = if ruid != u32::MAX || (euid != u32::MAX && euid != old_ruid) {
+            new_euid
+        } else {
+            inner.suid
+        };
+        inner.update_uids(new_ruid, new_euid, new_suid);
+        Ok(0)
+    })
 }
 
 pub fn sys_setregid(rgid: u32, egid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid != 0 {
-        if rgid != u32::MAX && rgid != inner.gid && rgid != inner.egid {
-            return Err(Errno::EPERM);
+    update_credentials(|inner| {
+        if inner.euid != 0 {
+            if rgid != u32::MAX && rgid != inner.gid && rgid != inner.egid {
+                return Err(Errno::EPERM);
+            }
+            if egid != u32::MAX && egid != inner.gid && egid != inner.egid && egid != inner.sgid {
+                return Err(Errno::EPERM);
+            }
         }
-        if egid != u32::MAX && egid != inner.gid && egid != inner.egid && egid != inner.sgid {
-            return Err(Errno::EPERM);
+        let old_rgid = inner.gid;
+        let new_rgid = if rgid == u32::MAX { inner.gid } else { rgid };
+        let new_egid = if egid == u32::MAX { inner.egid } else { egid };
+        if rgid != u32::MAX || (egid != u32::MAX && egid != old_rgid) {
+            inner.sgid = new_egid;
         }
-    }
-    let old_rgid = inner.gid;
-    let new_rgid = if rgid == u32::MAX { inner.gid } else { rgid };
-    let new_egid = if egid == u32::MAX { inner.egid } else { egid };
-    if rgid != u32::MAX || (egid != u32::MAX && egid != old_rgid) {
-        inner.sgid = new_egid;
-    }
-    inner.gid = new_rgid;
-    inner.egid = new_egid;
-    inner.fsgid = new_egid;
-    Ok(0)
+        inner.gid = new_rgid;
+        inner.egid = new_egid;
+        inner.fsgid = new_egid;
+        Ok(0)
+    })
 }
 
 pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid != 0 {
-        let allowed = [inner.uid, inner.euid, inner.suid];
-        for candidate in [ruid, euid, suid] {
-            if candidate != u32::MAX && !allowed.contains(&candidate) {
-                return Err(Errno::EPERM);
+    update_credentials(|inner| {
+        if inner.euid != 0 {
+            let allowed = [inner.uid, inner.euid, inner.suid];
+            for candidate in [ruid, euid, suid] {
+                if candidate != u32::MAX && !allowed.contains(&candidate) {
+                    return Err(Errno::EPERM);
+                }
             }
         }
-    }
-    let ruid = if ruid == u32::MAX { inner.uid } else { ruid };
-    let euid = if euid == u32::MAX { inner.euid } else { euid };
-    let suid = if suid == u32::MAX { inner.suid } else { suid };
-    inner.update_uids(ruid, euid, suid);
-    Ok(0)
+        let ruid = if ruid == u32::MAX { inner.uid } else { ruid };
+        let euid = if euid == u32::MAX { inner.euid } else { euid };
+        let suid = if suid == u32::MAX { inner.suid } else { suid };
+        inner.update_uids(ruid, euid, suid);
+        Ok(0)
+    })
 }
 
 pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    if inner.euid != 0 {
-        let allowed = [inner.gid, inner.egid, inner.sgid];
-        for candidate in [rgid, egid, sgid] {
-            if candidate != u32::MAX && !allowed.contains(&candidate) {
-                return Err(Errno::EPERM);
+    update_credentials(|inner| {
+        if inner.euid != 0 {
+            let allowed = [inner.gid, inner.egid, inner.sgid];
+            for candidate in [rgid, egid, sgid] {
+                if candidate != u32::MAX && !allowed.contains(&candidate) {
+                    return Err(Errno::EPERM);
+                }
             }
         }
-    }
-    if rgid != u32::MAX { inner.gid = rgid; }
-    if egid != u32::MAX { inner.egid = egid; }
-    if sgid != u32::MAX { inner.sgid = sgid; }
-    inner.fsgid = inner.egid;
-    Ok(0)
+        if rgid != u32::MAX { inner.gid = rgid; }
+        if egid != u32::MAX { inner.egid = egid; }
+        if sgid != u32::MAX { inner.sgid = sgid; }
+        inner.fsgid = inner.egid;
+        Ok(0)
+    })
 }
 
 pub fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> SysResult {
     let token = current_user_token();
     let (r, e, s) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
+        let inner = current_credentials();
         (inner.uid, inner.euid, inner.suid)
     };
     if ruid.is_null() || euid.is_null() || suid.is_null()
@@ -2365,8 +2364,7 @@ pub fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> SysResul
 pub fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> SysResult {
     let token = current_user_token();
     let (r, e, s) = {
-        let p = current_process();
-        let inner = p.inner_exclusive_access();
+        let inner = current_credentials();
         (inner.gid, inner.egid, inner.sgid)
     };
     if rgid.is_null() || egid.is_null() || sgid.is_null()
@@ -2380,30 +2378,30 @@ pub fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> SysResul
 }
 
 pub fn sys_setfsuid(uid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let prev = inner.fsuid;
-    if uid != u32::MAX && (inner.euid == 0 || uid == inner.uid || uid == inner.euid || uid == inner.suid) {
-        inner.fsuid = uid;
-    }
-    Ok(prev as usize)
+    update_credentials(|inner| {
+        let prev = inner.fsuid;
+        if uid != u32::MAX && (inner.euid == 0 || uid == inner.uid || uid == inner.euid || uid == inner.suid) {
+            inner.fsuid = uid;
+        }
+        Ok(prev as usize)
+    })
 }
 
 pub fn sys_setfsgid(gid: u32) -> SysResult {
-    let process = current_process();
-    let mut inner = process.inner_exclusive_access();
-    let prev = inner.fsgid;
-    if gid != u32::MAX && (inner.euid == 0 || gid == inner.gid || gid == inner.egid || gid == inner.sgid) {
-        inner.fsgid = gid;
-    }
-    Ok(prev as usize)
+    update_credentials(|inner| {
+        let prev = inner.fsgid;
+        if gid != u32::MAX && (inner.euid == 0 || gid == inner.gid || gid == inner.egid || gid == inner.sgid) {
+            inner.fsgid = gid;
+        }
+        Ok(prev as usize)
+    })
 }
 
 pub fn sys_getgroups(size: isize, list: *mut u32) -> SysResult {
     if size < 0 {
         return Err(Errno::EINVAL);
     }
-    let groups = current_process().inner_exclusive_access().groups.clone();
+    let groups = current_credentials().groups.clone();
     if size == 0 {
         return Ok(groups.len() as usize);
     }
@@ -2432,7 +2430,7 @@ pub fn sys_setgroups(size: usize, list: *const u32) -> SysResult {
     if size > 65536 {
         return Err(Errno::EINVAL);
     }
-    if current_process().inner_exclusive_access().euid != 0 {
+    if current_credentials().euid != 0 {
         return Err(Errno::EPERM);
     }
     let mut next = Vec::with_capacity(size.min(256));
@@ -2449,6 +2447,5 @@ pub fn sys_setgroups(size: usize, list: *const u32) -> SysResult {
         };
         next.push(gid);
     }
-    current_process().inner_exclusive_access().groups = next;
-    Ok(0)
+    update_credentials(|cred| { cred.groups = next; Ok(0) })
 }

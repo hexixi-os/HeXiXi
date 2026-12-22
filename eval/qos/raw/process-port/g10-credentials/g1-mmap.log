@@ -1,0 +1,2 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+ERROR: mmap/VMA 回归失败，见 /home/rc/oscomp-work/mmap-vma.log
