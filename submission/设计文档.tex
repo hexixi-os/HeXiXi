@@ -326,45 +326,15 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \section{总体架构与核心模块设计}
 
-本节说明完整内核的总体组成，包括五层 Workspace 的代码组织，进程管理、并发与同步，内存管理，文件系统与页缓存，信号机制，设备驱动与网络，以及双架构启动与评测支持。关键机制的针对性设计见第 3 章。
+本节说明完整内核的总体组成，从系统调用入口与执行路径开始，依次介绍进程管理、内存管理、文件系统、信号机制、设备驱动和网络模块。关键机制的针对性设计见第 3 章。
 
-\subsection{五层 Cargo Workspace}
+\subsection{系统调用接口与执行路径}
 
-项目把契约、算法、架构相关代码、内核服务、装配分开，使能在宿主验证的逻辑不依赖裸机环境。分层的直接收益是，同步/调度/VFS 契约可独立测试，双架构差异集中在 HAL 和目标相关的汇编/陷入代码中，内核主体复用同一套任务、内存与文件系统逻辑。
-
-\begin{table}[ht]
-\centering
-\caption{Workspace 主要 crate 与职责}
-\label{tab:crates}
-\smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{2.65cm}|Y|}
-\hline
-crate / 目录 & 所属层次 & 职责 \\
-\hline
-\code{hx-abi} & 契约基座 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
-\hline
-\code{hx-mm-types} & 契约基座 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
-\hline
-\code{hx-driver-core} & 契约基座 & 块/字符/网络设备与中断契约；批量块接口 \\
-\hline
-\code{hx-vfs-core} & 契约基座 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
-\hline
-\code{hx-sched} & 契约基座 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
-\hline
-\code{hx-arch} & 架构与同步基座 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
-\hline
-\code{hx-sync} & 架构与同步基座 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
-\hline
-\code{os} & 内核子系统与装配 & 内核核心、系统调用接口、启动与评测装配 \\
-\hline
-\code{user} / \code{easy-fs} / \code{easy-fs-fuse} & 工具与测试 & 用户态库与回归、教学盘、持久化数据盘与镜像打包 \\
-\hline
-\end{tabularx}
-\end{table}
-
-表~\ref{tab:crates} 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图~\ref{fig:layers} 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表~\ref{tab:crates} 中。
+TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，Linux 系统调用层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
+
+\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，代码按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。各层 crate 的名称、所属层次与职责见第 5.4 节。
 
 \subsection{进程管理}
 
@@ -907,6 +877,42 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日至 22 日 & Stage 3 至 1
   \item \textbf{把回退和失败当作一等产物。}保存导致失败的内核哈希、失败轮次、回退提交和未合入尝试，避免之后重复声称已修复或误把试验代码作为最终实现。
   \item \textbf{代码规范服务于可核对性。}注释解释锁序、所有权、不变量与失败路径；文档给源码位置和命令；脚本给原始数据入口；报告只讲证据支持的结论。
 \end{itemize}
+
+\subsection{模块化工程组织}
+
+TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
+
+\begin{table}[ht]
+\centering
+\caption{Workspace 主要 crate 与职责}
+\label{tab:crates}
+\smalltable
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{2.65cm}|Y|}
+\hline
+crate / 目录 & 所属层次 & 职责 \\
+\hline
+\code{hx-abi} & 契约基座 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
+\hline
+\code{hx-mm-types} & 契约基座 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
+\hline
+\code{hx-driver-core} & 契约基座 & 块/字符/网络设备与中断契约；批量块接口 \\
+\hline
+\code{hx-vfs-core} & 契约基座 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
+\hline
+\code{hx-sched} & 契约基座 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
+\hline
+\code{hx-arch} & 架构与同步基座 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
+\hline
+\code{hx-sync} & 架构与同步基座 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
+\hline
+\code{os} & 内核子系统与装配 & 内核核心、系统调用接口、启动与评测装配 \\
+\hline
+\code{user} / \code{easy-fs} / \code{easy-fs-fuse} & 工具与测试 & 用户态库与回归、教学盘、持久化数据盘与镜像打包 \\
+\hline
+\end{tabularx}
+\end{table}
+
+表~\ref{tab:crates} 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图~\ref{fig:layers} 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表~\ref{tab:crates} 中。
 
 % ---------------------------------------------------------------------------
 \section{总结}
