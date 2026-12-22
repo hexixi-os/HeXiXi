@@ -187,7 +187,7 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 \hline
 设备与网络 & VirtIO 块设备/异步 FLUSH、网卡与 smoltcp、Unix 域套接字、PLIC/EIOINTC、字符/块设备抽象 \\
 \hline
-服务质量与观测 & 线程级 \code{IoClass}、LWW owner、配额、消融开关、I/O 分类观测、文件系统延迟观测、等待分解与机制计数 \\
+服务质量与观测 & 线程级 \code{IoClass}、最近写者脏页归属、配额、消融开关、I/O 分类观测、文件系统延迟观测、等待分解与机制计数 \\
 \hline
 验证与工具 & 内嵌评测运行器、宿主 crate 测试、官方盘与专项脚本、QEMU 压力矩阵、易失写缓存故障注入、证据自动汇总 \\
 \hline
@@ -291,7 +291,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \begin{itemize}
   \item \textbf{双架构宏内核工程平台。}建立五层 Workspace、无大内核锁的多核并发、\code{PostSwitch}、页缓存与按需内存、VFS/EXT4/Overlay、VirtIO、网络及双架构 HAL，使系统可构建、可运行、可开展系统实验。
-  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、LWW 页 owner、三档配额/回写与消融观测；等待分解把尾部定位到 Ext4 写锁的插队饥饿，FIFO ticket 交接修复了这一公平性缺陷。较早专用内核上完整分级未取得预期净收益，最终快照上则体现为尾延迟改善与后台吞吐下降的权衡（第 3.1、3.2 节）。
+  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额/回写与消融观测；等待分解把尾部定位到 Ext4 写锁的插队饥饿，FIFO ticket 交接修复了这一公平性缺陷。较早专用内核上完整分级未取得预期净收益，最终快照上则体现为尾延迟改善与后台吞吐下降的权衡（第 3.1、3.2 节）。
   \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径（第 3.2 节）。
   \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过最终快照的双架构进程/内存专项与代表性跨子系统回归。
 \end{itemize}
@@ -326,7 +326,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \section{总体架构与核心模块设计}
 
-本节展开第 1.2 节总体框架图中的分层与模块，先说明五层 Cargo Workspace 的职责，再介绍并发、调度、同步以及内存、任务、文件与设备的基础设计。关键机制的实现见第 3 章。
+本节说明完整内核的总体组成，包括五层 Workspace 的代码组织，并发、调度与同步，任务与进程生命周期，内存、文件系统与页缓存，设备、网络，双架构启动与评测支持。关键机制的针对性设计见第 3 章。
 
 \subsection{五层 Cargo Workspace}
 
@@ -374,13 +374,17 @@ crate / 目录 & 所属层次 & 职责 \\
 
 \paragraph{（3）按需资源观必须与回滚/并发一起设计。}项目包含按需 ELF、fork CoW、VMA 拆分/\code{mremap}/\code{madvise}、共享零页、按叶页表回收与批量 TLB shootdown；文件侧包含五层 VFS、按需页缓存、可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS。仅正常路径跑通不够，后续进程移植把坏 ELF 的可逆准备、exec sibling 收敛、失败回滚与资源独占释放作为核心不变量。
 
-\subsection{内存、任务、文件与设备基础设计}
+\subsection{内存、任务、文件、设备与网络设计}
 
 \paragraph{任务与调度。}每个任务由 \code{TaskControlBlock}/进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件/信号/凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用 Per-CPU RunQueue 与 work stealing 在双架构的多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联（第 3.1 节）。\code{WaitQueue} 既服务任务互斥/睡眠，也服务同步系统调用与异步事件。\code{PostSwitch} 使任务切换后的清理工作延迟到旧内核栈真正退出使用之后，从而支撑细粒度并发而不必恢复全局大锁。
 
+\paragraph{进程生命周期与进程间通信。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 与 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。信号支持屏蔽、递送与返回，futex 与等待队列支撑线程同步，Pipe、Unix 域套接字以及 poll、ppoll、epoll 支撑进程间通信与事件等待。
+
 \paragraph{内存管理。}物理页由二元伙伴/页帧分配器和每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea}/VMA 区分文件页、匿名页与镜像栈，页表与驻留页/页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、CoW 和错误地址拒绝；批量解除映射可回收空页表并基于活跃 CPU 位图进行定向或批量 TLB shootdown。按需 ELF、写时复制、共享零页（可选构建特性）与 \code{mlock}/\code{mlockall} 等机制都建立在这套对象模型上，进程生命周期移植进一步让其共享与独占绑定可控。
 
-\paragraph{文件系统、页缓存与设备。}VFS 将 \code{Dentry}/\code{Inode}/\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，Ext4、tmpfs、procfs、devfs 等实现具体文件系统；页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU/Adaptive 策略，支持并发 single-flight 装载、脏页版本/owner 管理与按类回写。块层通过 \code{hx-driver-core} 的 \code{BlockDevice} 契约对接 VirtIO；本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。网络侧基于 \code{smoltcp} 提供 IPv4 TCP/UDP、Unix 域套接字，以及 poll/ppoll 和水平/边沿触发 epoll；网卡中断与轮询状态统一到驱动抽象。
+\paragraph{文件系统与页缓存。}VFS 将 \code{Dentry}/\code{Inode}/\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统；页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU/Adaptive 策略，支持并发 single-flight 装载、脏页版本/owner 管理与按类回写。
+
+\paragraph{设备、网络与平台支撑。}块层通过 \code{hx-driver-core} 的 \code{BlockDevice} 契约对接 VirtIO；本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。网络侧基于 \code{smoltcp} 提供 IPv4 TCP/UDP、Unix 域套接字，以及 poll/ppoll 和水平/边沿触发 epoll；网卡中断与轮询状态统一到驱动抽象。
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断、EIOINTC 分发中断，内核以相同的任务、内存与 VFS 主体运行。两个架构只在页表编码、特权级上下文、陷入保存/恢复、时钟与中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的 \code{make} 构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
 
@@ -418,7 +422,7 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
 \node[n,fill=bgblue,draw=diagblue] (s) at (0,0) {任务调度策略\\调度类别\\延迟偏好值};
 \node[n,right=0.92cm of s,fill=bgiteal,draw=diagteal] (c) {线程级 \code{IoClass}\\Critical / Normal / Background};
 \node[n,right=1.0cm of c,fill=bgamber,draw=diagamber] (b) {块层\\类队列、配额、\\请求尺寸上限};
-\node[n,below=1.35cm of c,fill=bgrose,draw=diagrose] (d) {页缓存与回写\\LWW owner、三档脏页\\预留与 \code{fsync} 优先};
+\node[n,below=1.35cm of c,fill=bgrose,draw=diagrose] (d) {页缓存与回写\\最近写者脏页归属、三档脏页\\预留与 \code{fsync} 优先};
 \node[n,right=0.92cm of d,fill=bggray,draw=ink] (dev) {VirtIO Block\\class/序号/有序 FLUSH};
 \draw[a] (s) -- (c);
 \draw[a] (c) -- (b);
@@ -434,17 +438,17 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
 
 \paragraph{关键设计与实现}
 
-\paragraph{LWW 脏页 owner 与有界配额。}页缓存为被写脏的页记录最近写者的 I/O 类别（Last-Writer-Wins），在清脏、截断或回收时同步移除 owner；Background/Normal/Critical 分别计入脏页上限。设计目的，是避免谁先把页标脏就永久算作谁的归属错误，使后台超限时主要回收后台自己的页，给前台保留进展空间。关键正确性条件是，页的脏状态与 owner/计数必须成对更新，writeback 仅在数据确实写出且版本未变时清脏。
+\paragraph{最近写者脏页归属与有界配额。}页缓存为被写脏的页记录最近写者的 I/O 类别（Last-Writer-Wins），在清脏、截断或回收时同步移除归属标记；Background/Normal/Critical 分别计入脏页上限。设计目的，是避免谁先把页标脏就永久算作谁的归属错误，使后台超限时主要回收后台自己的页，给前台保留进展空间。关键正确性条件是，页的脏状态与归属标记、计数必须成对更新，writeback 仅在数据确实写出且版本未变时清脏。
 
 \paragraph{回写、预约与可观测性。}Critical 做 \code{fsync} 时，需要等待已有写回并尽量优先完成自身数据；Normal/Background 触发 dirty throttle 时通过预约与后台回写分担脏页。实现中还保留每类请求大小上限（Background 单请求至多 16 KiB，前台 64 KiB）与请求计数。I/O 分类观测、文件系统延迟观测等只读接口暴露分类、阈值、回写页数、预约与等待计数；等待分解覆盖 Ext4 写锁、自身回写、等待他人回写、块层软件排队与设备服务等环节，避免把总延迟用直方图的粗桶当作头部结论。
 
-\paragraph{消融是为了排除全部开关一起开所以有效的叙事。}三个主消融位分别关闭 CPU 调度提示、块层类机制、脏页分类/回写与 \code{fsync} 优先；另有独立 bit3 用于 H4 同 inode 前台优先实验。每位只切断对应层的作用，保留其他层与必要的全局上限，从 A0（全关）、A4（去脏页层）到 A1（全开）形成可比较部署形态。实验页缓存采样可独立开关，用于检查观测自身的开销。
+\paragraph{消融是为了排除全部开关一起开所以有效的叙事。}三个主消融位分别关闭 CPU 调度提示、块层类机制、脏页分类/回写与 \code{fsync} 优先；另有独立 bit3 用于同 inode 前台优先实验。每位只切断对应层的作用，保留其他层与必要的全局上限，从 A0（全关）、A4（去脏页层）到 A1（全开）形成可比较部署形态。实验页缓存采样可独立开关，用于检查观测自身的开销。
 
 \paragraph{实验设置与评价口径。}以下为较早 QoS 专用内核的结果，最终快照复跑见第 3.2 节。除特别说明外，实验在 RV64 QEMU 上进行（SMP=2、256 MiB 内存），VirtIO 磁盘写限速 2 MiB/s。负载为一个 Critical 线程（普通分时策略与负延迟偏好值）约每 20 ms 向独立小文件写 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 后台文件。每轮预热 1500 ms 后测量 5000 ms；正式矩阵中 A0/A4/A1 各 10 轮交错。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子的 pooled bootstrap（2000 次），p999 仅在 $n\ge1000$ 时报告。限速用于放大回写与锁竞争，结论受此设置约束。
 
 \paragraph{从尾延迟到锁公平性，FIFO SleepMutex。}
 
-等待分解实验（H1）显示，剩余毫秒级尾部不主要在块设备服务，而集中在 Ext4 全局写锁的等待，A1 的 Critical 平均等锁约 10.96 ms，高于 A4 的 7.01 ms 与 A0 的 4.96 ms；块软件排队仅约 35 至 38 $\mu$s。结合 Background 同步回写事务放大锁竞争，模型 v2 预测，后台自限流在调用线程同步执行 Ext4 事务，会反复争抢同一把写锁。
+等待分解实验显示，剩余毫秒级尾部不主要在块设备服务，而集中在 Ext4 全局写锁的等待，A1 的 Critical 平均等锁约 10.96 ms，高于 A4 的 7.01 ms 与 A0 的 4.96 ms；块软件排队仅约 35 至 38 $\mu$s。结合 Background 同步回写事务放大锁竞争，模型 v2 预测，后台自限流在调用线程同步执行 Ext4 事务，会反复争抢同一把写锁。
 
 进一步检查发现，旧 \code{SleepMutex} 采用先试取锁再只唤醒一个等待者的交接方式，新到者可在被唤醒者运行前抢锁，后台循环释放后立即再取，使已排队的 Critical \code{fsync} 反复越队。现改为 FIFO ticket 锁，到达者领取递增 ticket，仅当服务号等于自己的票号时进入临界区，释放只推进服务号；有等待者时非阻塞试取不插队。持锁仍睡眠让出 CPU，不把长临界区变成关中断忙等。
 
@@ -460,7 +464,45 @@ loop {
 }
 \end{lstlisting}
 
-按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。同协议 A1 前后对照中，p50 $103.15\rightarrow18.81$ ms，p99 $951.99\rightarrow64.02$ ms；但随后公平对照仍显示 A1 不如 A0/A4，故只能视为工程正结果，不能升级为跨层分级的净收益。
+按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。同协议 A1 前后对照如图~\ref{fig:fifo}所示，p50 $103.15\rightarrow18.81$ ms，p99 $951.99\rightarrow64.02$ ms；但随后公平对照仍显示 A1 不如 A0/A4，故只能视为工程正结果，不能升级为跨层分级的净收益。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small]
+  \begin{scope}[x=1cm,y=0.030cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (3.7,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,132) node[anchor=south,font=\footnotesize] {ms};
+    \foreach \v in {0,30,60,90,120} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.55,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagrose,fill=diagrose!45,line width=0.6pt] (0.85,0) rectangle (1.55,103.15);
+    \node[font=\footnotesize] at (1.2,113) {103.15};
+    \node[below,font=\footnotesize] at (1.2,0) {修复前};
+    \filldraw[draw=diagteal,fill=diagteal!45,line width=0.6pt] (2.1,0) rectangle (2.8,18.81);
+    \node[font=\footnotesize] at (2.45,31) {18.81};
+    \node[below,font=\footnotesize] at (2.45,0) {修复后};
+    \node[font=\small\bfseries] at (1.8,153) {p50 延迟};
+  \end{scope}
+  \begin{scope}[shift={(4.8,0)},x=1cm,y=0.0038cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (3.7,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,1080) node[anchor=south,font=\footnotesize] {ms};
+    \foreach \v in {0,250,500,750,1000} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.55,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagrose,fill=diagrose!45,line width=0.6pt] (0.85,0) rectangle (1.55,951.99);
+    \node[font=\footnotesize,fill=white,inner sep=1.2pt] at (1.2,1035) {951.99};
+    \node[below,font=\footnotesize] at (1.2,0) {修复前};
+    \filldraw[draw=diagteal,fill=diagteal!45,line width=0.6pt] (2.1,0) rectangle (2.8,64.02);
+    \node[font=\footnotesize] at (2.45,190) {64.02};
+    \node[below,font=\footnotesize] at (2.45,0) {修复后};
+    \node[font=\small\bfseries] at (1.8,1210) {p99 延迟};
+  \end{scope}
+\end{tikzpicture}
+\caption{FIFO SleepMutex 修复前后的同协议 A1 延迟。较早 QoS 专用内核，RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Background 持续覆盖写 72 MiB 文件；修复前后各 5 轮，合并原始样本。左右两图纵轴量程不同。修复后 A1 仍慢于同批 A0/A4，因此只作为锁公平性的工程正结果。}
+\label{fig:fifo}
+\end{figure}
 
 \paragraph{分阶段评价、等待分解与机制归因。}
 
@@ -482,13 +524,13 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 \end{tabular}
 \end{table}
 
-\textbf{如何读这张表。}A1 的 p50/p99/p999 均劣于 A0/A4，后台吞吐下降约 33.7\%，后台最长无进展达到 3.0 s；也就是说，主相对收益没有出现。H1 的等待分解和 H2 干预用于解释原因，而不是挽救主结论，
+\textbf{如何读这张表。}A1 的 p50/p99/p999 均劣于 A0/A4，后台吞吐下降约 33.7\%，后台最长无进展达到 3.0 s；也就是说，主相对收益没有出现。等待分解和睡眠唤醒交接干预用于解释原因，而不是挽救主结论，
 
 \begin{itemize}
   \tightlist
-  \item \textbf{H1 归因。}锁等待排序、块软件排队仅几十微秒、Background 的脏页限流次数约 21868 次（A4 206、A0 376），与模型 v2 预测一致；它支持锁等待是剩余差异的重要组成，但单一观测不声称完成全部因果证明。
-  \item \textbf{H2 睡眠 handoff。}Background 超限后不再忙让出而由 worker 刷脏，A1 p99 从旧 A1 的 64.02 ms 降至 25.37 ms、锁等待下降，但仍未达到相对 A0/A4 的预注册收益门；后台吞吐仅 3.57 MiB/s，改动已回退，不进入最终内核。
-  \item \textbf{H4 同 inode 前台优先。}独立 bit3 实验的 full \code{msync} p99 为 1833.75 ms，高于 \code{priooff} 的 176.28 ms，因此未纳入默认路径。
+  \item \textbf{等待分解归因。}锁等待排序、块软件排队仅几十微秒、Background 的脏页限流次数约 21868 次（A4 206、A0 376），与模型 v2 预测一致；它支持锁等待是剩余差异的重要组成，但单一观测不声称完成全部因果证明。
+  \item \textbf{睡眠唤醒交接干预。}Background 超限后不再忙让出而由 worker 刷脏，A1 p99 从旧 A1 的 64.02 ms 降至 25.37 ms、锁等待下降，但仍未达到相对 A0/A4 的预注册收益门；后台吞吐仅 3.57 MiB/s，改动已回退，不进入最终内核。
+  \item \textbf{同 inode 前台优先干预。}独立 bit3 实验的 full \code{msync} p99 为 1833.75 ms，高于 \code{priooff} 的 176.28 ms，因此未纳入默认路径。
   \item \textbf{平台与开销边界。}LA64 3 轮 pilot 的方向与 RV64 负结果一致（A1 p50 16.76 ms，差于 A0 9.20 ms）；这是有限样本的趋势，不是正式双架构等效结论。观测开关小样本对照 p50 +9.1\%、p99 +2.0\%、吞吐 $-6.5\%$，因此不称低开销。A5 \code{ioprio} 因内核未实现而对 QEMU 返回 ENOSYS，未做等价对照。
 \end{itemize}
 
@@ -550,7 +592,7 @@ const MAX_CRITICAL_STREAK: u8 = 4;
 
 \paragraph{验证结果，耐久性、性能与代价}
 
-\paragraph{验证设置与证据口径。}以下结果属于较早的 J3/J4 专用内核，不是最终集成快照；性能对照的同时间基线是 \code{wp3}。功能验证包括事务队列、调度、同步等宿主测试与所列 RV64、LA64 专项回归；耐久性侧用宿主侧易失写缓存故障注入模拟写已 ACK 但未下盘，在 QEMU 中先执行单文件顺序 \code{append+fsync} 的较弱模型，再执行覆盖原位覆盖、同 inode 同页交错 \code{fsync}、截断/增长、\code{tmp+rename} 及目录 \code{fsync} 的较强模型。每次注入后强制结束并重启，校验所有已 ACK 记录，再用 e2fsck 强制修复检查确认文件系统干净。性能矩阵使用 RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s、5 轮/组交错；A0/A4/A1 同第 3.1 节，后表在同一 A1 配置下比较专用内核与 \code{wp3}。这些是软件故障注入与 QEMU 结果，不是物理掉电、介质损坏或真机证明；LA64 仅完成所列功能与压力回归，没有对应性能矩阵。
+\paragraph{验证设置与证据口径。}以下结果属于较早的 J3/J4 专用内核，不是最终集成快照；性能对照使用同一测量窗口的旧基线内核。功能验证包括事务队列、调度、同步等宿主测试与所列 RV64、LA64 专项回归；耐久性侧用宿主侧易失写缓存故障注入模拟写已 ACK 但未下盘，在 QEMU 中先执行单文件顺序 \code{append+fsync} 的较弱模型，再执行覆盖原位覆盖、同 inode 同页交错 \code{fsync}、截断/增长、\code{tmp+rename} 及目录 \code{fsync} 的较强模型。每次注入后强制结束并重启，校验所有已 ACK 记录，再用 e2fsck 强制修复检查确认文件系统干净。性能矩阵使用 RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s、5 轮/组交错；A0/A4/A1 同第 3.1 节，后表在同一 A1 配置下比较专用内核与旧基线内核。这些是软件故障注入与 QEMU 结果，不是物理掉电、介质损坏或真机证明；LA64 仅完成所列功能与压力回归，没有对应性能矩阵。
 
 \begin{table}[H]
 \centering
@@ -581,7 +623,7 @@ const MAX_CRITICAL_STREAK: u8 = 4;
 \hline
 内核 & p50/ms & p99/ms & max/ms & 后台 MiB/s & 最长间隔/ms\\
 \hline
-\code{wp3} 基线 A1 & 10.03 & 49.93 & 1644.9 & 8.81 & 2469.5\\
+旧基线 A1 & 10.03 & 49.93 & 1644.9 & 8.81 & 2469.5\\
 \hline
 J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 \hline
@@ -592,7 +634,7 @@ J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 
 \paragraph{最终集成快照的复跑，尾延迟改善与吞吐代价并存}
 
-\paragraph{复跑设置与证据口径。}被评内核是包含 J0 至 J4 与全部进程改动、源码快照为 \code{17731704} 的当前内核；本轮只重新测量与归档，不改内核功能，结果归档于提交 \code{222659cb}。分组含义同第 3.1 节，两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上 A0/A4/A1 各 5 轮交错，LA64 上各 3 轮 pilot。负载与测量窗口和该节正式矩阵相同，Critical 约每 20 ms 写入 256 B 并 \code{fsync}，Background 以批处理调度策略覆盖写 72 MiB 文件，预热 1500 ms 后测量 5000 ms。分位数由各轮合并后的原始样本按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。旧 \code{wp3} 作为同时间基线交错复跑；这里不是复用较早专用内核的数字。RV64 三组各 5 轮均成功；导出一轮 A1 曾在 110 s 超时，保留失败日志后以 180 s 重跑成功，解析只用成功轮。LA64 三组各 3 轮，每组样本量不足 1000，故不报告 p999、不作正式等效结论。
+\paragraph{复跑设置与证据口径。}被评内核是包含 J0 至 J4 与全部进程改动、源码快照为 \code{17731704} 的当前内核；本轮只重新测量与归档，不改内核功能，结果归档于提交 \code{222659cb}。分组含义同第 3.1 节，两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上 A0/A4/A1 各 5 轮交错，LA64 上各 3 轮 pilot。负载与测量窗口和该节正式矩阵相同，Critical 约每 20 ms 写入 256 B 并 \code{fsync}，Background 以批处理调度策略覆盖写 72 MiB 文件，预热 1500 ms 后测量 5000 ms。分位数由各轮合并后的原始样本按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。旧基线内核作为同时间基线交错复跑；这里不是复用较早专用内核的数字。RV64 三组各 5 轮均成功；导出一轮 A1 曾在 110 s 超时，保留失败日志后以 180 s 重跑成功，解析只用成功轮。LA64 三组各 3 轮，每组样本量不足 1000，故不报告 p999、不作正式等效结论。
 
 \begin{table}[H]
 \centering
@@ -613,11 +655,62 @@ A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 
 \end{tabular}
 \end{table}
 
-这张表是全文最重要的更新。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。也就是说，在最终集成实现上，尾延迟目标出现了\textbf{有条件的正向结果}，不再是第 3.1 节早期 QoS 专项内核上A1 三项均差于基线的形态。
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small]
+  \begin{scope}[x=1cm,y=0.095cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,33) node[anchor=south,font=\footnotesize] {ms};
+    \foreach \v in {0,10,20,30} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,24.229);
+    \draw[ink!80,line width=0.55pt] (0.95,23.603) -- (0.95,24.984);
+    \draw[ink!80,line width=0.55pt] (0.86,23.603) -- (1.04,23.603);
+    \draw[ink!80,line width=0.55pt] (0.86,24.984) -- (1.04,24.984);
+    \node[font=\footnotesize] at (0.95,27.0) {24.229};
+    \node[below,align=center,font=\scriptsize] at (0.95,0) {A0\\全关};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,25.230);
+    \draw[ink!80,line width=0.55pt] (2.05,24.070) -- (2.05,26.129);
+    \draw[ink!80,line width=0.55pt] (1.96,24.070) -- (2.14,24.070);
+    \draw[ink!80,line width=0.55pt] (1.96,26.129) -- (2.14,26.129);
+    \node[font=\footnotesize] at (2.05,28.1) {25.230};
+    \node[below,align=center,font=\scriptsize] at (2.05,0) {A4\\去脏页层};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,17.983);
+    \draw[ink!80,line width=0.55pt] (3.15,17.650) -- (3.15,18.562);
+    \draw[ink!80,line width=0.55pt] (3.06,17.650) -- (3.24,17.650);
+    \draw[ink!80,line width=0.55pt] (3.06,18.562) -- (3.24,18.562);
+    \node[font=\footnotesize] at (3.15,20.7) {17.983};
+    \node[below,align=center,font=\scriptsize] at (3.15,0) {A1\\全开};
+  \end{scope}
+  \begin{scope}[shift={(5.15,0)},x=1cm,y=0.16cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,17.3);
+    \foreach \v in {0,4,8,12,16} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,13.84);
+    \node[font=\footnotesize] at (0.95,14.9) {13.84};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,13.83);
+    \node[font=\footnotesize] at (2.05,14.9) {13.83};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,4.61);
+    \node[font=\footnotesize] at (3.15,5.8) {4.61};
+  \end{scope}
+  \node[font=\small\bfseries] at (2.06,3.75) {Critical fsync p99 延迟};
+  \node[font=\small\bfseries] at (7.2,3.75) {后台写吞吐};
+\end{tikzpicture}
+\caption{最终集成快照的 RV64 消融结果。被评内核为代码快照 17731704，RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 尾延迟更低，但后台吞吐明显下降。}
+\label{fig:tradeoff}
+\end{figure}
+
+
+图~\ref{fig:tradeoff}将尾延迟与后台吞吐并列展示，完整统计见表~\ref{tab:finalrv}。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。也就是说，在最终集成实现上，尾延迟目标出现了\textbf{有条件的正向结果}，不再是第 3.1 节早期 QoS 专项内核上A1 三项均差于基线的形态。
 
 \textbf{但是收益有明确代价。}A1 后台吞吐 4.61 MiB/s，比 A0/A4 的 13.84/13.83 低约 $66.7\%$；A1 的后台脏页限流次数均值约 448 次/轮，A0/A4 为 0。其回写页以 Background 限额内的 1886/130/301（B/N/C）为主，而 A0/A4 的脏页预算更宽。这个差别正是被研究的策略，严格按类配额限制后台脏页以保护 Critical 尾延迟，因而损失后台写吞吐。A1 的后台最长无进展反而更短（87.5 ms），说明吞吐低不等于后台被饿死；二者必须分开报告。结论只能是尾延迟改善与吞吐权衡并存，不能写成免费加速或综合净收益。
 
-\textbf{相对旧基线的变化。}同时间旧 \code{wp3} 基线 A1 的 p50/p99 为 11.600/51.691 ms（n=1010；p99 区间约 [48.263, 52.271] ms，且含 1055 ms 的 p999 与 1.578 s 的最大离群），当前 A1 为 11.487/17.983 ms，p50 基本持平（约 $-1.0\%$），p99 约 $-65.2\%$。当前吞吐 4.61 对旧基线 9.18 MiB/s；但旧基线逐轮吞吐在 5.14 至 13.06 间大幅波动，部分轮越过 Background cap，因此不能把旧值当作配额语义相同的吞吐目标，也不能只挑其最好或最差一轮。
+\textbf{相对旧基线的变化。}同时间旧基线 A1 的 p50/p99 为 11.600/51.691 ms（n=1010；p99 区间约 [48.263, 52.271] ms，且含 1055 ms 的 p999 与 1.578 s 的最大离群），当前 A1 为 11.487/17.983 ms，p50 基本持平（约 $-1.0\%$），p99 约 $-65.2\%$。当前吞吐 4.61 对旧基线 9.18 MiB/s；但旧基线逐轮吞吐在 5.14 至 13.06 间大幅波动，部分轮越过 Background cap，因此不能把旧值当作配额语义相同的吞吐目标，也不能只挑其最好或最差一轮。
 
 \begin{table}[H]
 \centering
@@ -639,7 +732,7 @@ A1 & 326 & 5.941 & 8.434 & 14.433 & 4.96 & 48.5\\
 
 LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 66\%。但 LA64 只有 3 轮、每组 n 为 218/313/326，没有同时间 LA64 旧基线 A/B，且早期样本量不足以报告 p999。因此它是跨架构 pilot 支持，不是与 RV64 同等强度的正式等效结论。全部结果与逐轮样本保存在最终快照 RV64 结果归档、同时间 RV64 基线归档与最终快照 LA64 结果归档中，原始日志保存在进程移植后的完整矩阵日志目录中；自动汇总的表头由结果目录、运行脚本与原始日志共同确定架构，不把生成器标题当作架构字段。
 
-\textbf{仍未由本轮证明的事。}最终快照完成的是性能/消融矩阵，不是耐久性重新认证，30/30 与 15/15 强故障注入仍绑定较早 J3/J4 专用内核；最终快照也未做真机/物理掉电。A1 对 A0/A4 的相关差异说明最终配置的权衡，不应仅凭该表把全部尾延迟变化都归因于某一个子层；H1/H2/H4 是早期 QoS 内核上的机制归因，必须保留各自的版本边界。
+\textbf{仍未由本轮证明的事。}最终快照完成的是性能/消融矩阵，不是耐久性重新认证，30/30 与 15/15 强故障注入仍绑定较早 J3/J4 专用内核；最终快照也未做真机/物理掉电。A1 对 A0/A4 的相关差异说明最终配置的权衡，不应仅凭该表把全部尾延迟变化都归因于某一个子层；上述等待分解与两项干预实验属于早期 QoS 内核上的机制归因，必须保留各自的版本边界。
 
 % ---------------------------------------------------------------------------
 \subsection{进程生命周期，Stage 3 至 18 到 ProcessMemory 的移植}
@@ -737,9 +830,9 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 \hline
 已有较强证据 & 当前快照 RV64 全矩阵（5 轮/组，A1 p99 17.983 ms 对 A0/A4 的 24.229/25.230 ms）；双架构进程/内存/probe 与 VFS/网络/Ext4/QoS 代表性回归；FIFO 同协议正结果；较早 J3/J4 专用内核的易失注入 30/30、15/15 & 不同实验的被评内核、时间、范围不同，不能拼成当前 HEAD 全部已证；强故障注入尚未在最终快照重跑\\
 \hline
-有代价的条件性结果 & 最终 RV64 A1 尾延迟低于同内核 A0/A4，但后台吞吐 4.61 对 13.84/13.83 MiB/s（约 $-66.7\%$）；LA64 3 轮 pilot 方向一致（p99 8.434 ms，n=326） & 是尾延迟与吞吐的权衡，不是综合净收益；LA64 仅 pilot、无同时间旧基线，不宣称正式等效；H1/H2/H4 的机制归因属于早期 QoS 内核\\
+有代价的条件性结果 & 最终 RV64 A1 尾延迟低于同内核 A0/A4，但后台吞吐 4.61 对 13.84/13.83 MiB/s（约 $-66.7\%$）；LA64 3 轮 pilot 方向一致（p99 8.434 ms，n=326） & 是尾延迟与吞吐的权衡，不是综合净收益；LA64 仅 pilot、无同时间旧基线，不宣称正式等效；上述等待分解与两项干预实验的机制归因属于早期 QoS 内核\\
 \hline
-明确未证/已回退 & 免费尾延迟改善或综合净收益；早期 QoS 内核上完整链路的相对优势；H2/H4；A5 \code{ioprio} 对照；最终快照的强故障注入结论；真机与物理掉电安全 & 不进入正面结论；已回退代码不得当作最终实现；阶段结论不外推\\
+明确未证/已回退 & 免费尾延迟改善或综合净收益；早期 QoS 内核上完整链路的相对优势；睡眠唤醒交接与同 inode 优先两项干预；A5 \code{ioprio} 对照；最终快照的强故障注入结论；真机与物理掉电安全 & 不进入正面结论；已回退代码不得当作最终实现；阶段结论不外推\\
 \hline
 \end{tabularx}
 \end{table}
@@ -776,7 +869,7 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 \hline
 适配与工程底座 & 11 月中旬至 12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存/按需 ELF/CoW、双架构与 SMP；12 月 3 日官方原盘 24/24 组完成、12 组满分。历史记录见仓库文档目录下的《HeXiXi 工作总结》与《官方原盘实测报告》。\\
 \hline
-QoS 机制研究 & 12 月 9 日至 18 日 & 线程级 I/O 分类、LWW owner、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；H2/H4 失败并回退。\\
+QoS 机制研究 & 12 月 9 日至 18 日 & 线程级 I/O 分类、最近写者脏页归属、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；两项干预实验失败并回退。\\
 \hline
 Ext4 事务重构 & 12 月 18 日至 21 日 & J0 至 J4，单 owner worker、锁外 I/O、barrier 与异步 FLUSH、异步 throttle、批写/连续分配；较早 J3/J4 内核上完成两档故障注入与正式矩阵。\\
 \hline
@@ -785,11 +878,11 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日至 22 日 & Stage 3 至 1
 \end{tabularx}
 \end{table}
 
-项目保留大量阶段报告、原始串口日志、主机回归输出、被评内核 SHA-256 与失败笔记。正文只选可支撑主线的里程碑；完整索引见 QoS 项目总结与提交历史。开发不是严格线性，12 月 3 日的初步验证后进入 QoS，看似可成为主线的 H2 被证伪并回退，由持久性故障转入 J0 至 J4，再在架构合并差口中重新移植进程生命周期。这个顺序本身就是工程结论的一部分。
+项目保留大量阶段报告、原始串口日志、主机回归输出、被评内核 SHA-256 与失败笔记。正文只选可支撑主线的里程碑；完整索引见 QoS 项目总结与提交历史。开发不是严格线性，12 月 3 日的初步验证后进入 QoS，看似可成为主线的睡眠唤醒交接方案被证伪并回退，由持久性故障转入 J0 至 J4，再在架构合并差口中重新移植进程生命周期。这个顺序本身就是工程结论的一部分。
 
 \subsection{代表性调试案例}
 
-\paragraph{案例一，从加优先级追到同步原语的不公平。}观测到 A1 尾延迟反常后，没有继续调大配额，而是先做等待分解，用 H1 把时间分到 \code{fsync} 自身回写、等待别人回写、Ext4 锁、块软件队列与设备服务。结果表明锁等待最有解释力；再对照原语实现定位到单唤醒交接允许新到者越过已排队者。修复保持睡眠锁语义，以 ticket 保证有界超越；随后同协议数据验证改善，同时诚实保留仍不如公平基线的结论。
+\paragraph{案例一，从加优先级追到同步原语的不公平。}观测到 A1 尾延迟反常后，没有继续调大配额，而是先做等待分解，用等待分解把时间分到 \code{fsync} 自身回写、等待别人回写、Ext4 锁、块软件队列与设备服务。结果表明锁等待最有解释力；再对照原语实现定位到单唤醒交接允许新到者越过已排队者。修复保持睡眠锁语义，以 ticket 保证有界超越；随后同协议数据验证改善，同时诚实保留仍不如公平基线的结论。
 
 \paragraph{案例二，把崩溃测试中的偶发尾部丢失还原为发布顺序竞态。}Ext4Inode 写入方法先标脏页后发布 size，正常缓存命中时不易暴露；故障注入改变回写时序后表现为每页末尾记录缺失。改成先发布 size 再标脏消除了旧 size 覆盖，并在 J3 截断路径重现同类 race，worker 已提交 truncate 后，下一 job 用旧 size 写回。修复遵循同一原则，先建立新的可见状态，再释放后续动作；失败时回滚。案例说明可复现故障注入比正常关机后文件还在更能检验持久性协议。
 
@@ -819,7 +912,7 @@ TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可�
 \setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}\setlength{\parskip}{0pt}
 \addcontentsline{toc}{section}{参考资料}
 \bibitem{rcore} rCore OS Team. \emph{rCore-Tutorial-v3，基于 Rust 的 RISC-V 操作系统教程与内核}. \url{https://github.com/rcore-os/rCore-Tutorial-v3}.
-\bibitem{arceos} rCore OS Team. \emph{ArceOS: 组件化操作系统开源项目}. \url{https://github.com/rcore-os/arceos}.
+\bibitem{arceos} rCore OS Team. \emph{ArceOS，组件化操作系统开源项目}. \url{https://github.com/rcore-os/arceos}.
 \bibitem{linuxman} Linux man-pages project. \emph{Linux Programmer's Manual}，包含 \code{clone(2)}, \code{execve(2)}, \code{fsync(2)}, \code{mmap(2)} 等条目. \url{https://www.kernel.org/doc/man-pages/}.
 \bibitem{ext4doc} Linux Kernel Documentation. \emph{ext4 Data Structures and Algorithms}. \url{https://www.kernel.org/doc/html/latest/filesystems/ext4/}.
 \bibitem{virtio} OASIS. \emph{Virtual I/O Device (VIRTIO) Version 1.2 Specification}, 2022. \url{https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html}.
