@@ -338,7 +338,20 @@ TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用�
 
 \subsection{进程管理}
 
-\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock} 和进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件、信号、凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器采用每 CPU 运行队列与任务窃取，在双架构多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联。
+\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock} 和进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件、信号、凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器为每个 CPU 维护独立就绪队列，其中实时策略按优先级排队，截止期策略按期限排队，普通、批处理与空闲策略运行在 EEVDF-lite 加权公平队列上。空闲 CPU 通过任务窃取在双架构多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联。
+
+\begin{lstlisting}[caption={每 CPU 就绪队列的主要字段（进程管理实现节选）},label={lst:arch-sched}]
+/// Per-CPU ready queue: an RT priority map plus the EEVDF-lite fair queue.
+/// RT policies are ordered by priority (larger number first) and FIFO within
+/// one priority; RR additionally preempts on the per-task quantum.
+struct LocalRunQueue {
+    groups: GroupQueue<Option<Arc<TaskControlBlock>>>,
+    rt: BTreeMap<(u32, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    rt_seq: u64,
+    deadline: BTreeMap<(usize, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    deadline_seq: u64,
+}
+\end{lstlisting}
 
 \paragraph{进程生命周期。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 和 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。父进程等待与退出回收覆盖 wait4、waitid、SIGCHLD 自动回收、孤儿过继和组退出通知；exec 对阻塞的同伴线程做可逆准备与收敛。
 
@@ -352,9 +365,29 @@ TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用�
 
 物理页由伙伴分配器与每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea} 与 VMA 区分文件页、匿名页与镜像栈，页表与驻留页、页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、写时复制和非法地址拒绝；批量解除映射可回收空页表，并基于活跃 CPU 位图进行定向或批量 TLB 失效处理。按需 ELF、共享零页、\code{mlock} 与 \code{mlockall} 等机制建立在这套对象模型上。上述按需机制与失败回滚、资源独占释放一起设计，保证坏 ELF 或失败的 fork、exec 不破坏原进程状态。
 
+\begin{lstlisting}[caption={地址空间对象的主要字段（内存管理实现节选）},label={lst:arch-memory}]
+pub struct MemorySet {
+    page_table: PageTable,
+    areas: Vec<MapArea>,
+    vmas: VmaSpace,
+    mapping_epoch: usize,
+    pub(crate) future_lock: LockMode,
+    tlb: AddressSpaceTlb,
+}
+\end{lstlisting}
+
 \subsection{文件系统}
 
 VFS 将 \code{Dentry}、\code{Inode}、\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统。页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU、Adaptive 策略，支持并发单次装载、脏页版本与归属管理以及按类回写；写回路径与页缓存在第 3.2 节进一步说明。
+
+\begin{lstlisting}[caption={文件系统实例的核心接口（文件系统实现节选）},label={lst:arch-vfs}]
+pub trait FileSystem: Send + Sync + Any {
+    fn root_dentry(&self) -> Arc<Dentry>;
+    fn statfs(&self) -> SysResult<StatFs>;
+    fn sync(&self) -> SysResult<()> { Ok(()) }
+    fn is_read_only(&self) -> bool { false }
+}
+\end{lstlisting}
 
 \subsection{信号机制}
 
@@ -362,11 +395,52 @@ VFS 将 \code{Dentry}、\code{Inode}、\code{OpenFile} 的通用契约放在 \co
 
 \paragraph{可中断等待与自动回收。}基于等待队列的阻塞系统调用在收到信号时返回中断错误码；若信号处理设置了自动重启标志，内核保存重启上下文，在用户处理完成后恢复参数寄存器并重新执行该系统调用。SIGCHLD 被设为忽略或父进程设置自动回收标志时，退出子进程可直接回收而不留下僵尸；exec 会重置继承的信号状态并唤醒等待的父进程。
 
+\begin{lstlisting}[caption={跨架构信号帧的编解码接口（信号机制实现节选）},label={lst:arch-signal}]
+pub trait ArchSignalFrame {
+    type Context: TrapFrameOps;
+
+    const MINSIGSTKSZ: usize;
+    const FRAME_SIZE: usize;
+    const SIGRETURN_TRAMPOLINE: &'static [u8];
+
+    fn encode_mcontext(tf: &Self::Context, dst: &mut [u8]);
+    fn decode_mcontext(src: &[u8], tf: &mut Self::Context) -> SysResult<()>;
+}
+\end{lstlisting}
+
 \subsection{设备驱动和网络模块}
 
 \paragraph{设备驱动。}块层通过 \code{BlockDevice} 契约对接 VirtIO，本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。字符设备、串口控制台和时钟中断等基础设备由驱动框架接入，外部中断由 PLIC 或 EIOINTC 分发，中断处理与轮询状态统一到设备抽象。
 
+\begin{lstlisting}[caption={块设备读写与刷写接口（设备驱动实现节选）},label={lst:arch-blockdev}]
+pub trait BlockDevice: Send + Sync {
+    fn num_blocks(&self) -> u64;
+    fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()>;
+    fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()>;
+    fn flush(&self) -> SysResult<()> {
+        Ok(())
+    }
+}
+\end{lstlisting}
+
 \paragraph{网络协议栈。}网络模块基于 \code{smoltcp} 提供 IPv4 TCP 和 UDP，支持回环与 VirtIO 网卡，并实现流式、数据报与顺序包的 Unix 域套接字。网卡中断触发非阻塞轮询并与进程上下文协作，poll、ppoll 以及水平或边沿触发 epoll 通过统一事件接口等待可读可写事件。
+
+\newpage
+\begin{lstlisting}[caption={网卡中断的非阻塞轮询（网络模块实现节选）},label={lst:arch-netirq}]
+pub(crate) fn poll_from_irq() {
+    if let Some(mut guard) = NETWORK.try_lock() {
+        IRQ_POLL_PENDING.store(false, Ordering::Relaxed);
+        if let Some(network) = guard.as_mut() {
+            if network.socket_count != 0 || !network.closing.is_empty() {
+                network.last_timer_poll = Some(timer::get_time_ms());
+                network.poll();
+            }
+        }
+    } else {
+        IRQ_POLL_PENDING.store(true, Ordering::Release);
+    }
+}
+\end{lstlisting}
 
 \section{关键机制设计与实现}
 
