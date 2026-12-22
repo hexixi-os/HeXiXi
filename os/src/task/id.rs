@@ -174,6 +174,8 @@ impl KernelStack {
 pub struct TaskUserRes {
     pub tid: usize,
     pub ustack_base: usize,
+    #[cfg(not(target_arch = "riscv64"))]
+    pub(super) trap_slot: usize,
     pub process: Weak<ProcessControlBlock>,
     owns_stack: bool,
     #[cfg(not(target_arch = "riscv64"))]
@@ -198,6 +200,8 @@ impl TaskUserRes {
         let task_user_res = Self {
             tid,
             ustack_base,
+            #[cfg(not(target_arch = "riscv64"))]
+            trap_slot: tid,
             process: Arc::downgrade(&process),
             owns_stack: true,
             #[cfg(not(target_arch = "riscv64"))]
@@ -218,6 +222,8 @@ impl TaskUserRes {
         let mut res = Self {
             tid,
             ustack_base: 0,
+            #[cfg(not(target_arch = "riscv64"))]
+            trap_slot: tid,
             process: Arc::downgrade(process),
             owns_stack: false,
             #[cfg(not(target_arch = "riscv64"))]
@@ -284,6 +290,21 @@ impl TaskUserRes {
     }
 
     #[cfg(not(target_arch = "riscv64"))]
+    pub(super) fn assign_shared_trap_slot(&mut self) -> bool {
+        static NEXT_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024);
+        let slot = NEXT_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let va = trap_cx_bottom_from_tid(slot);
+        let Some(process) = self.process.upgrade() else { return false };
+        let mut memory = process.memory_exclusive_access();
+        if !memory.space.try_insert_framed_area(va.into(), (va + PAGE_SIZE).into(), MapPermission::R | MapPermission::W) {
+            return false;
+        }
+        self.trap_slot = slot;
+        self.owns_trap = true;
+        true
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
     pub(super) fn map_user_res(memory: &mut MemorySet, ustack_bottom: usize, tid: usize, required: usize) -> PhysPageNum {
         assert!(Self::map_user_stack(memory, ustack_bottom, required));
         let trap_cx_bottom = trap_cx_bottom_from_tid(tid);
@@ -310,7 +331,7 @@ impl TaskUserRes {
 
     #[cfg(not(target_arch = "riscv64"))]
     pub fn trap_cx_user_va(&self) -> usize {
-        trap_cx_bottom_from_tid(self.tid)
+        trap_cx_bottom_from_tid(self.trap_slot)
     }
 
     #[cfg(target_arch = "riscv64")]
@@ -322,7 +343,7 @@ impl TaskUserRes {
     pub fn trap_cx_ppn(&self) -> PhysPageNum {
         let process = self.process.upgrade().unwrap();
         let memory = process.memory_exclusive_access();
-        let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.tid).into();
+        let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.trap_slot).into();
         memory
             .space
             .translate(trap_cx_bottom_va.into())

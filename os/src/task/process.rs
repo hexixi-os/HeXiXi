@@ -523,9 +523,9 @@ impl ProcessControlBlock {
         #[cfg(target_arch = "riscv64")]
         assert!(TaskUserRes::map_user_stack(&mut memory_set, elf.stack_base, stack_required));
         #[cfg(not(target_arch = "riscv64"))]
-        let trap_cx_ppn = {
+        let (trap_cx_ppn, launch_tid) = {
             let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
-            TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid, stack_required)
+            (TaskUserRes::map_user_res(&mut memory_set, elf.stack_base, tid, stack_required), tid)
         };
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
@@ -646,6 +646,7 @@ impl ProcessControlBlock {
         #[cfg(not(target_arch = "riscv64"))]
         {
             task_inner.trap_cx_ppn = trap_cx_ppn;
+            task_inner.res.as_mut().unwrap().trap_slot = launch_tid;
         }
         drop(task_inner);
         let mut exec_sighand = Sighand::empty();
@@ -943,6 +944,14 @@ impl ProcessControlBlock {
         task_inner.signal_mask = signal_mask;
         task_inner.alt_stack = if share_mm { Default::default() } else { alt_stack };
         if share_mm {
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+                if let Some(res) = task_inner.res.as_mut() {
+                    assert!(res.assign_shared_trap_slot(), "out of shared trap contexts");
+                }
+                let ppn = task_inner.res.as_ref().unwrap().trap_cx_ppn();
+                task_inner.trap_cx_ppn = ppn;
+            }
             if let Some(res) = task_inner.res.as_mut() {
                 res.set_owns_stack(false);
             }
