@@ -1,0 +1,24 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x48a000..0x88a000 (4 MiB)
+[mm] frame allocator: 0x9fa000..0xff00000 = 62726 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=16
+[ext4]   fork-cow-leaf ino=13 type=file size=183384
+[ext4]   fork_cow_test ino=14 type=file size=183384
+[ext4]   oscomp_runner ino=15 type=file size=285120
+fork-cow arch=loongarch64
+[fault] pid=3 StorePageFault sepc=0x12fb8 stval=0x10002000 sp=0x1238b0 ra=0x10b18 s0=0x123d50
+fork-cow-dontfork-ok
+fork-cow-clear-tid-ok
+fork-cow-isolation-ok
+[mm] frame allocation denied free=1254 reserve=1254
+[mm] frame allocation denied free=1254 reserve=1254
+[mm] frame allocation denied free=1254 reserve=1254
+fork-cow-oom-ok
+fork-cow-test-ok
+[kernel] Idle process exit with exit_code 0 ...
