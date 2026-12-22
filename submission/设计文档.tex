@@ -161,9 +161,9 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable} 为并发基座，通过 \code{PostSwitch} 延迟回收避免跨核内核栈竞态；\code{ProcessMemory} 以 VMA、驻留页和页表分离组织地址空间，支持按需 ELF、CoW、文件/匿名映射和按叶页表回收。文件系统提供五层 VFS、页缓存、可写 EXT4、Overlay、tmpfs 与 EasyFS，设备侧统一 VirtIO 与中断处理。
 
-\textbf{I/O 延迟分级与 Ext4 事务重构。}针对 Critical \code{fsync} 受后台写回干扰的问题，设计线程级 \code{IoClass}、最近写者决定脏页归属的记账、三档配额与回写，以及逐层消融与等待分解。围绕锁公平性，将 \code{SleepMutex} 改为 FIFO ticket 交接，使等待者按到达顺序进入临界区。以单一事务 worker 重构 Ext4 写回路径，将块 I/O 移出全局写锁，以按 inode 的顺序约束和有序异步 FLUSH 保障持久性顺序，并以异步 dirty throttle、批写和连续分配减少同步占用。最终快照上，跨层分级降低了 Critical \code{fsync} 的尾延迟，但后台写吞吐明显下降，属于有条件的权衡而非全面加速。
+\textbf{I/O 延迟分级与 Ext4 事务重构。}针对 Critical \code{fsync} 受后台写回干扰的问题，设计线程级 \code{IoClass}、最近写者决定脏页归属的记账、三档配额与回写，以及逐层消融与等待分解。围绕锁公平性，将 \code{SleepMutex} 改为 FIFO ticket 交接，使等待者按到达顺序进入临界区。以单一事务 worker 重构 Ext4 写回路径，将块 I/O 移出全局写锁，以按 inode 的顺序约束和有序异步 FLUSH 保障持久性顺序，并以异步 dirty throttle、批写和连续分配减少同步占用。TwinTail OS 上，跨层分级降低了 Critical \code{fsync} 的尾延迟，但后台写吞吐明显下降，属于有条件的权衡而非全面加速。
 
-\textbf{进程语义与系统验证。}将进程生命周期设计集成到 \code{ProcessMemory}，支持 caller-context fork、共享地址空间、vfork、exec 可逆准备与阻塞 sibling 正常退休、按需镜像栈、SIGCHLD auto-reap、单一凭据来源、进程诊断和 LA64 trap slot，并通过双架构进程与内存专项及代表性跨子系统回归。最终集成快照完成 RV64 正式矩阵与 LA64 探索性复跑。强故障注入以及真机、物理掉电不在本文结论范围。
+\textbf{进程语义与系统验证。}将进程生命周期设计集成到 \code{ProcessMemory}，支持 caller-context fork、共享地址空间、vfork、exec 可逆准备与阻塞 sibling 正常退休、按需镜像栈、SIGCHLD auto-reap、单一凭据来源、进程诊断和 LA64 trap slot，并通过双架构进程与内存专项及代表性跨子系统回归。TwinTail OS 完成 RV64 正式矩阵与 LA64 探索性复跑。强故障注入以及真机、物理掉电不在本文结论范围。
 
 \noindent\textbf{关键词}\quad 宏内核；RISC-V64；LoongArch64；I/O 延迟分级；Ext4；事务处理；进程管理；操作系统设计
 \endgroup
@@ -291,9 +291,9 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \begin{itemize}
   \item \textbf{双架构宏内核工程平台。}建立五层 Workspace、无大内核锁的多核并发、\code{PostSwitch}、页缓存与按需内存、VFS/EXT4/Overlay、VirtIO、网络及双架构 HAL，使系统可构建、可运行、可开展系统实验。
-  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额/回写与消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。最终快照上该分级策略体现为尾延迟改善与后台吞吐下降的权衡（第 3.2 节）。
+  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额/回写与消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。TwinTail OS 上该分级策略体现为尾延迟改善与后台吞吐下降的权衡（第 3.2 节）。
   \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径（第 3.2 节）。
-  \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过最终快照的双架构进程/内存专项与代表性跨子系统回归。
+  \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过 TwinTail OS 的双架构进程/内存专项与代表性跨子系统回归。
 \end{itemize}
 
 \subsection{团队分工}
@@ -510,7 +510,7 @@ loop {
 }
 \end{lstlisting}
 
-按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。该修复保留在最终快照的统一同步基座中，整体尾延迟与吞吐的权衡见第 3.2 节。
+按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。该修复保留在 TwinTail OS 的统一同步基座中，整体尾延迟与吞吐的权衡见第 3.2 节。
 
 % ---------------------------------------------------------------------------
 \subsection{Ext4 事务 worker，从持久性缺陷到 J0 至 J4}
@@ -564,11 +564,11 @@ const MAX_CRITICAL_STREAK: u8 = 4;
 
 \paragraph{J4，批写、连续分配与多 in-flight。}Ext4 新增批量写文件页接口，一个 job 内最多 8 页共享一次 inode 装载与一次 inode 表写回；后台 eviction 以有界 4 页 job 提交并异步等待，前台 Critical FlushRange 仍可插入，限制后台单 job 的头阻塞。连续空闲块分配接口为整批全块写寻找连续空闲块，以一次 bitmap/group descriptor/superblock 更新完成分配；全块即将覆盖的数据块跳过分配时同步清零，仍按既有 extent 规则合并。驱动器契约新增批量块写入接口，\code{VirtIOBlock} 把一批写请求全部提交 virtqueue 后再逐个等待，同时维持 class、顺序号与 FLUSH 语义；不支持批量或缓冲区不可直接 DMA 时回退顺序接口。
 
-\paragraph{最终快照的设置与证据口径。}被评内核包含 J0 至 J4 与全部进程改动，源码快照为 \code{17731704}，结果归档于提交 \code{222659cb}。分组为 A0 全部关闭、A4 仅关闭脏页与回写层、A1 全部开启。两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上三组各 5 轮交错，LA64 上三组各 3 轮 pilot。负载为一个 Critical 线程约每 20 ms 写入 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。RV64 三组各 5 轮均成功；一轮 A1 曾超时，保留失败日志后重跑成功，解析只用成功轮。LA64 每组样本量不足 1000，故不报告 p999，不作正式等效结论。
+\paragraph{TwinTail OS 的设置与证据口径。}本文评估的 TwinTail OS 包含 J0 至 J4 与全部进程改动，结果归档于提交 \code{222659cb}。分组为 A0 全部关闭、A4 仅关闭脏页与回写层、A1 全部开启。两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上三组各 5 轮交错，LA64 上三组各 3 轮 pilot。负载为一个 Critical 线程约每 20 ms 写入 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。RV64 三组各 5 轮均成功；一轮 A1 曾超时，保留失败日志后重跑成功，解析只用成功轮。LA64 每组样本量不足 1000，故不报告 p999，不作正式等效结论。
 
 \begin{table}[H]
 \centering
-\caption{最终代码快照的 RV64 消融矩阵（5 轮/组合并原始样本；QEMU SMP=2、256 MiB、2 MiB/s）}
+\caption{TwinTail OS 的 RV64 消融矩阵（5 轮/组合并原始样本；QEMU SMP=2、256 MiB、2 MiB/s）}
 \label{tab:finalrv}
 \footnotesize
 \setlength{\tabcolsep}{4pt}
@@ -631,18 +631,18 @@ A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 
   \node[font=\small\bfseries] at (2.06,3.75) {Critical fsync p99 延迟};
   \node[font=\small\bfseries] at (7.2,3.75) {后台写吞吐};
 \end{tikzpicture}
-\caption{最终集成快照的 RV64 消融结果。被评内核为代码快照 17731704，RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 尾延迟更低，但后台吞吐明显下降。}
+\caption{TwinTail OS 的 RV64 消融结果。RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 尾延迟更低，但后台吞吐明显下降。}
 \label{fig:tradeoff}
 \end{figure}
 
 
-图~\ref{fig:tradeoff}将尾延迟与后台吞吐并列展示，完整统计见表~\ref{tab:finalrv}。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。这说明在最终集成实现上，尾延迟目标出现了\textbf{有条件的正向结果}。
+图~\ref{fig:tradeoff}将尾延迟与后台吞吐并列展示，完整统计见表~\ref{tab:finalrv}。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。这说明在 TwinTail OS 上，尾延迟目标出现了\textbf{有条件的正向结果}。
 
 \textbf{但是收益有明确代价。}A1 后台吞吐 4.61 MiB/s，比 A0/A4 的 13.84/13.83 低约 $66.7\%$；A1 的后台脏页限流次数均值约 448 次/轮，A0/A4 为 0。其回写页以 Background 限额内的 1886/130/301（B/N/C）为主，而 A0/A4 的脏页预算更宽。这个差别正是被研究的策略，严格按类配额限制后台脏页以保护 Critical 尾延迟，因而损失后台写吞吐。A1 的后台最长无进展反而更短（87.5 ms），说明吞吐低不等于后台被饿死；二者必须分开报告。结论只能是尾延迟改善与吞吐权衡并存，不能写成免费加速或综合净收益。
 
 \begin{table}[H]
 \centering
-\caption{最终代码快照的 LA64 跨架构 pilot（3 轮/组；n<1000，不报 p999、不作正式等效结论）}
+\caption{TwinTail OS 的 LA64 跨架构 pilot（3 轮/组；n<1000，不报 p999、不作正式等效结论）}
 \label{tab:finalla}
 \smalltable
 \begin{tabular}{|c|c|c|c|c|c|c|}
@@ -658,9 +658,9 @@ A1 & 326 & 5.941 & 8.434 & 14.433 & 4.96 & 48.5\\
 \end{tabular}
 \end{table}
 
-LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 66\%。但 LA64 只有 3 轮、每组 n 为 218/313/326，样本量不足以报告 p999。因此它是跨架构 pilot 支持，不是与 RV64 同等强度的正式等效结论。全部结果与逐轮样本保存在最终快照 RV64 与 LA64 结果归档中，原始日志保存在进程移植后的完整矩阵日志目录中。
+LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 66\%。但 LA64 只有 3 轮、每组 n 为 218/313/326，样本量不足以报告 p999。因此它是跨架构 pilot 支持，不是与 RV64 同等强度的正式等效结论。全部结果与逐轮样本保存在 TwinTail OS 的 RV64 与 LA64 结果归档中，原始日志保存在进程移植后的完整矩阵日志目录中。
 
-\textbf{尚未覆盖的边界。}最终快照完成的是性能与消融矩阵及所列回归，未开展强故障注入，因此本文不报告最终快照上的耐久性故障注入结论；也未做真机或物理掉电测试。A1 对 A0/A4 的差异说明最终配置的尾延迟与吞吐权衡，不应仅凭该表把全部尾延迟变化归因于某一个子层。
+\textbf{尚未覆盖的边界。}TwinTail OS 已完成性能与消融矩阵及所列回归，未开展强故障注入，因此本文不报告 TwinTail OS 上的耐久性故障注入结论；也未做真机或物理掉电测试。A1 对 A0/A4 的差异说明 TwinTail OS 的尾延迟与吞吐权衡，不应仅凭该表把全部尾延迟变化归因于某一个子层。
 
 % ---------------------------------------------------------------------------
 \subsection{进程生命周期，Stage 3 至 18 到 ProcessMemory 的移植}
@@ -709,7 +709,7 @@ pub struct ProcessControlBlock {
 
 \paragraph{LA64 trap slot 与进程诊断。}LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
 
-上述机制在代码快照 \code{17731704} 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示最终内核的跨架构完整性。
+上述机制已在 TwinTail OS 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示 TwinTail OS 的跨架构完整性。
 
 \begin{figure}[htbp]
 \centering
@@ -777,7 +777,7 @@ pub struct ProcessControlBlock {
   \node[draw=linegray!45,fill=bggray,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (8.15,-7.05) {};
   \node[legend] at (8.42,-7.05) {未运行或不适用};
 \end{tikzpicture}
-\caption{最终快照的跨架构功能与回归覆盖矩阵。被评代码快照为 \code{17731704}，在 RV64、LA64 的 QEMU 目标和宿主测试环境执行。方块文字为通过或范围限制，灰色空白表示未运行或不适用。覆盖项对应第 2 章的进程管理、内存管理、文件系统、设备驱动和网络模块，其中进程与地址空间专项支撑第 3 章的机制实现。}
+\caption{TwinTail OS 的跨架构功能与回归覆盖矩阵。在 RV64、LA64 的 QEMU 目标和宿主测试环境执行。方块文字为通过或范围限制，灰色空白表示未运行或不适用。覆盖项对应第 2 章的进程管理、内存管理、文件系统、设备驱动和网络模块，其中进程与地址空间专项支撑第 3 章的机制实现。}
 \label{fig:regression}
 \end{figure}
 
@@ -792,7 +792,7 @@ pub struct ProcessControlBlock {
 
 \subsection{开发过程与迭代方法}
 
-截至代码快照 \code{17731704}，仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于文件系统与 I/O 分级分支。本项目将在线仓库提交记录、可重跑脚本、原始日志、被评内核哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于文件系统与 I/O 分级分支。本项目将在线仓库提交记录、可重跑脚本、原始日志、TwinTail OS 源码哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
 
 \begin{table}[htbp]
 \centering
@@ -808,12 +808,12 @@ QoS 机制研究 & 12 月 9 日至 18 日 & 研究线程级 I/O 分类、最近�
 \hline
 Ext4 事务重构 & 12 月 18 日至 21 日 & 完成 J0 至 J4 事务 worker 重构，包括单一执行者 worker、锁外 I/O、按 inode barrier 与异步 FLUSH、异步 dirty throttle、批写与连续分配。\\
 \hline
-ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成 Stage 3 至 18 到 \code{ProcessMemory} 的移植，包括 fork、共享内存、vfork、exec、ImageStack、auto-reap、凭据和 LA64 trap-slot 硬化，并完成最终快照的 RV64 与 LA64 消融测量。\\
+ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成 Stage 3 至 18 到 \code{ProcessMemory} 的移植，包括 fork、共享内存、vfork、exec、ImageStack、auto-reap、凭据和 LA64 trap-slot 硬化，并完成 TwinTail OS 的 RV64 与 LA64 消融测量。\\
 \hline
 \end{tabularx}
 \end{table}
 
-项目保留开发过程中的阶段报告、原始串口日志、主机回归输出、被评内核 SHA-256 与失败笔记，用于追溯设计依据。本文的性能与验证结论统一以最终快照为准，完整开发索引见提交历史。
+项目保留开发过程中的阶段报告、原始串口日志、主机回归输出、TwinTail OS 的 SHA-256 与失败笔记，用于追溯设计依据。本文的性能与验证结论统一以 TwinTail OS 为准，完整开发索引见提交历史。
 
 \subsection{可复用的工程经验}
 
@@ -865,9 +865,9 @@ crate / 目录 & 所属层次 & 职责 \\
 % ---------------------------------------------------------------------------
 \section{总结}
 
-TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目围绕锁公平性、回写路径和进程语义形成设计、实现与验证的闭环，以 FIFO ticket 交接修复同步原语的插队问题，以单一事务 worker 重构 Ext4 写回路径，并在最终集成快照上给出尾延迟与后台吞吐的定量权衡；同时完成双架构硬件抽象、事务持久性设计以及 Stage 3 至 18 进程生命周期移植。
+TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目围绕锁公平性、回写路径和进程语义形成设计、实现与验证的闭环，以 FIFO ticket 交接修复同步原语的插队问题，以单一事务 worker 重构 Ext4 写回路径，并在 TwinTail OS 上给出尾延迟与后台吞吐的定量权衡；同时完成双架构硬件抽象、事务持久性设计以及 Stage 3 至 18 进程生命周期移植。
 
-最终快照的全矩阵表明，在完整的 Ext4 事务与进程实现上，类感知分级配置 A1 的尾延迟低于同内核 A0/A4，并在 LA64 pilot 上复现方向；同时后台吞吐下降约三分之二，说明尾延迟保障与后台吞吐之间存在真实的工程权衡。后续工作将补做最终快照上的强故障注入，扩大 LA64 样本量，验证真机边界，并研究能否在不放弃尾延迟收益的前提下降低吞吐代价。通过清晰的版本管理、可复现实验和量化的代价分析，本系统为进一步的性能优化与工程应用提供了可靠基础。
+TwinTail OS 的全矩阵表明，在完整的 Ext4 事务与进程实现上，类感知分级配置 A1 的尾延迟低于同内核 A0/A4，并在 LA64 pilot 上复现方向；同时后台吞吐下降约三分之二，说明尾延迟保障与后台吞吐之间存在真实的工程权衡。后续工作将补做 TwinTail OS 上的强故障注入，扩大 LA64 样本量，验证真机边界，并研究能否在不放弃尾延迟收益的前提下降低吞吐代价。通过清晰的版本管理、可复现实验和量化的代价分析，本系统为进一步的性能优化与工程应用提供了可靠基础。
 
 % ---------------------------------------------------------------------------
 \begin{thebibliography}{99}
