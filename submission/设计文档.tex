@@ -44,6 +44,16 @@
 \definecolor{bgamber}{HTML}{FFF4D6}
 \definecolor{bgrose}{HTML}{FDECF3}
 \definecolor{bggray}{HTML}{F1F3F5}
+\definecolor{archpink}{HTML}{F8C7D2}
+\definecolor{archpinkline}{HTML}{8F3F58}
+\definecolor{archorange}{HTML}{FBD9AB}
+\definecolor{archorangeline}{HTML}{91591A}
+\definecolor{archyellow}{HTML}{FDE9A2}
+\definecolor{archyellowline}{HTML}{8A6B05}
+\definecolor{archgreen}{HTML}{C4E9CB}
+\definecolor{archgreenline}{HTML}{2F7450}
+\definecolor{archviolet}{HTML}{D4CCF3}
+\definecolor{archvioletline}{HTML}{5C4B97}
 
 \hypersetup{
   colorlinks=true,
@@ -229,21 +239,63 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
 \centering
 \begin{tikzpicture}[
   font=\small,
-  box/.style={draw=linegray,rounded corners=2mm,align=center,minimum height=1.02cm,text width=13.3cm,fill=white},
-  arr/.style={-{Latex[length=2.2mm]},draw=diagblue,line width=1.0pt}
+  wide/.style={draw=ink!55,line width=0.65pt,rounded corners=1.2mm,align=center,minimum width=12.9cm,minimum height=0.62cm,inner sep=4pt},
+  comphead/.style={draw=ink!55,line width=0.65pt,rounded corners=0.9mm,align=center,minimum width=2.45cm,minimum height=0.58cm,inner sep=3pt,font=\small\bfseries},
+  compitem/.style={draw=ink!55,line width=0.5pt,rounded corners=0.8mm,align=center,minimum width=2.2cm,minimum height=0.43cm,inner sep=2pt,font=\scriptsize},
+  hwbox/.style={draw=ink!45,line width=0.55pt,rounded corners=0.8mm,align=center,minimum width=2.2cm,minimum height=0.55cm,inner sep=2pt,font=\footnotesize,fill=bggray}
 ]
-\node[box,fill=bgblue,draw=diagblue] (l4) {\textbf{L4 装配与入口}\ \ \code{os}，启动、评测运行器、系统配置与模块装配};
-\node[box,below=0.33cm of l4,fill=bgiteal,draw=diagteal] (l3) {\textbf{L3 Linux 系统调用层}\ \ 进程/线程、文件、网络、IPC、信号、内存 ABI};
-\node[box,below=0.33cm of l3,minimum height=1.28cm,fill=bgamber,draw=diagamber] (l2) {\textbf{L2 核心子系统（位于 os crate）}\ \ mm、task、fs、net、drivers、sync、trap\\[-0.15em]
-  {\footnotesize 页缓存、EXT4/Overlay/tmpfs、VirtIO、协议栈、\code{ProcessMemory}、调度装配}};
-\node[box,below=0.33cm of l2,fill=bgrose,draw=diagrose] (l1) {\textbf{L1 架构与同步基座}\ \ \code{hx-arch}（RV64/LA64 HAL）\quad \code{hx-sync}（锁/等待队列/PerCpu）};
-\node[box,below=0.33cm of l1,fill=bggray,draw=ink] (l0) {\textbf{L0 纯契约与算法基座}\ \ \code{hx-abi}\ \ \code{hx-mm-types}\ \ \code{hx-driver-core}\ \ \code{hx-vfs-core}\ \ \code{hx-sched}};
-\draw[arr] (l0.north) -- (l1.south);
-\draw[arr] (l1.north) -- (l2.south);
-\draw[arr] (l2.north) -- (l3.south);
-\draw[arr] (l3.north) -- (l4.south);
+\node[wide,fill=bggray] (app) at (0,0) {用户态应用程序与 libc};
+\draw[dashed,line width=0.6pt,draw=ink!65] (-6.4,-0.54) -- (6.4,-0.54);
+\foreach \x in {-5.2,-2.6,2.6,5.2} {
+  \draw[-{Latex[length=1.8mm]},draw=ink!70,line width=0.6pt] (\x,-0.34) -- (\x,-0.86);
+}
+\node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
+\node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{L4 装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
+\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{L3 Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[comphead,draw=archpinkline,fill=archpink] at (-5.2,-2.76) {进程与调度};
+\node[comphead,draw=archorangeline,fill=archorange] at (-2.6,-2.76) {内存管理};
+\node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
+\node[comphead,draw=archgreenline,fill=archgreen] at (2.6,-2.76) {设备与驱动};
+\node[comphead,draw=archvioletline,fill=archviolet] at (5.2,-2.76) {网络与 IPC};
+\filldraw[draw=archpinkline,fill=archpink!22,rounded corners=1mm,line width=0.6pt] (-6.425,-3.11) rectangle (-3.975,-5.43);
+\filldraw[draw=archorangeline,fill=archorange!22,rounded corners=1mm,line width=0.6pt] (-3.825,-3.11) rectangle (-1.375,-5.43);
+\filldraw[draw=archyellowline,fill=archyellow!22,rounded corners=1mm,line width=0.6pt] (-1.225,-3.11) rectangle (1.225,-5.43);
+\filldraw[draw=archgreenline,fill=archgreen!22,rounded corners=1mm,line width=0.6pt] (1.375,-3.11) rectangle (3.825,-5.43);
+\filldraw[draw=archvioletline,fill=archviolet!22,rounded corners=1mm,line width=0.6pt] (3.975,-3.11) rectangle (6.425,-5.43);
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-3.445) {任务与进程控制块};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-3.995) {SMP 调度与均衡};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-4.545) {进程生命周期};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-5.095) {信号与 futex};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-3.445) {进程内存与 VMA};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-3.995) {按需 ELF 与 CoW};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-4.545) {页表、映射与 TLB};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-5.095) {伙伴分配与 SLUB};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.445) {五层 VFS};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.995) {页缓存与脏页回写};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.545) {Ext4 与 Overlay};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-5.095) {tmpfs 与 EasyFS};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-3.445) {VirtIO Block 与 Net};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-3.995) {异步 FLUSH 与批写};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-4.545) {PLIC 与 EIOINTC};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-5.095) {MMIO、PCI 与串口};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.445) {smoltcp 协议栈};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.995) {IPv4 TCP 与 UDP};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-4.545) {Unix 域套接字};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-5.095) {poll、ppoll、epoll};
+\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{L1 架构与同步基座}\quad \code{hx-arch} 双架构 HAL \quad \code{hx-sync} 锁、等待队列与 PerCpu};
+\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{L0 纯契约与算法基座}\quad \code{hx-abi}\quad \code{hx-mm-types}\quad \code{hx-driver-core}\quad \code{hx-vfs-core}\quad \code{hx-sched}};
+\node[hwbox] at (-5.2,-7.66) {CPU};
+\node[hwbox] at (-2.6,-7.66) {RAM};
+\node[hwbox] at (0,-7.66) {磁盘};
+\node[hwbox] at (2.6,-7.66) {中断控制器};
+\node[hwbox] at (5.2,-7.66) {串口};
+\node[anchor=west,font=\scriptsize,text=muted] at (6.62,0) {用户态};
+\node[anchor=west,font=\scriptsize,text=muted,align=left] at (6.62,-1.58) {内核入口\\与系统调用};
+\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-4.27) {核心子系统};
+\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-6.01) {基础支撑};
+\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-7.66) {硬件平台};
 \end{tikzpicture}
-\caption{TwinTail OS 的五层结构。下层提供契约或硬件抽象，上层负责策略、服务与装配。}
+\caption{TwinTail OS 的总体架构。用户态经系统调用进入内核，L4 与 L3 负责装配和 ABI，L2 按五个组件展开，L1 与 L0 提供硬件抽象、同步基座和可在宿主验证的契约。}
 \label{fig:layers}
 \end{figure}
 
