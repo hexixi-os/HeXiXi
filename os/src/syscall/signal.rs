@@ -471,6 +471,13 @@ fn interrupt_sleep(task: &Arc<TaskControlBlock>) {
     super::futex::interrupt_waiter(task);
 }
 
+/// Wake a sibling so it can observe exec's retire flag at trap_return, even
+/// when it was parked on a futex/semaphore/timer wait queue.
+pub(crate) fn wake_exec_sibling(task: &Arc<TaskControlBlock>) {
+    interrupt_sleep(task);
+    crate::task::wake_blocked_task(Arc::clone(task));
+}
+
 fn wake_signal_fd_readers(inner: &ProcessControlBlockInner, signo: usize) {
     let bit = signal_bit(signo);
     let tables = inner.file_tables();

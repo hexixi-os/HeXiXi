@@ -173,6 +173,12 @@ pub fn trap_handler() -> ! {
 #[no_mangle]
 pub fn trap_return() -> ! {
     let (task, user_token, trap_cx, trap_cx_user_va, child_tid) = loop {
+        if let Some(task) = crate::task::current_task() {
+            if task.exec_terminate.load(core::sync::atomic::Ordering::Acquire) {
+                crate::task::exit_current_and_run_next(0);
+                unreachable!("exec sibling retired");
+            }
+        }
         if crate::task::current_process().group_exited.load(Ordering::Acquire) {
             crate::task::exit_current_by_signal(9);
             unreachable!("exited task resumed");

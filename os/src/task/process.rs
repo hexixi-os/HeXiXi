@@ -540,7 +540,7 @@ impl ProcessControlBlock {
                 }
                 for other in to_wake {
                     other.wake_permit.store(true, core::sync::atomic::Ordering::SeqCst);
-                    crate::task::wake_blocked_task(other);
+                    crate::syscall::signal::wake_exec_sibling(&other);
                 }
                 if done { break; }
                 super::suspend_current_and_run_next();

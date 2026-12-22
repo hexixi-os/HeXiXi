@@ -1,0 +1,2 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+ERROR: QEMU did not exit successfully, see /home/rc/wt/qos-eval/port/g1-process-fork.qemu.log
