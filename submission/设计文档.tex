@@ -148,11 +148,17 @@ TwinTail OS 是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏
 模块 & 主要实现 \\
 \hline
 架构与并发 & RV64/LA64 HAL、SMP 调度与亲和性、八级锁序/Lockdep、\code{PostSwitch}、等待/唤醒与 I/O 多路复用 \\
+\hline
 任务与进程 & 线程/进程控制块、clone/clone3、信号与 futex、caller-context fork、共享地址空间、vfork、exec、auto-reap、凭据 \\
+\hline
 内存管理 & 物理页分配、内核堆、按需 ELF、CoW、VMA 文件/匿名映射、\code{mremap}/\code{madvise}、定向 TLB shootdown、页表回收 \\
+\hline
 文件系统 & 五层 VFS、EXT4 可写与事务 worker、EXT4 只读+Overlay、tmpfs、EasyFS 持久化、页缓存/脏页回写与 fsync \\
+\hline
 设备与网络 & VirtIO 块设备/异步 FLUSH、网卡与 smoltcp、AF\_UNIX、PLIC/EIOINTC、字符/块设备抽象 \\
+\hline
 服务质量与观测 & 线程级 \code{IoClass}、LWW owner、配额、消融开关、\code{/proc/io\_qos}、\code{/proc/fs\_latency}、等待分解与机制计数 \\
+\hline
 验证与工具 & 内嵌 \code{oscomp\_runner}、宿主 crate 测试、官方盘与专项脚本、QEMU 压力矩阵、易失写缓存故障注入、证据自动汇总 \\
 \hline
 \end{tabularx}
@@ -182,8 +188,11 @@ TwinTail OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 R
 阶段 & 时间 & 主要结果与证据 \\
 \hline
 适配与工程底座 & 11 月中旬--12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存/按需 ELF/CoW、双架构与 SMP；12 月 3 日官方原盘 24/24 组完成、12 组满分。历史记录见 \code{docs/} 下的《HeXiXi 工作总结》与《官方原盘实测报告》。\\
+\hline
 QoS 机制研究 & 12 月 9 日--18 日 & 线程级 I/O 分类、LWW owner、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；H2/H4 失败并回退。\\
+\hline
 Ext4 事务重构 & 12 月 18 日--21 日 & J0--J4：单 owner worker、锁外 I/O、barrier 与异步 FLUSH、异步 throttle、批写/连续分配；较早 J3/J4 内核上完成两档故障注入与正式矩阵。\\
+\hline
 ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移植到 \code{ProcessMemory}，完成 fork/shared mm/vfork/exec/ImageStack/auto-reap/credentials/probe 与 LA64 trap-slot 硬化；当前 HEAD 进程专项及代表性回归通过；最终快照重新完成 RV64/LA64 消融矩阵与吞吐权衡测量。\\
 \hline
 \end{tabularx}
@@ -223,10 +232,15 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 部分 & 来源/基础版本 & 本项目增量与代码位置 \\
 \hline
 系统底座 & rCore-Tutorial-v3 教学内核（GPL-3.0；合并基点 \code{61152471}） & 五层 Cargo Workspace、无大内核锁并发、RV64/LA64 HAL、SMP、页缓存/按需内存、VFS/网络/设备与评测接入；\pathref{crates/}、\pathref{os/src/} \\
+\hline
 同步与 I/O 分级 & rCore 基础锁/等待原语；通用同步原语公开语义 & \code{SleepMutex} FIFO ticket、\code{IoClass}/LWW owner/三档配额、消融与等待分解；\pathref{crates/hx-sync/}、\pathref{os/src/fs/qos.rs}、\pathref{os/src/fs/page_cache.rs} \\
+\hline
 文件系统与事务 & 项目已有可写 EXT4/页缓存改造；Linux fsync/FLUSH 语义公开规范 & J0--J4 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步回写、批写/连续分配；\pathref{os/src/fs/ext4/txn.rs}、\pathref{write.rs} \\
+\hline
 虚拟化驱动 & \code{virtio-drivers 0.7.0}（MIT）；本地保留来源与许可证 & 异步 FLUSH/批量请求、VirtIOBlock 适配、双架构设备装配；\pathref{third_party/virtio-drivers/}、\pathref{os/src/drivers/} \\
+\hline
 进程生命周期 & 本项目旧 \pathref{feat/process-lifecycle} 分支 Stage 1--18；当前主线 \code{ProcessMemory} 架构 & Stage 3--18 重新移植、exec 收敛/退休、凭据单一来源、LA64 trap slot、诊断与回归；\pathref{os/src/task/}、\pathref{os/src/mm/} \\
+\hline
 实验与文档 & 本项目设计；QEMU、Linux 手册与通用统计/基准方法 & 宿主/QEMU 回归、压力矩阵、故障注入、解析与证据归档、参赛文档；\pathref{tools/oscomp/}、\pathref{eval/qos/}、\pathref{submission/} \\
 \hline
 \end{tabularx}
@@ -272,13 +286,21 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 crate / 目录 & 层 & 职责 \\
 \hline
 \code{hx-abi} & L0 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
+\hline
 \code{hx-mm-types} & L0 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
+\hline
 \code{hx-driver-core} & L0 & 块/字符/网络设备与中断契约；批量块接口 \\
+\hline
 \code{hx-vfs-core} & L0 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
+\hline
 \code{hx-sched} & L0 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
+\hline
 \code{hx-arch} & L1 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
+\hline
 \code{hx-sync} & L1 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
+\hline
 \code{os} & L2--L4 & 内核核心、系统调用接口、启动与评测装配 \\
+\hline
 \code{user} / \code{easy-fs} / \code{easy-fs-fuse} & 工具与测试 & 用户态库与回归、教学盘、持久化数据盘与镜像打包 \\
 \hline
 \end{tabularx}
@@ -394,7 +416,9 @@ loop {
 组 & 配置 & p50/ms & p99/ms & p999/ms & 后台 MiB/s & 最长间隔/ms\\
 \hline
 A0 & 全关 mask 7 & 9.41 & 22.53 & 113.06 & 13.27 & 352\\
+\hline
 A4 & 去 dirty 层 mask 4 & 10.43 & 24.01 & 37.19 & 13.28 & 355\\
+\hline
 A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 \hline
 \end{tabular}
@@ -469,8 +493,11 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 项目 & 结果与证据口径\\
 \hline
 宿主 & \code{test\_ext4.sh} 的 lru/adaptive/none 通过；\code{LOCKDEP=1} 通过；\code{hx-sched}、\code{hx-sync} 与事务队列测试、\code{test\_exec\_files\_host.sh} 4/4 通过。\\
+\hline
 易失写缓存 & RV64 专用内核（\code{d55ae0ca}）单文件顺序 append+fsync 30/30；更强故障注入 15/15，覆盖 256 槽原位覆盖、同 inode 同页交错 fsync、截断/增长、tmp+rename+目录 fsync。强杀重启后校验所有已 ACK 记录，\code{e2fsck -fy} 后复查 clean。\\
+\hline
 正式矩阵 & RV64 SMP=2、256 MiB、2 MiB/s、每组 5 轮交错（见下表）；LA64 构建、Ext4 压力、\code{vfs\_abi}/\code{persistent\_fs}/\code{fs\_latency}/\code{page\_cache\_reclaim} 通过，但仅限所跑范围。\\
+\hline
 回退与边界 & QoS 阶段的早期 FLUSH/锁拆分修复多版未合入；J3/J4 的证明是软件易失缓存/QEMU 故障注入，不是物理掉电、介质损坏或真机证明。\\
 \hline
 \end{tabularx}
@@ -486,6 +513,7 @@ A1 & 全开 mask 0 & 15.42 & 63.72 & 200.03 & 8.80 & 3008\\
 内核 & p50/ms & p99/ms & max/ms & 后台 MiB/s & 最长间隔/ms\\
 \hline
 \code{wp3} 基线 A1 & 10.03 & 49.93 & 1644.9 & 8.81 & 2469.5\\
+\hline
 J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 \hline
 \end{tabular}
@@ -508,7 +536,9 @@ J3/J4 专用内核 A1 & 11.12 & 17.61 & 20.6 & 4.82 & 68.7\\
 组 & n & p50/ms [95\% CI] & p99/ms [95\% CI] & p999/ms & max/ms & 后台 MiB/s & 间隔/ms\\
 \hline
 A0 & 1167 & 12.449 [12.053, 12.799] & 24.229 [23.603, 24.984] & 26.054 & 27.053 & 13.84 & 171.8\\
+\hline
 A4 & 1158 & 12.245 [11.960, 12.491] & 25.230 [24.070, 26.129] & 34.918 & 35.210 & 13.83 & 214.4\\
+\hline
 A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 & 4.61 & 87.5\\
 \hline
 \end{tabular}
@@ -530,7 +560,9 @@ A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 
 组 & n & p50/ms & p99/ms & max/ms & 后台 MiB/s & 间隔/ms\\
 \hline
 A0 & 218 & 10.896 & 24.617 & 28.751 & 14.57 & 91.3\\
+\hline
 A4 & 313 & 13.561 & 30.502 & 31.882 & 14.51 & 92.1\\
+\hline
 A1 & 326 & 5.941 & 8.434 & 14.433 & 4.96 & 48.5\\
 \hline
 \end{tabular}
@@ -588,11 +620,17 @@ LA64 的方向与 RV64 一致：A1 的 p50/p99/max 更低，后台吞吐约低 6
 检查 & 架构 & 结果\\
 \hline
 \code{process\_fork\_abi} & RV64、LA64 & 所有 marker 通过（含 caller fork、共享 mm、vfork、exec 收敛/退休、auto-reap、凭据等）\\
+\hline
 \code{process\_probe}（\code{PROCESS\_PROBE=1}） & RV64、LA64 & 双架构诊断专项通过\\
+\hline
 \code{fork\_cow}、\code{mmap\_vma} & RV64、LA64 & 通过\\
+\hline
 VFS ABI & RV64、LA64 & 通过\\
+\hline
 Network ABI & RV64 SMP2；LA64 SMP1 & 通过；LA64 网络未做多核压力认证\\
+\hline
 Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、sparse/unwritten/extent 读取通过\\
+\hline
 \code{fs\_latency}、\code{page\_cache\_reclaim} & RV64 & 回归通过；\code{fs\_latency} 中 \code{dirty\_throttle} 计数为 0 为采样现象，不据此推断 QoS 收益\\
 \hline
 \end{tabularx}
@@ -614,7 +652,9 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 状态 & 内容 & 限制/不可推出\\
 \hline
 已有较强证据 & 当前快照 RV64 全矩阵（5 轮/组：A1 p99 17.983 ms 对 A0/A4 的 24.229/25.230 ms）；双架构进程/内存/probe 与 VFS/网络/Ext4/QoS 代表性回归；FIFO 同协议正结果；较早 J3/J4 专用内核的易失注入 30/30、15/15 & 不同实验的被评内核、时间、范围不同，不能拼成“当前 HEAD 全部已证”；强故障注入尚未在最终快照重跑\\
+\hline
 有代价的条件性结果 & 最终 RV64 A1 尾延迟低于同内核 A0/A4，但后台吞吐 4.61 对 13.84/13.83 MiB/s（约 $-66.7\%$）；LA64 3 轮 pilot 方向一致（p99 8.434 ms，n=326） & 是尾延迟—吞吐权衡，不是综合净收益；LA64 仅 pilot、无同时间旧基线，不宣称正式等效；H1/H2/H4 的机制归因属于早期 QoS 内核\\
+\hline
 明确未证/已回退 & “免费”尾延迟改善或综合净收益；早期 QoS 内核上完整链路的相对优势；H2/H4；A5 \code{ioprio} 对照；最终快照的强故障注入结论；真机与物理掉电安全 & 不进入正面结论；已回退代码不得当作最终实现；阶段结论不外推\\
 \hline
 \end{tabularx}
