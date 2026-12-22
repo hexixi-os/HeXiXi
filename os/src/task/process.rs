@@ -523,20 +523,54 @@ impl ProcessControlBlock {
             loop {
                 let mut done = true;
                 let mut to_wake = Vec::new();
+                let mut force_retire = Vec::new();
                 {
                     let inner = self.inner_exclusive_access();
                     for (idx, slot) in inner.tasks.iter().enumerate() {
                         if idx == caller_tid { continue; }
                         let Some(other) = slot else { continue };
-                        let exited_off_cpu = {
+                        let (exited_off_cpu, blocking) = {
                             let inner = other.inner_exclusive_access();
-                            inner.exit_code.is_some() && !inner.on_cpu
+                            (inner.exit_code.is_some() && !inner.on_cpu,
+                             matches!(inner.task_status, crate::task::TaskStatus::Blocking) && !inner.on_cpu)
                         };
                         if exited_off_cpu { continue; }
+                        if blocking {
+                            force_retire.push((idx, Arc::clone(other)));
+                            continue;
+                        }
                         done = false;
                         other.exec_terminate.store(true, core::sync::atomic::Ordering::Release);
                         to_wake.push(Arc::clone(other));
                     }
+                }
+                for (idx, other) in force_retire {
+                    let (clear_child_tid, robust_list) = {
+                        let ti = other.inner_exclusive_access();
+                        (ti.clear_child_tid, ti.robust_list)
+                    };
+                    if clear_child_tid != 0 || robust_list != 0 {
+                        let token = self.get_user_token();
+                        if robust_list != 0 {
+                            crate::syscall::futex::exit_robust_list(&other, token);
+                        }
+                        if clear_child_tid != 0
+                            && crate::mm::clear_child_tid(self, token, clear_child_tid)
+                        {
+                            crate::syscall::futex::wake_one(token, clear_child_tid);
+                        }
+                    }
+                    crate::syscall::futex::remove_task(&other);
+                    crate::task::clear_wait_tokens(&other);
+                    crate::timer::interrupt_sleep(&other);
+                    other.wake_permit.store(false, core::sync::atomic::Ordering::SeqCst);
+                    other.inner_exclusive_access().exit_code = Some(0);
+                    let mut pi = self.inner_exclusive_access();
+                    if pi.tasks.get(idx).and_then(Option::as_ref).map_or(false, |t| Arc::ptr_eq(t, &other)) {
+                        pi.tasks[idx] = None;
+                    }
+                    drop(pi);
+                    drop(other);
                 }
                 for other in to_wake {
                     other.wake_permit.store(true, core::sync::atomic::Ordering::SeqCst);
