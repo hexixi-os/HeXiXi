@@ -202,25 +202,34 @@
 
 \subsection{项目背景}
 
-\noindent\hspace*{2em}TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的，该版本提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立特色功能，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座，适配内嵌评测运行器、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
+\noindent\hspace*{2em}TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的。该版本提供了清晰的 RISC-V 教学内核起点，但其目标主要在于展示操作系统的基本原理与分阶段实验，距离可通过官方原盘评测、支持真实持久性语义和低尾延迟保障的双架构内核仍有较大工程距离。结合本项目的开发过程，基线的主要不足可以归纳为以下四个方面。
 
-截至代码快照 \code{17731704}，仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于文件系统与 I/O 分级分支。本项目将在线仓库提交记录、可重跑脚本、原始日志、被评内核哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+\paragraph{架构与并发基础不足。}基线以 RISC-V 单架构教学内核为主，多核并发与跨架构支持有限，底层契约、硬件抽象和驱动接口更多服务于分阶段教学。要成为可评测的双架构内核，还需要补齐 LoongArch64 适配、无大内核锁 SMP、可复用的分层基座，以及页缓存、可写 Ext4 与异步块设备路径。
+
+\paragraph{尾延迟与持久性不足。}基线提供通用调度、同步和文件系统教学实现，却没有面向线程的 I/O 分类、脏页 owner、按类配额与回写、消融开关和等待分解。教学文件系统主要保证功能演示，不覆盖真实磁盘的 fsync 与 FLUSH 顺序、崩溃后的数据一致性、截断与并发写回的发布规则，也没有量化后台回写造成的尾延迟与吞吐代价。
+
+\paragraph{进程语义不足。}基线覆盖基本任务管理、内存隔离和系统调用，但没有完整实现 Linux 的进程生命周期与异常语义，例如从调用线程上下文 fork、共享地址空间、vfork 完成、阻塞 sibling 的 exec 收敛、SIGCHLD 自动回收以及统一凭据。
+
+\paragraph{验证与观测不足。}基线缺少面向双架构的性能消融、易失写缓存故障注入和可复跑的证据归档，难以区分功能完成、性能收益与失效边界。针对上述不足，本文的主要贡献与对应章节如表~\ref{tab:gaps}所示。
 
 \begin{table}[htbp]
 \centering
-\caption{项目演进的四个阶段}
+\caption{rCore-Tutorial-v3 的主要不足、TwinTail OS 的主要贡献与对应章节}
+\label{tab:gaps}
 \smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.55cm}|>{\centering\arraybackslash}p{3.15cm}|Y|}
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.15cm}|Y|>{\centering\arraybackslash}p{1.15cm}|}
 \hline
-阶段 & 时间 & 主要结果与证据 \\
+基线的主要不足 & 本项目的主要贡献 & 章节 \\
 \hline
-适配与工程底座 & 11 月中旬至 12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存/按需 ELF/CoW、双架构与 SMP；12 月 3 日官方原盘 24/24 组完成、12 组满分。历史记录见仓库文档目录下的《HeXiXi 工作总结》与《官方原盘实测报告》。\\
+以 RISC-V 单架构教学内核为主，多核并发与跨架构支持有限 & 五层 Cargo Workspace、RV64 与 LA64 双架构、无大内核锁 SMP、页缓存、VFS 与可写 Ext4 基础 & 1.2 \\
 \hline
-QoS 机制研究 & 12 月 9 日至 18 日 & 线程级 I/O 分类、LWW owner、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；H2/H4 失败并回退。\\
+缺少面向尾延迟的 I/O 管理、消融观测与公平性分析 & 线程级 I/O 分类、LWW 脏页 owner、三档配额与回写、等待分解与消融、FIFO ticket SleepMutex & 2.1 \\
 \hline
-Ext4 事务重构 & 12 月 18 日至 21 日 & J0 至 J4，单 owner worker、锁外 I/O、barrier 与异步 FLUSH、异步 throttle、批写/连续分配；较早 J3/J4 内核上完成两档故障注入与正式矩阵。\\
+教学文件系统不覆盖真实 fsync 与 FLUSH 的持久性语义 & Ext4 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配 & 2.2 \\
 \hline
-ProcessLifecycle 移植与最终复跑 & 12 月 18 日至 22 日 & Stage 3 至 18 移植到 \code{ProcessMemory}，完成 fork/shared mm/vfork/exec/ImageStack/auto-reap/credentials/probe 与 LA64 trap-slot 硬化；当前 HEAD 进程专项及代表性回归通过；最终快照重新完成 RV64/LA64 消融矩阵与吞吐权衡测量。\\
+Linux 进程生命周期与双架构陷阱上下文不完整 & caller-context fork、共享地址空间、vfork、exec 收敛、SIGCHLD 自动回收、统一凭据、LA64 trap slot & 2.3 \\
+\hline
+缺少双架构回归、故障注入与可复跑的证据体系 & 内嵌评测运行器、宿主与 QEMU 回归、易失写缓存故障注入、消融矩阵与证据归档 & 3、4 \\
 \hline
 \end{tabularx}
 \end{table}
@@ -757,6 +766,27 @@ Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、
 \section{工程实践与经验}
 
 \subsection{开发过程与迭代方法}
+
+截至代码快照 \code{17731704}，仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于文件系统与 I/O 分级分支。本项目将在线仓库提交记录、可重跑脚本、原始日志、被评内核哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+
+\begin{table}[htbp]
+\centering
+\caption{项目演进的四个阶段}
+\smalltable
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.55cm}|>{\centering\arraybackslash}p{3.15cm}|Y|}
+\hline
+阶段 & 时间 & 主要结果与证据 \\
+\hline
+适配与工程底座 & 11 月中旬至 12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存/按需 ELF/CoW、双架构与 SMP；12 月 3 日官方原盘 24/24 组完成、12 组满分。历史记录见仓库文档目录下的《HeXiXi 工作总结》与《官方原盘实测报告》。\\
+\hline
+QoS 机制研究 & 12 月 9 日至 18 日 & 线程级 I/O 分类、LWW owner、配额/回写、消融与等待分解；FIFO 锁公平性正结果；完整链路 A1 相对 A0/A4 为负结果；H2/H4 失败并回退。\\
+\hline
+Ext4 事务重构 & 12 月 18 日至 21 日 & J0 至 J4，单 owner worker、锁外 I/O、barrier 与异步 FLUSH、异步 throttle、批写/连续分配；较早 J3/J4 内核上完成两档故障注入与正式矩阵。\\
+\hline
+ProcessLifecycle 移植与最终复跑 & 12 月 18 日至 22 日 & Stage 3 至 18 移植到 \code{ProcessMemory}，完成 fork/shared mm/vfork/exec/ImageStack/auto-reap/credentials/probe 与 LA64 trap-slot 硬化；当前 HEAD 进程专项及代表性回归通过；最终快照重新完成 RV64/LA64 消融矩阵与吞吐权衡测量。\\
+\hline
+\end{tabularx}
+\end{table}
 
 项目保留大量阶段报告、原始串口日志、主机回归输出、被评内核 SHA-256 与失败笔记。正文只选可支撑主线的里程碑；完整索引见 QoS 项目总结与提交历史。开发不是严格线性，12 月 3 日的初步验证后进入 QoS，看似可成为主线的 H2 被证伪并回退，由持久性故障转入 J0 至 J4，再在架构合并差口中重新移植进程生命周期。这个顺序本身就是工程结论的一部分。
 
