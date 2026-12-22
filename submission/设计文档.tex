@@ -101,9 +101,10 @@
 {\large
 \renewcommand{\arraystretch}{1.65}
 \begin{tabular}{r@{\hspace{1.0em}}l}
-参赛队名： & HeXiXi OS 项目组\\
+参赛学校： & 杭州电子科技大学\\
+参赛队名： & HeXiXi\\
 \end{tabular}}\\[4.0cm]
-{\large 全国大学生计算机系统能力大赛}\\[0.45em]
+{\large 2026 年全国大学生计算机系统能力大赛}\\[0.45em]
 {\large 操作系统设计赛 · 华东区域赛}\\[0.45em]
 {\large 操作系统原理赛道}\\[0.9cm]
 {\large 2026 年 12 月}
@@ -191,6 +192,37 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \paragraph{版本说明}本文源码位置以代码快照 \code{17731704} 为准。第 3 节与第 4 节前半分别给出 QoS 机制研究和 J0--J4 重构过程中较早专用内核的结果，第 4.5 节给出最终快照上重跑的 RV64/LA64 全矩阵；第 6 节汇总最终快照的测试范围与边界。
 
 % ---------------------------------------------------------------------------
+% ---------------------------------------------------------------------------
+\section*{参照版本、借鉴来源与增量贡献}
+\addcontentsline{toc}{section}{参照版本、借鉴来源与增量贡献}
+
+按照 2026 年华东区域赛技术方案对基础版本披露和增量贡献说明的要求，本节单独说明本作品所基于的既有版本、使用的第三方组件，以及本项目相对于参照版本的增量。上述说明同样适用于答辩材料。
+
+\paragraph{基础版本与文档来源。}本作品起源于 rCore-Tutorial-v3 教学内核，沿用其教学结构、部分驱动/文件系统与 ABI 入口；仓库保留上游远程与完整历史，与上游保留分支的合并基点（merge-base）为 \code{61152471}。根目录沿用上游 GPL-3.0 许可证，上游作者与提交记录保留。项目随后在同一仓库演进，部分早期适配、实验和移植代码来自本项目自己的前置分支（例如 \pathref{feat/process-lifecycle} 的 Stage 1--18、QoS 研究分支及 Ext4 J0--J4 提交）；它们在本文中作为“本项目前置工作”，不冒充外部独立工作。报告与各阶段文档由项目组根据本仓库源码、实验日志与公开规范撰写。
+
+\paragraph{第三方代码、数据与设计思路。}除 rCore 基线外，系统使用公开 Rust 生态 crate（如 \code{smoltcp}、\code{buddy\_system\_allocator} 等，锁文件与依赖许可证随仓库保留）；\code{third_party/virtio-drivers} 基于 \code{virtio-drivers 0.7.0} 的 MIT 许可实现进行本地修改，保留原版权与许可证，新增有序异步 FLUSH、批量提交等能力。Linux 系统调用手册、进程/内存/文件系统公开文档用于对齐 ABI 语义；PolyHAL/ArceOS 等公开项目仅作为多架构/模块化设计思路的参考。除上述明确列出的基线与第三方组件外，事件队列、I/O 分类与配额、FIFO 锁修复、Ext4 事务 worker、进程生命周期移植与实验基础设施为本项目增量实现；本文不把 CoW、Slab、VirtIO、TCP/IP 等成熟通用机制本身声称为本项目首创。
+
+\begin{table}[htbp]
+\centering
+\caption{参照版本、第三方来源与本项目增量对照}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}p{2.25cm}p{3.05cm}Y@{}}
+\toprule
+\textbf{部分} & \textbf{来源/基础版本} & \textbf{本项目增量与代码位置} \\
+\midrule
+系统底座 & rCore-Tutorial-v3 教学内核（GPL-3.0；合并基点 \code{61152471}） & 五层 Cargo Workspace、无大内核锁并发、RV64/LA64 HAL、SMP、页缓存/按需内存、VFS/网络/设备与评测接入；\pathref{crates/}、\pathref{os/src/} \\
+同步与 I/O 分级 & rCore 基础锁/等待原语；通用同步原语公开语义 & \code{SleepMutex} FIFO ticket、\code{IoClass}/LWW owner/三档配额、消融与等待分解；\pathref{crates/hx-sync/}、\pathref{os/src/fs/qos.rs}、\pathref{os/src/fs/page_cache.rs} \\
+文件系统与事务 & 项目已有可写 EXT4/页缓存改造；Linux fsync/FLUSH 语义公开规范 & J0--J4 事务 worker、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步回写、批写/连续分配；\pathref{os/src/fs/ext4/txn.rs}、\pathref{write.rs} \\
+虚拟化驱动 & \code{virtio-drivers 0.7.0}（MIT）；本地保留来源与许可证 & 异步 FLUSH/批量请求、VirtIOBlock 适配、双架构设备装配；\pathref{third_party/virtio-drivers/}、\pathref{os/src/drivers/} \\
+进程生命周期 & 本项目旧 \pathref{feat/process-lifecycle} 分支 Stage 1--18；当前主线 \code{ProcessMemory} 架构 & Stage 3--18 重新移植、exec 收敛/退休、凭据单一来源、LA64 trap slot、诊断与回归；\pathref{os/src/task/}、\pathref{os/src/mm/} \\
+实验与文档 & 本项目设计；QEMU、Linux 手册与通用统计/基准方法 & 宿主/QEMU 回归、压力矩阵、故障注入、解析与证据归档、参赛文档；\pathref{tools/oscomp/}、\pathref{eval/qos/}、\pathref{submission/} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{增量边界。}“借鉴公开思路”“使用第三方库”“在本项目前置分支上继续开发”与“本项目独立增量”分别标注。具体来源可结合 \pathref{docs/REFERENCES.md}、Git 历史、各文件头/许可证和 \pathref{eval/qos/PROJECT_SUMMARY.md} 核对；若后续再引入外部代码或文档，应在对应文件和本节同步补充来源、用途与授权信息。
+
+% ---------------------------------------------------------------------------
 \section{总体架构与核心模块设计}
 
 \subsection{五层 Cargo Workspace}
@@ -249,10 +281,6 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \paragraph{（2）同步原语既决定正确性，也决定尾延迟。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区；\code{IrqSpinLock} 只用于短临界区。等待队列把“睡眠与唤醒”抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll/ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题（第 3 节）。
 
 \paragraph{（3）按需资源观必须与回滚/并发一起设计。}项目包含按需 ELF、fork CoW、VMA 拆分/\code{mremap}/\code{madvise}、共享零页、按叶页表回收与批量 TLB shootdown；文件侧包含五层 VFS、按需页缓存、可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS。仅“正常路径跑通”不够：后续进程移植把坏 ELF 的可逆准备、exec sibling 收敛、失败回滚与资源独占释放作为核心不变量。
-
-\subsection{设计来源与继承边界}
-
-项目起源于 rCore-Tutorial-v3，保留了其教学结构、部分驱动/文件系统与 ABI 入口，并受到 Linux 系统调用语义、上游 rCore 演进、PolyHAL/ArceOS 等公开系统设计思路的启发。当前代码中同时存在上游历史提交与项目开发提交；具体来源应结合 Git 历史、文件头与许可证辨明。本文把“采用/移植/集成”与“本项目改动、测量和验证”分开陈述，不把成熟通用机制（如 CoW、Slab、Ring Buffer、VirtIO、TCP/IP）笼统称为本项目首创。第三方 VirtIO 驱动在 \code{third_party/virtio-drivers} 中本地修改以支持有序异步 FLUSH，许可证和来源随原项目保留。
 
 \subsection{内存、任务、文件与设备基础设计}
 
