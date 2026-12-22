@@ -1,6 +1,6 @@
-# HeXiXi OS
+# HeXiXi-Q
 
-基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。当前开发分支为 `feat/fs-io-class`；本文所引用的**代码快照为 `17731704`**，最终矩阵与文档归档见提交 `222659cb` 及之后的文档提交。
+**HeXiXi-Q** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中的 Q 表示 Quality of Service，作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色；代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。当前开发分支为 `feat/fs-io-class`；本文所引用的**代码快照为 `17731704`**，最终矩阵与文档归档见提交 `222659cb` 及之后的文档提交。
 
 > **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](submission/过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
@@ -73,7 +73,7 @@ bash tools/oscomp/test_vfs_abi.sh
 |---|---|
 | [文档索引](docs/INDEX.md) | 按“先读 / 使用与验证 / 系统专题 / 过程证据”分类的全部入口 |
 | [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
-| [设计文档 PDF](submission/设计文档.pdf) | 21 页主报告：参照版本与增量披露、系统架构、核心模块设计、I/O 分级、Ext4 事务重构、进程移植与性能验证 |
+| [设计文档 PDF](submission/设计文档.pdf) | 19 页主报告：作品名称与亮点、参照版本与增量披露、系统架构、关键机制、测试结果与工程实践 |
 | [项目总总结](eval/qos/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
 | [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
 | [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
