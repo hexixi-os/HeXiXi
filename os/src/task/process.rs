@@ -646,7 +646,11 @@ impl ProcessControlBlock {
         #[cfg(not(target_arch = "riscv64"))]
         {
             task_inner.trap_cx_ppn = trap_cx_ppn;
-            task_inner.res.as_mut().unwrap().trap_slot = launch_tid;
+            let res = task_inner.res.as_mut().unwrap();
+            res.trap_slot = launch_tid;
+            // The exec image's trap page is mapped by launch TID, not from
+            // the shared-slot allocator; do not return that TID to its pool.
+            res.shared_trap_slot = false;
         }
         drop(task_inner);
         let mut exec_sighand = Sighand::empty();

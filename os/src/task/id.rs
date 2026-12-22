@@ -171,11 +171,36 @@ impl KernelStack {
     }
 }
 
+#[cfg(not(target_arch = "riscv64"))]
+lazy_static::lazy_static! {
+    static ref SHARED_TRAP_FREE: crate::sync::IrqSpinLock<alloc::vec::Vec<usize>> =
+        crate::sync::IrqSpinLock::new(alloc::vec::Vec::new());
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn alloc_shared_trap_slot() -> usize {
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024);
+    if let Some(slot) = SHARED_TRAP_FREE.lock().pop() {
+        return slot;
+    }
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn free_shared_trap_slot(slot: usize) {
+    let mut free = SHARED_TRAP_FREE.lock();
+    if !free.contains(&slot) {
+        free.push(slot);
+    }
+}
+
 pub struct TaskUserRes {
     pub tid: usize,
     pub ustack_base: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pub(super) trap_slot: usize,
+    #[cfg(not(target_arch = "riscv64"))]
+    pub(super) shared_trap_slot: bool,
     pub process: Weak<ProcessControlBlock>,
     owns_stack: bool,
     #[cfg(not(target_arch = "riscv64"))]
@@ -202,6 +227,8 @@ impl TaskUserRes {
             ustack_base,
             #[cfg(not(target_arch = "riscv64"))]
             trap_slot: tid,
+            #[cfg(not(target_arch = "riscv64"))]
+            shared_trap_slot: false,
             process: Arc::downgrade(&process),
             owns_stack: true,
             #[cfg(not(target_arch = "riscv64"))]
@@ -224,6 +251,8 @@ impl TaskUserRes {
             ustack_base: 0,
             #[cfg(not(target_arch = "riscv64"))]
             trap_slot: tid,
+            #[cfg(not(target_arch = "riscv64"))]
+            shared_trap_slot: false,
             process: Arc::downgrade(process),
             owns_stack: false,
             #[cfg(not(target_arch = "riscv64"))]
@@ -291,8 +320,7 @@ impl TaskUserRes {
 
     #[cfg(not(target_arch = "riscv64"))]
     pub(super) fn assign_shared_trap_slot(&mut self) -> bool {
-        static NEXT_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024);
-        let slot = NEXT_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let slot = alloc_shared_trap_slot();
         let va = trap_cx_bottom_from_tid(slot);
         let Some(process) = self.process.upgrade() else { return false };
         let mut memory = process.memory_exclusive_access();
@@ -301,6 +329,7 @@ impl TaskUserRes {
         }
         self.trap_slot = slot;
         self.owns_trap = true;
+        self.shared_trap_slot = true;
         true
     }
 
@@ -326,6 +355,10 @@ impl TaskUserRes {
         if self.owns_trap {
             memory.remove_area_with_start_vpn(VirtAddr::from(self.trap_cx_user_va()).into());
             self.owns_trap = false;
+            if self.shared_trap_slot {
+                free_shared_trap_slot(self.trap_slot);
+                self.shared_trap_slot = false;
+            }
         }
     }
 

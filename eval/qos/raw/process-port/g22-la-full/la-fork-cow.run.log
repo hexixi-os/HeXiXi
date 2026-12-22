@@ -1,0 +1,30 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+warning: unnecessary `unsafe` block
+  --> src/bin/fork_cow_test.rs:80:16
+   |
+80 |     let data = unsafe { core::ptr::addr_of_mut!(DATA) } as usize;
+   |                ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/bin/fork_cow_test.rs:81:23
+   |
+81 |     let destination = unsafe { core::ptr::addr_of_mut!(KERNEL_DESTINATION) } as usize;
+   |                       ^^^^^^ unnecessary `unsafe` block
+
+warning: direct cast of function item into an integer
+   --> src/bin/fork_cow_test.rs:393:42
+    |
+393 |             let action = [signal_handler as usize, 0, 0, 0];
+    |                                          ^^^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+393 |             let action = [signal_handler as *const () as usize, 0, 0, 0];
+    |                                          ++++++++++++
+
+warning: `user_lib` (bin "fork_cow_test") generated 3 warnings (run `cargo fix --bin "fork_cow_test" -p user_lib` to apply 1 suggestion)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.70s
+fork COW 回归通过，日志 /home/rc/wt/qos-eval/port/la-fork-cow.log
