@@ -28,7 +28,17 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - `eval/qos/raw/process-port/g20-la-shared-trap/` and `g21-la-final/`: LA64
   shared trap-slot progress and complete process_fork pass
 
-## Remaining
+## Follow-up hardening
 
-Broad LA64 regression matrix (all existing filesystem/QoS suites) was not rerun
-in this port; default LA64 kernel build and process_fork_abi pass are recorded.
+- LA64 fork_cow, mmap_vma, PROCESS_PROBE=1 process_probe and process_fork_abi
+  all pass (logs in `g22-la-full/` and `g24-final/`).
+- LA64 shared trap slots now come from a recyclable pool; exec launch-TID trap
+  pages are kept out of that pool.
+- Parked exec siblings are re-enqueued through a kernel retire trampoline that
+  executes the normal exit path (groups/files/TID cleanup + PostSwitch recycle)
+  instead of dropping the TCB from another CPU.
+- Remaining debt: per-task Credentials snapshots coexist with legacy
+  ProcessControlBlockInner credential fields for older permission checks; the
+  legacy mirror is synced on leader updates and has not been removed yet.
+- Broad LA64 filesystem/QoS regression matrix beyond the process-focused suites
+  was not rerun in this port.

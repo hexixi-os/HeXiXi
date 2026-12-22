@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.27s
+Process probe passed (loongarch64): /home/rc/wt/qos-eval/port/la-probe.qemu.log
