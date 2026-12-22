@@ -334,7 +334,7 @@ TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用�
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
 
-\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，代码按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。各层 crate 的名称、所属层次与职责见第 5.3 节。
+\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，代码按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。各层 crate 的名称、所属层次与职责见第 4.3 节。
 
 \subsection{进程管理}
 
@@ -707,7 +707,7 @@ pub struct ProcessControlBlock {
 
 \paragraph{按需镜像栈、回收与凭据。}镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。
 
-\paragraph{LA64 trap slot 与进程诊断。}LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限，详见限制节。
+\paragraph{LA64 trap slot 与进程诊断。}LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
 
 上述机制在代码快照 \code{17731704} 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示最终内核的跨架构完整性。
 
@@ -782,44 +782,6 @@ pub struct ProcessControlBlock {
 \end{figure}
 
 图中证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
-
-\newpage
-% ---------------------------------------------------------------------------
-\section{测试结果与展望}
-
-\subsection{最终快照的验证结果}
-
-\begin{table}[H]
-\centering
-\caption{最终快照的测试结果、适用范围与后续工作}
-\smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.45cm}|Y|Y|}
-\hline
-状态 & 内容 & 限制/不可推出\\
-\hline
-已有较强证据 & 当前快照 RV64 全矩阵（5 轮/组，A1 p99 17.983 ms 对 A0/A4 的 24.229/25.230 ms）；RV64 与 LA64 的进程、内存、凭据专项及 VFS、网络、Ext4、QoS 代表性回归通过；LA64 消融 pilot 方向与 RV64 一致 & 结果只对应最终代码快照；LA64 仅为 3 轮 pilot，样本量有限，不等同正式双架构等效；不含强故障注入、真机与物理掉电结论\\
-\hline
-有代价的条件性结果 & 最终 RV64 A1 尾延迟低于同内核 A0/A4，但后台吞吐 4.61 对 13.84/13.83 MiB/s（约 $-66.7\%$）；LA64 3 轮 pilot 方向一致（p99 8.434 ms，n=326） & 是尾延迟与吞吐的权衡，不是综合净收益；LA64 仅 pilot，不宣称正式等效\\
-\hline
-明确未证/不在范围 & 免费尾延迟改善或综合净收益；最终快照上的强故障注入结论；真机与物理掉电安全；完整 Linux 兼容 & 不进入本文结论；不将 QEMU 结果外推为真机或物理掉电保证\\
-\hline
-\end{tabularx}
-\end{table}
-
-\subsection{已知边界}
-
-\begin{enumerate}
-  \tightlist
-  \item \textbf{证据范围。}本文性能结论均绑定最终代码快照 \code{17731704}。RV64 完成 5 轮/组，LA64 仅为 3 轮 pilot。最终快照未开展强故障注入，因此不报告该项结果，也不能称已通过全部耐久性测试；真机与物理掉电不在本文结论范围。
-  \item \textbf{诊断实现简化。}进程诊断功能的部分计数为近似，例如活跃栈计数与 context 计数；部分注入点位于 Pipe 路径。功能回滚通过不等同于完整观察能力。
-  \item \textbf{exec 与 LA64 trap 的长期并发边界。}阻塞 sibling 通过 retire trampoline 正常退出，不依赖完整命名状态机的逐行复刻；共享 trap slot 的普通释放有回收池，但 exec 后旧 shared slot 精细化回收和长跑资源曲线仍有限。LA64 网络只做单核脚本，LA64 完整压力/矩阵未做。
-  \item \textbf{平台与故障模型。}主要数据来自 QEMU，不覆盖控制器缓存、介质损坏、掉电时序等物理情况，也不是实测真机性能。本文不报告最终快照上的强故障注入结论。
-  \item \textbf{项目范围。}进程语义仍以已跑 ABI 回归为准，不宣称完整 Linux 兼容；未运行的测试不写成结论。
-\end{enumerate}
-
-\subsection{未来工作}
-
-第一优先级是在最终提交对应的同一代码/内核哈希上补做两档强故障注入并归档；随后扩大 LA64 轮数/样本量、增加同时间基线 A/B，并再做长期 exec/trap-slot 资源观测与真机弱存储持久性。最终 RV64 矩阵已显示 A1 尾延迟较低但后台吞吐约降 $66.7\%$，后续可研究在保持尾延迟的同时减少 dirty 配额带来的吞吐代价，而不是把该代价隐藏。算法上，可按 inode 分片多 worker、真正的按范围 reservation、减少元数据/写放大逐项验证；在这些实验完成前不把它们写成已实现。任何QoS 收益扩大都必须重新满足预先定义的公平对照与代价门槛，不能通过改基线命名或只选择有利指标达成。
 
 % ---------------------------------------------------------------------------
 \section{工程实践与经验}
