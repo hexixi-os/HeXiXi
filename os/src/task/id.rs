@@ -342,12 +342,19 @@ impl TaskUserRes {
     #[cfg(not(target_arch = "riscv64"))]
     pub fn trap_cx_ppn(&self) -> PhysPageNum {
         let process = self.process.upgrade().unwrap();
-        let memory = process.memory_exclusive_access();
+        let mut memory = process.memory_exclusive_access();
         let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.trap_slot).into();
-        memory
-            .space
-            .translate(trap_cx_bottom_va.into())
-            .unwrap()
+        if let Some(ppn) = memory.space.translate(trap_cx_bottom_va.into()) {
+            return ppn;
+        }
+        // A private fork child inherits the parent's trap slot; shared/exec
+        // paths may install a new slot and populate the trap context later.
+        // Materialize the missing framed context page on demand.
+        let top = trap_cx_bottom_va.0 + crate::config::PAGE_SIZE;
+        assert!(memory.space.try_insert_framed_area(
+            trap_cx_bottom_va, VirtAddr::from(top), MapPermission::R | MapPermission::W,
+        ));
+        memory.space.translate(trap_cx_bottom_va.into()).unwrap()
     }
 
     pub fn ustack_base(&self) -> usize {

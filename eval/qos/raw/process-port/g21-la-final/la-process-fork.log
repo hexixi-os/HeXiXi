@@ -1,0 +1,2 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+Process fork ABI passed (loongarch64): /home/rc/wt/qos-eval/port/la-process-fork.qemu.log
