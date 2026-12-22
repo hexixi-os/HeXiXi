@@ -191,7 +191,7 @@
 
 \subsection{项目背景与目标}
 
-TwinTail OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立“特色功能”，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座：适配内嵌 \code{oscomp_runner}、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
+\noindent\hspace*{2em}TwinTail OS 的基线是 rCore-Tutorial-v3\cite{rcore}：它提供了清晰的 RISC-V 教学内核起点，但距离官方评测、真实文件系统持久性、多核并发和完整的 Linux 进程语义仍有较大工程距离。项目的第一阶段不是增加孤立“特色功能”，而是先建立能与官方原盘、QEMU 和回归脚本持续对照的底座：适配内嵌 \code{oscomp_runner}、ELF 装载与按需缺页、信号与时钟、VirtIO、可写 EXT4、SMP 及 LoongArch64。
 
 截至代码快照 \code{17731704}，仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于 \code{feat/fs-io-class}。本项目将“在线仓库提交记录、可重跑脚本、原始日志、被评内核哈希”作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
 
