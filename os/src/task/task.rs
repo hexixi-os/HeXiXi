@@ -63,6 +63,14 @@ impl TaskControlBlock {
 
     /// A successfully exec'd nonleader becomes the single thread and takes
     /// over the group leader's TID (the old TID handle is released).
+    /// Convert a parked exec sibling into a kernel entry that executes the
+    /// normal exit path on the sibling's own kernel stack when re-enqueued.
+    pub(super) fn prepare_exec_retire(&self) {
+        let top = self.kstack.get_top();
+        self.inner_exclusive_access().task_cx =
+            TaskContext::goto_kernel(super::finish_exec_retire as usize, top);
+    }
+
     pub(crate) fn promote_to_leader(&self) {
         self.linux_thread.store(false, core::sync::atomic::Ordering::Release);
         let old = self.linux_tid.lock().take();

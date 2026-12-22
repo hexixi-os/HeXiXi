@@ -263,6 +263,14 @@ pub fn exit_current_by_signal(signal: i32) {
     exit_current_with_status(-signal, signal, true);
 }
 
+/// Kernel entry installed on a parked exec sibling before it is re-enqueued.
+/// It runs the normal thread exit path (groups/files/tid cleanup and
+/// PostSwitch::Recycle), rather than dropping the TCB from another CPU.
+pub(crate) fn finish_exec_retire() -> ! {
+    exit_current_and_run_next(0);
+    unreachable!("exec sibling retire entry returned");
+}
+
 fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     let task = current_task().unwrap();
     let process = task.process.upgrade().unwrap();
