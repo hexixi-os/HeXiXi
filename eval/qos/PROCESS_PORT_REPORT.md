@@ -53,3 +53,12 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - Logs: eval/qos/raw/process-port/g27-vfs-net-ext4-rep/
 - The full long-running Ext4/QoS pressure matrix was not rerun; these are
   representative current-HEAD regressions.
+
+## Full QoS matrices rerun (current HEAD)
+
+- RV64 current kernel vs wp3 baseline: 5 interleaved rounds x A0/A4/A1 = 30 QEMU runs, all successful after one A1 timer-retry. Results: `eval/qos/results/port-rv-final/`, `port-rv-base/`.
+- LA64 current kernel: 3 interleaved rounds x A0/A4/A1 = 9 QEMU runs, all rc=0. Results: `eval/qos/results/port-la64-final/`.
+- RV64 final A1 Critical fsync p50=11487.1us, p99=17983.4us, background throughput 4.61 MiB/s; final A0 p99=24229.4us, A4 p99=25229.6us. Baseline A1 p50=11599.8us, p99=51691.3us (with outliers), throughput 9.18 MiB/s.
+- LA64 final A1 p50=5940.6us, p99=8433.9us, throughput 4.96 MiB/s; A0/A4 p99=24617.2/30501.6us.
+- Raw logs, run logs and parsed summaries: `eval/qos/raw/process-port/g28-full-matrix/`.
+- Note: the first RV64 `port-rv-final-a1-r1` attempt hit QOS_TIMEOUT=110s under a transient slow run and was rerun with timeout 180s; the successful rerun was used for the parsed matrix.

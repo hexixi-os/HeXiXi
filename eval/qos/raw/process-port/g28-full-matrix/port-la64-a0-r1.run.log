@@ -1,0 +1,7 @@
+tag=port-la64-a0-r1 qemu_exit=0 log=/home/rc/wt/qos-eval/port/fullmatrix/la64-final/port-la64-a0-r1.log
+QOS_CONFIG,mask=7,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_SUMMARY,critical,samples=71,errors=0
+QOS_SUMMARY,normal,samples=59,errors=0
+QOS_SUMMARY,background,bytes=76414976,errors=0,max_gap_ns=91348430
+QOS_SUMMARY,setup_errors=0,actual_ms=6520,measure_start_offset_ms=1507
+QOS_DONE
