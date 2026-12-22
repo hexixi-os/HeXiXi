@@ -103,7 +103,24 @@ pub(crate) fn update_credentials(change: impl FnOnce(&mut Credentials) -> SysRes
     let next = Arc::new(next);
     let mut group = process.inner_exclusive_access();
     let leader = task.linux_tid() == process.getpid();
-    let old_leader = leader.then(|| core::mem::replace(&mut group.leader_cred, next.clone()));
+    let old_leader = if leader {
+        // Keep the legacy process-level fields in sync for permission checks
+        // that have not yet moved to the per-task snapshot (prlimit/mlock/etc.).
+        group.uid = next.uid;
+        group.euid = next.euid;
+        group.suid = next.suid;
+        group.fsuid = next.fsuid;
+        group.gid = next.gid;
+        group.egid = next.egid;
+        group.sgid = next.sgid;
+        group.fsgid = next.fsgid;
+        group.groups = next.groups.clone();
+        group.keepcaps = next.keepcaps;
+        group.no_new_privs = next.no_new_privs;
+        group.caps = next.caps;
+        group.cap_bounding = next.cap_bounding;
+        Some(core::mem::replace(&mut group.leader_cred, next.clone()))
+    } else { None };
     let old = core::mem::replace(&mut task.inner_exclusive_access().credentials, next);
     drop(group);
     drop((old, old_leader));

@@ -1701,79 +1701,128 @@ fn read_cap_header(token: usize, hdrp: *mut u32, probe_null_datap: bool) -> SysR
 }
 
 pub fn sys_capget(hdrp: *mut u32, datap: *mut u32) -> SysResult {
+    const CAP_V1: u32 = 0x1998_0330;
+    const CAP_V2: u32 = 0x2007_1026;
+    const CAP_V3: u32 = 0x2008_0522;
+    if hdrp.is_null() {
+        return Err(Errno::EFAULT);
+    }
     let token = current_user_token();
-    let Some((words, pid)) = read_cap_header(token, hdrp, datap.is_null())? else {
-        return Ok(0);
+    let Some(version) = try_read_user(token, hdrp as *const u32) else {
+        return Err(Errno::EFAULT);
+    };
+    let Some(pid_ptr) = (hdrp as usize).checked_add(4) else {
+        return Err(Errno::EFAULT);
+    };
+    let Some(pid) = try_read_user(token, pid_ptr as *const i32) else {
+        return Err(Errno::EFAULT);
+    };
+    let words = match version {
+        CAP_V1 => 1usize,
+        CAP_V2 | CAP_V3 => 2usize,
+        _ => {
+            if try_write_user(token, hdrp, CAP_V3).is_none() {
+                return Err(Errno::EFAULT);
+            }
+            return if datap.is_null() { Ok(0) } else { Err(Errno::EINVAL) };
+        }
     };
     if pid < 0 {
         return Err(Errno::EINVAL);
     }
     let caps = if pid == 0 {
-        current_process().inner_exclusive_access().caps
+        current_credentials().caps
     } else {
-        let Some(target) = pid2process(pid as usize).or_else(|| {
-            crate::task::tid2task(pid as usize).and_then(|t| t.process.upgrade())
-        }) else {
-            return Err(Errno::ESRCH);
-        };
-        let inner = target.inner_exclusive_access();
-        if inner.is_zombie {
+        let task = crate::task::tid2task(pid as usize).ok_or(Errno::ESRCH)?;
+        if task.inner_exclusive_access().exit_code.is_some() {
             return Err(Errno::ESRCH);
         }
-        inner.caps
+        task.credentials().caps
     };
     if datap.is_null() {
         return Ok(0);
     }
     for w in 0..words {
         for (slot, val) in caps[w].into_iter().enumerate() {
-            let off = (datap as usize).checked_add((w * 3 + slot) * 4).ok_or(Errno::EFAULT)?;
-            try_write_user(token, off as *mut u32, val).ok_or(Errno::EFAULT)?;
+            let Some(off) = (datap as usize).checked_add((w * 3 + slot) * 4) else {
+                return Err(Errno::EFAULT);
+            };
+            if try_write_user(token, off as *mut u32, val).is_none() {
+                return Err(Errno::EFAULT);
+            }
         }
     }
     Ok(0)
 }
 
 pub fn sys_capset(hdrp: *mut u32, datap: *const u32) -> SysResult {
+    const CAP_V1: u32 = 0x1998_0330;
+    const CAP_V2: u32 = 0x2007_1026;
+    const CAP_V3: u32 = 0x2008_0522;
+    if hdrp.is_null() {
+        return Err(Errno::EFAULT);
+    }
     let token = current_user_token();
-    let (words, pid) = read_cap_header(token, hdrp, false)?.unwrap();
+    let Some(version) = try_read_user(token, hdrp as *const u32) else {
+        return Err(Errno::EFAULT);
+    };
+    let Some(pid_ptr) = (hdrp as usize).checked_add(4) else {
+        return Err(Errno::EFAULT);
+    };
+    let Some(pid) = try_read_user(token, pid_ptr as *const i32) else {
+        return Err(Errno::EFAULT);
+    };
+    let words = match version {
+        CAP_V1 => 1usize,
+        CAP_V2 | CAP_V3 => 2usize,
+        _ => {
+            if try_write_user(token, hdrp, CAP_V3).is_none() {
+                return Err(Errno::EFAULT);
+            }
+            return Err(Errno::EINVAL);
+        }
+    };
     if datap.is_null() {
         return Err(Errno::EFAULT);
     }
-    let self_pid = current_process().getpid() as i32;
     let self_tid = current_task().unwrap().linux_tid() as i32;
-    if pid != 0 && pid != self_pid && pid != self_tid {
+    if pid != 0 && pid != self_tid {
         return Err(Errno::EPERM); // EPERM (cannot modify another process's capabilities)
     }
     let mut next = [[0u32; 3]; 2];
     for w in 0..words {
         for slot in 0..3 {
-            let off = (datap as usize).checked_add((w * 3 + slot) * 4).ok_or(Errno::EFAULT)?;
-            next[w][slot] = try_read_user(token, off as *const u32).ok_or(Errno::EFAULT)?;
+            let Some(off) = (datap as usize).checked_add((w * 3 + slot) * 4) else {
+                return Err(Errno::EFAULT);
+            };
+            let Some(val) = try_read_user(token, off as *const u32) else {
+                return Err(Errno::EFAULT);
+            };
+            next[w][slot] = val;
         }
     }
-    let proc = current_process();
-    let mut inner = proc.inner_exclusive_access();
-    let has_setpcap = (inner.caps[0][0] & (1 << 8)) != 0;
-    for w in 0..words {
-        let [ne, np, ni] = next[w];
-        let [_oe, op, oi] = inner.caps[w];
-        if (ne & !np) != 0 || (np & !op) != 0 {
-            return Err(Errno::EPERM); // EPERM: eff must be subset of perm, perm cannot exceed old perm
+    update_credentials(|inner| {
+        let has_setpcap = (inner.caps[0][0] & (1 << 8)) != 0;
+        for w in 0..words {
+            let [ne, np, ni] = next[w];
+            let [_oe, op, oi] = inner.caps[w];
+            if (ne & !np) != 0 || (np & !op) != 0 {
+                return Err(Errno::EPERM); // EPERM: eff must be subset of perm, perm cannot exceed old perm
+            }
+            if (ni & !(oi | inner.cap_bounding[w])) != 0
+                || !has_setpcap && (ni & !(oi | op)) != 0
+            {
+                return Err(Errno::EPERM); // EPERM: inh cannot exceed old inh | old perm without CAP_SETPCAP
+            }
         }
-        if (ni & !(oi | inner.cap_bounding[w])) != 0
-            || !has_setpcap && (ni & !(oi | op)) != 0
-        {
-            return Err(Errno::EPERM); // EPERM: inh cannot exceed old inh | old perm without CAP_SETPCAP
+        for w in 0..words {
+            inner.caps[w] = next[w];
         }
-    }
-    for w in 0..words {
-        inner.caps[w] = next[w];
-    }
-    if words == 1 {
-        inner.caps[1] = [0; 3];
-    }
-    Ok(0)
+        if words == 1 {
+            inner.caps[1] = [0; 3];
+        }
+        Ok(0)
+    })
 }
 
 pub fn sys_prctl(option: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> SysResult {
