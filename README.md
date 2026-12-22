@@ -1,4 +1,4 @@
-# 核夕夕 HeXiXi OS
+# HeXiXi OS
 
 基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。当前开发分支为 `feat/fs-io-class`；本文所引用的**代码快照为 `17731704`**，最终矩阵与文档归档见提交 `222659cb` 及之后的文档提交。
 

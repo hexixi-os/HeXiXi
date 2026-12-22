@@ -1,4 +1,4 @@
-# 核夕夕（HeXiXi OS）系统设计手册
+# HeXiXi OS 系统设计手册
 
 > **Operating System Design Manual**
 >

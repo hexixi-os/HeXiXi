@@ -32,7 +32,7 @@
   linkcolor=accent,
   urlcolor=accent,
   citecolor=accent,
-  pdftitle={核夕夕 HeXiXi OS 设计文档},
+  pdftitle={HeXiXi OS 设计文档},
   pdfauthor={HeXiXi OS 项目组},
   pdfsubject={操作系统设计赛参赛设计文档}
 }
@@ -96,14 +96,16 @@
 \thispagestyle{empty}
 \centering
 \vspace*{2.2cm}
-{\fontsize{32}{42}\selectfont\bfseries 核夕夕 HeXiXi OS}\\[0.9cm]
-{\fontsize{25}{35}\selectfont\bfseries 设\hspace{0.3em}计\hspace{0.3em}文\hspace{0.3em}档}\\[3.4cm]
+{\fontsize{32}{42}\selectfont\bfseries HeXiXi OS}\\[0.9cm]
+{\fontsize{25}{35}\selectfont\bfseries 设\hspace{0.3em}计\hspace{0.3em}文\hspace{0.3em}档}\\[2.7cm]
 {\large
 \renewcommand{\arraystretch}{1.65}
 \begin{tabular}{r@{\hspace{1.0em}}l}
 参赛学校： & 杭州电子科技大学\\
 参赛队名： & HeXiXi\\
-\end{tabular}}\\[4.0cm]
+队伍成员： & 李子轩、陈怀宇、冯佳豪\\
+指导教师： & 刘真、杨浩\\
+\end{tabular}}\\[3.1cm]
 {\large 2026 年全国大学生计算机系统能力大赛}\\[0.45em]
 {\large 操作系统设计赛 · 华东区域赛}\\[0.45em]
 {\large 操作系统原理赛道}\\[0.9cm]
@@ -117,7 +119,7 @@
 \section*{摘要}
 \addcontentsline{toc}{section}{摘要}
 
-HeXiXi OS（核夕夕）是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
+HeXiXi OS 是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue} 和 \code{Pollable} 组成可睡眠/可唤醒的并发基座，通过 \code{PostSwitch} 把入队、唤醒和回收推迟到切离旧内核栈之后，避免跨 CPU 生命周期竞态。地址空间采用 \code{ProcessMemory} 与 VMA/驻留页/页表分离组织，支持按需 ELF、\code{fork} CoW、文件与匿名映射、共享/独占地址空间、\code{mremap} 和按叶页表回收。文件系统包含五层 VFS、按需页缓存、原生可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS；设备侧统一 VirtIO 块/网络驱动与中断处理。
 
