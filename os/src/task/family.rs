@@ -1,10 +1,11 @@
 //! Child membership and wait claims are protected by the parent's PCB lock.
-//! Event publication is protected by the child's PCB lock. Wait takes them in
-//! parent -> child order; publishers release the child before notifying its parent.
+//! Exit publication, auto-reap and reparenting take parent -> child PCB locks.
+//! PID registry unlink and wait-queue broadcasts happen outside PCB locks.
 
 use super::cpu_usage::CpuUsage;
 use super::{current_process, current_task, manager, ProcessControlBlock, TaskControlBlock};
-use alloc::{sync::{Arc, Weak}, vec};
+use crate::syscall::signal::{notify_child_exit, SIGCHLD};
+use alloc::{sync::{Arc, Weak}, vec, vec::Vec};
 use hx_abi::{Errno, SysResult};
 use hx_sync::PollEvents;
 
@@ -49,6 +50,92 @@ impl ChildRef {
     }
 }
 
+/// Publish an exit or remove the wait relation, never both. Reading the
+/// child first only acquires a *candidate* parent: adoption may win before
+/// we can take that parent's lock. It changes both links under the PCB locks.
+pub(super) fn publish_child_exit(process: &Arc<ProcessControlBlock>, status: i32) {
+    let pid = process.getpid();
+    let (retired, waiters, sighand) = loop {
+        let parent = process.inner_exclusive_access().parent.as_ref().and_then(Weak::upgrade)
+            .expect("non-init exiting process has a parent until exit publication");
+        let mut owner = parent.inner_exclusive_access();
+        let mut state = process.inner_exclusive_access();
+        if !matches!(&state.parent, Some(link) if link.as_ptr() == Arc::as_ptr(&parent)) {
+            continue;
+        }
+        let idx = owner.children.iter().position(|child| Arc::ptr_eq(&child.process, process))
+            .expect("exit publication has a live child relation");
+        state.is_zombie = true;
+        state.signal_pending = 0;
+        state.signal_info.clear();
+        let sighand = state.sighand.take();
+        let retired = if notify_child_exit(&mut owner, state.exit_signal, pid, status) {
+            process.mark_reaped();
+            Some(owner.children.remove(idx))
+        } else {
+            let uid = state.uid;
+            let usage = state.retired_cpu + state.waited_children_cpu;
+            state.child_events.publish_exit(status, uid, usage);
+            None
+        };
+        break (retired, owner.child_waiters.clone(), sighand);
+    };
+    drop(sighand);
+    if let Some(retired) = retired {
+        manager::retire_process(&retired.process);
+    }
+    waiters.wake_all(PollEvents::all());
+}
+
+/// The last thread has exited, so no child can be added and no wait claim
+/// from this parent can survive. Transfer the relations under init -> old
+/// parent -> child locks so exit publication never sees a detached child.
+pub(super) fn reparent_children(
+    process: &Arc<ProcessControlBlock>, init: &Arc<ProcessControlBlock>,
+) -> Vec<(Arc<ProcessControlBlock>, usize)> {
+    if process.inner_exclusive_access().children.is_empty() {
+        return Vec::new();
+    }
+    let mut pdeath_targets = Vec::new();
+    let mut retired = Vec::new();
+    let waiters = {
+        let mut reaper = init.inner_exclusive_access();
+        let mut old = process.inner_exclusive_access();
+        let creator = reaper.tasks.iter().flatten().find(|task| {
+            task.inner_exclusive_access().exit_code.is_none()
+        }).cloned();
+        for mut relation in core::mem::take(&mut old.children) {
+            let child = &relation.process;
+            let zombie = {
+                let mut state = child.inner_exclusive_access();
+                state.parent = Some(Arc::downgrade(init));
+                state.exit_signal = SIGCHLD;
+                if !state.is_zombie && state.pdeathsig != 0 {
+                    pdeath_targets.push((Arc::clone(child), state.pdeathsig as usize));
+                }
+                state.child_events.snapshot(child.getpid(), state.uid, WEXITED)
+            };
+            // A zombie kept by its old parent now reports to init. Apply
+            // init's policy only at adoption, not retroactively on sigaction.
+            if let Some(event) = zombie {
+                if notify_child_exit(&mut reaper, SIGCHLD, event.pid, event.status) {
+                    child.mark_reaped();
+                    retired.push(relation);
+                    continue;
+                }
+            }
+            relation.adopt(creator.as_ref());
+            reaper.children.push(relation);
+        }
+        reaper.child_waiters.clone()
+    };
+    for relation in retired {
+        manager::retire_process(&relation.process);
+    }
+    waiters.wake_all(PollEvents::all());
+    pdeath_targets
+}
+
 /// `prepare` may fault/schedule, before acquiring any claim. `copyout` must be
 /// resident-only and must not schedule or run an exit check. It may fail if the
 /// Mm changed since preparation; finish that claim explicitly on both paths.
@@ -82,7 +169,7 @@ pub(crate) fn wait_for_child(
                 _ => None,
             };
             if group.map_or(false, |group| state.pgid.0 != group)
-                || (options & WALL == 0 && (state.exit_signal != 17) != (options & WCLONE != 0))
+                || (options & WALL == 0 && (state.exit_signal != SIGCHLD) != (options & WCLONE != 0))
             {
                 return None;
             }
@@ -149,13 +236,19 @@ fn finish_claim(
 ) {
     let (retired, waiters) = {
         let mut inner = parent.inner_exclusive_access();
-        let idx = inner.children.iter().position(|entry| {
-            Arc::ptr_eq(&entry.process, child) && entry.claim == Some(claim)
-        }).expect("the running waiter still owns the same child relation and event");
+        let Some(idx) = inner.children.iter().position(|entry| Arc::ptr_eq(&entry.process, child)) else {
+            // A stop/continue report already in copyout may race an automatic
+            // reap. The reserved snapshot is still valid, but has no slot to
+            // acknowledge. An exit claim itself can never be auto-reaped.
+            assert!(event.kind != ChildEventKind::Exit && child.is_reaped());
+            return;
+        };
+        assert!(inner.children[idx].claim == Some(claim));
         let retired = if commit && event.kind == ChildEventKind::Exit {
             // Membership removal and accounting are the same commit. Failed
             // copyout and WNOWAIT never fold this snapshot into the parent.
             inner.waited_children_cpu += event.usage;
+            child.mark_reaped();
             Some(inner.children.remove(idx))
         } else {
             if commit {

@@ -37,6 +37,9 @@ const DEFAULT_LIMITS: [[usize; 2]; 16] = {
 pub struct ProcessControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
+    // Once the wait relation is removed, lookups must not find this process
+    // even before the registry entry can be unlinked outside the PCB locks.
+    reaped: AtomicBool,
     // mutable
     pub(crate) group_exited: AtomicBool,
     pub(super) cached_user_token: AtomicUsize,
@@ -227,6 +230,15 @@ impl ProcessControlBlock {
         Err(Errno::ESRCH)
     }
 
+    pub(super) fn mark_reaped(&self) {
+        debug_assert!(!self.is_reaped());
+        self.reaped.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_reaped(&self) -> bool {
+        self.reaped.load(Ordering::Acquire)
+    }
+
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn inner_exclusive_access(&self) -> IrqSpinGuard<'_, ProcessControlBlockInner> {
         self.inner.lock()
@@ -349,6 +361,7 @@ impl ProcessControlBlock {
                 brk: 0,
                 mmap_top: MMAP_BASE,
             }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space")),
+            reaped: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
@@ -842,6 +855,7 @@ impl ProcessControlBlock {
             group_exited: AtomicBool::new(false),
             cached_user_token: AtomicUsize::new(if share_mm { self.cached_user_token.load(Ordering::Acquire) } else { memory.lock().space.token() }),
             memory_set: memory,
+            reaped: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
