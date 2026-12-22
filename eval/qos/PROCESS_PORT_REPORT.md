@@ -42,3 +42,14 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
   were removed; permission checks read current_credentials() or leader_cred.
 - Broad LA64 filesystem/QoS regression matrix beyond the process-focused suites
   was not rerun in this port.
+
+## Representative cross-subsystem regressions (current HEAD)
+
+- VFS ABI: RV64 PASS, LA64 PASS
+- Network ABI: RV64 (SMP2) PASS, LA64 (SMP1) PASS
+- Ext4 host probe (queue bounds, priority, barrier, wakeup, extent/sparse): PASS
+- fs-latency RV64 (fsync/page-cache/dirty throttle probe): PASS
+- Page-cache reclaim RV64: PASS
+- Logs: eval/qos/raw/process-port/g27-vfs-net-ext4-rep/
+- The full long-running Ext4/QoS pressure matrix was not rerun; these are
+  representative current-HEAD regressions.
