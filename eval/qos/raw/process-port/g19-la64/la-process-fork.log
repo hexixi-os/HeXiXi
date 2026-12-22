@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.08s
+ERROR: Process fork ABI regression failed, see /home/rc/wt/qos-eval/port/la-process-fork.qemu.log

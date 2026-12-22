@@ -312,8 +312,8 @@ impl ProcessControlBlock {
         new: Arc<IrqSpinLock<ProcessMemory>>,
     ) -> Arc<IrqSpinLock<ProcessMemory>> {
         unsafe {
-            let slot = &self.memory_set as *const _ as *mut Arc<IrqSpinLock<ProcessMemory>>;
-            core::mem::replace(&mut *slot, new)
+            let slot = core::ptr::addr_of!(self.memory_set) as *mut Arc<IrqSpinLock<ProcessMemory>>;
+            core::ptr::replace(slot, new)
         }
     }
 
