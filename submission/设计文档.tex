@@ -709,42 +709,87 @@ pub struct ProcessControlBlock {
 
 \paragraph{LA64 trap slot 与进程诊断。}LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限，详见限制节。
 
-上述机制在代码快照 \code{17731704} 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于表~\ref{tab:current}。
+上述机制在代码快照 \code{17731704} 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示最终内核的跨架构完整性。
 
-\begin{table}[htbp]
+\begin{figure}[htbp]
 \centering
-\caption{代码快照 \code{17731704} 的进程、内存与代表性跨子系统回归}
-\label{tab:current}
-\smalltable
-\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{4.0cm}|>{\centering\arraybackslash}p{2.05cm}|Y|}
-\hline
-检查 & 架构 & 结果\\
-\hline
-进程 fork ABI 专项 & RV64、LA64 & 所有 marker 通过（含 caller fork、共享 mm、vfork、exec 收敛/退休、auto-reap、凭据等）\\
-\hline
-进程诊断功能（构建时启用） & RV64、LA64 & 双架构诊断专项通过\\
-\hline
-写时复制 fork 专项、mmap 的 VMA 专项 & RV64、LA64 & 通过\\
-\hline
-VFS ABI & RV64、LA64 & 通过\\
-\hline
-Network ABI & RV64 SMP2；LA64 SMP1 & 通过；LA64 网络未做多核压力认证\\
-\hline
-Ext4 宿主探针 & host & 队列容量/优先级/barrier/唤醒/重复完成、sparse/unwritten/extent 读取通过\\
-\hline
-文件系统延迟统计、页缓存回收测试 & RV64 & 回归通过；文件系统延迟统计中脏页限流计数为 0，这属于采样现象，不据此推断 QoS 收益\\
-\hline
-\end{tabularx}
-\end{table}
+\begin{tikzpicture}[font=\small,
+  head/.style={draw=linegray,fill=bggray,rounded corners=0.8mm,minimum height=0.58cm,align=center,font=\small\bfseries,inner sep=2pt},
+  item/.style={draw=linegray,fill=white,rounded corners=0.8mm,align=left,font=\scriptsize,inner sep=3pt,text width=3.34cm,anchor=west},
+  ok/.style={draw=diagteal!80,fill=bgiteal,rounded corners=1mm,align=center,font=\scriptsize\bfseries,inner sep=2pt,text width=1.08cm},
+  limited/.style={draw=diagamber!85,fill=bgamber,rounded corners=1mm,align=center,font=\scriptsize\bfseries,inner sep=2pt,text width=1.08cm},
+  na/.style={draw=linegray!45,fill=bggray,rounded corners=1mm,inner sep=2pt,text width=1.08cm},
+  detail/.style={draw=linegray,fill=white,rounded corners=0.8mm,align=left,font=\scriptsize,inner sep=3pt,text width=7.18cm,anchor=west},
+  legend/.style={font=\scriptsize,anchor=west,inner sep=1pt}
+]
+  \node[head,text width=3.42cm] at (1.73,0) {验证项目};
+  \node[head,text width=1.18cm] at (4.285,0) {RV64};
+  \node[head,text width=1.18cm] at (5.785,0) {LA64};
+  \node[head,text width=1.18cm] at (7.285,0) {宿主};
+  \node[head,text width=7.12cm] at (11.8,0) {覆盖内容与结果};
 
-证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+  \node[item] at (0,-0.86) {进程 fork ABI 专项};
+  \node[ok] at (4.285,-0.86) {通过};
+  \node[ok] at (5.785,-0.86) {通过};
+  \node[na] at (7.285,-0.86) {};
+  \node[detail] at (8.2,-0.86) {caller fork、共享 mm、vfork、exec 收敛与退休、auto-reap、凭据等全部 marker 通过};
 
+  \node[item] at (0,-1.78) {进程诊断功能\\（构建时启用）};
+  \node[ok] at (4.285,-1.78) {通过};
+  \node[ok] at (5.785,-1.78) {通过};
+  \node[na] at (7.285,-1.78) {};
+  \node[detail] at (8.2,-1.78) {双架构诊断专项通过};
+
+  \node[item] at (0,-2.55) {写时复制 fork 专项、\\mmap 的 VMA 专项};
+  \node[ok] at (4.285,-2.55) {通过};
+  \node[ok] at (5.785,-2.55) {通过};
+  \node[na] at (7.285,-2.55) {};
+  \node[detail] at (8.2,-2.55) {CoW fork 与 VMA 映射专项通过};
+
+  \node[item] at (0,-3.32) {VFS ABI};
+  \node[ok] at (4.285,-3.32) {通过};
+  \node[ok] at (5.785,-3.32) {通过};
+  \node[na] at (7.285,-3.32) {};
+  \node[detail] at (8.2,-3.32) {VFS ABI 回归通过};
+
+  \node[item] at (0,-4.16) {Network ABI};
+  \node[ok] at (4.285,-4.16) {通过\\SMP=2};
+  \node[limited] at (5.785,-4.16) {通过\\单核};
+  \node[na] at (7.285,-4.16) {};
+  \node[detail] at (8.2,-4.16) {通过；LA64 仅 SMP1，未做多核压力认证};
+
+  \node[item] at (0,-5.10) {Ext4 宿主探针};
+  \node[na] at (4.285,-5.10) {};
+  \node[na] at (5.785,-5.10) {};
+  \node[ok] at (7.285,-5.10) {通过};
+  \node[detail] at (8.2,-5.10) {队列容量、优先级、barrier、唤醒、重复完成；sparse、unwritten、extent 读取通过};
+
+  \node[item] at (0,-6.08) {文件系统延迟统计、\\页缓存回收测试};
+  \node[ok] at (4.285,-6.08) {通过};
+  \node[na] at (5.785,-6.08) {};
+  \node[na] at (7.285,-6.08) {};
+  \node[detail] at (8.2,-6.08) {回归通过；脏页限流计数为 0 属采样现象，不据此推断 QoS 收益};
+
+  \node[draw=diagteal!80,fill=bgiteal,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (1.45,-7.05) {};
+  \node[legend] at (1.72,-7.05) {通过};
+  \node[draw=diagamber!85,fill=bgamber,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (4.35,-7.05) {};
+  \node[legend] at (4.62,-7.05) {通过但范围有限};
+  \node[draw=linegray!45,fill=bggray,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (8.15,-7.05) {};
+  \node[legend] at (8.42,-7.05) {未运行或不适用};
+\end{tikzpicture}
+\caption{最终快照的跨架构功能与回归覆盖矩阵。被评代码快照为 \code{17731704}，在 RV64、LA64 的 QEMU 目标和宿主测试环境执行。方块文字为通过或范围限制，灰色空白表示未运行或不适用。覆盖项对应第 2 章的进程管理、内存管理、文件系统、设备驱动和网络模块，其中进程与地址空间专项支撑第 3 章的机制实现。}
+\label{fig:regression}
+\end{figure}
+
+图中证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+
+\newpage
 % ---------------------------------------------------------------------------
 \section{测试结果与展望}
 
 \subsection{最终快照的验证结果}
 
-\begin{table}[htbp]
+\begin{table}[H]
 \centering
 \caption{最终快照的测试结果、适用范围与后续工作}
 \smalltable
