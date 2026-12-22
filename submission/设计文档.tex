@@ -40,7 +40,7 @@
   linkcolor=accent,
   urlcolor=accent,
   citecolor=accent,
-  pdftitle={HeXiXi-Q 设计文档},
+  pdftitle={TwinTail OS 设计文档},
   pdfauthor={HeXiXi OS 项目组},
   pdfsubject={操作系统设计赛参赛设计文档}
 }
@@ -92,7 +92,7 @@
 
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\small\color{muted} HeXiXi-Q 设计文档}
+\fancyhead[L]{\small\color{muted} TwinTail OS 设计文档}
 \fancyhead[R]{\small\color{muted} 2026 年 12 月}
 \fancyfoot[C]{\small\color{muted} \thepage}
 \renewcommand{\headrulewidth}{0.35pt}
@@ -104,7 +104,7 @@
 \thispagestyle{empty}
 \centering
 \vspace*{1.8cm}
-{\fontsize{40}{52}\selectfont\bfseries HeXiXi-Q}\\[0.75cm]
+{\fontsize{40}{52}\selectfont\bfseries TwinTail OS}\\[0.75cm]
 {\fontsize{31}{41}\selectfont\bfseries 设\hspace{0.3em}计\hspace{0.3em}文\hspace{0.3em}档}\\[0.35cm]
 {\fontsize{16}{24}\selectfont 双架构 · 类感知 · 低尾延迟宏内核}\\[2.15cm]
 {\fontsize{17}{25}\selectfont
@@ -128,7 +128,7 @@
 \section*{摘要}
 \addcontentsline{toc}{section}{摘要}
 
-HeXiXi-Q（代码仓沿用 HeXiXi OS）是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。Q 代表 Quality of Service，概括了作品以类感知 I/O 分级保障尾延迟、以事务化设计保障持久性的特色。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
+TwinTail OS（代码仓沿用 HeXiXi OS）是用 Rust 实现、支持 RISC-V64 与 LoongArch64 的双架构宏内核操作系统，起源于 rCore-Tutorial-v3 教学内核。名称中的 Twin 表示 RISC-V64 与 LoongArch64 双架构设计，Tail 表示面向延迟敏感 I/O 的低尾延迟优化目标；系统以类感知 I/O 分级保障尾延迟，并以事务化设计保障持久性。本文围绕“如何从教学内核走向可运行、可测试、可扩展的系统”介绍整体设计与关键实现：系统采用五层 Cargo Workspace，将通用契约、同步与调度基座、内核子系统、Linux 系统调用接口和装配入口解耦；以无大内核锁的多核架构、回调式等待队列、运行时锁序检查、延迟回收、按需内存与页缓存、双架构 HAL、VirtIO 驱动、可写 EXT4 和完整进程生命周期支持系统运行。
 
 \textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue} 和 \code{Pollable} 组成可睡眠/可唤醒的并发基座，通过 \code{PostSwitch} 把入队、唤醒和回收推迟到切离旧内核栈之后，避免跨 CPU 生命周期竞态。地址空间采用 \code{ProcessMemory} 与 VMA/驻留页/页表分离组织，支持按需 ELF、\code{fork} CoW、文件与匿名映射、共享/独占地址空间、\code{mremap} 和按叶页表回收。文件系统包含五层 VFS、按需页缓存、原生可写 EXT4、只读 EXT4+可写 Overlay、tmpfs 与持久化 EasyFS；设备侧统一 VirtIO 块/网络驱动与中断处理。
 
@@ -191,7 +191,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 
 \subsection{作品名称与核心亮点}
 
-作品命名为 \textbf{HeXiXi-Q}：HeXiXi 延续团队与代码仓名称，后缀 Q 表示 Quality of Service，强调面向延迟敏感负载的类感知 I/O 分级与低尾延迟目标。副标题“双架构 · 类感知 · 低尾延迟宏内核”概括了作品支持 RISC-V64 与 LoongArch64、以跨层分类协调前台尾延迟与后台回写，并以 Ext4 事务 worker 保障持久性的三项特色。
+作品命名为 \textbf{TwinTail OS}：\textbf{Twin} 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，\textbf{Tail} 表示面向延迟敏感 I/O 的尾延迟优化，指向系统保障 Critical 任务响应、约束后台回写干扰的核心目标。副标题“双架构 · 类感知 · 低尾延迟宏内核”进一步说明：系统以跨层分类协调前台尾延迟与后台回写，并以 Ext4 事务 worker 保障持久性；代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。
 
 项目的核心工作围绕一条完整的系统实现链展开：先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
 

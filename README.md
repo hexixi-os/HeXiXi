@@ -1,6 +1,6 @@
-# HeXiXi-Q
+# TwinTail OS
 
-**HeXiXi-Q** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中的 Q 表示 Quality of Service，作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色；代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。当前开发分支为 `feat/fs-io-class`；本文所引用的**代码快照为 `17731704`**，最终矩阵与文档归档见提交 `222659cb` 及之后的文档提交。
+**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。当前开发分支为 `feat/fs-io-class`；本文所引用的**代码快照为 `17731704`**，最终矩阵与文档归档见提交 `222659cb` 及之后的文档提交。
 
 > **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](submission/过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
