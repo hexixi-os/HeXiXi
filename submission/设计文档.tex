@@ -214,9 +214,7 @@ ProcessLifecycle 移植与最终复跑 & 12 月 18 日--22 日 & Stage 3--18 移
 \end{tabularx}
 \end{table}
 
-\subsection{作品名称与核心亮点}
-
-作品命名为 \textbf{TwinTail OS}：\textbf{Twin} 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，\textbf{Tail} 表示面向延迟敏感 I/O 的尾延迟优化，指向系统保障 Critical 任务响应、约束后台回写干扰的核心目标。系统以跨层分类协调前台尾延迟与后台回写，并以 Ext4 事务 worker 保障持久性。
+\subsection{核心亮点}
 
 项目的核心工作围绕一条完整的系统实现链展开：先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
 
