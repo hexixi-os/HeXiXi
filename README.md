@@ -73,7 +73,7 @@ bash tools/oscomp/test_vfs_abi.sh
 |---|---|
 | [文档索引](docs/INDEX.md) | 按“先读 / 使用与验证 / 系统专题 / 过程证据”分类的全部入口 |
 | [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
-| [设计文档 PDF](submission/设计文档.pdf) | 23 页主报告：概述与核心亮点、彩色系统架构图、源码节选、关键机制与性能验证 |
+| [设计文档 PDF](submission/设计文档.pdf) | 20 页主报告：概述与核心亮点、彩色系统架构图、源码节选、关键机制与性能验证 |
 | [项目总总结](eval/qos/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
 | [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
 | [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
