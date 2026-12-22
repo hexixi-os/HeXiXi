@@ -293,8 +293,8 @@ TwinTail OS 采用宏内核结构，并以五层 Cargo Workspace 组织代码，
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.995) {IPv4 TCP 与 UDP};
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-4.545) {Unix 域套接字};
 \node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-5.095) {poll、ppoll、epoll};
-\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{架构与同步基座}\quad \code{hx-arch} 双架构 HAL \quad \code{hx-sync} 锁、等待队列与 PerCpu};
-\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{纯契约与算法基座}\quad \code{hx-abi}\quad \code{hx-mm-types}\quad \code{hx-driver-core}\quad \code{hx-vfs-core}\quad \code{hx-sched}};
+\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{架构与同步基座}\quad 双架构 HAL  RV64 与 LA64 \quad 同步原语 锁、等待队列与 PerCpu};
+\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{纯契约与算法基座}\quad ABI 契约\quad 地址与页表类型\quad 驱动接口\quad VFS 与页缓存契约\quad 调度算法};
 \node[hwbox] at (-5.2,-7.66) {CPU};
 \node[hwbox] at (-2.6,-7.66) {RAM};
 \node[hwbox] at (0,-7.66) {磁盘};
@@ -338,6 +338,8 @@ crate / 目录 & 所属层次 & 职责 \\
 \hline
 \end{tabularx}
 \end{table}
+
+表 3 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图 1 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表 3 中。
 
 \subsubsection*{并发、调度与同步设计}
 
