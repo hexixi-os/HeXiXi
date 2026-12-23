@@ -94,3 +94,39 @@ when an in-place data overwrite leaves inode metadata unchanged.  A new
 - Results: `eval/qos/results/port-rv-g29/`, `eval/qos/results/port-la64-g29/`.
   Raw logs and regressions: `eval/qos/raw/process-port/g29-qos-tradeoff/`.
   Full mechanism/limits/reproduction: `eval/qos/G29_QOS_TRADEOFF_REPORT.md`.
+
+## G30 inline critical fsync fast path (supersedes g29 performance numbers)
+
+g30 adds a bounded metadata-stable in-place data fast path for Critical fsync:
+when the full dirty/fsync-priority QoS layer is enabled and no older job/barrier
+touches the inode, a Critical full-page overwrite of an already mapped block
+inside the current EOF writes data directly in the submitting task and does not
+wait behind background Ext4 `EvictPages` jobs. Ineligible shapes fall back to
+the original transaction owner before any write. The transaction queue reserves
+an `inline_active` marker so worker job selection and fast device barriers stay
+ordered; g30 also writes only changed sectors of allocation bitmaps and fixes a
+batched full-page EOF publication bug found by the new host probe.
+
+- RV64 5 interleaved rounds x A0/A4/A1: 15 valid QEMU runs, all A1 rounds passed
+  first attempt; one A4 round hit the pre-existing boot hang before measurement
+  and was rerun successfully with a 240 s timeout (failed log archived).
+- A0 p50/p99 = 9786.8/21928.8 us at 13.49 MiB/s; A4 = 9312.7/21223.1 us at
+  13.49 MiB/s; **A1 = 5051.5/7728.2 us at 12.14 MiB/s**.
+- A1 vs A0/A4: p50 -48.4%/-45.8%, p99 -64.8%/-63.6%, p999 -49.5%/-49.8%,
+  max -43.4%/-56.1%; background throughput penalty 10.0%/10.0%.
+- Versus g29 A1: p50 8510.7 -> 5051.5 us (-40.6%), p99 14860.5 -> 7728.2 us
+  (-48.0%), throughput 12.12 -> 12.14 MiB/s (flat); readback probe proves the
+  inline path persists 4096 bytes across a remount.
+- Cost: A1 Normal fsync p50 12865.8 us versus g29 10470.9 us (+22.9%) because
+  inline Critical reserves the transaction selector while active; Normal p99 is
+  still below A0/A4. This is a Critical-priority tradeoff, not a universal win.
+- RV64 regressions: VFS ABI PASS, fs_latency PASS, page_cache_reclaim PASS
+  (one transient pre-program boot timeout rerun), host ext4_probe PASS including
+  the new inline persistence and EOF tests.
+- LA64 same-code 3-round pilot: 9/9 rc=0; A1 p50/p99 4554.0/16534.8 us at
+  12.92 MiB/s vs A0 7911.8/16610.8 at 14.50 and A4 11173.3/37754.9 at 14.42.
+  LA64 p99 is essentially tied with A0 with a high-variance outlier, so no
+  absolute LA64 p99 improvement is claimed.
+- Results: `eval/qos/results/port-rv-g30/`, `eval/qos/results/port-la64-g30/`.
+  Raw logs/regressions: `eval/qos/raw/process-port/g30-qos-inline-priority/`.
+  Details: `eval/qos/G30_QOS_INLINE_REPORT.md`.

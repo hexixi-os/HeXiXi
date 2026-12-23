@@ -529,6 +529,52 @@ fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
 }
 
 
+/// 回归：metadata-stable 原位覆盖走提交任务内联数据写路径，不改 inode 元数据。
+fn check_inline_inplace_flush_persists(image_path: &std::ffi::OsStr) {
+    let rw_path = format!("{}.inline.img", image_path.to_str().unwrap());
+    std::fs::copy(image_path, &rw_path).unwrap();
+    let host_file = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file));
+    let fs = ext4::Ext4Fs::mount_device_rw(Arc::clone(&dev), false).unwrap();
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    let file_inode = root_inode
+        .create("inline_probe", CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
+        .unwrap();
+    let first = vec![0x31u8; config::PAGE_SIZE];
+    let second: Vec<u8> = (0..config::PAGE_SIZE).map(|i| ((i * 7 + 9) & 0xff) as u8).collect();
+    assert_eq!(file_inode.write_at(0, &first).unwrap(), first.len());
+    file_inode.sync_range(0, usize::MAX).unwrap();
+    // Same size, full-page, already-mapped overwrite: eligible inline.
+    assert_eq!(file_inode.write_at(0, &second).unwrap(), second.len());
+    let ext_inode = file_inode.as_any().downcast_ref::<ext4::Ext4Inode>().unwrap();
+    assert!(ext_inode.try_inline_flush_for_test(0, u64::MAX).unwrap());
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    file_inode.sync_range(0, usize::MAX).unwrap();
+
+    let host_file2 = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev2: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file2));
+    let fs2 = ext4::Ext4Fs::mount_device_rw(dev2, true).unwrap();
+    let root2 = fs2.root_dentry();
+    let dentry2 = hx_vfs_core::resolve_path(&root2, &root2, "/inline_probe", true).unwrap();
+    let inode2 = dentry2.inode().unwrap();
+    assert_eq!(inode2.metadata().unwrap().size, second.len() as u64);
+    let mut readback = vec![0u8; second.len()];
+    assert_eq!(inode2.read_at(0, &mut readback).unwrap(), readback.len());
+    assert_eq!(readback, second);
+
+    drop(inode2);
+    drop(dentry2);
+    drop(root2);
+    drop(fs2);
+    drop(file_inode);
+    drop(root_inode);
+    drop(root);
+    drop(fs);
+    let _ = std::fs::remove_file(&rw_path);
+    println!("metadata-stable inline in-place flush persisted ({} bytes)", second.len());
+}
+
 /// 回归：脏页不经过 fsync，仅由后台回写批次写入真实 ext4 数据块。
 fn check_background_writeback_persists(image_path: &std::ffi::OsStr) {
     let rw_path = format!("{}.bg-wb.img", image_path.to_str().unwrap());
@@ -1197,6 +1243,7 @@ fn main() {
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
             check_fsync_full_range_persists(image);
+            check_inline_inplace_flush_persists(image);
             check_background_writeback_persists(image);
             check_redirty_during_writeback();
             check_failed_page_load();

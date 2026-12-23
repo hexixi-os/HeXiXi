@@ -309,6 +309,49 @@ non-Critical 预算 56 MiB，仍保留 8 MiB Critical 保留区；Ext4 `EvictPag
   且 p99 高于旧 LA64 快照的 8.43 ms，不能宣称 LA64 绝对 p99 改进。结果在
   `eval/qos/results/port-la64-g29/` 和
   `eval/qos/raw/process-port/g29-qos-tradeoff/la64-final/`。
+
+### 5.9 G30：Critical fsync inline 原位数据快速路径（2026-12-23）
+
+g29 的等待分解显示剩余主耗时是 Ext4 单 owner 队列等待。g30 在
+`fsync_priority_enabled()` 的完整 QoS 层中，对 Critical metadata-stable 原位
+覆盖增加有边界的快速路径：只接受最多 8 个 full-block、already-mapped、
+inside-size 的 dirty 页，先在提交任务内完成全部预检，再直接写数据块，不入
+Ext4 worker 队列；不满足条件则在写任何字节前回退原 `FlushRange` 作业。
+`TxnQueue::inline_active` 在快速路径期间暂停 worker 选择新作业和 fast
+barrier，保证 FLUSH/barrier 顺序。另增加只写 bitmap 变更扇区的
+`write_block_changes`，并修复 contiguous-hole 批量路径未发布满页 EOF 的 bug。
+
+- 正式 RV64 矩阵：5 轮 × A0/A4/A1 = 15 个有效 QEMU 轮次。A1 全部一次通过；
+  A4-r2 首次在 boot 后线程创建前偶发挂起，保留超时日志并以 240 s 重跑成功。
+- 结果在 `eval/qos/results/port-rv-g30/`，原始日志/回归在
+  `eval/qos/raw/process-port/g30-qos-inline-priority/`，详情
+  `eval/qos/G30_QOS_INLINE_REPORT.md`。
+
+| 组 | mask | n | Critical p50 µs [95% CI] | p99 µs [95% CI] | p999 µs | max µs | Normal p50 µs | 后台 MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1168 | 9786.8 [9518.9, 10026.6] | 21928.8 [20127.8, 22974.2] | 24292.9 | 24858.1 | 11486.0 | 13.49 |
+| A4 | 4 | 1176 | 9312.7 [9115.6, 9548.5] | 21223.1 [20821.2, 22261.5] | 24437.0 | 32011.6 | 11341.5 | 13.49 |
+| A1 | 0 | 1184 | **5051.5 [5016.7, 5090.5]** | **7728.2 [7265.3, 8986.3]** | **12272.1** | **14058.4** | 12865.8 | **12.14** |
+
+- 相对同内核 A0/A4：A1 p50 低 **48.4%/45.8%**、p99 低 **64.8%/63.6%**、
+  p999 低 **49.5%/49.8%**，后台吞吐仅低 **10.0%/10.0%**（13.49→12.14 MiB/s）。
+- 相对 g29 A1：p50 8510.7→**5051.5 µs（−40.6%）**，p99
+  14860.5→**7728.2 µs（−48.0%）**，p999 −36.2%，吞吐 12.12→12.14 基本
+  持平。g30 A1 `fsync` 均值从 11.13 降到 8.20 ms，
+  `ext4_flush_job_wait` 均值从 8.53 降到 5.07 ms；`fsync_device_flush` 均值
+  2.59→3.12 ms，剩余成本转到设备 FLUSH 等待之前已入队的后台写。
+- **代价**：A1 Normal fsync p50 g30 为 **12865.8 µs**，
+  g29 为 10470.9 µs（+22.9%），高于 A0/A4 的 11486.0/11341.5 µs；Normal p99
+  19.16 ms 仍低于 A0/A4 的 24.74/23.43 ms。inline Critical 期间暂停 worker
+  选择新作业会拖慢部分 Normal 作业；g30 明确是以 Normal 中位延迟为代价的
+  Critical 优先配置，不是所有类别同时受益。
+- RV64 回归：VFS ABI、fs_latency、page_cache_reclaim、host ext4_probe
+  （含新增 inline 4096-byte 重挂载持久化与 EOF bug 回归）全部通过。
+- LA64 同代码 3 轮 pilot（9/9 rc=0）：A1 p50/p99 4554.0/16534.8 µs，
+  吞吐 12.92 MiB/s，对同轮 A0 7911.8/16610.8 µs@14.50、A4
+  11173.3/37754.9 µs@14.42：p50 与吞吐方向一致，但 p99 与 A0 基本持平且
+  有一轮离群，n<400，不宣称 LA64 p99 显著改善。
+
 ---
 
 ## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植
@@ -422,13 +465,15 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
   fork_cow、mmap_vma 全通过；凭据单一来源、LA64 trap slot、vfork、exec 收敛、auto-reap
   等已落地并提交。
 - **当前 HEAD 代表性 VFS/网络/Ext4/QoS 回归**全通过；并在同一代码快照上完成 RV64 全矩阵
-  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7）。
+  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7–§5.9）。
 
 ### 7.2 未完成 / 仍需注意
 
 1. **最终 HEAD 的性能/消融矩阵已完成复跑，但强故障注入/耐久性认证尚未在最终 HEAD 重跑**；
-   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。最终快照的新矩阵显示 A1 尾延迟较低、后台吞吐代价约
-   g28 为 −66.7%；g29 已收敛到约 −10.3%，仍应按“有条件的尾延迟改善 + 显式吞吐权衡”报告，不能写成免费加速或综合净收益。
+   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。g28 的 A1 后台吞吐代价为 −66.7%，
+   g29 收敛到约 −10.3%；g30 在同等吞吐代价下把 RV64 A1 Critical p50/p99 降到
+   5.051/7.728 ms，但 Normal p50 升至 12.866 ms。因此仍应按“Critical 优先的
+   有条件收益 + 显式代价”报告，不能写成免费加速或所有类别综合净收益。
 2. **Probe 简化计数/注入**：`live_stacks()` 稳定返回 1、context count 用 PID 表长度近似、
    PAIR/INSTALL 注入点在 sys_pipe 早期；测试通过但不等同旧分支完整诊断精度。
 3. **LA64 shared trap slot exec 旧共享 slot 回收策略**：普通释放有可回收池，但 exec 后旧
@@ -467,5 +512,8 @@ HEAD 双架构进程专项全绿及 VFS/网络/Ext4/QoS 代表性回归通过。
 状态机边界的长期硬化。在研究表述上，应区分阶段：**早期 QoS 内核上完整链路为负、FIFO 修复为正；
 J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；g28 集成快照的 RV64/LA64 矩阵复现尾延迟方向但
 吞吐代价 −66.7%；g29 通过扩大 Background dirty 预算、缩短驱逐作业和省略原位覆盖的 inode 重写，
-把 RV64 p50 降到 8.511 ms、后台吞吐回升到 12.12 MiB/s（相对 A0/A4 仅 −10.3%），但仍是有条件的
-尾延迟—吞吐权衡，且剩余 Ext4 owner 队列等待仍需优化。**
+把 RV64 p50 降到 8.511 ms、后台吞吐回升到 12.12 MiB/s（相对 A0/A4 仅 −10.3%）；g30 又用受限的
+Critical metadata-stable inline 数据写路径把 RV64 p50/p99 进一步降到 5.051/7.728 ms，吞吐维持
+12.14 MiB/s，相对 g29 p50 降 40.6%、p99 降 48.0%，代价是 Normal p50 由 10.471 升到 12.866 ms。
+因此当前结论是“Critical 优先的有条件大幅收益 + 显式 Normal 代价”，不是所有类别的全面净收益；
+剩余设备 FLUSH/块层排序与 Normal 公平性仍需优化。**

@@ -922,6 +922,11 @@ pub struct InodePageCache {
     batch_flusher: Option<
         Box<dyn Fn(&[u64], &[u8]) -> SysResult<()> + Send + Sync>,
     >,
+    /// Optional metadata-stable in-place flusher.  Returns `Ok(false)` before
+    /// writing anything when the mapped data shape cannot be handled inline.
+    inline_flusher: Option<
+        Box<dyn Fn(&[u64], &[u8]) -> SysResult<bool> + Send + Sync>,
+    >,
     txn_offload: Option<Arc<dyn CacheTxnOps>>,
     /// Weak self-reference used when submitting offload jobs from `&self`.
     self_ref: IrqSpinLock<Option<Weak<InodePageCache>>>,
@@ -941,6 +946,7 @@ impl InodePageCache {
             pages: IrqSpinLock::new_leveled(InodePages::default(), 3, "PageCache inode pages"),
             writeback: Writeback::default(),
             batch_flusher: None,
+            inline_flusher: None,
             txn_offload: None,
             self_ref: IrqSpinLock::new_leveled(None, 3, "PageCache self reference"),
         }
@@ -964,6 +970,14 @@ impl InodePageCache {
         flusher: impl Fn(&[u64], &[u8]) -> SysResult<()> + Send + Sync + 'static,
     ) -> Self {
         self.batch_flusher = Some(Box::new(flusher));
+        self
+    }
+
+    pub(crate) fn with_inline_flusher(
+        mut self,
+        flusher: impl Fn(&[u64], &[u8]) -> SysResult<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.inline_flusher = Some(Box::new(flusher));
         self
     }
 
@@ -1201,6 +1215,92 @@ impl InodePageCache {
         }
         wake_dirty_evict_waiters();
         Ok(active.len())
+    }
+
+    /// Try to flush a metadata-stable in-place data update in the submitting
+    /// task instead of queueing behind background Ext4 jobs.  Only full pages
+    /// that the Ext4 callback can overwrite without touching metadata are
+    /// eligible; the callback performs a preflight and returns `Ok(false)`
+    /// before writing when it must fall back to the transaction owner.
+    pub(crate) fn try_flush_range_inline(
+        &self,
+        start_page: u64,
+        end_page: u64,
+    ) -> SysResult<bool> {
+        let Some(flusher) = self.inline_flusher.as_ref() else {
+            return Ok(false);
+        };
+        let (dirty, has_other) = {
+            let pages = self.pages.lock();
+            let dirty: Vec<u64> = pages
+                .dirty
+                .range(start_page..end_page)
+                .map(|(&index, _)| index)
+                .collect();
+            let has_other = pages.tracked.range(start_page..end_page).any(|(&index, entry)| {
+                (entry.writable_mapping || entry.unsynced.is_some())
+                    && !pages.dirty.contains_key(&index)
+            });
+            (dirty, has_other)
+        };
+        if has_other || dirty.len() > 8 {
+            return Ok(false);
+        }
+        if dirty.is_empty() {
+            return Ok(true);
+        }
+        let mut scratch = alloc::vec![0u8; dirty.len() * PAGE_SIZE];
+        let mut generations = Vec::with_capacity(dirty.len());
+        let mut active = Vec::with_capacity(dirty.len());
+        for &page_idx in &dirty {
+            let (generation, frame) = {
+                let pages = self.pages.lock();
+                let frame = pages
+                    .tracked
+                    .get(&page_idx)
+                    .and_then(|entry| entry.frame.upgrade());
+                (
+                    pages.dirty_entry(page_idx).map(|entry| entry.generation),
+                    frame,
+                )
+            };
+            let Some(frame) = frame.or_else(|| existing(self.key(page_idx))) else {
+                return Ok(false);
+            };
+            let offset = active.len() * PAGE_SIZE;
+            unsafe {
+                copy_live_bytes(
+                    frame.ppn.bytes_ptr(),
+                    scratch.as_mut_ptr().add(offset),
+                    PAGE_SIZE,
+                );
+            }
+            active.push(page_idx);
+            generations.push(generation);
+        }
+        if !flusher(&active, &scratch[..active.len() * PAGE_SIZE])? {
+            return Ok(false);
+        }
+        for (slot, &page_idx) in active.iter().enumerate() {
+            let generation = generations[slot];
+            let cached = existing(self.key(page_idx));
+            let mut pages = self.pages.lock();
+            if pages.dirty_entry(page_idx).map(|entry| entry.generation) == generation {
+                if generation.is_some() {
+                    if let Some(removed) = pages.remove_dirty(page_idx) {
+                        qos::record_writeback_page(removed.class);
+                    }
+                }
+                if let Some(entry) = pages.tracked.get_mut(&page_idx) {
+                    Self::release_clean_pin(entry, cached.as_ref());
+                    if entry.frame.strong_count() == 0 {
+                        pages.tracked.remove(&page_idx);
+                    }
+                }
+            }
+        }
+        wake_dirty_evict_waiters();
+        Ok(true)
     }
 
     /// Writes `src` into a cached page when caching is enabled, marking it dirty and

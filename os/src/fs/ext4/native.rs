@@ -139,6 +139,14 @@ impl Ext4Inode {
         Ok(())
     }
 
+    /// Host-probe hook for the metadata-stable in-place flush path.
+    #[allow(dead_code)]
+    pub(crate) fn try_inline_flush_for_test(&self, start_page: u64, end_page: u64) -> SysResult<bool> {
+        self.cache
+            .as_ref()
+            .map_or(Ok(false), |cache| cache.try_flush_range_inline(start_page, end_page))
+    }
+
     fn snapshot(&self) -> DiskInode {
         let mut disk = self.inode.lock().clone();
         disk.size = self.live_size.load(Ordering::Acquire);
@@ -206,8 +214,9 @@ impl Ext4Storage {
             });
             let batch_backing = Arc::clone(self);
             let batch_meta = Arc::clone(&disk_inode);
+            let batch_live = Arc::clone(&live_size);
             cache = cache.with_batch_flusher(move |page_indices, data| {
-                let file_size = live_size.load(Ordering::Acquire);
+                let file_size = batch_live.load(Ordering::Acquire);
                 let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(page_indices.len());
                 for (slot, &page_idx) in page_indices.iter().enumerate() {
                     let start = page_idx * PAGE_SIZE as u64;
@@ -222,6 +231,22 @@ impl Ext4Storage {
                     *batch_meta.lock() = updated;
                 }
                 Ok(())
+            });
+            let inline_backing = Arc::clone(self);
+            let inline_live = Arc::clone(&live_size);
+            cache = cache.with_inline_flusher(move |page_indices, data| {
+                let file_size = inline_live.load(Ordering::Acquire);
+                let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(page_indices.len());
+                for (slot, &page_idx) in page_indices.iter().enumerate() {
+                    let start = page_idx * PAGE_SIZE as u64;
+                    let count = file_size.saturating_sub(start).min(PAGE_SIZE as u64) as usize;
+                    if count != PAGE_SIZE {
+                        return Ok(false);
+                    }
+                    let begin = slot * PAGE_SIZE;
+                    writes.push((start, &data[begin..begin + PAGE_SIZE]));
+                }
+                inline_backing.write_file_pages_inplace_locked(ino, &writes)
             });
         }
         if !self.readonly {
