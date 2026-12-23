@@ -178,3 +178,11 @@ batched full-page EOF publication bug found by the new host probe.
   A1 p50 -24.2%/-30.0%, p99 -28.6%/-31.4% vs A0/A4, throughput -10.0%/-9.9%.
   Raw: `eval/qos/raw/process-port/g31-smp-boot-and-stress/la64-final/`;
   parsed: `eval/qos/results/port-la64-g31/`. Still a 3-round n<700 pilot.
+
+## g34: LA64 fs latency and page-cache reclaim cells
+
+- LA64 `tools/oscomp/test_fs_latency.sh`: PASS with QEMU `-smp 2` (kernel built
+  `make kernel-la SMP=1`), output `fs-latency-ok`.
+- LA64 `tools/oscomp/test_page_cache_reclaim.sh`: PASS with QEMU `-smp 4`,
+  output `page-cache-reclaim-ok`.
+- Logs: `eval/qos/raw/process-port/g34-fs-la64/`.

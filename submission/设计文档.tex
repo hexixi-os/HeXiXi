@@ -804,9 +804,9 @@ LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的�
 
   \node[item] at (0,-6.08) {文件系统延迟统计、\\页缓存回收测试};
   \node[ok] at (4.285,-6.08) {通过};
-  \node[na] at (5.785,-6.08) {};
+  \node[ok] at (5.785,-6.08) {通过};
   \node[na] at (7.285,-6.08) {};
-  \node[detail] at (8.2,-6.08) {回归通过；脏页限流计数为 0 属采样现象，不据此推断 QoS 收益};
+  \node[detail] at (8.2,-6.08) {双架构回归通过（LA64 延迟 SMP2、回收 SMP4）；脏页限流计数为 0 属采样现象，不据此推断 QoS 收益};
 
   \node[draw=diagteal!80,fill=bgiteal,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (1.45,-7.05) {};
   \node[legend] at (1.72,-7.05) {通过};

@@ -1,0 +1,22 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x48f000..0x88f000 (4 MiB)
+[mm] frame allocator: 0x9ff000..0xff00000 = 62721 pages
+[smp] hart 0 online (boot)
+[smp] hart 1 online
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=13
+[ext4]   fs_latency ino=13 type=file size=603320
+[ext4]   latency.bin ino=14 type=file size=524288
+[ext4]   oscomp_runner ino=15 type=file size=285120
+fs-latency page_load 77 -> 342, block_queue 216 -> 355, fsync 0 -> 1
+fs-latency proc block_queue count=438 sum_ns=97104650 max_ns=3550050 p50_ns=131072 p90_ns=262144 p99_ns=262144
+fs-latency proc page_load count=358 sum_ns=52989860 max_ns=2033690 p50_ns=131072 p90_ns=262144 p99_ns=262144
+fs-latency proc fsync count=1 sum_ns=18105120 max_ns=18105120 p50_ns=16777216 p90_ns=16777216 p99_ns=16777216
+fs-latency proc dirty_throttle count=0 sum_ns=0 max_ns=0 p50_ns=0 p90_ns=0 p99_ns=0
+fs-latency-ok
+[kernel] Idle process exit with exit_code 0 ...
