@@ -1,95 +1,171 @@
 # TwinTail OS
 
-**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以最终真实 SMP 证据为准；最终进程执行与锁依赖专项已全量通过，版本与边界见下文。
+## 项目描述
 
-> **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](TwinTailOS设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
+TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构宏内核。项目从 rCore-Tutorial-v3 教学内核起步，在约五周的开发中补齐真实用户程序所需的内核功能，并围绕 **Critical I/O 的低尾延迟、Ext4 持久性与并发正确性、进程地址空间重构** 形成了设计—实现—验证闭环。
 
-## 项目概述
+名称中 **Twin** 表示 RV64/LA64 双架构，**Tail** 表示对延迟敏感 I/O 的尾延迟优化。代码仓与队名沿用 HeXiXi；`hx-` 前缀取自队名，是项目内部公共基座的 crate 命名约定。
 
-项目从教学内核逐步补齐了官方评测适配、五层 Workspace、无大内核锁的多核并发、按需内存与页缓存、VFS/EXT4/Overlay/tmpfs、双架构 HAL、驱动与网络，并在其上完成三项连续工作：
+## 完成情况
 
-1. **跨层 I/O 延迟分级研究**：线程级 `IoClass`、LWW 脏页 owner、按类配额/回写、消融与等待分解；修复 `SleepMutex` 抢锁饥饿，并保留完整的负结果与失败回退。
-2. **Ext4 事务 worker J0–J4**：由易失写缓存故障注入发现的持久性缺陷出发，完成单 owner 有界队列、锁外块 I/O、fsync barrier/有序异步 FLUSH、异步 dirty throttle、批写与连续分配。
-3. **ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的移植**：caller-context fork、Arc 共享地址空间、vfork、exec 可逆准备与 sibling 收敛、按需镜像栈、auto-reap、单一凭据来源、`process_probe` 与 LA64 trap slot，以及随后的凭据与共享 trap slot 锁边界修复。
+### 总体状态
 
-项目把源码、提交历史、测试脚本、被评内核哈希、原始日志和失败记录作为同一套可核对交付物。设计取舍与限制见 [设计文档](TwinTailOS设计文档.pdf)，不要从功能条目数量推断性能或完整 Linux 兼容性。
+当前仓库是 2026 年操作系统设计赛华东区域赛送审版本，芯片目标为 QEMU 上的 RISC-V64 与 LoongArch64。TwinTail OS 已从教学内核发展为具有清晰模块边界、可宿主测试、可在两套架构上构建运行并保留完整证据链的宏内核工程。
 
-## 最新 main 的验证：真实 SMP 的收益与边界
+- **基础系统能力**：双架构启动、SMP、按需 ELF、写时复制、VMA、伙伴分配、SLUB、VFS、Ext4、Overlay、pipe、进程/线程、信号、futex、网络与块设备驱动。
+- **性能与公平性**：跨层 I/O 延迟分类、线程级三档调度类别、页缓存最近写者归属、配额与按类回写、FIFO 睡眠锁。
+- **事务持久性**：单事务 worker 统一 Ext4 修改、页缓存回写与设备同步，锁外 I/O、按 inode 屏障、有序异步 FLUSH。
+- **进程重构**：独立加锁、可由多个使用者共享的 `ProcessMemory`，覆盖 fork、vfork、exec、退出与回收、凭据和 LA64 trap-slot 硬化。
+- **可复核工程**：纯契约与调度算法可脱离裸机测试；报告中的数字均保留被评内核、哈希、参数与日志入口。
 
-| 主题 | 已得到的结果 | 不能推出 |
-|---|---|---|
-| 真实 SMP 的 RV64 五轮交错矩阵 | A1 的 Critical fsync p50/p99 为 **4.755/7.432 ms**，A0/A4 为 8.034/19.094、7.973/18.921 ms；A1 后台吞吐 **12.50 MiB/s**，A0/A4 为 **13.91/13.90 MiB/s** | Critical p50 较 A0/A4 低约 40.8%/40.4%，p99 低约 61.1%/60.7%；短窗口吞吐代价约 10.1%，不是所有指标都改善 |
-| 代价与长跑 | A1 的 Normal p50 为 9.988 ms，A0/A4 为 9.210/8.764 ms；30 s 长跑 A1 后台吞吐 6.57 MiB/s，A0 为 12.20 MiB/s | 收益是 Critical 优先的；Normal 中位延迟和长跑稳态吞吐仍有代价，短矩阵吞吐不能外推 |
-| LA64 真实 SMP 三轮 pilot | A1 p50/p99 为 5.055/9.891 ms，对 A0/A4 的尾延迟更低；后台吞吐 13.12 对 14.57/14.56 MiB/s | 每组 n 为 650/657/667，不足 700、不报 p999，只作跨架构 pilot，不作正式等效结论 |
-| 最终内核的故障与压力验证 | 易失写缓存模型下强故障注入 **20/20 PASS**；同 inode 并发与屏障压力三轮零错误并校验通过 | 软件易失缓存故障注入不等于真机、物理掉电或所有生产条件的认证 |
-| 历史版本 | g28 的 A1 吞吐为 4.61 MiB/s，g29 回收吞吐代价，g30 引入 Critical inline 路径；g29/g30 的 SMP 标签已撤回为单活核结果 | 这些是演进证据；旧 g28 结果不再作为最终结论，也不能把 g29/g30 称作 SMP=2 正式结果 |
+### 代表性结果
 
-最终 RV64 矩阵：`docs/evidence/results/port-rv-g31/`；30 s 长跑：`docs/evidence/results/port-rv-g31-long/`；LA64 pilot：`docs/evidence/results/port-la64-g31/`；原始日志：`docs/evidence/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](docs/evidence/PROJECT_SUMMARY.md) §5.10、[G31 报告](docs/evidence/G31_QOS_SMP_REPORT.md) 与 [设计文档](TwinTailOS设计文档.pdf)。
+- **真实 SMP 尾延迟**：RV64、QEMU 双核、256 MiB 内存、2 MiB/s 写限速下，完整配置 A1 的 Critical `fsync` p50/p99 为 **4.755 / 7.432 ms**，相对同内核 A4 的 p99 降低约 **60.7%**，相对 A0 的 p99 降低约 **61.1%**；后台短窗吞吐约 **12.50 MiB/s**，相对 A0 仅低约 **10.1%**。统计表与原始日志见 [G31 QoS SMP 报告](./docs/evidence/G31_QOS_SMP_REPORT.md)。
+- **取舍与边界**：收益不是无代价的。团队以可接受的 Normal 延迟与长跑后台吞吐下降，换取 Critical 尾延迟的明显提升；实验结果不宣称所有负载或所有时间窗口均无代价获胜。详见完成情况后的验证边界及设计文档。
+- **持久性**：在软件易失写缓存模型下，最终强故障注入 **20/20** 通过，并发屏障压力 **3/3** 通过；实现是**单事务 worker 的有序提交，不包含 journal**，不等于已认证物理掉电。
+- **进程与跨子系统**：最终 RV64/LA64 的进程 fork ABI、CoW fork、VMA、VFS ABI 专项通过；最终 LA64 `SMP=1 LOCKDEP=1` 的进程 fork 专项 **4/4** 全量通过且无锁顺序/递归报告，LA64 普通内核 SMP2 **1/1**、RV64 LOCKDEP **1/1** 通过。最终修复覆盖 exec-terminate trap 的 CPU 状态清理、并发 exec winner 仲裁与 clock cold copyout 的地址空间竞争。
+- **网络**：两架构普通内核各 **10/10**、`SMP=2 LOCKDEP=1` 各 **3/3** 通过，无锁顺序/递归报告；RV64 包含宿主 TCP 回显，LA64 本机 QEMU 缺 user-net，仅验证 loopback/socket ABI。
+- **官方原盘兼容性**：RV64 单核历史原盘回归完成 24/24 组，是兼容性基线，不替代最终 SMP 与持久性结论。
 
-最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
+### 功能介绍
 
-最终代码为`86bc56fa`（2026-12-24 00:51 +08:00）。最终内核修复了LA64 exec-terminate trap入口CPU状态清理、并发exec winner仲裁及clock cold copyout地址空间竞争；LA64 `SMP=1 LOCKDEP=1`进程fork专项 **4/4全量通过**，无锁逆序/递归报告，LA64普通内核SMP2 1/1、RV64 LOCKDEP 1/1也通过。g31真实SMP矩阵、20/20强故障注入与3/3压力是最终性能与耐久性证据。详见 [最终进程修复报告](docs/evidence/PROCESS_EXEC_FINAL_FIX.md)与 `docs/evidence/raw/process-port/g37-exec-final/`。
+- **双架构与多核**：同一 Rust 内核通过 HAL 与板级装配支持 RISC-V64 与 LoongArch64，包括入口、特权级切换、陷入现场、页表编码、TLB 失效、时钟、中断控制器、PerCpu 与用户信号帧；支持 QEMU 双核构建与启动。
+- **进程与线程管理**：统一任务控制块、调用线程 fork、线程组、`vfork`、`exec` 收敛、自回收、退出信号、统一凭据、多种等待与资源用量统计；提供 futex、健壮锁列表、SysV IPC、`eventfd`、`timerfd`、`signalfd` 等。
+- **内存管理**：独立 `ProcessMemory`、多使用者按需共享、VMA、按需 ELF、写时复制、伙伴分配器、SLUB、驻留页管理、用户访问校验与页表回收。
+- **文件系统**：五层 VFS 契约，可写 Ext4 与事务 worker、Overlay、tmpfs、procfs、devfs、pipe、页缓存与由线程类别归属的脏页回写；另有可独立使用的 EasyFS 教学盘与持久化数据盘。
+- **同步与 QoS**：`SleepMutex` 的 FIFO ticket 交接、等待队列、`Pollable`、中断安全自旋锁、运行时 LOCKDEP；将调度类别沿进程、脏页、事务队列、块队列向下传递，并为关键 I/O 保留快速路径与配额。
+- **网络**：基于 smoltcp 的网络栈、UDP/TCP 用户接口、Unix 域套接字、VirtIO-Net、轮询/epoll 等事件等待；网络状态与双核锁定通过专项验证。
+- **设备与持久性**：VirtIO-Block/Net、PCI、串口、PLIC 与 EIOINTC 中断支持；本地 VirtIO 驱动 fork 增加有序异步 FLUSH、批量提交与连续分配支持。
 
-## 快速开始
+上述能力的完整设计动机、实现细节、实测数据与适用限制见根目录 [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)。
 
-在 Linux / Ubuntu（或 WSL2；不支持原生 Windows）下执行，环境配置和参数见 [构建与运行](docs/BUILD.md)。
+### 特色创新
+
+- **跨层 I/O 延迟分级**：从调度类别到页缓存归属、配额、事务作业、块 I/O，形成跨子系统的一体化优先级路径；对多数规整关键写入提供锁外直接回写快速路径，同时以防饥饿上限约束后台等待。
+- **FIFO 公平交接与可扩展同步基座**：睡眠互斥锁按 ticket 顺序交接，等待者不关中断空转、后来者不能插队；修复保留在通用 `hx-sync` 基座，没有为某项基准写死优先级。
+- **Ext4 事务 worker 与有序持久性**：将修改、页缓存回写与设备同步统一交给单一事务线程，通过有界队列、锁外 I/O、按 inode 同步屏障以及异步 FLUSH 的完成顺序，明确 `fsync` 成功返回与数据到达设备之间的责任。
+- **可共享的 `ProcessMemory`**：将地址空间从进程大锁中移出，使用独立锁与引用计数管理，多个任务按需共享，最后一个使用者退出时才回收。进程生命周期重构同时覆盖凭据、信号、等待、exec 与 LA64 trap-slot 的正确性。
+- **以证据约束结论的工程方法**：先固定主指标、公平基线与停止条件；保留负结果、失败内核哈希与回退，把性能、耐久性和功能边界分别陈述。完整历史见根目录 [过程性资料.pdf](./过程性资料.pdf)。
+
+### 项目文档
+
+- [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：22 页最终送审报告，包含系统架构、三项关键机制、实验数据、取舍与 AI 辅助工具使用声明附录。
+- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：27 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界、备用数据页。
+- [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：上述答辩 PPT 的只读预览。
+- [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令。
+- [代码与证据索引](./submission/代码与证据索引.md)：设计主张 → 源码入口 → 测试脚本 → 结果与原始日志。
+- [AI 工具使用声明与交互记录](./submission/AI工具使用声明与交互记录.md)：按区域赛章程第八节披露工具、模型、使用阶段、成果、核验去向与责任边界。
+- [验证版本与内核哈希](./submission/验证版本与内核哈希.md)：被评内核 SHA-256、证据目录与适用范围。
+- [送审核对报告](./docs/review/送审核对报告-20261224.md)：提交项核对、文档一致性修订与复验记录。
+- [文档索引](./docs/INDEX.md)：按构建、使用与验证、系统专题和过程证据分类的全部入口。
+
+## 运行方式
+
+环境要求为 Ubuntu 22.04+（原生或 WSL2，不支持原生 Windows；WSL 建议将仓库放在 Linux 文件系统内）。工具链、依赖与故障排查见 [构建与运行](./docs/BUILD.md)，模块说明与调试见 [开发与测试](./docs/DEVELOPMENT.md)。
 
 ```bash
-# RISC-V64：单核、多核、运行时锁序检查
+# RISC-V64：评测内核 kernel-rv（内嵌 oscomp_runner）
 make all
-make all SMP=1
-make all SMP=1 LOCKDEP=1
 
-# LoongArch64
+# RISC-V64：启用双核构建（QEMU 用 -smp 2；可同时加 LOCKDEP=1）
+make all SMP=1
+
+# LoongArch64：评测内核 kernel-la（首次使用需安装 rustup 1.98.1 目标）
 make kernel-la
 make kernel-la SMP=1
 
-# 宿主核心基座测试
-cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs
-
-# 代表性专项脚本
-bash tools/oscomp/test_ext4.sh
-bash tools/oscomp/test_process_fork.sh
-bash tools/oscomp/test_vfs_abi.sh
+# 宿主可独立测试的契约、同步、调度、ABI 基座
+cargo test -p hx-sync
+cargo test -p hx-sched
+cargo test -p hx-abi
 ```
 
-性能矩阵需要指定被评 `KERNEL`、`QOS_RAW_DIR`、`QOS_TIMEOUT` 等参数；以实验报告和脚本头部说明为准，不要直接以脚本默认内核对应当前快照。
+更多运行入口：
 
-## 仓库结构
+- `make -C os build` / `make -C os run`：本地开发构建与 easy-fs 运行；完整命令与参数见 [BUILD.md](./docs/BUILD.md)。
+- `tools/oscomp/test_process_fork.sh`、`test_fork_cow.sh`、`test_mmap_vma.sh`、`test_vfs_abi.sh`、`test_net_abi.sh`：进程、内存、VFS、网络等专项回归。
+- `tools/oscomp/test_fs_latency.sh`、`test_page_cache_reclaim.sh`、`test_ext4.sh`：文件系统延迟统计、页缓存回收与持久化相关测试。
+- `docs/evidence/experiments/`：QoS 压力、屏障、易失缓存强注入与结果解析脚本；历史实验数据保存在 `docs/evidence/results/` 与 `raw/`。
 
-| 路径 | 内容 |
-|---|---|
-| `crates/` | 7 个可独立测试的基座 crate：ABI/地址类型/设备/VFS 契约、调度、双架构 HAL 与同步 |
-| `os/` | 内核源码：`task/`、`mm/`、`fs/`、`net/`、`drivers/`、`syscall/`、`sync/`、`trap/`、`arch/` |
-| `user/` | 用户态库、回归测试与内嵌 `oscomp_runner` |
-| `easy-fs/`、`easy-fs-fuse/` | 教学 EasyFS 库与镜像打包器 |
-| `tools/oscomp/` | 构建、本地盘、官方盘和专项回归脚本 |
-| `docs/evidence/` | QoS、J0–J4、进程移植的阶段报告、实验脚本、原始日志、结果与总总结 |
-| `submission/` | 参赛设计文档（PDF/TeX）、过程性资料、代码与证据索引 |
-| `docs/` | 文档索引、系统设计手册、构建/开发/测试指南与历史阶段记录 |
-| `third_party/` | 本地 VirtIO 驱动 fork（含有序异步 FLUSH 支持）及许可证 |
+> `SMP=1` 是此项目 Makefile 的**启用 SMP 功能**开关；QEMU 的实际虚拟 CPU 数由 `-smp 2` 等参数指定。评测内核、带符号内核与 `target/` 构建产物默认不进入提交包。
 
-## 文档导航
+## 项目结构
 
-| 文档 | 内容 |
-|---|---|
-| [文档索引](docs/INDEX.md) | 按“先读 / 使用与验证 / 系统专题 / 过程证据”分类的全部入口 |
-| [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
-| [设计文档 PDF](TwinTailOS设计文档.pdf) | 根目录最终送审主报告（22页）：采用用户指定的桌面定稿，包含A4/A1消融口径、真实SMP收益与取舍、双架构验证与AI声明 |
-| [答辩 PPT v5](TwinTail-OS-答辩-v5.pptx) · [预览 PDF](TwinTail-OS-答辩-v5.pdf) | 放在仓库根目录的最终答辩材料：27页、可编辑图表/表格，含最终进程验证与AI声明附录 |
-| [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek V4.1 Flash、Gemini 4 Neon、GPT-6.3 Astra 的使用阶段、用途、成果与责任边界 |
-| [验证版本与内核哈希](submission/验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256及证据目录；不放入设计报告附录 |
-| [送审核对报告](docs/review/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
-| [项目总总结](docs/evidence/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
-| [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
-| [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
-| [QoS 评估报告](docs/evidence/evaluation_report.md) · [Ext4 J0–J2](docs/evidence/J0_J1_J2_REPORT.md) · [J3–J4](docs/evidence/J3_J4_REPORT.md) · [进程移植](docs/evidence/PROCESS_PORT_REPORT.md) | 各阶段的详细设计、数据、失败与限制 |
+项目以五层 Cargo Workspace 组织：可宿主测试的纯契约/算法基座、架构与同步支持、内核子系统、系统调用与 ABI 层、启动与评测装配。核心源码位于 `os/` 与 `crates/`，用户态库、回归与内嵌评测运行器位于 `user/`。
 
-设计文档使用与 Chronix 2025 获奖报告相同的字体组合：Noto Serif CJK SC（思源宋体）、Noto Sans CJK SC、Times New Roman、Consolas 与 NewCMMath；Noto 字体及许可证随 `submission/fonts/` 保留，编译说明见 [参赛材料说明](submission/README.md)。
+```text
+TwinTailOS/
+├── TwinTailOS设计文档.pdf          ---- 根目录最终设计报告（22页）
+├── TwinTail-OS-答辩.pptx           ---- 根目录最终可编辑答辩演示
+├── TwinTail-OS-答辩.pdf            ---- 答辩演示预览
+├── 过程性资料.pdf                  ---- 根目录过程记录与复核入口
+├── README.md                       ---- 项目总览、结果、运行方式与人员
+├── Cargo.toml / Cargo.lock         ---- Workspace与依赖锁定
+├── Makefile                        ---- 根目录评测构建入口
+├── rust-toolchain.toml             ---- Rust工具链锁定
+├── crates/                         ---- 7个公共基座crate
+│   ├── hx-abi                      ---- Linux ABI错误码、SysResult与结构布局测试
+│   ├── hx-arch                     ---- RV64/LA64 HAL、页表编码、陷入现场、信号帧
+│   ├── hx-driver-core              ---- 块/字符/网络设备契约、批量块接口
+│   ├── hx-mm-types                 ---- 物理/虚拟地址、PPN/VPN与页表类型
+│   ├── hx-sched                    ---- 运行队列、调度策略与加权公平算法
+│   ├── hx-sync                     ---- 中断安全锁、FIFO SleepMutex、WaitQueue、PerCpu
+│   └── hx-vfs-core                 ---- inode、目录项、文件、页缓存等VFS契约
+├── os/                             ---- 内核本体与构建装配
+│   ├── Cargo.toml / Makefile       ---- 内核包与单独构建入口
+│   ├── build.rs                    ---- 构建脚本与链接地址处理
+│   └── src/
+│       ├── main.rs                 ---- 内核入口与启动装配
+│       ├── arch/、boards/          ---- 双架构硬件抽象、QEMU板级差异
+│       ├── syscall/                ---- 系统调用分发与ABI实现
+│       ├── task/                   ---- 进程/线程、调度、生命周期、凭据、信号、vfork
+│       ├── mm/                     ---- VMA、页表、按需ELF、CoW、伙伴分配、SLUB
+│       ├── fs/                     ---- VFS、页缓存、QoS、Ext4事务、Overlay、tmpfs、procfs
+│       │   └── ext4/               ---- 事务队列、磁盘布局、写回与原生实现
+│       ├── net/                    ---- socket、UDP、Unix域套接字、网络设备
+│       ├── drivers/                ---- VirtIO Block/Net、PCI与中断支持
+│       ├── sync/                   ---- 内核同步适配
+│       ├── trap/                   ---- 用户/内核陷入、中断与返回
+│       └── boards/、config.rs、timer.rs、console.rs等
+├── user/                           ---- 用户态库、测试与评测runner
+│   ├── Cargo.toml / Makefile
+│   └── src/
+│       ├── lib.rs / console.rs / syscall.rs / error.rs
+│       ├── linker.ld / lang_items.rs
+│       └── bin/                    ---- 专项回归、QoS负载、oscomp_runner等
+├── easy-fs/、easy-fs-fuse/         ---- 教学EasyFS库与镜像打包工具
+├── third_party/virtio-drivers/     ---- 本地增强的VirtIO驱动（MIT）
+├── tools/oscomp/                   ---- 镜像、官方盘、专项回归与性能测试脚本
+├── docs/
+│   ├── BUILD.md、DEVELOPMENT.md、TEST_STATUS.md等 ---- 工程手册
+│   ├── evidence/                   ---- 实验报告、汇总结果、原始日志与实验脚本
+│   │   ├── G31_QOS_SMP_REPORT.md   ---- 最终真实SMP性能与耐久性报告
+│   │   ├── experiments/            ---- QoS、屏障、故障注入等可复现实验脚本
+│   │   ├── results/                ---- 各轮CSV/JSON/Markdown汇总
+│   │   └── raw/                    ---- g1…g37各阶段原始日志与内核哈希
+│   └── review/                     ---- 送审核对报告与复验日志
+├── submission/                     ---- AI声明、代码与证据索引、版本哈希索引
+└── .cargo/、.github/、.vscode/      ---- 工具链、CI与编辑器配置
+```
 
-## 分支与许可证
+根目录只保留最终对外材料；实验与工程资料统一归入 `docs/`。`target/`、`kernel-rv`、`kernel-la` 为本地构建产物，不纳入版本控制或完整提交 ZIP。
 
-- `main`：当前主线，包含 QoS、Ext4 事务重构、ProcessMemory 移植、最终真实 SMP 加固及LA exec/copyout修复；最终代码基线为 `86bc56fa`（2026-12-24 00:51 +08:00），之后提交只更新材料。`hexixi/main`公开仓库已同步。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
-- `feat/fs-io-class`：保留的开发分支，已合入上述代码。
-- `origin/main` 是上游 rCore 教学基线，不应当作本作品当前功能状态。
-- 上游及第三方代码保留其来源与许可证；本地 VirtIO 修改见 `third_party/virtio-drivers/`。根目录 [LICENSE](LICENSE) 随上游保留。
+## 项目人员
+
+杭州电子科技大学：
+
+- **李子轩**：Linux 用户态兼容、系统调用与线程、futex/信号/事件等待、只读 Ext4、评测脚本与证据整理
+- **陈怀宇**：测试体系与官方盘工具、进程生命周期移植、调度与网络/文件系统专项，以及负结果溯源
+- **冯佳豪**：集成与工程底座、Workspace 分层与去大锁、页缓存与可写 Ext4、LA64/SMP 与多核正确性
+- **指导教师**：刘真、杨浩
+
+## 参考
+
+- [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)：项目起始教学内核与教程结构
+- [ArceOS](https://github.com/rcore-os/arceos)：组件化操作系统与工程组织参考
+- [PhoenixOS](https://github.com/oscomp/first-prize-osk2024-phoenix)：系统设计与工程实现参考
+- [VirtIO Specification](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)、[virtio-drivers](https://github.com/rcore-os/virtio-drivers)：设备驱动与协议参考
+- [Linux man-pages](https://www.kernel.org/doc/man-pages/)、[ext4 Data Structures and Algorithms](https://www.kernel.org/doc/html/latest/filesystems/ext4/)：ABI 与 Ext4 磁盘语义参考
+- T. E. Anderson, *The Performance of Spin Lock Alternatives for Shared-Memory Multiprocessors*；J. M. Mellor-Crummey & M. L. Scott, *Algorithms for Scalable Synchronization on Shared-Memory Multiprocessors*：锁公平与可扩展同步的理论参考（完整条目见设计文档参考资料）。
+
+更完整的文献列表和项目地址见 [docs/REFERENCES.md](./docs/REFERENCES.md)。公开仓库：<https://github.com/hexixi-os/HeXiXi>。

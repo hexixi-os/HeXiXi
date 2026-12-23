@@ -524,7 +524,7 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 ### 7.3 关键文档/日志索引
 
-- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`过程性资料.md`、`submission/代码与证据索引.md`、`submission/验证版本与内核哈希.md`、`submission/AI工具使用声明与交互记录.md`、`docs/review/送审核对报告-20261224.md`。
+- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`过程性资料.pdf`、`submission/代码与证据索引.md`、`submission/验证版本与内核哈希.md`、`submission/AI工具使用声明与交互记录.md`、`docs/review/送审核对报告-20261224.md`。
 - 最终性能/持久性：`docs/evidence/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`。
 - 最终进程/锁/exec验证：`docs/evidence/PROCESS_EXEC_FINAL_FIX.md`、`PROCESS_LOCKFIX_REPORT.md`§Final resolution、`raw/process-port/g37-exec-final/`（`g35`只作中间历史）。
 - 历史阶段：`docs/evidence/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`。
