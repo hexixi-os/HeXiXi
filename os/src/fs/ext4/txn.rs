@@ -1053,7 +1053,7 @@ impl CacheTxnOps for Ext4CacheOps {
         // job writes up to EVICT_JOB_PAGES pages with one shared inode metadata
         // write, while a Critical FlushRange can still overtake remaining jobs
         // between dispatches (bounded head-of-line <= one small job).
-        const EVICT_JOB_PAGES: usize = 4;
+        const EVICT_JOB_PAGES: usize = 2;
         let mut handles = Vec::new();
         let mut remaining = max_pages;
         while remaining > 0 {

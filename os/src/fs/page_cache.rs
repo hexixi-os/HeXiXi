@@ -119,7 +119,11 @@ pub(crate) fn dirty_budget() -> usize {
 }
 
 pub(crate) fn background_dirty_limit() -> usize {
-    (dirty_budget() / 4).max(1)
+    // Background may use the entire non-critical dirty allowance.  The
+    // Critical reserve remains protected: as soon as a Critical writer needs
+    // pages it can consume (or evict) this share, and a Normal writer evicts
+    // Background pages before crossing the same boundary.
+    noncritical_dirty_limit().max(1)
 }
 
 /// Dirty pages a Critical-class writer may use beyond the non-critical limit.

@@ -269,6 +269,46 @@
   它们仍绑定较早 J3/J4 专用内核。也不能仅凭 A1 与 A0/A4 的相关差异声称全部改善只来自某一层；
   消融提供了方向性证据，H1/H2/H4 是旧 QoS 内核上的独立机制证据。
 
+
+### 5.8 G29：QoS 吞吐代价回收与 fsync 写放大优化（2026-12-23）
+
+g28 的 A1 虽比 A0/A4 尾延迟低，但后台吞吐只有 4.61 MiB/s（−66.7%），代价过大。
+g29 做了三项修改：Background dirty cap 由总预算的 1/4（16 MiB）提高到完整
+non-Critical 预算 56 MiB，仍保留 8 MiB Critical 保留区；Ext4 `EvictPages`
+作业由 4 页缩短为 2 页以降低 Critical flush 的队首阻塞；原位覆盖且 inode
+元数据未变时省略 inode 表扇区读改写。另新增 `ext4_flush_job_wait` 等待分解。
+
+- 正式 RV64 矩阵：5 轮 × A0/A4/A1 = 15 次 QEMU，全部 rc=0、无超时、无 panic，
+  结果在 `eval/qos/results/port-rv-g29/`，原始日志和回归在
+  `eval/qos/raw/process-port/g29-qos-tradeoff/`，详情见
+  `eval/qos/G29_QOS_TRADEOFF_REPORT.md`。
+
+| 组 | mask | n | Critical p50 µs [95% CI] | p99 µs [95% CI] | p999 µs | max µs | 后台 MiB/s | 最长间隔 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1171 | 9370.2 [9137.6, 9595.9] | 20318.2 [19582.6, 21880.2] | 25019.4 | 31433.1 | 13.51 | 221.2 |
+| A4 | 4 | 1177 | 9019.5 [8803.7, 9295.9] | 20767.2 [19835.2, 22659.6] | 30448.5 | 32567.1 | 13.52 | 233.6 |
+| A1 | 0 | 1186 | **8510.7 [8225.0, 8724.3]** | **14860.5 [13714.7, 16232.3]** | **19229.3** | **19506.1** | **12.12** | **126.8** |
+
+- 相对同内核 A0/A4，A1 的 p50 低 9.2%/5.6%、p99 低 26.9%/28.4%；
+  后台吞吐只低 **10.3%/10.4%**（g28 为 −66.7%）。相对 g28 A1 自身，
+  p50 从 11.487 降到 **8.511 ms（−25.9%）**，p99 从 17.983 降到
+  **14.861 ms（−17.4%）**，吞吐从 4.61 回升到 **12.12 MiB/s（+162.9%）**。
+  g28 旧数据仍归档于 `eval/qos/results/port-rv-final/` 与
+  `eval/qos/raw/process-port/g28-full-matrix/`，不删除。
+- 同期 A0/A4 的 p50 也下降到 9.370/9.020 ms，说明 inode 写放大优化对三组都有效；
+  g29 的改进是绝对延迟与吞吐代价的改善，不等于全部差异只由 QoS 子层产生。
+- 机制与分解：A1 `dirty_background_limit=14336` 页（56 MiB），Critical reserve
+  2048 页不变；dirty throttle B/N/C 均值 563/105/0，reservation 计数仍全为 0。
+  `fsync_own_writeback` 均值由 g28 的 4.88 ms 降到 3.05 ms（A0/A4 同降到
+  3.22/3.27 ms）；G29 A1 `fsync` 均值 11.13 ms 中，`ext4_flush_job_wait`
+  8.53 ms（含 own writeback 3.05 ms）、`fsync_device_flush` 2.59 ms。
+  仍然存在约 5.5 ms 的 Ext4 单 owner 队列/作业切换等待，是下一步目标。
+- RV64 回归：VFS ABI、fs_latency、page_cache_reclaim、host ext4_probe 全通过。
+- LA64 同代码 3 轮 pilot：9/9 rc=0；A1 p50/p99=5.754/12.314 ms，吞吐 12.57 MiB/s，
+  相对同轮 A0/A4 p99 更低、吞吐只低约 11%；但该 pilot n<301、p99 CI 很宽，
+  且 p99 高于旧 LA64 快照的 8.43 ms，不能宣称 LA64 绝对 p99 改进。结果在
+  `eval/qos/results/port-la64-g29/` 和
+  `eval/qos/raw/process-port/g29-qos-tradeoff/la64-final/`。
 ---
 
 ## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植
@@ -388,7 +428,7 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 1. **最终 HEAD 的性能/消融矩阵已完成复跑，但强故障注入/耐久性认证尚未在最终 HEAD 重跑**；
    J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。最终快照的新矩阵显示 A1 尾延迟较低、后台吞吐代价约
-   −66.7%，需按“条件性尾延迟改善 + 显式吞吐权衡”报告，不能写成全面净收益。
+   g28 为 −66.7%；g29 已收敛到约 −10.3%，仍应按“有条件的尾延迟改善 + 显式吞吐权衡”报告，不能写成免费加速或综合净收益。
 2. **Probe 简化计数/注入**：`live_stacks()` 稳定返回 1、context count 用 PID 表长度近似、
    PAIR/INSTALL 注入点在 sys_pipe 早期；测试通过但不等同旧分支完整诊断精度。
 3. **LA64 shared trap slot exec 旧共享 slot 回收策略**：普通释放有可回收池，但 exec 后旧
@@ -423,7 +463,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 的持久化/QoS 重构 → ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的完整移植与硬化 → 当前
 HEAD 双架构进程专项全绿及 VFS/网络/Ext4/QoS 代表性回归通过。**
 
-当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试（新性能/消融矩阵已完成），并完成上述
-probe/LA slot/exec 状态机边界的长期硬化。在研究表述上，应区分三个阶段：**早期 QoS 内核上完整链路为负、
-FIFO 修复为正；J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；最终集成快照上 RV64 正式矩阵
-与 LA64 pilot 复现了尾延迟改善方向，但后台吞吐约 −66.7%，是有代价的条件性正结果，不是综合净收益。**
+当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试，并完成上述 probe/LA slot/exec
+状态机边界的长期硬化。在研究表述上，应区分阶段：**早期 QoS 内核上完整链路为负、FIFO 修复为正；
+J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；g28 集成快照的 RV64/LA64 矩阵复现尾延迟方向但
+吞吐代价 −66.7%；g29 通过扩大 Background dirty 预算、缩短驱逐作业和省略原位覆盖的 inode 重写，
+把 RV64 p50 降到 8.511 ms、后台吞吐回升到 12.12 MiB/s（相对 A0/A4 仅 −10.3%），但仍是有条件的
+尾延迟—吞吐权衡，且剩余 Ext4 owner 队列等待仍需优化。**

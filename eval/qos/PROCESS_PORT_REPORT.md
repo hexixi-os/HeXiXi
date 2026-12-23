@@ -67,3 +67,30 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 - LA64 final A1 p50=5940.6us, p99=8433.9us, throughput 4.96 MiB/s; A0/A4 p99=24617.2/30501.6us.
 - Raw logs, run logs and parsed summaries: `eval/qos/raw/process-port/g28-full-matrix/`.
 - Note: the first RV64 `port-rv-final-a1-r1` attempt hit QOS_TIMEOUT=110s under a transient slow run and was rerun with timeout 180s; the successful rerun was used for the parsed matrix.
+
+## G29 QoS tradeoff follow-up (supersedes g28 performance numbers)
+
+To recover the g28 A1 background throughput loss without giving up its tail-latency
+advantage, the follow-up kernel raises the Background dirty allowance to the full
+non-critical budget (56 MiB, preserving the 8 MiB Critical reserve), reduces the
+active Ext4 eviction job from 4 to 2 pages, and skips the inode-table read/rewrite
+when an in-place data overwrite leaves inode metadata unchanged.  A new
+`ext4_flush_job_wait` latency counter exposes the remaining Ext4 owner-queue wait.
+
+- RV64 5 interleaved rounds x A0/A4/A1 = 15 QEMU runs, all rc=0 and no timeouts:
+  A0 p50/p99 = 9370.2/20318.2 us, throughput 13.51 MiB/s;
+  A4 p50/p99 = 9019.5/20767.2 us, throughput 13.52 MiB/s;
+  A1 p50/p99 = **8510.7/14860.5 us**, throughput **12.12 MiB/s**.
+- Versus g28 A1: p50 11487.1 -> 8510.7 us (-25.9%), p99 17983.4 -> 14860.5 us
+  (-17.4%), background throughput 4.61 -> 12.12 MiB/s (+162.9%); the throughput
+  penalty versus A0/A4 shrinks from 66.7% to 10.3%/10.4%.
+- RV64 regressions: VFS ABI PASS, fs_latency PASS, page_cache_reclaim PASS, host
+  ext4_probe PASS (including updated dirty-quota expectations).
+- LA64 same-code 3-round pilot: 9/9 QEMU rc=0; A1 p50/p99 = 5754.0/12313.8 us,
+  throughput 12.57 MiB/s versus A0 8275.6/21310.2 us at 14.18 MiB/s and A4
+  10985.2/16312.1 us at 14.14 MiB/s. This is a 3-round, n<301 directional pilot;
+  its A1 p99 is worse than the older LA64 snapshot (8.43 ms), so it is not claimed
+  as an absolute LA64 p99 improvement.
+- Results: `eval/qos/results/port-rv-g29/`, `eval/qos/results/port-la64-g29/`.
+  Raw logs and regressions: `eval/qos/raw/process-port/g29-qos-tradeoff/`.
+  Full mechanism/limits/reproduction: `eval/qos/G29_QOS_TRADEOFF_REPORT.md`.

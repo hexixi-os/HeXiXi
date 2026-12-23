@@ -617,7 +617,7 @@ fn check_dirty_qos() {
     let limit = page_cache::background_dirty_limit();
     let noncritical_limit = budget - reserve;
     assert_eq!(reserve, budget / 8);
-    assert_eq!(limit, budget / 4);
+    assert_eq!(limit, noncritical_limit);
     assert_eq!(reserve * 8, budget);
 
     // Owner class is last-writer-wins within one dirty epoch. A Critical write
@@ -707,7 +707,7 @@ fn check_dirty_qos() {
     let normal_fill = noncritical_limit - limit;
     for i in 0..normal_fill as u64 {
         cache
-            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .write_cached_page_class(4000 + i, 0, &[2], true, IoClass::Normal)
             .unwrap();
     }
     assert_eq!(
@@ -746,7 +746,7 @@ fn check_dirty_qos() {
     }
     for i in 0..normal_fill as u64 {
         cache
-            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .write_cached_page_class(4000 + i, 0, &[2], true, IoClass::Normal)
             .unwrap();
     }
     for i in 0..reserve as u64 {

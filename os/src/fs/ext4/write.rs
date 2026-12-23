@@ -990,11 +990,26 @@ impl Ext4Storage {
         data: &[u8],
     ) -> SysResult<usize> {
         self.check_writable()?;
+        let before = inode.clone();
         let total = self.write_file_data_locked(inode, offset, data)?;
-        if total > 0 {
+        if total > 0 && !Self::same_inode_metadata(&before, inode) {
             self.write_inode_locked(inode)?;
         }
         Ok(total)
+    }
+
+    fn same_inode_metadata(a: &Inode, b: &Inode) -> bool {
+        a.ino == b.ino
+            && a.mode == b.mode
+            && a.uid == b.uid
+            && a.gid == b.gid
+            && a.size == b.size
+            && a.blocks == b.blocks
+            && a.flags == b.flags
+            && a.link_count == b.link_count
+            && a.inline_symlink == b.inline_symlink
+            && a.sectors_512 == b.sectors_512
+            && a.generation == b.generation
     }
 
     /// Batched worker-side data write: all pages in one job share a single
@@ -1006,7 +1021,8 @@ impl Ext4Storage {
         writes: &[(u64, &[u8])],
     ) -> SysResult<Inode> {
         self.check_writable()?;
-        let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let original = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let mut disk = original.clone();
         let block_size = self.block_size;
         let hint_group = (disk.ino.saturating_sub(1)) / self.inodes_per_group;
         let mut wrote_any = false;
@@ -1106,8 +1122,8 @@ impl Ext4Storage {
                 }
             }
         }
-        if wrote_any {
-            let _ = self.write_inode_locked(&disk);
+        if wrote_any && !Self::same_inode_metadata(&original, &disk) {
+            self.write_inode_locked(&disk)?;
         }
         if let Some(err) = failure {
             return Err(err);

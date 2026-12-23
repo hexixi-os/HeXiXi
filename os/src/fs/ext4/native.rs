@@ -119,7 +119,15 @@ impl Ext4Inode {
             return Ok(());
         }
         if let Some(cache) = &self.cache {
-            cache.flush_all()?;
+            #[cfg(target_os = "none")]
+            let wait_start = crate::arch::read_ticks();
+            let wait_result = cache.flush_all();
+            #[cfg(target_os = "none")]
+            crate::fs::latency::record(
+                crate::fs::latency::WaitKind::Ext4FlushJobWait,
+                crate::arch::read_ticks().saturating_sub(wait_start),
+            );
+            wait_result?;
         }
         // Ensure on-disk inode size reflects cached writes (e.g. extending writes)
         let target_size = self.live_size.load(Ordering::Acquire);
@@ -607,7 +615,15 @@ impl Inode for Ext4Inode {
                         None => u64::MAX,
                     }
                 };
-                cache.flush_range(start_page, end_page)?;
+                #[cfg(target_os = "none")]
+                let wait_start = crate::arch::read_ticks();
+                let wait_result = cache.flush_range(start_page, end_page);
+                #[cfg(target_os = "none")]
+                crate::fs::latency::record(
+                    crate::fs::latency::WaitKind::Ext4FlushJobWait,
+                    crate::arch::read_ticks().saturating_sub(wait_start),
+                );
+                wait_result?;
             }
             #[cfg(target_os = "none")]
             let flush_start = crate::arch::read_ticks();
