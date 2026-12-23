@@ -488,7 +488,10 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 - **Ext4 host probe**：PASS（txn queue bounds/priority/barrier/wakeup/duplicate completion、
   sparse/unwritten/extent 读取）
 - **RV64 fs_latency**：PASS（dirty_throttle count=0 采样但整体通过）
+- **LA64 fs_latency**：PASS（SMP=2，QEMU 双 hart online；`fs-latency-ok`）
 - **RV64 page_cache_reclaim**：PASS
+- **LA64 page_cache_reclaim**：PASS（SMP=4；`page-cache-reclaim-ok`）
+- LA64 日志：`eval/qos/raw/process-port/g34-fs-la64/`
 
 日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/`。  
 边界：**完整 QoS 消融矩阵已在最终代码快照重跑**（RV64 正式 5 轮/组与 LA64 3 轮 pilot，见 §5.7）；
