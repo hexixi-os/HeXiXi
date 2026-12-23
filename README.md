@@ -88,7 +88,7 @@ bash tools/oscomp/test_vfs_abi.sh
 
 ## 分支与许可证
 
-- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植、g31 真实 SMP 加固和最后的进程锁边界修复；本地 `main` 已快进到 `hexixi/main` 的 `ee3a2a54`，最后代码提交为 `a1652c68`。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
+- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植、g31 真实 SMP 加固和最后的进程锁边界修复；验证代码基线为 `ee3a2a54`，最后代码提交 `a1652c68`。`cda22433`/`1c3fcef8` 仅整理送审材料并已推送至公开仓库 `hexixi/main`。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
 - `feat/fs-io-class`：保留的开发分支，已合入上述代码。
 - `origin/main` 是上游 rCore 教学基线，不应当作本作品当前功能状态。
 - 上游及第三方代码保留其来源与许可证；本地 VirtIO 修改见 `third_party/virtio-drivers/`。根目录 [LICENSE](LICENSE) 随上游保留。
