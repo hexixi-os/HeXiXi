@@ -58,10 +58,11 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
    普通功能专项、双核 Network ABI、LA64 延迟统计与页缓存回收、宿主 Ext4 探针等验证。
    Network ABI：两架构普通内核各 10/10、SMP=2+LOCKDEP=1 各 3/3 无锁序/递归报告；RV64 含宿主
    TCP 回显 10/10，LA64 仅 loopback/socket ABI（本机 LA64 QEMU 缺 user-net）。Ext4 探针只在宿主
-   通过，不是双架构目标机结果。**最终 `a1652c68` 收窄 LA64 共享 trap slot 内存锁后，g35 在
-   SMP=1 LOCKDEP=1 下复跑进程 fork 专项：未再报告锁逆序/递归，但止于既有非锁 exec 超时
-   （最后标记 `exec-prepare-rollback-abi-ok`），该专项尚未完整通过。** RV64 调度策略专项及
-   双架构锁依赖构建通过；普通功能批次“通过”和 Network ABI 的 LOCKDEP 认证均不等同于 g35。
+   通过，不是双架构目标机结果。**在 `a1652c68` 的锁作用域收窄之后，最终分支又修复了
+   LA64 exec-terminate trap 入口的 CPU 状态清理、并发 exec 的 winner 仲裁、以及 clock
+   cold copyout 的地址空间竞争。最终 LA64 `SMP=1 LOCKDEP=1` 进程 fork 专项复测 4/4
+   全量通过，LA64 普通内核 SMP2 1/1、RV64 LOCKDEP 1/1 通过，无锁逆序/递归报告。**
+   中间 g35 的 `exec-prepare-rollback-abi-ok` 超时只是修复过程中的状态，不是最终结论。
 5. **历史官方盘成绩只作兼容性基线。** 2026-12-03 的 RV64 单核官方原盘回归为 24/24 组跑完、
    12 组满分、0 panic（提交 `f5bf893e`）；最终 g31/main 没有重跑整盘 24 组，不能写成最终成绩。
 
@@ -75,7 +76,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 | g31 强故障/压力/回归 | [G31 报告](../eval/qos/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
 | 双核 Network ABI | [NET_SMP_CERTIFICATION.md](../eval/qos/NET_SMP_CERTIFICATION.md) | [g33 原始日志](../eval/qos/raw/process-port/g33-net-smp/) | 普通各 10/10、LOCKDEP各3/3；LA64无宿主回显 |
 | LA64 fs_latency / reclaim | [PROCESS_PORT_REPORT.md](../eval/qos/PROCESS_PORT_REPORT.md) §g34 | [g34 原始日志](../eval/qos/raw/process-port/g34-fs-la64/) | `-smp2`/`-smp4` QEMU，内核 `SMP=1` 构建 |
-| 最终锁作用域收窄 | [PROCESS_LOCKFIX_REPORT.md](../eval/qos/PROCESS_LOCKFIX_REPORT.md) §g35 | [g35 原始日志](../eval/qos/raw/process-port/g35-traplock-narrow/) | LA64 SMP=1 LOCKDEP=1：无锁序报告，仍非锁 exec 超时，**未完整通过** |
+| 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../eval/qos/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1；g35 为中间未通过 |
 | 早期 FIFO 前后对照 | [WP2_fifo_mutex.md](../eval/qos/WP2_fifo_mutex.md) | 早期 QoS 内核 a630a571 与修复提交 25da1ad7 | 同协议 p99 951.99→64.02 ms；仅作独立公平性证据 |
 | 较早 Ext4 持久性与矩阵 | [J0–J2](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4](../eval/qos/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
 | 历史官方盘 | [官方盘实测](../docs/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |

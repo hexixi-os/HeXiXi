@@ -42,6 +42,10 @@ pub struct ProcessControlBlock {
     reaped: AtomicBool,
     // mutable
     pub(crate) group_exited: AtomicBool,
+    /// Serializes concurrent exec attempts in this process. The first caller
+    /// to claim it converges siblings and installs the new image; a second
+    /// caller exits as an exec loser instead of waiting on the winner.
+    exec_in_progress: AtomicBool,
     pub(super) cached_user_token: AtomicUsize,
     inner: IrqSpinLock<ProcessControlBlockInner>,
     // Lock order: ProcessInner (L2) -> address space (L3) -> TaskInner (L6).
@@ -331,6 +335,7 @@ impl ProcessControlBlock {
                 mmap_top: MMAP_BASE,
             }, ADDRESS_SPACE_LOCK_LEVEL, "Process address space")),
             reaped: AtomicBool::new(false),
+            exec_in_progress: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,
@@ -485,6 +490,17 @@ impl ProcessControlBlock {
         };
         // Fallible fd preparation is the last step before committing the image.
         let (files_id, close_fds) = task.apply_files(true, Files::detach_cloexec)?;
+        // Only one concurrent exec may converge the group. If two threads
+        // enter exec together, the first becomes the winner and the second
+        // exits here; otherwise both would mark each other exec_terminate and
+        // spin forever waiting for a peer that never leaves exec.
+        if self.exec_in_progress.compare_exchange(
+            false, true, core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ).is_err() {
+            caller.exec_terminate.store(true, core::sync::atomic::Ordering::Release);
+            crate::task::exit_current_and_run_next(0);
+        }
         // Stage 6B/C: ask every live sibling to leave at its next trap, then
         // wait until it is off CPU before replacing the image.  The leader's
         // slot is retained as a dead placeholder until the caller is promoted.
@@ -733,6 +749,7 @@ impl ProcessControlBlock {
         if promoted {
             task.promote_to_leader();
         }
+        self.exec_in_progress.store(false, core::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -794,6 +811,7 @@ impl ProcessControlBlock {
             cached_user_token: AtomicUsize::new(if share_mm { self.cached_user_token.load(Ordering::Acquire) } else { memory.lock().space.token() }),
             memory_set: memory,
             reaped: AtomicBool::new(false),
+            exec_in_progress: AtomicBool::new(false),
             inner: IrqSpinLock::new_leveled(ProcessControlBlockInner {
                     is_zombie: false,
                     group_exit: None,

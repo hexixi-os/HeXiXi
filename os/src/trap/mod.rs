@@ -42,13 +42,18 @@ fn handle_user_fault(cause: TrapCause, stval: usize, signo: usize, code: i32) {
 
 #[no_mangle]
 pub fn trap_handler() -> ! {
+    // This must run before the early exec-terminate exit below. That path
+    // leaves user mode directly, and skipping the architecture hook would
+    // leave the per-hart in-user/TLB-pending state set forever. A later IPI
+    // shootdown would then wait for this hart to acknowledge a request it
+    // can never observe.
+    arch::on_user_trap();
     if let Some(task) = crate::task::current_task() {
         if task.exec_terminate.load(Ordering::Acquire) {
             crate::task::exit_current_and_run_next(0);
         }
     }
     let entered = arch::read_ticks() as u64;
-    arch::on_user_trap();
     arch::install_kernel_trap(trap_from_kernel as *const () as usize);
     crate::task::current_task().unwrap().inner_exclusive_access().cpu_usage.trap(entered);
     let (cause, address, pc) = arch::trap_info();

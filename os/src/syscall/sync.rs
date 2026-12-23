@@ -1,4 +1,4 @@
-use super::user_abi::{read_abi, write_abi};
+use super::user_abi::{read_abi, write_abi, write_abi_blocking};
 use hx_abi::{
     Errno, SysResult, Timespec, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
@@ -235,7 +235,7 @@ pub fn sys_clock_gettime(clockid: i32, tp: *mut u8) -> SysResult {
         Err(e) => return Err(e),
     };
     let time = Timespec::from_nanos(ns);
-    write_abi(crate::task::current_user_token(), tp, &time).map(|()| 0)
+    write_abi_blocking(tp, &time).map(|()| 0)
 }
 
 /// clock_getres(114)：报告 1ns 分辨率
@@ -247,7 +247,7 @@ pub fn sys_clock_getres(clockid: i32, ts: *mut u8) -> SysResult {
         return Ok(0);
     }
     let time = Timespec::new(0, 1);
-    write_abi(crate::task::current_user_token(), ts, &time).map(|()| 0)
+    write_abi_blocking(ts, &time).map(|()| 0)
 }
 
 /// clock_nanosleep(115)：支持相对睡眠与 TIMER_ABSTIME，可被信号唤醒中断

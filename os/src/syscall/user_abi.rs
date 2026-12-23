@@ -54,6 +54,16 @@ pub(super) fn write_abi<T: AbiValue>(token: usize, ptr: *mut u8, value: &T) -> S
     write_user_bytes(token, ptr, abi_bytes(value))
 }
 
+/// Short ABI copyout that waits for transient address-space contention before
+/// committing its bytes. `translated_byte_buffer` uses a try-lock fault for
+/// callers holding process locks; time getters hold none and can wait.
+pub(super) fn write_abi_blocking<T: AbiValue>(ptr: *mut u8, value: &T) -> SysResult<()> {
+    let process = crate::task::current_process();
+    let bytes = abi_bytes(value);
+    crate::mm::prepare_copyout(&process, &[(ptr as usize, bytes.len())])?;
+    crate::mm::copyout_resident(&process, &[(ptr as usize, bytes)])
+}
+
 pub(super) fn write_user_bytes(token: usize, ptr: *mut u8, bytes: &[u8]) -> SysResult<()> {
     let buffers =
         translated_byte_buffer(token, ptr, bytes.len(), MapPermission::W).ok_or(Errno::EFAULT)?;

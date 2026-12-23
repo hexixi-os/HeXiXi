@@ -53,3 +53,13 @@ but still ends in the pre-existing non-lock QEMU timeout at the exec phase
 (last marker in this run: exec-prepare-rollback-abi-ok).  Thus the narrowed
 scope is a lock-hygiene improvement but does not fix the remaining exec hang.
 Evidence: eval/qos/raw/process-port/g35-traplock-narrow/.
+
+
+## Final resolution (g37)
+
+The remaining LA64 process-fork timeout was resolved by three follow-up fixes:
+trap-entry CPU state clearing before exec-terminate early exit, one-shot exec
+winner arbitration (`exec_in_progress`), and blocking prepared copyout for
+clock_gettime/getres under address-space contention. Final validation:
+LA64 lockdep process_fork_abi 4/4 PASS, LA64 normal SMP2 1/1 PASS, RV64 lockdep
+1/1 PASS. Details/logs: `PROCESS_EXEC_FINAL_FIX.md`, g37-exec-final.
