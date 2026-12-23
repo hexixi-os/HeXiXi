@@ -346,6 +346,7 @@ TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用�
 
 \paragraph{任务与调度。}每个任务由 \code{TaskControlBlock} 和进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件、信号、凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器为每个 CPU 维护独立就绪队列，其中实时策略按优先级排队，截止期策略按期限排队，普通、批处理与空闲策略运行在 EEVDF-lite 加权公平队列上。空闲 CPU 通过任务窃取在双架构多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={每 CPU 就绪队列的主要字段（进程管理实现节选）},label={lst:arch-sched}]
 /// Per-CPU ready queue: an RT priority map plus the EEVDF-lite fair queue.
@@ -359,7 +360,7 @@ struct LocalRunQueue {
     deadline_seq: u64,
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \paragraph{进程生命周期。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 和 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。父进程等待与退出回收覆盖 wait4、waitid、SIGCHLD 自动回收、孤儿过继和组退出通知；exec 对阻塞的同伴线程做可逆准备与收敛。
 
@@ -371,6 +372,7 @@ struct LocalRunQueue {
 
 \subsection{内存管理}
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={地址空间对象的主要字段（内存管理实现节选）},label={lst:arch-memory}]
 pub struct MemorySet {
@@ -382,7 +384,7 @@ pub struct MemorySet {
     tlb: AddressSpaceTlb,
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 物理页由伙伴分配器与每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea} 与 VMA 区分文件页、匿名页与镜像栈，页表与驻留页、页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、写时复制和非法地址拒绝；批量解除映射可回收空页表，并基于活跃 CPU 位图进行定向或批量 TLB 失效处理。按需 ELF、共享零页、\code{mlock} 与 \code{mlockall} 等机制建立在这套对象模型上。上述按需机制与失败回滚、资源独占释放一起设计，保证坏 ELF 或失败的 fork、exec 不破坏原进程状态。
 
@@ -390,6 +392,7 @@ pub struct MemorySet {
 
 VFS 将 \code{Dentry}、\code{Inode}、\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统。页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU、Adaptive 策略，支持并发单次装载、脏页版本与归属管理以及按类回写；写回路径与页缓存在第 3.2 节进一步说明。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={文件系统实例的核心接口（文件系统实现节选）},label={lst:arch-vfs}]
 pub trait FileSystem: Send + Sync + Any {
@@ -399,10 +402,11 @@ pub trait FileSystem: Send + Sync + Any {
     fn is_read_only(&self) -> bool { false }
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \subsection{信号机制}
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={跨架构信号帧的编解码接口（信号机制实现节选）},label={lst:arch-signal}]
 pub trait ArchSignalFrame {
@@ -416,7 +420,7 @@ pub trait ArchSignalFrame {
     fn decode_mcontext(src: &[u8], tf: &mut Self::Context) -> SysResult<()>;
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \paragraph{双层待决与跨架构信号帧。}信号按进程级和线程级两层维护。进程级待决集合接收发往线程组的信号，线程级待决集合与屏蔽字处理定向线程信号和同步异常信号，并按资源限额控制排队数量。返回用户态前，内核检查未屏蔽的待决信号，在用户栈或备用信号栈构造兼容 Linux 的 \code{rt_sigframe}，保存通用寄存器与浮点状态，并把返回地址指向 \code{rt_sigreturn} 跳板。处理函数返回后由 \code{rt_sigreturn} 恢复上下文和信号屏蔽字。
 
@@ -426,6 +430,7 @@ pub trait ArchSignalFrame {
 
 \paragraph{设备驱动。}块层通过 \code{BlockDevice} 契约对接 VirtIO，本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。字符设备、串口控制台和时钟中断等基础设备由驱动框架接入，外部中断由 PLIC 或 EIOINTC 分发，中断处理与轮询状态统一到设备抽象。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={块设备读写与刷写接口（设备驱动实现节选）},label={lst:arch-blockdev}]
 pub trait BlockDevice: Send + Sync {
@@ -437,10 +442,11 @@ pub trait BlockDevice: Send + Sync {
     }
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \paragraph{网络协议栈。}网络模块基于 \code{smoltcp} 提供 IPv4 TCP 和 UDP，支持回环与 VirtIO 网卡，并实现流式、数据报与顺序包的 Unix 域套接字。网卡中断触发非阻塞轮询并与进程上下文协作，poll、ppoll 以及水平或边沿触发 epoll 通过统一事件接口等待可读可写事件。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={网卡中断的非阻塞轮询（网络模块实现节选）},label={lst:arch-netirq}]
 pub(crate) fn poll_from_irq() {
@@ -457,7 +463,7 @@ pub(crate) fn poll_from_irq() {
     }
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \subsection{架构与契约基座}
 
@@ -473,6 +479,7 @@ pub(crate) fn poll_from_irq() {
 
 围绕这一问题，实现首先将调度属性映射为线程级 \code{IoClass}，批处理调度策略与空闲调度策略归为 Background；实时/截止期策略或负延迟偏好值归为 Critical；其他为 Normal。随后把该分类带到块请求、每页脏页 owner、回写与 \code{fsync} 预约中。关键不是给前台更高优先级这一口号，而是三个可检查的问题，分类是否真正跨层传递？各层是否有独立的消融开关定位贡献？观察到的改善是否只是在比较不同资源预算？这一问题与通用 I/O 调度（如 mClock\cite{mclock2010}）关注的服务质量目标相近；本文的区别在于把类别信息贯穿任务调度、块层、脏页配额/回写与 Ext4 事务，并以逐层消融检查代价。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={线程 I/O 类别推导（I/O 类别推导源码）},label={lst:ioclass}]
 pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
@@ -485,7 +492,7 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
     }
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \begin{figure}[htbp]
 \centering
@@ -522,6 +529,7 @@ pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
 
 同步原语的交接方式也会放大这一竞争。旧 \code{SleepMutex} 采用先试取锁再只唤醒一个等待者的交接方式，新到者可在被唤醒者运行前抢锁，后台循环释放后立即再取，使已排队的 Critical \code{fsync} 反复越队。现改为 FIFO ticket 锁，到达者领取递增 ticket，仅当服务号等于自己的票号时进入临界区，释放只推进服务号；有等待者时非阻塞试取不插队。持锁仍睡眠让出 CPU，不把长临界区变成关中断忙等。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={FIFO ticket 获取路径节选（睡眠互斥锁实现）},label={lst:fifo}]
 let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
@@ -534,7 +542,7 @@ loop {
     });
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。该修复保留在 TwinTail OS 的统一同步基座中，整体尾延迟与吞吐的权衡见第 3.2 节。
 
@@ -571,6 +579,7 @@ Ext4 重构的问题起点是 \code{fsync} 返回不等于数据已经持久。�
 
 \paragraph{统一事务队列与单一执行者。}EXT4 的磁盘布局与日志语义以 Linux 内核文档为参考\cite{ext4doc}。新增独立事务队列模块，定义 \code{Ext4Job}、\code{JobKind}、\code{JobResult}、\code{TxnQueue}。调用线程在 Ext4 写入路径等入口构造拥有的 job（参数和写数据拷贝/转移进 job），入队后在各自结果上等待；worker 是唯一执行者。队列上限 64 个待执行 job，满时提交者在 WaitQueue 睡眠、不持队列自旋锁；类调度为 Critical$\rightarrow$Normal$\rightarrow$Background，并以连续越过上限防 Background 被饿死。启动阶段尚无 TCB 时由协作式单步排空函数处理，避免不可调度时阻塞。JobResult 的完成方法以幂等方式发布首个结果，重复完成只记诊断计数，不覆盖值或重复唤醒。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={事务队列容量与防饥饿约束（事务队列实现节选）},label={lst:txnq}]
 pub(crate) const JOB_QUEUE_CAPACITY: usize = 64;
@@ -578,7 +587,7 @@ const MAX_BACKGROUND_STREAK: u8 = 4;
 const MAX_FOREGROUND_SKIP_BACKGROUND: u8 = 4;
 const MAX_CRITICAL_STREAK: u8 = 4;
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \paragraph{锁外块 I/O。}所有需要取旧全局写锁的 Ext4 变更入口均迁入 job，写范围、截断、元数据更新、\code{fallocate}、创建/符号链接/链接/删除/重命名、inode 回收；Ext4 写入路径中移除了 10 处持全局写锁的临界区。worker 执行块 I/O 时不再持有该全局锁，调用者也不会持锁阻塞。迁移同时修复 Ext4Inode 写入方法的发布顺序，先把增长的文件逻辑长度与 inode 大小发布，再把页标脏；否则写刚好填满页尾时，后台可能按旧 size 只写前缀并清 dirty，造成 \code{fsync} 后尾部记录丢失。
 
@@ -694,6 +703,7 @@ LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 6
 
 进程生命周期需要重新移植的直接原因是地址空间绑定已经改变。POSIX 进程语义涵盖从进程创建、地址空间共享到退出回收的完整生命周期，\code{fork}、\code{vfork}、\code{execve} 等用户可见行为遵循 Linux 手册语义\cite{linuxman}。但地址空间重构把进程内存绑定改为 \code{ProcessMemory}，进程控制块以共享的 \code{Arc<IrqSpinLock<ProcessMemory>>} 持有地址空间、共享内存附加、brk 与 mmap 状态，既有 \code{Mm} 接口不再存在。因此本次移植保留当前内存架构，重做进程、exec、vfork、凭据、回收与诊断路径，并同时处理 RV64 与 LA64 的结构差异。
 
+\par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[caption={\code{ProcessControlBlock} 的所有权与锁边界（进程控制块实现节选）},label={lst:pcb}]
 pub struct ProcessControlBlock {
@@ -709,7 +719,7 @@ pub struct ProcessControlBlock {
     memory_set: Arc<IrqSpinLock<ProcessMemory>>,
 }
 \end{lstlisting}
-\end{minipage}
+\end{minipage}\par\vspace{0.22em}
 
 \begin{figure}[htbp]
 \centering
