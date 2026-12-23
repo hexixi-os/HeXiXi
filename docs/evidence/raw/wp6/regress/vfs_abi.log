@@ -1,0 +1,2 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+VFS ABI 回归通过，日志 /home/rc/wt/wt-fs-io-class/eval/qos/raw/wp6/regress/vfs_abi.qemu.log

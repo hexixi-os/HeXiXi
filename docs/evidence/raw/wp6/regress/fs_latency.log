@@ -1,0 +1,9 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 2.02s
+fs-latency page_load 73 -> 338, block_queue 212 -> 351, fsync 0 -> 1
+fs-latency proc block_queue count=619 sum_ns=11052386500 max_ns=52668200 p50_ns=2097152 p90_ns=33554432 p99_ns=33554432
+fs-latency proc page_load count=354 sum_ns=8801073900 max_ns=52626200 p50_ns=524288 p90_ns=33554432 p99_ns=33554432
+fs-latency proc fsync count=1 sum_ns=694440700 max_ns=694440700 p50_ns=536870912 p90_ns=536870912 p99_ns=536870912
+fs-latency proc dirty_throttle count=0 sum_ns=0 max_ns=0 p50_ns=0 p90_ns=0 p99_ns=0
+fs-latency-ok
+fs-latency-ok (riscv64) /home/rc/oscomp-work/fs-latency.log

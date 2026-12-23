@@ -1,0 +1,6 @@
+round=1 kill_rc=137 acked_count=1179 acked_max=1179 verified_valid=1180 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=1180 bad_at=1181 filesize=604160
+round=2 kill_rc=137 acked_count=1153 acked_max=1153 verified_valid=263 e2fsck_rc=0 verify_rc=0 FAIL
+  CRASH_VERIFY valid=263 bad_at=264 filesize=590848
+round=3 kill_rc=137 acked_count=1148 acked_max=1148 verified_valid=1149 e2fsck_rc=0 verify_rc=0 PASS
+  CRASH_VERIFY valid=1149 bad_at=1150 filesize=588288

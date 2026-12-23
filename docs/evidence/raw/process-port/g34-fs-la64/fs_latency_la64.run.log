@@ -1,0 +1,8 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.37s
+fs-latency page_load 77 -> 342, block_queue 216 -> 355, fsync 0 -> 1
+fs-latency proc block_queue count=438 sum_ns=97104650 max_ns=3550050 p50_ns=131072 p90_ns=262144 p99_ns=262144
+fs-latency proc page_load count=358 sum_ns=52989860 max_ns=2033690 p50_ns=131072 p90_ns=262144 p99_ns=262144
+fs-latency proc fsync count=1 sum_ns=18105120 max_ns=18105120 p50_ns=16777216 p90_ns=16777216 p99_ns=16777216
+fs-latency proc dirty_throttle count=0 sum_ns=0 max_ns=0 p50_ns=0 p90_ns=0 p99_ns=0
+fs-latency-ok
+fs-latency-ok (loongarch64) /home/rc/wt/qos-eval/port/la-fs-cert/fs_latency_la64.log

@@ -1,0 +1,9 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 1.75s
+fs-latency page_load 73 -> 338, block_queue 212 -> 351, fsync 0 -> 1
+fs-latency proc block_queue count=434 sum_ns=166410600 max_ns=6020000 p50_ns=262144 p90_ns=524288 p99_ns=2097152
+fs-latency proc page_load count=354 sum_ns=113200900 max_ns=7270600 p50_ns=131072 p90_ns=524288 p99_ns=2097152
+fs-latency proc fsync count=1 sum_ns=29821100 max_ns=29821100 p50_ns=16777216 p90_ns=16777216 p99_ns=16777216
+fs-latency proc dirty_throttle count=0 sum_ns=0 max_ns=0 p50_ns=0 p90_ns=0 p99_ns=0
+fs-latency-ok
+fs-latency-ok (riscv64) /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/regress/fs_latency.qemu.log

@@ -1,0 +1,4 @@
+mode=shim kill_rc=137 wrote=1 image_size=134217728
+mode=noshim kill_rc=137 wrote=1 image_size=134217728
+mode=shim kill_rc=137 wrote=1 data_found_after_kill=0 User:  1000   Group:  1000   Project:     0   Size: 0
+mode=noshim kill_rc=137 wrote=1 data_found_after_kill=1 User:  1000   Group:  1000   Project:     0   Size: 512

@@ -1,0 +1,16 @@
+wp2final-a1-r6 mask=0 region=72 status=OK wall=18s
+wp2final-a0-r6 mask=7 region=72 status=OK wall=11s
+wp2final-a4-r6 mask=4 region=72 status=OK wall=11s
+wp2final-a0-r7 mask=7 region=72 status=OK wall=10s
+wp2final-a4-r7 mask=4 region=72 status=OK wall=10s
+wp2final-a1-r7 mask=0 region=72 status=OK wall=12s
+wp2final-a4-r8 mask=4 region=72 status=OK wall=13s
+wp2final-a1-r8 mask=0 region=72 status=OK wall=10s
+wp2final-a0-r8 mask=7 region=72 status=OK wall=11s
+wp2final-a1-r9 mask=0 region=72 status=OK wall=13s
+wp2final-a0-r9 mask=7 region=72 status=OK wall=10s
+wp2final-a4-r9 mask=4 region=72 status=OK wall=11s
+wp2final-a0-r10 mask=7 region=72 status=OK wall=13s
+wp2final-a4-r10 mask=4 region=72 status=OK wall=10s
+wp2final-a1-r10 mask=0 region=72 status=OK wall=10s
+=== FORMAL EXTRA DONE ===

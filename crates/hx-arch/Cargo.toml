@@ -1,0 +1,15 @@
+[package]
+name = "hx-arch"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 1 dual-architecture HAL (RISC-V64 and LoongArch64)"
+
+[dependencies]
+hx-abi = { path = "../hx-abi" }
+hx-mm-types = { path = "../hx-mm-types" }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+riscv = { git = "https://gitee.com/rcore-os/riscv", features = ["inline-asm"] }
+
+[features]
+smp = []

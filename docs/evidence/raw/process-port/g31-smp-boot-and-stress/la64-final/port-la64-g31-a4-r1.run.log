@@ -1,0 +1,7 @@
+tag=port-la64-g31-a4-r1 qemu_exit=0 log=/home/rc/wt/qos-eval/port/fullmatrix-smp-final2/la64-final/port-la64-g31-a4-r1.log
+QOS_CONFIG,mask=4,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_SUMMARY,critical,samples=219,errors=0
+QOS_SUMMARY,normal,samples=95,errors=0
+QOS_SUMMARY,background,bytes=76283904,errors=0,max_gap_ns=100229400
+QOS_SUMMARY,setup_errors=0,actual_ms=6501,measure_start_offset_ms=1501
+QOS_DONE

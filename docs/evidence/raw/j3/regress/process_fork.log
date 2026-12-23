@@ -1,0 +1,2 @@
+    Finished release [optimized + debuginfo] target(s) in 0.12s
+ERROR: Process fork ABI regression failed, see /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/regress/process_fork.qemu.log

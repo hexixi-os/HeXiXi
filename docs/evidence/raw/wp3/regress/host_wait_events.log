@@ -1,0 +1,10 @@
+
+running 5 tests
+test cpu_usage::tests::charges_trap_phases_but_not_time_off_cpu ... ok
+test cpu_usage::tests::totals_and_tick_conversion_saturate_and_do_not_round_early ... ok
+test events::tests::old_continue_claim_does_not_clear_new_continue_with_same_status ... ok
+test events::tests::exit_replaces_job_and_freezes_uid_and_usage ... ok
+test events::tests::old_stop_claim_does_not_clear_continue ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

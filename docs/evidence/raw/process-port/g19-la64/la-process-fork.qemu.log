@@ -1,0 +1,36 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x489000..0x889000 (4 MiB)
+[mm] frame allocator: 0x9f9000..0xff00000 = 62727 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   bad-exec-image ino=12 type=file size=18
+[ext4]   basic_testcode.sh ino=13 type=file size=19
+[ext4]   fs-a ino=14 type=dir size=4096
+[ext4]   fs-jail ino=15 type=dir size=4096
+[ext4]   fs-mount ino=18 type=dir size=4096
+[ext4]   oscomp_runner ino=19 type=file size=285120
+[ext4]   process_fork_abi ino=20 type=file size=481824
+image-stack-demand-cow-ok
+fp-exec-reset-ok
+fp-fork-switch-signal-ok
+clone-exec-wait-class-ok
+clone-exit-signal-abi-ok
+clone-exit-validation-abi-ok
+fork-nonleader-abi-ok
+fork-leader-with-sibling-abi-ok
+fs-context-fork-copy-ok
+fs-context-cross-group-clone-ok
+fs-context-cross-group-clone3-ok
+fs-context-private-thread-proc-mount-ok
+fs-context-teaching-thread-shared-ok
+fs-context-shared-through-exec-ok
+sighand-invalid-flags-ok
+Panicked at src/bin/process_fork_abi/sighand.rs:80, sighand handshake timed out
+Panicked at src/bin/process_fork_abi.rs:164, assertion `left == right` failed
+  left: -6
+ right: 0
+[kernel] Idle process exit with exit_code 0 ...

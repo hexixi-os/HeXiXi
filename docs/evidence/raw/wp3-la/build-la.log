@@ -1,0 +1,10 @@
+cd user && RUSTC_BOOTSTRAP=user_lib cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --bin oscomp_runner -- -C opt-level=s -C strip=symbols
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.37s
+cd os && RUSTC_BOOTSTRAP=1 cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --features "oscomp_runner    " -- -C strip=symbols
+warning: unused config key `unstable.sparse-registry` in `/home/rc/.cargo/config.toml`
+   Compiling hx-sync v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-sync)
+   Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
+   Compiling hx-arch v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-arch)
+   Compiling hx-vfs-core v0.1.0 (/home/rc/wt/wt-fs-io-class/crates/hx-vfs-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 19s
+cp target/loongarch64-unknown-none-softfloat/release/os "/home/rc/wt/qos-eval/wp3/kernel-la"

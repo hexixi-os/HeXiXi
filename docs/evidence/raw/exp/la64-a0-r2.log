@@ -1,0 +1,53 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x474000..0x874000 (4 MiB)
+[mm] frame allocator: 0x9e4000..0xff00000 = 62748 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=15
+[ext4]   oscomp_runner ino=13 type=file size=285120
+[ext4]   qos_config ino=14 type=file size=25
+[ext4]   qos_pressure ino=15 type=file size=164576
+QOS_CONFIG,mask=7,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_RAW,critical,0,98670,10292480,10391150,0
+QOS_RAW,critical,1,107830,7982260,8090090,0
+QOS_RAW,critical,2,91330,14389750,14481080,0
+QOS_RAW,critical,3,118290,6702230,6820520,0
+QOS_RAW,critical,4,110730,7767170,7877900,0
+QOS_RAW,critical,5,112580,5644150,5756730,0
+QOS_RAW,critical,6,106220,15446630,15552850,0
+QOS_RAW,critical,7,106180,9378910,9485090,0
+QOS_RAW,critical,8,112700,9982340,10095040,0
+QOS_RAW,critical,9,117480,6169650,6287130,0
+QOS_RAW,critical,10,89050,11793070,11882120,0
+QOS_RAW,critical,11,113300,9196310,9309610,0
+QOS_RAW,critical,12,93960,10869140,10963100,0
+QOS_RAW,critical,13,110170,7637400,7747570,0
+QOS_RAW,critical,14,1643340,7065540,8708880,0
+QOS_RAW,critical,15,802910,7667860,8470770,0
+QOS_RAW,critical,16,1028280,8581670,9609950,0
+QOS_RAW,critical,17,115704500,454370,116158870,0
+QOS_RAW,critical,18,844330,3053400,3897730,0
+QOS_RAW,critical,19,12253693670,224670,12253918340,0
+QOS_RAW,critical,20,92511410,2759700,95271110,0
+QOS_RAW,normal,0,104950,7699130,7804080,0
+QOS_RAW,normal,1,105970,11049070,11155040,0
+QOS_RAW,normal,2,196670,5977250,6173920,0
+QOS_RAW,normal,3,104420,11283430,11387850,0
+QOS_RAW,normal,4,103780,7328280,7432060,0
+QOS_RAW,normal,5,104170,9491480,9595650,0
+QOS_RAW,normal,6,113510,7922680,8036190,0
+QOS_RAW,normal,7,4103430,14308080,18411510,0
+QOS_RAW,normal,8,867360,9625940,10493300,0
+QOS_RAW,normal,9,110497220,4103590,114600810,0
+QOS_RAW,normal,10,12355503520,9249110,12364752630,0
+QOS_RAW,normal,11,107221270,2203960,109425230,0
+QOS_SUMMARY,critical,samples=21,errors=0
+QOS_SUMMARY,normal,samples=12,errors=0
+QOS_SUMMARY,background,bytes=75563008,errors=0,max_gap_ns=137666370
+QOS_SUMMARY,setup_errors=0,actual_ms=14620,measure_start_offset_ms=1522
+QOS_DONE
+[kernel] Idle process exit with exit_code 0 ...

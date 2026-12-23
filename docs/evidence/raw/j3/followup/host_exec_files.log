@@ -1,0 +1,9 @@
+
+running 4 tests
+test flag_growth_alone_rechecks_the_close_budget ... ok
+test private_prepare_oom_is_reversible_and_commit_does_not_allocate ... ok
+test shared_to_private_preserves_the_existing_owner_without_retiring_the_draft ... ok
+test shared_growth_retry_never_revives_closed_slots_or_mutates_the_sharer ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

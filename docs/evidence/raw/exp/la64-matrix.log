@@ -1,0 +1,10 @@
+la64-a0-r1 mask=7 status=OK wall=22s
+la64-a4-r1 mask=4 status=OK wall=9s
+la64-a1-r1 mask=0 status=OK wall=12s
+la64-a4-r2 mask=4 status=OK wall=10s
+la64-a1-r2 mask=0 status=OK wall=11s
+la64-a0-r2 mask=7 status=OK wall=22s
+la64-a1-r3 mask=0 status=OK wall=13s
+la64-a0-r3 mask=7 status=OK wall=22s
+la64-a4-r3 mask=4 status=OK wall=10s
+=== LA64 MATRIX DONE ===

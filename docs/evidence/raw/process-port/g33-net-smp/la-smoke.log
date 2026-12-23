@@ -1,0 +1,1 @@
+qemu-system-loongarch64: -netdev user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:33767-10.0.2.15:42019: network backend 'user' is not compiled into this binary

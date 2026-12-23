@@ -1,0 +1,7 @@
+e2fsck 1.47.0 (5-Feb-2023)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/tmp/tmp.D00Lam29LE/e2fsck-19.img: 23/32768 files (13.0% non-contiguous), 6481/32768 blocks

@@ -1,0 +1,8 @@
+[package]
+name = "hx-driver-core"
+version = "0.1.0"
+edition = "2021"
+description = "HeXiXi Layer 0 device driver contracts (multi-sector BlockDevice, NetDevice, CharDevice, IrqHandler)"
+
+[dependencies]
+hx-abi = { path = "../hx-abi" }

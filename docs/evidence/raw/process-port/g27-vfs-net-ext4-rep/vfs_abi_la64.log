@@ -1,0 +1,2 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.09s
+VFS ABI 回归通过，日志 /home/rc/wt/qos-eval/port/vfs-net-ext4-rep/vfs_abi_la64.qemu.log

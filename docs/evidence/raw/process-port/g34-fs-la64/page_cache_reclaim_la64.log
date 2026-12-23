@@ -1,0 +1,22 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x48f000..0x88f000 (4 MiB)
+[mm] frame allocator: 0x9ff000..0xff00000 = 62721 pages
+[smp] hart 0 online (boot)
+[smp] hart 2 online
+[smp] hart 1 online
+[smp] hart 3 online
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=21
+[ext4]   bulk.bin ino=13 type=file size=8388608
+[ext4]   oscomp_runner ino=14 type=file size=285120
+[ext4]   page_cache_reclaim ino=15 type=file size=681872
+page-cache-reclaim-warm free_frames=60272 wmark_min=1254 wmark_low=3763 planned=58762 capacity=16384
+page-cache-reclaim-after touched=54784 free_frames=3764 capacity=258 direct_reclaims_delta=121 stop=reclaimed
+page-cache-mapping-ok pinned=1871 bypasses=32 released_pinned=79 resident=1278 reload_misses=609
+page-cache-reclaim-ok shards=16 warm_cap=16384 warm_res=2099 active=2019 after_cap=258 after_res=1983 direct_reclaims=121 hits=7399 misses=2104
+[kernel] Idle process exit with exit_code 0 ...

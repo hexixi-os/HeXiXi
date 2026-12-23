@@ -1,0 +1,7 @@
+wp2final-a3-r1 mask=2 region=72 status=OK wall=11s
+wp2final-a2-r1 mask=1 region=72 status=OK wall=11s
+wp2final-a2-r2 mask=1 region=72 status=OK wall=18s
+wp2final-a3-r2 mask=2 region=72 status=OK wall=11s
+wp2final-a3-r3 mask=2 region=72 status=OK wall=10s
+wp2final-a2-r3 mask=1 region=72 status=OK wall=12s
+=== EXTRA DONE ===

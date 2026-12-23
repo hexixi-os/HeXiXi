@@ -1,0 +1,16 @@
+port-rv-g29-a0-r1 mask=7 region=72 status=OK wall=13s
+port-rv-g29-a4-r1 mask=4 region=72 status=OK wall=14s
+port-rv-g29-a1-r1 mask=0 region=72 status=OK wall=13s
+port-rv-g29-a4-r2 mask=4 region=72 status=OK wall=14s
+port-rv-g29-a1-r2 mask=0 region=72 status=OK wall=12s
+port-rv-g29-a0-r2 mask=7 region=72 status=OK wall=13s
+port-rv-g29-a1-r3 mask=0 region=72 status=OK wall=14s
+port-rv-g29-a0-r3 mask=7 region=72 status=OK wall=12s
+port-rv-g29-a4-r3 mask=4 region=72 status=OK wall=13s
+port-rv-g29-a0-r4 mask=7 region=72 status=OK wall=13s
+port-rv-g29-a4-r4 mask=4 region=72 status=OK wall=13s
+port-rv-g29-a1-r4 mask=0 region=72 status=OK wall=14s
+port-rv-g29-a4-r5 mask=4 region=72 status=OK wall=13s
+port-rv-g29-a1-r5 mask=0 region=72 status=OK wall=13s
+port-rv-g29-a0-r5 mask=7 region=72 status=OK wall=13s
+=== port-rv-g29 DONE ===

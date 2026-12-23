@@ -1,0 +1,42 @@
+tag=port-rv-g30-a4-r2 qemu_exit=124 log=/home/rc/wt/qos-eval/port/fullmatrix-v3/rv-final/port-rv-g30-a4-r2.log
+QEMU failed: port-rv-g30-a4-r2 rc=124
+ext4_write_lock_critical_buckets=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+ext4_sync_device_worker_buckets=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+ext4_flush_job_wait_buckets=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+QOS_PROC_END,before,/proc/fs_latency
+QOS_PROC_BEGIN,after_mask,/proc/io_qos
+foreground_requests=242
+background_requests=0
+critical_requests=0
+background_throttled=0
+foreground_max_request=65536
+background_max_request=16384
+critical_max_request=65536
+background_worker_passes=87
+ablation_mask=4
+cpu_class_enabled=1
+block_class_enabled=1
+dirty_class_enabled=0
+fsync_priority_enabled=0
+dirty_throttle_background=0
+dirty_throttle_normal=0
+dirty_throttle_critical=0
+critical_over_budget=0
+dirty_owner_downgrades=0
+reservation_foreground_immediate=0
+reservation_foreground_waits=0
+reservation_background_taken=0
+reservation_background_yields=0
+writeback_pages_background=0
+writeback_pages_normal=0
+writeback_pages_critical=0
+writeback_recent_order=
+QOS_PROC_END,after_mask,/proc/io_qos
+QOS_OBS,latency_stats=1
+QOS_CONFIG,mask=4,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_THREAD,background0,tid=3,first=policy=0
+QOS_SCHED,critical,set_attr_rc=0,errno=0
+QOS_THREAD,critical,tid=4,first=policy=0
+QOS_SCHED,normal,set_attr_rc=0,errno=0
+QOS_THREAD,normal,tid=5,first=policy=0
+qemu-system-riscv64: terminating on signal 15 from pid 4704 (timeout)

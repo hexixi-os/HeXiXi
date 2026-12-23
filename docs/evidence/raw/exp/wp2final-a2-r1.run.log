@@ -1,0 +1,9 @@
+tag=wp2final-a2-r1 qemu_exit=0 log=/home/rc/wt/wt-fs-io-class/eval/qos/raw/exp/wp2final-a2-r1.log
+QOS_CONFIG,mask=1,warmup_ms=1500,duration_ms=5000,bg_threads=1,region_mb=72,period_us=20000
+QOS_SCHED,critical,set_attr_rc=0,errno=0
+QOS_SCHED,normal,set_attr_rc=0,errno=0
+QOS_SUMMARY,critical,samples=204,errors=0
+QOS_SUMMARY,normal,samples=95,errors=0
+QOS_SUMMARY,background,bytes=53411840,errors=0,max_gap_ns=2509140200
+QOS_SUMMARY,setup_errors=0,actual_ms=6504,measure_start_offset_ms=1501
+QOS_DONE

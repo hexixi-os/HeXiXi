@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 2.03s
+page-cache-reclaim-ok shards=16 warm_cap=15126 warm_res=2099 active=2018 after_cap=276 after_res=2099 direct_reclaims=4 hits=7404 misses=2103

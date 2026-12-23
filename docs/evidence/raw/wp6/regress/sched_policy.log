@@ -1,0 +1,9 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+sched-policy attr ok
+sched-policy nice share ok (nice0=230861337 nice10=21571694)
+sched-policy batch ok
+sched-policy idle share ok (normal=255785523 idle=0)
+sched-policy rt ok
+sched-policy rr ok
+sched-policy-ok
+sched-policy-ok (riscv64) /home/rc/oscomp-work/sched-policy.log

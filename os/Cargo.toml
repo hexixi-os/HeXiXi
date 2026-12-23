@@ -1,0 +1,42 @@
+[package]
+name = "os"
+version = "0.1.0"
+authors = ["Yifan Wu <shinbokuow@163.com>"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+lazy_static = { version = "1.4.0", features = ["spin_no_std"] }
+buddy_system_allocator = "0.6"
+bitflags = "1.2.1"
+log = "=0.4.17"
+easy-fs = { path = "../easy-fs" }
+hx-abi = { path = "../crates/hx-abi" }
+hx-arch = { path = "../crates/hx-arch" }
+hx-driver-core = { path = "../crates/hx-driver-core" }
+hx-mm-types = { path = "../crates/hx-mm-types" }
+hx-sched = { path = "../crates/hx-sched" }
+hx-sync = { path = "../crates/hx-sync" }
+hx-vfs-core = { path = "../crates/hx-vfs-core" }
+virtio-drivers = "=0.7.0"
+smoltcp = { version = "=0.8.2", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-udp",
+] }
+
+[features]
+shared_zero_page = []
+process_probe = []
+lockdep = ["hx-sync/lockdep"]
+smp = ["hx-arch/smp"]
+oscomp_runner = []
+elf_startup_stats = []
+sched_switch_stats = []
+page_cache_none = []
+page_cache_adaptive = []
+page_cache_fixed_256 = []

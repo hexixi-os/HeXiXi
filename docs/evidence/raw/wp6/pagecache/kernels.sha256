@@ -1,0 +1,5 @@
+07ef2c6bb75ee7625ab29a9eb820cdaec790cae20b04a330344ce9e9f646308d  /home/rc/wt/qos-eval/pagecache/kernel-fixed-none
+7c3874d093d1e2a8286fd14a0ed255f51f7f860d57af1ec6834a3dcfeda5e359  /home/rc/wt/qos-eval/pagecache/kernel-fixed-lru
+0edcbcdfbbb91aefcc7e67090e308077dd4eb4c31ab839610d7ce484f1346b9f  /home/rc/wt/qos-eval/pagecache/kernel-fixed-adaptive
+14477f33b5136da0122378dfb934c0761c7589967fdd0af54802c6894afb4617  /home/rc/wt/qos-eval/pagecache/kernel-dyn-adaptive
+73e9e5a6e674a0898da55f54e1f43e71ebbad6fe8706db4b927c93584a40d7be  /home/rc/wt/qos-eval/wp3/kernel-rv-smp

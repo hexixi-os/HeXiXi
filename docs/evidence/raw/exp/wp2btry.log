@@ -1,0 +1,10 @@
+wp2btry-a0-r1 mask=7 region=72 status=OK wall=11s
+wp2btry-a4-r1 mask=4 region=72 status=OK wall=11s
+wp2btry-a1-r1 mask=0 region=72 status=OK wall=9s
+wp2btry-a4-r2 mask=4 region=72 status=OK wall=15s
+wp2btry-a1-r2 mask=0 region=72 status=OK wall=9s
+wp2btry-a0-r2 mask=7 region=72 status=OK wall=11s
+wp2btry-a1-r3 mask=0 region=72 status=OK wall=8s
+wp2btry-a0-r3 mask=7 region=72 status=OK wall=11s
+wp2btry-a4-r3 mask=4 region=72 status=OK wall=13s
+=== wp2btry DONE ===
