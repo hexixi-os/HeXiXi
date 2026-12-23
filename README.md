@@ -77,6 +77,7 @@ bash tools/oscomp/test_vfs_abi.sh
 | [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
 | [设计文档 PDF](submission/设计文档.pdf) | 23 页送审主报告：A4/A1 消融口径、g31 真 SMP 收益与代价、最终 g37 进程/锁验证及 AI 使用声明 |
 | [设计文档 Word](submission/设计文档.docx) | 可编辑 Word 源文件：正文、表格、图与附录；送审 PDF 由该 Word 版导出 |
+| [答辩 PPT v5](TwinTail-OS-答辩-v5.pptx) · [预览 PDF](TwinTail-OS-答辩-v5.pdf) | 放在仓库根目录的最终答辩材料：27页、可编辑图表/表格，含最终g37结果与AI声明附录 |
 | [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek Harness / deepseek-flash 的用途、产出、验证去向与责任边界 |
 | [验证版本与内核哈希](submission/验证版本与内核哈希.md) | 过程材料：g31/g33/g34及最终g36/g37被评内核SHA-256与证据目录；不放入设计报告附录 |
 | [送审核对报告](reports/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
