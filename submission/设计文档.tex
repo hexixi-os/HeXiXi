@@ -298,7 +298,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \begin{itemize}
   \item \textbf{跨层 I/O 延迟分级与 FIFO 锁公平性。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额与回写以及逐层消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。相关机制见第 3.1 节，TwinTail OS 上尾延迟改善与后台吞吐下降的权衡见第 3.2 节。
-  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径，见第 3.2 节。
+  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单一执行者事务队列、锁外块 I/O、按 inode 同步屏障、有序异步 FLUSH、异步脏页限流、批写与连续分配重构写回与持久化路径，见第 3.2 节。
   \item \textbf{进程生命周期移植。}在 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过 TwinTail OS 的双架构进程、内存专项与代表性跨子系统回归，见第 3.3 节。
 \end{itemize}
 
@@ -525,13 +525,13 @@ loop {
 按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。该修复保留在 TwinTail OS 的统一同步基座中，整体尾延迟与吞吐的权衡见第 3.2 节。
 
 % ---------------------------------------------------------------------------
-\subsection{Ext4 事务 worker，从持久性缺陷到 J0 至 J4}
+\subsection{Ext4 事务 worker 与持久性重构}
 
-\paragraph{J0 至 J4 的含义。}后文用 J0 至 J4 依次指代 Ext4 事务 worker 重构的五个递进步骤，J0 是单 owner 有界队列与统一 job 接口，J1 将块 I/O 移出全局写锁，J2 建立按 inode barrier 与有序异步 FLUSH，J3 将 dirty throttle 与 reservation 改为异步事务，J4 增加批写、连续分配与多 in-flight。
+\paragraph{重构的五个环节。}Ext4 事务 worker 的重构按五个环节递进展开。首先建立统一的事务队列和单一执行者，其次把块 I/O 移出全局写锁，随后建立按 inode 的同步屏障与有序异步 FLUSH，再把脏页限流与写回预约改为异步事务，最后增加批量写、连续分配和多请求并行。后续各部分按这些机制名称展开。
 
 Ext4 重构的问题起点是 \code{fsync} 返回不等于数据已经持久。崩溃一致性研究指出，调用返回成功不足以保证应用级持久性\cite{pillai2014}。如果 Ext4 的变更、页缓存回写、\code{fsync} 顺序与块设备 FLUSH 由不同调用者在锁内同步执行，就难以同时获得可串行化、可等待的耐久性与低尾延迟。
 
-针对上述持久性缺陷，重构把 Ext4 的变更、页缓存回写与设备同步收拢到单一事务执行者，并区分队列、锁外执行与设备屏障三个层次。图~\ref{fig:txn}给出事务 worker 的主线及 J0 至 J2 对应的位置。
+针对上述持久性缺陷，重构把 Ext4 的变更、页缓存回写与设备同步收拢到单一事务执行者，并区分队列、锁外执行与设备屏障三个层次。图~\ref{fig:txn}给出事务 worker 的主线，以及任务入队、锁外执行和按 inode 同步屏障对应的位置。
 
 \begin{figure}[htbp]
 \centering
@@ -545,17 +545,17 @@ Ext4 重构的问题起点是 \code{fsync} 返回不等于数据已经持久。�
 \node[b,text width=4.0cm,right=0.85cm of q,fill=bgamber,draw=diagamber] (w) {\textbf{单一 Ext4 worker}\\拥有 job 数据、唯一变更者\\恢复提交者 IoClass};
 \node[b,text width=3.05cm,below=1.1cm of q,fill=bgrose,draw=diagrose] (fs) {EXT4 数据/元数据\\页缓存 owner、脏页版本};
 \node[b,text width=3.05cm,below=1.1cm of w,fill=bggray,draw=ink] (blk) {VirtIO Block\\class、请求序号、\\有序 FLUSH};
-\draw[a] (caller) -- node[above,font=\footnotesize]{J0} (q);
+\draw[a] (caller) -- node[above,font=\footnotesize]{入队} (q);
 \draw[a] (q) -- (w);
 \draw[a] (w) -- (fs);
 \draw[a] (fs) -- (blk);
-\draw[a] (caller.south) -- ++(0,-0.5) -| node[pos=0.25,below,font=\footnotesize]{J2 barrier / J3 async dirty offload} (w.south);
+\draw[a] (caller.south) -- ++(0,-0.5) -| node[pos=0.25,below,font=\footnotesize]{同步屏障与异步回写} (w.south);
 \end{tikzpicture}
 \caption{Ext4 事务 worker 主线。job 持有自己的缓冲区，调用者睡眠等待时不必持有 Ext4 写锁或借用其栈。}
 \label{fig:txn}
 \end{figure}
 
-\paragraph{J0，单 owner 有界队列。}EXT4 的磁盘布局与日志语义以 Linux 内核文档为参考\cite{ext4doc}。新增独立事务队列模块，定义 \code{Ext4Job}、\code{JobKind}、\code{JobResult}、\code{TxnQueue}。调用线程在 Ext4 写入路径等入口构造拥有的 job（参数和写数据拷贝/转移进 job），入队后在各自结果上等待；worker 是唯一执行者。队列上限 64 个待执行 job，满时提交者在 WaitQueue 睡眠、不持队列自旋锁；类调度为 Critical$\rightarrow$Normal$\rightarrow$Background，并以连续越过上限防 Background 被饿死。启动阶段尚无 TCB 时由协作式单步排空函数处理，避免不可调度时阻塞。JobResult 的完成方法以幂等方式发布首个结果，重复完成只记诊断计数，不覆盖值或重复唤醒。
+\paragraph{统一事务队列与单一执行者。}EXT4 的磁盘布局与日志语义以 Linux 内核文档为参考\cite{ext4doc}。新增独立事务队列模块，定义 \code{Ext4Job}、\code{JobKind}、\code{JobResult}、\code{TxnQueue}。调用线程在 Ext4 写入路径等入口构造拥有的 job（参数和写数据拷贝/转移进 job），入队后在各自结果上等待；worker 是唯一执行者。队列上限 64 个待执行 job，满时提交者在 WaitQueue 睡眠、不持队列自旋锁；类调度为 Critical$\rightarrow$Normal$\rightarrow$Background，并以连续越过上限防 Background 被饿死。启动阶段尚无 TCB 时由协作式单步排空函数处理，避免不可调度时阻塞。JobResult 的完成方法以幂等方式发布首个结果，重复完成只记诊断计数，不覆盖值或重复唤醒。
 
 \begin{lstlisting}[caption={事务队列容量与防饥饿约束（事务队列实现节选）},label={lst:txnq}]
 pub(crate) const JOB_QUEUE_CAPACITY: usize = 64;
@@ -564,19 +564,19 @@ const MAX_FOREGROUND_SKIP_BACKGROUND: u8 = 4;
 const MAX_CRITICAL_STREAK: u8 = 4;
 \end{lstlisting}
 
-\paragraph{J1，锁外块 I/O。}所有需要取旧全局写锁的 Ext4 变更入口均迁入 job，写范围、截断、元数据更新、\code{fallocate}、创建/符号链接/链接/删除/重命名、inode 回收；Ext4 写入路径中移除了 10 处持全局写锁的临界区。worker 执行块 I/O 时不再持有该全局锁，调用者也不会持锁阻塞。迁移同时修复 Ext4Inode 写入方法的发布顺序，先把增长的文件逻辑长度与 inode 大小发布，再把页标脏；否则写刚好填满页尾时，后台可能按旧 size 只写前缀并清 dirty，造成 \code{fsync} 后尾部记录丢失。
+\paragraph{锁外块 I/O。}所有需要取旧全局写锁的 Ext4 变更入口均迁入 job，写范围、截断、元数据更新、\code{fallocate}、创建/符号链接/链接/删除/重命名、inode 回收；Ext4 写入路径中移除了 10 处持全局写锁的临界区。worker 执行块 I/O 时不再持有该全局锁，调用者也不会持锁阻塞。迁移同时修复 Ext4Inode 写入方法的发布顺序，先把增长的文件逻辑长度与 inode 大小发布，再把页标脏；否则写刚好填满页尾时，后台可能按旧 size 只写前缀并清 dirty，造成 \code{fsync} 后尾部记录丢失。
 
-\paragraph{J2，fsync barrier 与有序异步 FLUSH。}数据同步、范围同步与全 inode 同步改为按 inode 发起设备屏障同步。若当前 inode 没有更早的排队或执行中 job，调用者在队列状态中预留一个 per-inode barrier 序号后直接发起设备 FLUSH，省去额外 worker 往返；若仍有旧 job，则入队 \code{Barrier}，由 worker 排空该 inode 的旧变更后再 FLUSH，阻止后续同 inode 写越过 barrier。全局 barrier 与 per-inode barrier 语义分开。底层遵循 VirtIO 虚拟队列的请求语义\cite{virtio}，在本地 \code{virtio-drivers} 中新增异步 FLUSH 的提交与完成接口；块层为请求分配顺序号，使 FLUSH 只等待更早的写（不等待无关读），FLUSH 提交后的写等待其完成，保证设备可见顺序。
+\paragraph{按 inode 的同步屏障与有序异步 FLUSH。}数据同步、范围同步与全 inode 同步改为按 inode 发起设备屏障同步。若当前 inode 没有更早的排队或执行中 job，调用者在队列状态中预留一个 per-inode barrier 序号后直接发起设备 FLUSH，省去额外 worker 往返；若仍有旧 job，则入队 \code{Barrier}，由 worker 排空该 inode 的旧变更后再 FLUSH，阻止后续同 inode 写越过 barrier。全局 barrier 与 per-inode barrier 语义分开。底层遵循 VirtIO 虚拟队列的请求语义\cite{virtio}，在本地 \code{virtio-drivers} 中新增异步 FLUSH 的提交与完成接口；块层为请求分配顺序号，使 FLUSH 只等待更早的写（不等待无关读），FLUSH 提交后的写等待其完成，保证设备可见顺序。
 
-锁外执行与屏障保证变更的串行化和设备可见顺序，但调用线程仍可能持有回写预约执行同步 I/O。J3 把 dirty throttle 与 reservation 解耦为异步事务，J4 再降低单次事务的固定开销并提高批量吞吐。
+锁外执行与屏障保证变更的串行化和设备可见顺序，但调用线程仍可能持有回写预约执行同步 I/O。异步脏页限流把脏页控制与回写预约解耦，批量提交再降低单次事务的固定开销并提高吞吐。
 
-\paragraph{J3，异步 dirty throttle 与 reservation 解耦。}\code{InodePageCache} 增加 \code{CacheTxnOps}，由 Ext4 的 \code{Ext4CacheOps} 实现范围刷写、页驱逐与截断页三类异步提交操作。Ext4 offload 路径只提交 FlushRange、EvictPages、TruncatePages 等 job，并等待其完成；调用线程不再自己执行块 I/O，也不持页缓存 writeback 预约跨越事务。脏页限流逻辑在 offload 路径只检查阈值、唤醒后台回写 worker、等待阈值回落，dirty 配额仍严格有界。worker 通过 TCB 的事务任务活动标记识别自己正在执行 Ext4 job，避免内部 flusher 在单 worker 上嵌套入队自锁。
+\paragraph{异步脏页限流与回写预约解耦。}\code{InodePageCache} 增加 \code{CacheTxnOps}，由 Ext4 的 \code{Ext4CacheOps} 实现范围刷写、页驱逐与截断页三类异步提交操作。Ext4 offload 路径只提交 FlushRange、EvictPages、TruncatePages 等 job，并等待其完成；调用线程不再自己执行块 I/O，也不持页缓存 writeback 预约跨越事务。脏页限流逻辑在 offload 路径只检查阈值、唤醒后台回写 worker、等待阈值回落，dirty 配额仍严格有界。worker 通过 TCB 的事务任务活动标记识别自己正在执行 Ext4 job，避免内部 flusher 在单 worker 上嵌套入队自锁。
 
 截断路径还需要保证发布顺序。若等 worker 完成 truncate job 后才发布新文件逻辑长度与 inode 大小，下一后台回写 job 可能已用旧 size 写回 inode，使已确认的截断在崩溃后回退。修复在任何尾页重新标脏或释放 job 前先发布新 size，失败回滚；同时链接计数归零时写非零删除时间字段，inode 重用清零，使 \code{e2fsck} 能识别已删除或孤儿 inode。
 
-\paragraph{J4，批写、连续分配与多 in-flight。}Ext4 新增批量写文件页接口，一个 job 内最多 8 页共享一次 inode 装载与一次 inode 表写回；后台 eviction 以有界 4 页 job 提交并异步等待，前台 Critical FlushRange 仍可插入，限制后台单 job 的头阻塞。连续空闲块分配接口为整批全块写寻找连续空闲块，以一次 bitmap/group descriptor/superblock 更新完成分配；全块即将覆盖的数据块跳过分配时同步清零，仍按既有 extent 规则合并。驱动器契约新增批量块写入接口，\code{VirtIOBlock} 把一批写请求全部提交 virtqueue 后再逐个等待，同时维持 class、顺序号与 FLUSH 语义；不支持批量或缓冲区不可直接 DMA 时回退顺序接口。
+\paragraph{批量写、连续分配与多请求并行。}Ext4 新增批量写文件页接口，一个 job 内最多 8 页共享一次 inode 装载与一次 inode 表写回；后台 eviction 以有界 4 页 job 提交并异步等待，前台 Critical FlushRange 仍可插入，限制后台单 job 的头阻塞。连续空闲块分配接口为整批全块写寻找连续空闲块，以一次 bitmap/group descriptor/superblock 更新完成分配；全块即将覆盖的数据块跳过分配时同步清零，仍按既有 extent 规则合并。驱动器契约新增批量块写入接口，\code{VirtIOBlock} 把一批写请求全部提交 virtqueue 后再逐个等待，同时维持 class、顺序号与 FLUSH 语义；不支持批量或缓冲区不可直接 DMA 时回退顺序接口。
 
-\paragraph{TwinTail OS 的设置与证据口径。}本文评估的 TwinTail OS 包含 J0 至 J4 与全部进程改动，结果归档于提交 \code{222659cb}。分组为 A0 全部关闭、A4 仅关闭脏页与回写层、A1 全部开启。两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上三组各 5 轮交错，LA64 上三组各 3 轮 pilot。负载为一个 Critical 线程约每 20 ms 写入 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。RV64 三组各 5 轮均成功；一轮 A1 曾超时，保留失败日志后重跑成功，解析只用成功轮。LA64 每组样本量不足 1000，故不报告 p999，不作正式等效结论。
+\paragraph{TwinTail OS 的设置与证据口径。}本文评估的 TwinTail OS 包含上述五个环节的事务重构与全部进程改动，结果归档于提交 \code{222659cb}。分组为 A0 全部关闭、A4 仅关闭脏页与回写层、A1 全部开启。两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上三组各 5 轮交错，LA64 上三组各 3 轮 pilot。负载为一个 Critical 线程约每 20 ms 写入 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。RV64 三组各 5 轮均成功；一轮 A1 曾超时，保留失败日志后重跑成功，解析只用成功轮。LA64 每组样本量不足 1000，故不报告 p999，不作正式等效结论。
 
 \begin{table}[H]
 \centering
@@ -675,9 +675,9 @@ LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 6
 \textbf{尚未覆盖的边界。}TwinTail OS 已完成性能与消融矩阵及所列回归，未开展强故障注入，因此本文不报告 TwinTail OS 上的耐久性故障注入结论；也未做真机或物理掉电测试。A1 对 A0/A4 的差异说明 TwinTail OS 的尾延迟与吞吐权衡，不应仅凭该表把全部尾延迟变化归因于某一个子层。
 
 % ---------------------------------------------------------------------------
-\subsection{进程生命周期，Stage 3 至 18 到 ProcessMemory 的移植}
+\subsection{进程生命周期与进程语义移植}
 
-进程生命周期需要重新移植的直接原因是地址空间绑定已经改变。POSIX 进程语义的设计范围覆盖 Stage 1 至 18，\code{fork}、\code{vfork}、\code{execve} 等用户可见行为遵循 Linux 手册语义\cite{linuxman}。但地址空间重构把进程内存绑定改为 \code{ProcessMemory}，进程控制块以共享的 \code{Arc<IrqSpinLock<ProcessMemory>>} 持有地址空间、共享内存附加、brk 与 mmap 状态，既有 \code{Mm} 接口不再存在。因此本阶段保留当前内存架构，重做进程、exec、vfork、凭据、回收与诊断路径，并同时处理 RV64 与 LA64 的结构差异。
+进程生命周期需要重新移植的直接原因是地址空间绑定已经改变。POSIX 进程语义涵盖从进程创建、地址空间共享到退出回收的完整生命周期，\code{fork}、\code{vfork}、\code{execve} 等用户可见行为遵循 Linux 手册语义\cite{linuxman}。但地址空间重构把进程内存绑定改为 \code{ProcessMemory}，进程控制块以共享的 \code{Arc<IrqSpinLock<ProcessMemory>>} 持有地址空间、共享内存附加、brk 与 mmap 状态，既有 \code{Mm} 接口不再存在。因此本次移植保留当前内存架构，重做进程、exec、vfork、凭据、回收与诊断路径，并同时处理 RV64 与 LA64 的结构差异。
 
 \begin{lstlisting}[caption={\code{ProcessControlBlock} 的所有权与锁边界（进程控制块实现节选）},label={lst:pcb}]
 pub struct ProcessControlBlock {
@@ -814,9 +814,9 @@ TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、�
 \hline
 QoS 机制研究 & 12 月 9 日至 18 日 & 研究线程级 I/O 分类、最近写者脏页归属、配额与回写、消融与等待分解，并完成 FIFO ticket 同步交接。\\
 \hline
-Ext4 事务重构 & 12 月 18 日至 21 日 & 完成 J0 至 J4 事务 worker 重构，包括单一执行者 worker、锁外 I/O、按 inode barrier 与异步 FLUSH、异步 dirty throttle、批写与连续分配。\\
+Ext4 事务重构 & 12 月 18 日至 21 日 & 完成 Ext4 事务 worker 重构，包括单一执行者事务队列、锁外块 I/O、按 inode 同步屏障与异步 FLUSH、异步脏页限流、批写与连续分配。\\
 \hline
-ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成 Stage 3 至 18 到 \code{ProcessMemory} 的移植，包括 fork、共享内存、vfork、exec、ImageStack、auto-reap、凭据和 LA64 trap-slot 硬化，并完成 TwinTail OS 的 RV64 与 LA64 消融测量。\\
+ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程生命周期到 \code{ProcessMemory} 的移植，包括 fork、共享内存、vfork、exec、ImageStack、auto-reap、凭据和 LA64 trap-slot 硬化，并完成 TwinTail OS 的 RV64 与 LA64 消融测量。\\
 \hline
 \end{tabularx}
 \end{table}
@@ -877,7 +877,7 @@ crate / 目录 & 所属层次 & 职责 \\
 % ---------------------------------------------------------------------------
 \section{总结}
 
-TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目围绕锁公平性、回写路径和进程语义形成设计、实现与验证的闭环，以 FIFO ticket 交接修复同步原语的插队问题，以单一事务 worker 重构 Ext4 写回路径，并在 TwinTail OS 上给出尾延迟与后台吞吐的定量权衡；同时完成双架构硬件抽象、事务持久性设计以及 Stage 3 至 18 进程生命周期移植。
+TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目围绕锁公平性、回写路径和进程语义形成设计、实现与验证的闭环，以 FIFO ticket 交接修复同步原语的插队问题，以单一事务 worker 重构 Ext4 写回路径，并在 TwinTail OS 上给出尾延迟与后台吞吐的定量权衡；同时完成双架构硬件抽象、事务持久性设计以及进程生命周期移植。
 
 TwinTail OS 的全矩阵表明，在完整的 Ext4 事务与进程实现上，类感知分级配置 A1 的尾延迟低于同内核 A0/A4，并在 LA64 pilot 上复现方向；同时后台吞吐下降约三分之二，说明尾延迟保障与后台吞吐之间存在真实的工程权衡。后续工作将补做 TwinTail OS 上的强故障注入，扩大 LA64 样本量，验证真机边界，并研究能否在不放弃尾延迟收益的前提下降低吞吐代价。通过清晰的版本管理、可复现实验和量化的代价分析，本系统为进一步的性能优化与工程应用提供了可靠基础。
 
