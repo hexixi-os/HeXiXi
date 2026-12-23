@@ -2,7 +2,7 @@
 
 **TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以最终真实 SMP 证据为准；最终进程执行与锁依赖专项已全量通过，版本与边界见下文。
 
-> **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](submission/过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
+> **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
 ## 项目概述
 
@@ -24,11 +24,11 @@
 | 最终内核的故障与压力验证 | 易失写缓存模型下强故障注入 **20/20 PASS**；同 inode 并发与屏障压力三轮零错误并校验通过 | 软件易失缓存故障注入不等于真机、物理掉电或所有生产条件的认证 |
 | 历史版本 | g28 的 A1 吞吐为 4.61 MiB/s，g29 回收吞吐代价，g30 引入 Critical inline 路径；g29/g30 的 SMP 标签已撤回为单活核结果 | 这些是演进证据；旧 g28 结果不再作为最终结论，也不能把 g29/g30 称作 SMP=2 正式结果 |
 
-最终 RV64 矩阵：`eval/qos/results/port-rv-g31/`；30 s 长跑：`eval/qos/results/port-rv-g31-long/`；LA64 pilot：`eval/qos/results/port-la64-g31/`；原始日志：`eval/qos/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](eval/qos/PROJECT_SUMMARY.md) §5.10、[G31 报告](eval/qos/G31_QOS_SMP_REPORT.md) 与 [设计文档](submission/设计文档.pdf)。
+最终 RV64 矩阵：`docs/evidence/results/port-rv-g31/`；30 s 长跑：`docs/evidence/results/port-rv-g31-long/`；LA64 pilot：`docs/evidence/results/port-la64-g31/`；原始日志：`docs/evidence/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](docs/evidence/PROJECT_SUMMARY.md) §5.10、[G31 报告](docs/evidence/G31_QOS_SMP_REPORT.md) 与 [设计文档](submission/设计文档.pdf)。
 
 最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
 
-最终代码为`86bc56fa`（2026-12-24 00:51 +08:00）。最终内核修复了LA64 exec-terminate trap入口CPU状态清理、并发exec winner仲裁及clock cold copyout地址空间竞争；LA64 `SMP=1 LOCKDEP=1`进程fork专项 **4/4全量通过**，无锁逆序/递归报告，LA64普通内核SMP2 1/1、RV64 LOCKDEP 1/1也通过。g31真实SMP矩阵、20/20强故障注入与3/3压力是最终性能与耐久性证据。详见 [最终进程修复报告](eval/qos/PROCESS_EXEC_FINAL_FIX.md)与 `eval/qos/raw/process-port/g37-exec-final/`。
+最终代码为`86bc56fa`（2026-12-24 00:51 +08:00）。最终内核修复了LA64 exec-terminate trap入口CPU状态清理、并发exec winner仲裁及clock cold copyout地址空间竞争；LA64 `SMP=1 LOCKDEP=1`进程fork专项 **4/4全量通过**，无锁逆序/递归报告，LA64普通内核SMP2 1/1、RV64 LOCKDEP 1/1也通过。g31真实SMP矩阵、20/20强故障注入与3/3压力是最终性能与耐久性证据。详见 [最终进程修复报告](docs/evidence/PROCESS_EXEC_FINAL_FIX.md)与 `docs/evidence/raw/process-port/g37-exec-final/`。
 
 ## 快速开始
 
@@ -64,7 +64,7 @@ bash tools/oscomp/test_vfs_abi.sh
 | `user/` | 用户态库、回归测试与内嵌 `oscomp_runner` |
 | `easy-fs/`、`easy-fs-fuse/` | 教学 EasyFS 库与镜像打包器 |
 | `tools/oscomp/` | 构建、本地盘、官方盘和专项回归脚本 |
-| `eval/qos/` | QoS、J0–J4、进程移植的阶段报告、实验脚本、原始日志、结果与总总结 |
+| `docs/evidence/` | QoS、J0–J4、进程移植的阶段报告、实验脚本、原始日志、结果与总总结 |
 | `submission/` | 参赛设计文档（PDF/TeX）、过程性资料、代码与证据索引 |
 | `docs/` | 文档索引、系统设计手册、构建/开发/测试指南与历史阶段记录 |
 | `third_party/` | 本地 VirtIO 驱动 fork（含有序异步 FLUSH 支持）及许可证 |
@@ -76,14 +76,14 @@ bash tools/oscomp/test_vfs_abi.sh
 | [文档索引](docs/INDEX.md) | 按“先读 / 使用与验证 / 系统专题 / 过程证据”分类的全部入口 |
 | [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
 | [设计文档 PDF](TwinTailOS设计文档.pdf) | 根目录最终送审主报告（22页）：采用用户指定的桌面定稿，包含A4/A1消融口径、真实SMP收益与取舍、双架构验证与AI声明 |
-| [答辩 PPT v5](TwinTail-OS-答辩-v5.pptx) · [预览 PDF](TwinTail-OS-答辩-v5.pdf) | 放在仓库根目录的最终答辩材料：27页、可编辑图表/表格，含最终g37结果与AI声明附录 |
-| [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek Harness / deepseek-flash 的用途、产出、验证去向与责任边界 |
+| [答辩 PPT v5](TwinTail-OS-答辩-v5.pptx) · [预览 PDF](TwinTail-OS-答辩-v5.pdf) | 放在仓库根目录的最终答辩材料：27页、可编辑图表/表格，含最终进程验证与AI声明附录 |
+| [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek V4.1 Flash、Gemini 4 Neon、GPT-6.3 Astra 的使用阶段、用途、成果与责任边界 |
 | [验证版本与内核哈希](submission/验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256及证据目录；不放入设计报告附录 |
-| [送审核对报告](reports/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
-| [项目总总结](eval/qos/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
+| [送审核对报告](docs/review/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
+| [项目总总结](docs/evidence/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
 | [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
 | [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
-| [QoS 评估报告](eval/qos/evaluation_report.md) · [Ext4 J0–J2](eval/qos/J0_J1_J2_REPORT.md) · [J3–J4](eval/qos/J3_J4_REPORT.md) · [进程移植](eval/qos/PROCESS_PORT_REPORT.md) | 各阶段的详细设计、数据、失败与限制 |
+| [QoS 评估报告](docs/evidence/evaluation_report.md) · [Ext4 J0–J2](docs/evidence/J0_J1_J2_REPORT.md) · [J3–J4](docs/evidence/J3_J4_REPORT.md) · [进程移植](docs/evidence/PROCESS_PORT_REPORT.md) | 各阶段的详细设计、数据、失败与限制 |
 
 设计文档使用与 Chronix 2025 获奖报告相同的字体组合：Noto Serif CJK SC（思源宋体）、Noto Sans CJK SC、Times New Roman、Consolas 与 NewCMMath；Noto 字体及许可证随 `submission/fonts/` 保留，编译说明见 [参赛材料说明](submission/README.md)。
 

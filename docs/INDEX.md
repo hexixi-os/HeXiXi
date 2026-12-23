@@ -1,18 +1,17 @@
 # HeXiXi OS 文档索引
 
-> 核对日期：2026-12-24。送审代码基线：`main @ ee3a2a54`，最后代码提交 `a1652c68`（收窄LA64共享trap slot锁作用域）；`feat/fs-io-class` 已合并到 main。
-> 本文只负责导航；结论、数字及其适用版本仍以各专题报告和原始证据为准。
+> 核对日期：2026-12-24。最终代码基线：`main @ 86bc56fa`（含最终 LA exec/copyout 修复）；最终材料以根目录/公开仓库当前版本为准。
+> 目录约定：`过程性资料.md` 在仓库根目录；原 `eval/qos/` 的全部报告、结果与原始日志合并到 `docs/evidence/`；原 `reports/` 合并到 `docs/review/`。本文只做导航。
 
 ## 先读哪几份
 
-1. [参赛文档与阅读顺序](../submission/README.md)：面向评委的提交说明。
-2. [设计文档（PDF）](../submission/设计文档.pdf)／[可编辑Word源稿](../submission/设计文档.docx)：23页送审版，系统主线、关键机制、验证与边界，末尾仅保留AI声明附录A。
-3. [过程性资料](../submission/过程性资料.md)：阶段演进、关键提交、失败与回退、复现入口。
-4. [代码与证据索引](../submission/代码与证据索引.md)：设计主张对应的源码、测试与原始证据。
-5. [AI 工具使用声明与交互记录](../submission/AI工具使用声明与交互记录.md)：按区域赛章程披露工具/模型、用途、成果与摘要记录。
-6. [验证版本与内核哈希](../submission/验证版本与内核哈希.md)：过程材料，集中列最终被评内核SHA-256与证据入口。
-7. [送审核对报告](../reports/送审核对报告-20261224.md)：代码—文档—PPT对照、修订记录、构建验证与未竟边界。
-8. [项目总总结](../eval/qos/PROJECT_SUMMARY.md)：从 rCore 教学内核到当前工程与研究的完整时间线；最终状态取 §5.7起与§7新稿。
+1. [最终设计文档 PDF](../TwinTailOS设计文档.pdf)：22页最终送审报告。
+2. [答辩 PPT v5](../TwinTail-OS-答辩-v5.pptx) · [预览 PDF](../TwinTail-OS-答辩-v5.pdf)：位于仓库根目录。
+3. [过程性资料](../过程性资料.md)：阶段演进、失败回退、关键提交与复现入口，位于仓库根目录。
+4. [参赛材料说明](../submission/README.md)、[代码与证据索引](../submission/代码与证据索引.md)、[AI 使用声明](../submission/AI工具使用声明与交互记录.md)、[验证版本与内核哈希](../submission/验证版本与内核哈希.md)。
+5. [送审核对报告](review/送审核对报告-20261224.md)：代码/文档/PPT对照、复验记录与边界。
+6. [项目总总结](evidence/PROJECT_SUMMARY.md)：从 rCore 到最终状态的研发时间线；证据在 `docs/evidence/results/` 与 `raw/`。
+7. [构建与运行](BUILD.md) · [开发与测试](DEVELOPMENT.md) · [系统设计手册](DESIGN_MANUAL.md)。
 
 ## 使用与验证
 
@@ -29,38 +28,38 @@
 | 文档 | 内容 |
 |---|---|
 | [系统设计手册](DESIGN_MANUAL.md) | 较完整的模块设计手册；保留早期基线与 PR-42 时点的数据，最新综合状态见参赛设计文档 |
-| [QoS 阶段评估报告](../eval/qos/evaluation_report.md) | 跨层 I/O 延迟分级的机制、预注册口径、负结果与归因 |
-| [QoS 机制模型 v2](../eval/qos/mechanism_model_v2.md) | 锁队列、自限流、可证伪预测与修订过程 |
-| [QoS 机制不变量](../eval/qos/mechanism_invariants.md) | 语义、不变量、正反用例、消融边界 |
-| [QoS 相关工作](../eval/qos/related_work.md) | 对照工作与借鉴边界 |
-| [Ext4 事务重构设计](../eval/qos/EXT4_TRANSACTION_REFACTOR_DESIGN.md) | J0–J4 的设计背景与目标 |
-| [Ext4 J0–J2 报告](../eval/qos/J0_J1_J2_REPORT.md) | 单 owner worker、锁外块 I/O、barrier 与有序 FLUSH |
-| [Ext4 J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | 异步 dirty throttle、批写、连续分配、强故障注入与性能矩阵（较早专用内核） |
-| [G31 最终真 SMP 报告](../eval/qos/G31_QOS_SMP_REPORT.md) | g29/g30误标纠正、RV64五轮矩阵/30s长跑、LA64 pilot、20/20强注入与并发压力 |
-| [Network SMP2 认证](../eval/qos/NET_SMP_CERTIFICATION.md) | 双架构普通10/10、LOCKDEP各3/3；LA64仅loopback无host echo的边界 |
-| [ProcessLifecycle 移植报告](../eval/qos/PROCESS_PORT_REPORT.md) | Stage 3–18 到 `ProcessMemory` 的移植与验证 |
-| [最终进程exec/copyout修复报告](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | 最终修复trap入口CPU状态、并发exec winner仲裁、cold copyout；**LA64 LOCKDEP进程fork4/4全量通过**，LA64普通SMP2 1/1、RV64 LOCKDEP1/1 |
-| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | 锁边界及最终进程修复记录；§Final resolution记载最终全量通过 |
+| [QoS 阶段评估报告](evidence/evaluation_report.md) | 跨层 I/O 延迟分级的机制、预注册口径、负结果与归因 |
+| [QoS 机制模型 v2](evidence/mechanism_model_v2.md) | 锁队列、自限流、可证伪预测与修订过程 |
+| [QoS 机制不变量](evidence/mechanism_invariants.md) | 语义、不变量、正反用例、消融边界 |
+| [QoS 相关工作](evidence/related_work.md) | 对照工作与借鉴边界 |
+| [Ext4 事务重构设计](evidence/EXT4_TRANSACTION_REFACTOR_DESIGN.md) | J0–J4 的设计背景与目标 |
+| [Ext4 J0–J2 报告](evidence/J0_J1_J2_REPORT.md) | 单 owner worker、锁外块 I/O、barrier 与有序 FLUSH |
+| [Ext4 J3–J4 报告](evidence/J3_J4_REPORT.md) | 异步 dirty throttle、批写、连续分配、强故障注入与性能矩阵（较早专用内核） |
+| [G31 最终真 SMP 报告](evidence/G31_QOS_SMP_REPORT.md) | g29/g30误标纠正、RV64五轮矩阵/30s长跑、LA64 pilot、20/20强注入与并发压力 |
+| [Network SMP2 认证](evidence/NET_SMP_CERTIFICATION.md) | 双架构普通10/10、LOCKDEP各3/3；LA64仅loopback无host echo的边界 |
+| [ProcessLifecycle 移植报告](evidence/PROCESS_PORT_REPORT.md) | Stage 3–18 到 `ProcessMemory` 的移植与验证 |
+| [最终进程exec/copyout修复报告](evidence/PROCESS_EXEC_FINAL_FIX.md) | 最终修复trap入口CPU状态、并发exec winner仲裁、cold copyout；**LA64 LOCKDEP进程fork4/4全量通过**，LA64普通SMP2 1/1、RV64 LOCKDEP1/1 |
+| [进程锁边界修复报告](evidence/PROCESS_LOCKFIX_REPORT.md) | 锁边界及最终进程修复记录；§Final resolution记载最终全量通过 |
 | [进程移植计划](PROCESS_LIFECYCLE_PORT_PLAN.md) | 移植范围与验收项 |
-| [进程 probe 移植计划](../eval/qos/PROCESS_PROBE_PORT_PLAN.md) | `process_probe` 的边界与验证 |
+| [进程 probe 移植计划](evidence/PROCESS_PROBE_PORT_PLAN.md) | `process_probe` 的边界与验证 |
 | [进程模块改造验收](PROCESS_ACCEPTANCE.md) | 旧分支的阶段验收资料，用于追溯设计来源 |
 
 ## 过程、失败与证据
 
 | 入口 | 用途 |
 |---|---|
-| [项目总总结](../eval/qos/PROJECT_SUMMARY.md) | 主时间线：适配、QoS、J0–J4、ProcessLifecycle 与最终状态 |
-| [QoS 执行台账](../eval/qos/README.md) | 2026-12-18 执行阶段的文件地图与历史口径；阶段状态以工程总总结为准 |
-| [证据账本](../eval/qos/evidence_ledger.md) | QoS 阶段的“声明—代码—实验—日志—结论”索引 |
-| [QoS 工程贡献](../eval/qos/WP3_engineering_contributions.md) | 修复前后、公平对照及敏感数字的口径复核 |
-| [QoS 失败与回退记录](../eval/qos/ARCH_REFACTOR_NOTES.md) | 持久性缺陷、未合入的修复、回退主线 |
-| [FIFO 锁修复报告](../eval/qos/WP2_fifo_mutex.md) | Ext4 写锁抢锁饥饿的定位与同协议前后对照 |
-| [H2 睡眠 handoff](../eval/qos/WP2_H2_sleep_handoff.md) | 机制线索成立但端到端未过门、代码已回退 |
-| [H4 同 inode 前台优先](../eval/qos/H4_same_inode.md) | 独立消融 bit3 的负结果 |
-| [LA64 QoS pilot](../eval/qos/WP3_la64_pressure.md) | 与 RV64 方向一致的有限样本结果 |
-| [易失写缓存故障注入](../eval/qos/WP2B_powerloss_sim.md) | QoS 阶段发现的持久性缺陷及其局限 |
-| [原始日志目录](../eval/qos/raw/) | QEMU/宿主原始输出，按阶段归档 |
-| [结果目录](../eval/qos/results/) | CSV/JSON/汇总表；使用前看对应报告中的版本和样本说明 |
+| [项目总总结](evidence/PROJECT_SUMMARY.md) | 主时间线：适配、QoS、J0–J4、ProcessLifecycle 与最终状态 |
+| [QoS 执行台账](evidence/README.md) | 2026-12-18 执行阶段的文件地图与历史口径；阶段状态以工程总总结为准 |
+| [证据账本](evidence/evidence_ledger.md) | QoS 阶段的“声明—代码—实验—日志—结论”索引 |
+| [QoS 工程贡献](evidence/WP3_engineering_contributions.md) | 修复前后、公平对照及敏感数字的口径复核 |
+| [QoS 失败与回退记录](evidence/ARCH_REFACTOR_NOTES.md) | 持久性缺陷、未合入的修复、回退主线 |
+| [FIFO 锁修复报告](evidence/WP2_fifo_mutex.md) | Ext4 写锁抢锁饥饿的定位与同协议前后对照 |
+| [H2 睡眠 handoff](evidence/WP2_H2_sleep_handoff.md) | 机制线索成立但端到端未过门、代码已回退 |
+| [H4 同 inode 前台优先](evidence/H4_same_inode.md) | 独立消融 bit3 的负结果 |
+| [LA64 QoS pilot](evidence/WP3_la64_pressure.md) | 与 RV64 方向一致的有限样本结果 |
+| [易失写缓存故障注入](evidence/WP2B_powerloss_sim.md) | QoS 阶段发现的持久性缺陷及其局限 |
+| [原始日志目录](evidence/raw/) | QEMU/宿主原始输出，按阶段归档 |
+| [结果目录](evidence/results/) | CSV/JSON/汇总表；使用前看对应报告中的版本和样本说明 |
 
 ## 代码从哪里读
 
@@ -75,7 +74,7 @@
 | 页缓存与回写 | `os/src/fs/page_cache.rs` |
 | Ext4 事务 worker | `os/src/fs/ext4/txn.rs`、`write.rs`、`os/src/drivers/block/virtio_blk.rs` |
 | 协议栈、VFS、驱动契约 | `os/src/net/`、`os/src/fs/`、`crates/hx-vfs-core/`、`crates/hx-driver-core/` |
-| 实测脚本 | `tools/oscomp/`、`eval/qos/experiments/` |
+| 实测脚本 | `tools/oscomp/`、`docs/evidence/experiments/` |
 
 ## 文档口径
 

@@ -15,12 +15,12 @@
 | 顺序 | 文件 | 回答的问题 |
 |---:|---|---|
 | 1 | [设计文档（PDF）](设计文档.pdf) · [设计文档（Word）](设计文档.docx) | 做了什么、如何实现、哪些已证、哪些有代价或未证 |
-| 2 | [过程性资料](过程性资料.md) | 如何分阶段推进，哪些失败、误标与回退被保留，如何修复 |
+| 2 | [过程性资料](../过程性资料.md) | 如何分阶段推进，哪些失败、误标与回退被保留，如何修复 |
 | 3 | [代码与证据索引](代码与证据索引.md) | 每项设计主张对应哪个源码入口、测试脚本、结果与原始日志 |
 | 4 | [AI 工具使用声明与交互记录](AI工具使用声明与交互记录.md) | AI 工具/模型、用途与产出、交互记录摘要、核验去向与责任 |
 | 5 | [验证版本与内核哈希](验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256与证据目录（设计报告不设此附录） |
-| 6 | [送审核对报告](../reports/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
-| 7 | [项目总总结](../eval/qos/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
+| 6 | [送审核对报告](../docs/review/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
+| 7 | [项目总总结](../docs/evidence/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
 **答辩材料位于仓库根目录：** [TwinTail-OS-答辩-v5.pptx](../TwinTail-OS-答辩-v5.pptx)（27页可编辑）与 [TwinTail-OS-答辩-v5.pdf](../TwinTail-OS-答辩-v5.pdf)（预览）。
 
@@ -70,15 +70,15 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 
 | 主张 | 结果入口 | 原始/过程入口 | 被评内核或边界 |
 |---|---|---|---|
-| RV64 真实 SMP 五轮矩阵 | [port-rv-g31/matrix_summary.md](../eval/qos/results/port-rv-g31/matrix_summary.md) | [g31 原始日志](../eval/qos/raw/process-port/g31-smp-boot-and-stress/) | `kernel-g1` SHA-256 `bf5e81f2…`，完整值见过程材料《验证版本与内核哈希》 |
-| 30 s 长跑 | [port-rv-g31-long/matrix_summary.md](../eval/qos/results/port-rv-g31-long/matrix_summary.md) | 同上 `long/` | 3×A1+1×A0；短窗不能外推 |
-| LA64 pilot | [port-la64-g31/matrix_summary.md](../eval/qos/results/port-la64-g31/matrix_summary.md) | 同上 `la64-final/` | `kernel-la` SHA-256 `976dd371…`；n<700 |
-| g31 强故障/压力/回归 | [G31 报告](../eval/qos/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
-| 双核 Network ABI | [NET_SMP_CERTIFICATION.md](../eval/qos/NET_SMP_CERTIFICATION.md) | [g33 原始日志](../eval/qos/raw/process-port/g33-net-smp/) | 普通各 10/10、LOCKDEP各3/3；LA64无宿主回显 |
-| LA64 fs_latency / reclaim | [PROCESS_PORT_REPORT.md](../eval/qos/PROCESS_PORT_REPORT.md) §g34 | [g34 原始日志](../eval/qos/raw/process-port/g34-fs-la64/) | `-smp2`/`-smp4` QEMU，内核 `SMP=1` 构建 |
-| 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../eval/qos/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1 |
-| 早期 FIFO 前后对照 | [WP2_fifo_mutex.md](../eval/qos/WP2_fifo_mutex.md) | 早期 QoS 内核 a630a571 与修复提交 25da1ad7 | 同协议 p99 951.99→64.02 ms；仅作独立公平性证据 |
-| 较早 Ext4 持久性与矩阵 | [J0–J2](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4](../eval/qos/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
+| RV64 真实 SMP 五轮矩阵 | [port-rv-g31/matrix_summary.md](../docs/evidence/results/port-rv-g31/matrix_summary.md) | [g31 原始日志](../docs/evidence/raw/process-port/g31-smp-boot-and-stress/) | `kernel-g1` SHA-256 `bf5e81f2…`，完整值见过程材料《验证版本与内核哈希》 |
+| 30 s 长跑 | [port-rv-g31-long/matrix_summary.md](../docs/evidence/results/port-rv-g31-long/matrix_summary.md) | 同上 `long/` | 3×A1+1×A0；短窗不能外推 |
+| LA64 pilot | [port-la64-g31/matrix_summary.md](../docs/evidence/results/port-la64-g31/matrix_summary.md) | 同上 `la64-final/` | `kernel-la` SHA-256 `976dd371…`；n<700 |
+| g31 强故障/压力/回归 | [G31 报告](../docs/evidence/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
+| 双核 Network ABI | [NET_SMP_CERTIFICATION.md](../docs/evidence/NET_SMP_CERTIFICATION.md) | [g33 原始日志](../docs/evidence/raw/process-port/g33-net-smp/) | 普通各 10/10、LOCKDEP各3/3；LA64无宿主回显 |
+| LA64 fs_latency / reclaim | [PROCESS_PORT_REPORT.md](../docs/evidence/PROCESS_PORT_REPORT.md) §g34 | [g34 原始日志](../docs/evidence/raw/process-port/g34-fs-la64/) | `-smp2`/`-smp4` QEMU，内核 `SMP=1` 构建 |
+| 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../docs/evidence/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../docs/evidence/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1 |
+| 早期 FIFO 前后对照 | [WP2_fifo_mutex.md](../docs/evidence/WP2_fifo_mutex.md) | 早期 QoS 内核 a630a571 与修复提交 25da1ad7 | 同协议 p99 951.99→64.02 ms；仅作独立公平性证据 |
+| 较早 Ext4 持久性与矩阵 | [J0–J2](../docs/evidence/J0_J1_J2_REPORT.md)、[J3–J4](../docs/evidence/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
 | 历史官方盘 | [官方盘实测](../docs/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |
 
 > 完整 SHA-256、提交号与证据目录见过程材料 [验证版本与内核哈希](验证版本与内核哈希.md)；设计报告只保留附录A（AI声明）。
@@ -98,7 +98,7 @@ cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types \
 make all SMP=1
 make kernel-la SMP=1
 
-# 代表性专项（脚本环境变量、期望镜像与日志入口见脚本头及 eval/qos/README.md）
+# 代表性专项（脚本环境变量、期望镜像与日志入口见脚本头及 docs/evidence/README.md）
 bash tools/oscomp/test_process_fork.sh
 bash tools/oscomp/test_vfs_abi.sh
 bash tools/oscomp/test_net_abi.sh --help
