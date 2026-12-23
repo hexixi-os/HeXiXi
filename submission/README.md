@@ -18,7 +18,7 @@
 
 主文档源文件为 [设计文档.tex](设计文档.tex)，使用 XeLaTeX + ctex 编译；生成的主文档为 19 页 A4，正文保持黑白学术技术报告体例，框架与机制图采用彩色矢量分区，并在关键设计处附实际源码节选。作品正式名为 **TwinTail OS**：**Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的低尾延迟优化，并以类感知分级和事务化持久性作为系统特色。封面采用报名信息中的学校、队伍名、成员和指导教师。正文中的图、表和代码清单均为矢量或原生排版，PDF 可检索。
 
-另提供 [可编辑 Word 版本](设计文档.docx)。正文、标题、表格、代码清单与参考文献均为原生 Word 对象，6 幅架构与实验图以高清图片嵌入；封面、目录、三节页码与页眉页脚均已排版。Word 版本采用宋体、微软雅黑、Times New Roman 与 Consolas，便于在 Windows Word 中继续编辑；当前 Word 兼容渲染为 21 页，分页与 PDF 可因排版引擎不同而不同。
+另提供 [可编辑 Word 版本](设计文档.docx)。正文、标题、表格、代码清单与参考文献均为原生 Word 对象，6 幅架构与实验图以高清图片嵌入；封面、目录、三节页码与页眉页脚均已排版。Word 版本采用宋体、微软雅黑、Times New Roman 与 Consolas，便于在 Windows Word 中继续编辑；当前 Word 兼容渲染为 19 页，与 PDF 总页数一致，目录页码按 Word 实际分页同步。
 
 字体按 Chronix 2025 设计文档的嵌入字体组合设置：中文正文与粗体为 **Noto Serif CJK SC Regular/Bold**，辅助无衬线字体为 **Noto Sans CJK SC Regular**，西文正文为 **Times New Roman**，代码为 **Consolas**，数学符号为 **NewCMMath**。三份 Noto 字体依 SIL OFL 1.1 放在 `submission/fonts/`（许可证同目录）；Times New Roman 与 Consolas 使用 Windows 已安装字体，不随仓库分发。在 `submission/` 目录下执行 `xelatex 设计文档.tex` 两次即可重建（Windows TeX Live 需具备上述系统字体）。
 
