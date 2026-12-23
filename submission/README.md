@@ -20,7 +20,7 @@
 | 4 | [独立 AI 辅助工具使用声明](../TwinTailOS-AI辅助工具使用声明.pdf) | AI 工具/模型、用途与产出、交互记录摘要、核验去向与责任（独立2页PDF） |
 | 5 | [验证版本与内核哈希](验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256与证据目录（设计报告不设此附录） |
 | 6 | [送审核对报告](../docs/review/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
-| 7 | [项目总总结](../docs/evidence/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
+| 7 | [项目总总结](../docs/evidence/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [文档索引](../docs/INDEX.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
 **答辩材料位于仓库根目录：** [TwinTail-OS-答辩.pptx](../TwinTail-OS-答辩.pptx)（23页可编辑）与 [TwinTail-OS-答辩.pdf](../TwinTail-OS-答辩.pdf)（预览）。
 
@@ -76,7 +76,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 | 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../docs/evidence/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../docs/evidence/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1 |
 | 早期 FIFO 前后对照 | [WP2_fifo_mutex.md](../docs/evidence/WP2_fifo_mutex.md) | 早期 QoS 内核 a630a571 与修复提交 25da1ad7 | 同协议 p99 951.99→64.02 ms；仅作独立公平性证据 |
 | 较早 Ext4 持久性与矩阵 | [J0–J2](../docs/evidence/J0_J1_J2_REPORT.md)、[J3–J4](../docs/evidence/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
-| 历史官方盘 | [官方盘实测](../docs/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |
+| 历史官方盘 | [官方盘实测](../docs/evidence/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |
 
 > 完整 SHA-256、提交号与证据目录见过程材料 [验证版本与内核哈希](验证版本与内核哈希.md)；设计报告不含版本哈希附录或AI声明；AI声明独立成PDF。
 > 旧 g29/g30 的 SMP=2 标签已撤回为 UP（单活核）；最终只看经核验的 g31 系列。

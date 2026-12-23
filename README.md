@@ -141,7 +141,7 @@ TwinTailOS/
 ├── third_party/virtio-drivers/     ---- 本地增强的VirtIO驱动（MIT）
 ├── tools/oscomp/                   ---- 镜像、官方盘、专项回归与性能测试脚本
 ├── docs/
-│   ├── BUILD.md、DEVELOPMENT.md、TEST_STATUS.md等 ---- 工程手册
+│   ├── BUILD.md、DEVELOPMENT.md、REFERENCES.md、oscomp-evaluation.md ---- 当前工程指南
 │   ├── evidence/                   ---- 实验报告、汇总结果、原始日志与实验脚本
 │   │   ├── G31_QOS_SMP_REPORT.md   ---- 最终真实SMP性能与耐久性报告
 │   │   ├── experiments/            ---- QoS、屏障、故障注入等可复现实验脚本

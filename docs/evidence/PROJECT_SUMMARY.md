@@ -8,7 +8,7 @@
 > 本文按时间线汇总从最初 rCore 教学内核适配、HeXiXi OS 工程化、跨层延迟分级研究，
 > 到 Ext4 事务 worker J0–J4、ProcessLifecycle Stage 3–18 移植及最终回归的全部工作。
 > 详细阶段报告：
-> - [`../../docs/HeXiXi-工作总结-20261209.md`](../../docs/HeXiXi-工作总结-20261209.md)
+> - 历史周工作总结与早期阶段文档：已从当前文档树精简，可从 Git 历史按文件名取回。
 > - [`evaluation_report.md`](evaluation_report.md)
 > - [`J0_J1_J2_REPORT.md`](J0_J1_J2_REPORT.md)
 > - [`J3_J4_REPORT.md`](J3_J4_REPORT.md)
