@@ -157,13 +157,15 @@
 \normalsize
 \setstretch{1.14}
 \setlength{\parskip}{0pt}
-TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。名称中 Twin 表示双架构设计，Tail 表示对延迟敏感 I/O 的低尾延迟优化。系统采用五层 Cargo Workspace，将契约/算法基座、架构与同步层、内核子系统、系统调用接口和装配入口解耦，以无大内核锁的 SMP 并发、按需内存与页缓存、VFS、VirtIO、双架构 HAL 支持系统运行。
+TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。它从 rCore-Tutorial-v3 教学内核出发，围绕低尾延迟 I/O、持久化文件系统和完整进程生命周期展开，代码按五层 Cargo Workspace 将纯契约与算法、架构与同步、内核子系统、系统调用接口和装配入口解耦。
 
-\textbf{并发与资源管理。}内核以 \code{IrqSpinLock}、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable} 为并发基座，通过 \code{PostSwitch} 延迟回收避免跨核内核栈竞态；\code{ProcessMemory} 以 VMA、驻留页和页表分离组织地址空间，支持按需 ELF、CoW、文件/匿名映射和按叶页表回收。文件系统提供五层 VFS、页缓存、可写 EXT4、Overlay、tmpfs 与 EasyFS，设备侧统一 VirtIO 与中断处理。
+\textbf{总体架构与基础支撑。}Linux 系统调用层统一分发进程、内存、文件、信号、设备与网络请求，系统主要模块与基座的组成和职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
 
-\textbf{I/O 延迟分级与 Ext4 事务重构。}针对 Critical \code{fsync} 受后台写回干扰的问题，设计线程级 \code{IoClass}、最近写者决定脏页归属的记账、三档配额与回写，以及逐层消融与等待分解。围绕锁公平性，将 \code{SleepMutex} 改为 FIFO ticket 交接，使等待者按到达顺序进入临界区。以单一事务 worker 重构 Ext4 写回路径，将块 I/O 移出全局写锁，以按 inode 的顺序约束和有序异步 FLUSH 保障持久性顺序，并以异步 dirty throttle、批写和连续分配减少同步占用。TwinTail OS 上，跨层分级降低了 Critical \code{fsync} 的尾延迟，但后台写吞吐明显下降，属于有条件的权衡而非全面加速。
+\textbf{低尾延迟 I/O 与 FIFO 锁公平性。}针对 Critical \code{fsync} 受后台写回干扰的问题，系统将线程调度属性映射为 \code{IoClass}，与最近写者脏页归属、三档配额和按类回写、等待分解及逐层消融结合。\code{SleepMutex} 的交接改为 FIFO ticket，使等待者按到达顺序进入临界区。RV64 的 5 轮交错消融中，A1 的 Critical \code{fsync} p50 比 A0（全关）与 A4（仅关闭脏页与回写层）分别低约 7.7\% 与 6.2\%，p99 分别低约 25.8\% 与 28.7\%；但 A1 的后台吞吐为 4.61 MiB/s，比 A0 与 A4 的 13.84 与 13.83 MiB/s 低约 66.7\%。尾延迟改善与吞吐代价并存，结论是有条件的权衡。
 
-\textbf{进程语义与系统验证。}将进程生命周期设计集成到 \code{ProcessMemory}，支持 caller-context fork、共享地址空间、vfork、exec 可逆准备与阻塞 sibling 正常退休、按需镜像栈、SIGCHLD auto-reap、单一凭据来源、进程诊断和 LA64 trap slot，并通过双架构进程与内存专项及代表性跨子系统回归。TwinTail OS 完成 RV64 正式矩阵与 LA64 探索性复跑。强故障注入以及真机、物理掉电不在本文结论范围。
+\textbf{Ext4 事务 worker 与持久性重构。}针对 \code{fsync} 返回后仍可能丢失数据的故障，以单一事务执行者统一 Ext4 变更、页缓存回写与设备同步，并依次引入统一事务队列、锁外块 I/O、按 inode 的同步屏障与有序异步 FLUSH、异步脏页限流、批量写与连续分配，重构写回和持久化路径。
+
+\textbf{进程生命周期移植与验证边界。}在 \code{ProcessMemory} 上重建进程生命周期，覆盖 caller-context fork、共享地址空间、vfork、exec 收敛、按需镜像栈、SIGCHLD 自动回收、单一凭据来源与 LA64 trap slot，并经双架构进程、内存专项和代表性跨子系统回归验证。RV64 结果来自三组各 5 轮交错测量；LA64 每组 3 轮 pilot 的方向一致，但样本量不足 1000，不作正式等效结论。本文未在 TwinTail OS 上开展强故障注入，也未做真机或物理掉电测试。
 
 \noindent\textbf{关键词}\quad 宏内核；RISC-V64；LoongArch64；I/O 延迟分级；Ext4；事务处理；进程管理；操作系统设计
 \endgroup
