@@ -1,0 +1,10 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 1.70s
+sched-policy attr ok
+sched-policy nice share ok (nice0=247419401 nice10=22147590)
+sched-policy batch ok
+sched-policy idle share ok (normal=273844053 idle=0)
+sched-policy rt ok
+sched-policy rr ok
+sched-policy-ok
+sched-policy-ok (riscv64) /home/rc/wt/qos-eval/port/process-lockfix/rv-sched-policy-final.log

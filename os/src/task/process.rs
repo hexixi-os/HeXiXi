@@ -862,16 +862,33 @@ impl ProcessControlBlock {
         let mut child_inner = child.inner_exclusive_access();
         child_inner.tasks.push(Some(Arc::clone(&task)));
         drop(child_inner);
+        // Lock order: ProcessMemory (level 3) before TaskInner (level 6).
+        // assign_shared_trap_slot must not acquire the process memory lock
+        // while the task inner lock is already held.
+        #[cfg(not(target_arch = "riscv64"))]
+        let mut shared_memory = if share_mm {
+            Some(child.memory_exclusive_access())
+        } else {
+            None
+        };
         let mut task_inner = task.inner_exclusive_access();
         task_inner.signal_mask = signal_mask;
         task_inner.alt_stack = if share_mm { Default::default() } else { alt_stack };
         if share_mm {
             #[cfg(not(target_arch = "riscv64"))]
             {
+                let memory = shared_memory.as_mut().expect("shared_mm memory lock missing");
                 if let Some(res) = task_inner.res.as_mut() {
-                    assert!(res.assign_shared_trap_slot(), "out of shared trap contexts");
+                    assert!(
+                        res.assign_shared_trap_slot(&mut memory.space),
+                        "out of shared trap contexts"
+                    );
                 }
-                let ppn = task_inner.res.as_ref().unwrap().trap_cx_ppn();
+                let ppn = task_inner
+                    .res
+                    .as_ref()
+                    .unwrap()
+                    .trap_cx_ppn_in(&mut memory.space);
                 task_inner.trap_cx_ppn = ppn;
             }
             if let Some(res) = task_inner.res.as_mut() {
@@ -894,6 +911,8 @@ impl ProcessControlBlock {
         }
         trap_cx.set_return_value(0);
         drop(task_inner);
+        #[cfg(not(target_arch = "riscv64"))]
+        drop(shared_memory);
         let _ = crate::task::group_join(&task, parent_group);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         let caller = super::current_task().unwrap();

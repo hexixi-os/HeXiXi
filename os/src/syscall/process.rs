@@ -1118,7 +1118,10 @@ fn set_sched(
         (creds.euid, creds.caps[0][0] & (1 << 23) != 0)
     };
     let process = target.process.upgrade().ok_or(Errno::ESRCH)?;
-    let creds = ();
+    let (leader_uid, leader_euid) = {
+        let inner = process.inner_exclusive_access();
+        (inner.leader_cred.uid, inner.leader_cred.euid)
+    };
     let mut thread = target.inner_exclusive_access();
     if thread.exit_code.is_some() {
         return Err(Errno::ESRCH);
@@ -1182,7 +1185,7 @@ fn set_sched(
             next.runtime = next.runtime.clamp(FAIR_SLICE_MIN_NS, FAIR_SLICE_MAX_NS);
         }
     }
-    if !privileged && (euid != process.inner_exclusive_access().leader_cred.uid && euid != process.inner_exclusive_access().leader_cred.euid
+    if !privileged && (euid != leader_uid && euid != leader_euid
         || next.policy == 6 || maximum != 0 && (next.policy != old.policy || next.priority > old.priority)
         || next.nice < old.nice || old.flags & SCHED_RESET_ON_FORK & !next.flags != 0)
     {
@@ -1905,8 +1908,6 @@ pub fn sys_prctl(option: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usi
             if arg2 > 40 {
                 return Err(Errno::EINVAL);
             }
-            let proc = current_process();
-            let mut inner = proc.inner_exclusive_access();
             let word = arg2 / 32;
             let mask = 1 << (arg2 % 32);
             if option == 23 {
