@@ -862,12 +862,13 @@ impl ProcessControlBlock {
         let mut child_inner = child.inner_exclusive_access();
         child_inner.tasks.push(Some(Arc::clone(&task)));
         drop(child_inner);
-        // Lock order: ProcessMemory (level 3) before TaskInner (level 6).
-        // assign_shared_trap_slot must not acquire the process memory lock
-        // while the task inner lock is already held.
+        // Lock order: prepare the shared trap context while holding only the
+        // ProcessMemory lock (level 3), then release it before acquiring
+        // TaskInner (level 6).  Do not keep the address-space lock across the
+        // rest of fork setup.
         #[cfg(not(target_arch = "riscv64"))]
-        let mut shared_memory = if share_mm {
-            Some(child.memory_exclusive_access())
+        let prepared_shared_trap = if share_mm {
+            TaskUserRes::prepare_shared_trap_slot(&child)
         } else {
             None
         };
@@ -877,18 +878,10 @@ impl ProcessControlBlock {
         if share_mm {
             #[cfg(not(target_arch = "riscv64"))]
             {
-                let memory = shared_memory.as_mut().expect("shared_mm memory lock missing");
-                if let Some(res) = task_inner.res.as_mut() {
-                    assert!(
-                        res.assign_shared_trap_slot(&mut memory.space),
-                        "out of shared trap contexts"
-                    );
-                }
-                let ppn = task_inner
-                    .res
-                    .as_ref()
-                    .unwrap()
-                    .trap_cx_ppn_in(&mut memory.space);
+                let (slot, ppn) =
+                    prepared_shared_trap.expect("out of shared trap contexts");
+                let res = task_inner.res.as_mut().expect("fork child missing task resources");
+                res.install_shared_trap_slot(slot);
                 task_inner.trap_cx_ppn = ppn;
             }
             if let Some(res) = task_inner.res.as_mut() {
@@ -911,8 +904,6 @@ impl ProcessControlBlock {
         }
         trap_cx.set_return_value(0);
         drop(task_inner);
-        #[cfg(not(target_arch = "riscv64"))]
-        drop(shared_memory);
         let _ = crate::task::group_join(&task, parent_group);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         let caller = super::current_task().unwrap();

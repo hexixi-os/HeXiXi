@@ -1,0 +1,239 @@
+cd user && RUSTC_BOOTSTRAP=user_lib cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --bin oscomp_runner -- -C opt-level=s -C strip=symbols
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+cd os && RUSTC_BOOTSTRAP=1 cargo +1.98.1 rustc --locked --release --target loongarch64-unknown-none-softfloat --features "oscomp_runner  smp  lockdep" -- -C strip=symbols
+warning: unused config key `unstable.sparse-registry` in `/home/rc/.cargo/config.toml`
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> third_party/virtio-drivers/src/transport/pci/bus.rs:241:25
+    |
+241 |     pub fn capabilities(&self, device_function: DeviceFunction) -> CapabilityIterator {
+    |                         ^^^^^ the lifetime is elided here          ^^^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+241 |     pub fn capabilities(&self, device_function: DeviceFunction) -> CapabilityIterator<'_> {
+    |                                                                                      ++++
+
+warning: `virtio-drivers` (lib) generated 1 warning (run `cargo fix --lib -p virtio-drivers` to apply 1 suggestion)
+   Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
+warning: unused import: `self`
+  --> os/src/fs/ext4/txn.rs:13:32
+   |
+13 | use super::super::page_cache::{self, CacheTxnOps, InodePageCache};
+   |                                ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `inner`
+   --> os/src/fs/overlay.rs:100:17
+    |
+100 |             let inner = p.inner_exclusive_access();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `inner`
+   --> os/src/fs/procfs.rs:175:9
+    |
+175 |     let inner = process.inner_exclusive_access();
+    |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+  --> os/src/fs/symlink.rs:37:21
+   |
+37 |                 let inner = p.inner_exclusive_access();
+   |                     ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+   --> os/src/fs/mod.rs:145:17
+    |
+145 |             let inner = process.inner_exclusive_access();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+  --> os/src/net/unix.rs:83:13
+   |
+83 |         let inner = process.inner_exclusive_access();
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+   --> os/src/syscall/fs.rs:527:9
+    |
+527 |     let inner = process.inner_exclusive_access();
+    |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+   --> os/src/syscall/fs.rs:952:13
+    |
+952 |         let inner = process.inner_exclusive_access();
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+    --> os/src/syscall/fs.rs:1731:9
+     |
+1731 |     let inner = p.inner_exclusive_access();
+     |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `inner`
+    --> os/src/syscall/fs.rs:1863:13
+     |
+1863 |         let inner = proc.inner_exclusive_access();
+     |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: unused variable: `process`
+  --> os/src/syscall/process.rs:32:9
+   |
+32 |     let process = current_process();
+   |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_process`
+
+warning: unused variable: `caller`
+    --> os/src/syscall/process.rs:1115:9
+     |
+1115 |     let caller = current_process();
+     |         ^^^^^^ help: if this is intentional, prefix it with an underscore: `_caller`
+
+warning: unused variable: `inner`
+  --> os/src/syscall/sysvipc.rs:91:13
+   |
+91 |         let inner = process.inner_exclusive_access();
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_inner`
+
+warning: method `completion_count` is never used
+   --> os/src/fs/ext4/txn.rs:102:19
+    |
+ 62 | impl JobResult {
+    | -------------- method in this implementation
+...
+102 |     pub(crate) fn completion_count(&self) -> u32 {
+    |                   ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `order`, `class`, and `result` are never used
+   --> os/src/fs/ext4/txn.rs:287:19
+    |
+286 | impl Ext4Job {
+    | ------------ methods in this implementation
+287 |     pub(crate) fn order(&self) -> u64 {
+    |                   ^^^^^
+...
+291 |     pub(crate) fn class(&self) -> IoClass {
+    |                   ^^^^^
+...
+295 |     pub(crate) fn result(&self) -> Arc<JobResult> {
+    |                   ^^^^^^
+
+warning: method `capacity` is never used
+   --> os/src/fs/ext4/txn.rs:357:19
+    |
+329 | impl TxnQueue {
+    | ------------- method in this implementation
+...
+357 |     pub(crate) fn capacity(&self) -> usize {
+    |                   ^^^^^^^^
+
+warning: function `submitted_count` is never used
+    --> os/src/fs/ext4/txn.rs:1198:15
+     |
+1198 | pub(crate) fn submitted_count() -> u64 {
+     |               ^^^^^^^^^^^^^^^
+
+warning: function `completed_count` is never used
+    --> os/src/fs/ext4/txn.rs:1202:15
+     |
+1202 | pub(crate) fn completed_count() -> u64 {
+     |               ^^^^^^^^^^^^^^^
+
+warning: function `duplicate_completion_count` is never used
+    --> os/src/fs/ext4/txn.rs:1206:15
+     |
+1206 | pub(crate) fn duplicate_completion_count() -> usize {
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `park_until_termination` is never used
+  --> os/src/sync/mod.rs:60:15
+   |
+60 | pub(crate) fn park_until_termination(token: WaitToken) -> SysResult<()> {
+   |               ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `read_cap_header` is never used
+    --> os/src/syscall/process.rs:1686:4
+     |
+1686 | fn read_cap_header(token: usize, hdrp: *mut u32, probe_null_datap: bool) -> SysResult<Option<(usize, i32)>> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: associated items `exec_draft` and `uninstalled` are never used
+  --> os/src/task/files.rs:38:8
+   |
+26 | impl FileBinding {
+   | ---------------- associated items in this implementation
+...
+38 |     fn exec_draft(table: Table) -> Arc<Self> {
+   |        ^^^^^^^^^^
+...
+46 |     fn uninstalled(&mut self) -> &mut Table {
+   |        ^^^^^^^^^^^
+
+warning: method `exec_capacity` is never used
+   --> os/src/task/files.rs:258:8
+    |
+104 | impl Table {
+    | ---------- method in this implementation
+...
+258 |     fn exec_capacity(&self, shared: bool) -> ExecFdCapacity {
+    |        ^^^^^^^^^^^^^
+
+warning: struct `ExecFdCapacity` is never constructed
+   --> os/src/task/files.rs:268:19
+    |
+268 | pub(super) struct ExecFdCapacity {
+    |                   ^^^^^^^^^^^^^^
+
+warning: struct `ExecFiles` is never constructed
+   --> os/src/task/files.rs:275:19
+    |
+275 | pub(super) struct ExecFiles {
+    |                   ^^^^^^^^^
+
+warning: associated items `prepare`, `draft_table`, `reserve`, `finish`, and `into_closed` are never used
+   --> os/src/task/files.rs:281:19
+    |
+280 | impl ExecFiles {
+    | -------------- associated items in this implementation
+281 |     pub(super) fn prepare(files: &Files, shared: bool) -> SysResult<Self> {
+    |                   ^^^^^^^
+...
+295 |     fn draft_table(&mut self) -> &mut Table {
+    |        ^^^^^^^^^^^
+...
+302 |     pub(super) fn reserve(&mut self, capacity: ExecFdCapacity) -> SysResult<()> {
+    |                   ^^^^^^^
+...
+312 |     pub(super) fn finish(
+    |                   ^^^^^^
+...
+345 |     pub(super) fn into_closed(self) -> Vec<Description> {
+    |                   ^^^^^^^^^^^
+
+warning: function `reserve_empty` is never used
+   --> os/src/task/files.rs:350:4
+    |
+350 | fn reserve_empty<T>(buffer: &mut Vec<T>, capacity: usize) -> SysResult<()> {
+    |    ^^^^^^^^^^^^^
+
+warning: direct cast of function item into an integer
+  --> os/src/task/task.rs:71:64
+   |
+71 |             TaskContext::goto_kernel(super::finish_exec_retire as usize, top);
+   |                                                                ^^^^^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+71 |             TaskContext::goto_kernel(super::finish_exec_retire as *const () as usize, top);
+   |                                                                ++++++++++++
+
+warning: `os` (bin "os") generated 28 warnings (run `cargo fix --bin "os" -p os` to apply 14 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 18s
+cp target/loongarch64-unknown-none-softfloat/release/os "/home/rc/wt/qos-eval/port/kernel-la-lockdep"

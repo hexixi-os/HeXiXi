@@ -318,17 +318,39 @@ impl TaskUserRes {
         memory.prepare_image_stack(ustack_bottom, required)
     }
 
+    /// Reserve and map a shared trap-context slot while holding only the
+    /// process address-space lock.  The caller installs the returned slot
+    /// into the task under the TaskInner lock, avoiding holding both locks
+    /// across the rest of fork setup.
     #[cfg(not(target_arch = "riscv64"))]
-    pub(super) fn assign_shared_trap_slot(&mut self, memory: &mut MemorySet) -> bool {
+    pub(super) fn prepare_shared_trap_slot(
+        process: &Arc<ProcessControlBlock>,
+    ) -> Option<(usize, PhysPageNum)> {
+        let mut memory = process.memory_exclusive_access();
         let slot = alloc_shared_trap_slot();
         let va = trap_cx_bottom_from_tid(slot);
-        if !memory.try_insert_framed_area(va.into(), (va + PAGE_SIZE).into(), MapPermission::R | MapPermission::W) {
-            return false;
+        if !memory.space.try_insert_framed_area(
+            VirtAddr::from(va),
+            VirtAddr::from(va + PAGE_SIZE),
+            MapPermission::R | MapPermission::W,
+        ) {
+            free_shared_trap_slot(slot);
+            return None;
         }
+        let trap_cx_bottom_va = VirtAddr::from(va);
+        let Some(ppn) = memory.space.translate(trap_cx_bottom_va.into()) else {
+            free_shared_trap_slot(slot);
+            return None;
+        };
+        drop(memory);
+        Some((slot, ppn))
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub(super) fn install_shared_trap_slot(&mut self, slot: usize) {
         self.trap_slot = slot;
         self.owns_trap = true;
         self.shared_trap_slot = true;
-        true
     }
 
     #[cfg(not(target_arch = "riscv64"))]

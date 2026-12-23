@@ -34,3 +34,22 @@ follow-on recursive address-space lock exposed by rerunning LoongArch lockdep.
 
 This does not claim `process_fork_abi` now passes; it only removes the cited
 locking faults and the newly exposed recursive memory lock.
+
+## Follow-up: narrowed ProcessMemory lock scope (g35)
+
+The first version of the shared trap-slot fix held the child ProcessMemory
+lock across the later TaskInner/fork setup.  This was narrowed as follows:
+
+- Added TaskUserRes::prepare_shared_trap_slot(&Arc<ProcessControlBlock>):
+  it holds ProcessMemory only for slot allocation, framed-page mapping and PPN
+  translation, then drops it.
+- Added TaskUserRes::install_shared_trap_slot(slot): the caller later takes
+  TaskInner and only writes the returned slot/PPN.
+
+So ProcessMemory and TaskInner are no longer held together at all on this path.
+LA64 SMP=1 LOCKDEP=1 	est_process_fork.sh was rerun against this change:
+it still prohibits any lockdep order-inversion/recursive report (none found),
+but still ends in the pre-existing non-lock QEMU timeout at the exec phase
+(last marker in this run: exec-prepare-rollback-abi-ok).  Thus the narrowed
+scope is a lock-hygiene improvement but does not fix the remaining exec hang.
+Evidence: eval/qos/raw/process-port/g35-traplock-narrow/.
