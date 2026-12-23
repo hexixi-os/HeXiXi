@@ -48,8 +48,8 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 
 | 回归项 | 命令 |
 |---|---|
-| 基座与 EasyFS 宿主单元测试（57 项） | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
-| `hx-sync` Lockdep 宿主单元测试（22 项） | `cargo test -p hx-sync --features lockdep` |
+| 基座与 EasyFS 宿主单元测试 | `cargo test -p hx-sched -p hx-abi -p hx-sync -p hx-mm-types -p hx-arch -p hx-driver-core -p hx-vfs-core -p easy-fs` |
+| `hx-sync` Lockdep 宿主单元测试 | `cargo test -p hx-sync --features lockdep` |
 | EXT4 区间读取、可写持久化与页缓存（宿主） | `bash tools/oscomp/test_ext4.sh [sdcard-rv.img]` |
 | 双架构 2/4/8 核并发压测 | `bash tools/oscomp/test_smp_scale.sh all "$HOME/oscomp-work/smp-scale"` |
 | 核亲和性与 `/proc/schedstat`（双架构） | `bash tools/oscomp/test_sched_affinity.sh` |
@@ -58,14 +58,17 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 | VFS、挂载、设备与共享 `futex`（双架构） | `bash tools/oscomp/test_vfs_abi.sh <riscv64\|loongarch64> /tmp/hexixi-vfs.log` |
 | IPv4 TCP/UDP、epoll 与 VirtIO 网络（双架构） | `bash tools/oscomp/test_net_abi.sh [--virtio] <riscv64\|loongarch64\|all>` |
 | EasyFS 持久化数据盘（双架构） | `bash tools/oscomp/test_persistent_fs.sh <riscv64\|loongarch64\|all> /tmp/hexixi-persist` |
-| basic ABI / 按需 ELF / Overlay | `bash tools/oscomp/test_{basic_abi,elf_demand,overlay_fs}.sh` |
+| basic ABI | `bash tools/oscomp/test_basic_abi.sh` |
+| 按需 ELF | `bash tools/oscomp/test_elf_demand.sh` |
+| Overlay | `bash tools/oscomp/test_overlay_fs.sh` |
 | 双架构 mmap / VMA | `ARCH=loongarch64 bash tools/oscomp/test_mmap_vma.sh [log]` |
 | 双架构 fork CoW / OOM 回滚 | `ARCH=loongarch64 FORK_BENCH_ONLY=0 bash tools/oscomp/test_fork_cow.sh [log]` |
 | 页缓存策略对照 | `bash tools/oscomp/test_page_cache_policy.sh <scenario> <log>` |
 | RISC-V64 双核 SMP | `make all SMP=1 && KERNEL="$PWD/kernel-rv" bash tools/oscomp/test_smp.sh /tmp/hexixi-smp.log` |
 | Pipe 等待队列 | `tools/oscomp/test_pipe_wait.sh`（默认 RV64 双核，单核用 `QEMU_SMP=1`，LoongArch64 用 `ARCH=loongarch64`） |
 | LoongArch64 启动与 `clone` | `make kernel-la && bash tools/oscomp/test_loongarch_boot.sh /tmp/hexixi-la.log` |
-| 动态 ELF / pthread（需先准备 fixture） | `bash tools/oscomp/test_{elf_dynamic,pthread_abi}.sh <fixture-root> <log>` |
+| 动态 ELF（需先准备 fixture） | `bash tools/oscomp/test_elf_dynamic.sh <fixture-root> <log>` |
+| pthread ABI（需先准备 fixture） | `bash tools/oscomp/test_pthread_abi.sh <fixture-root> <log>` |
 
 ### 双架构 mmap 与 fork 回归
 
