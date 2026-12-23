@@ -449,6 +449,12 @@ pub(crate) fn poll_from_irq() {
 }
 \end{lstlisting}
 
+\subsection{架构与契约基座}
+
+\paragraph{双架构硬件抽象。}架构基座以统一 HAL 接口隔离 RV64 与 LA64 的目标相关代码。启动入口、特权级切换、陷入保存与恢复、页表编码、TLB 失效、PerCpu、时钟、中断控制器和用户信号帧分别由架构接口封装，包括 \code{ArchCpu}、\code{ArchMmu} 与 \code{ArchSignalFrame}。RV64 的 OpenSBI、PLIC 与 LA64 的 IOCSR Mailbox、EIOINTC 在各自后端实现同一套接口，任务调度、内存管理和文件系统主体无需复制两套架构实现。新增架构只需提供这些接口，即可复用上层内核。
+
+\paragraph{同步与可复用契约。}同步基座提供中断安全自旋锁、可睡眠互斥锁、等待队列、可轮询事件接口和 PerCpu 数据，承载系统调用睡眠唤醒、接口等待与页缓存回写。纯契约与算法基座另行定义 Linux ABI 错误码与返回约定、地址与页表类型、块字符网络设备与中断契约、VFS 与页缓存视图，以及可宿主测试的运行队列和调度策略。契约层不依赖裸机，同步、调度与文件系统接口可在宿主验证，内核主体只依赖抽象接口，从而降低架构差异和模块耦合。
+
 \section{关键机制设计与实现}
 
 \subsection{跨层 I/O 延迟分级与 FIFO 锁公平性}
