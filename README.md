@@ -133,7 +133,8 @@ TwinTailOS/
 │       ├── lib.rs / console.rs / syscall.rs / error.rs
 │       ├── linker.ld / lang_items.rs
 │       └── bin/                    ---- 专项回归、QoS负载、oscomp_runner等
-├── easy-fs/、easy-fs-fuse/         ---- 教学EasyFS库与镜像打包工具
+├── easy-fs/                        ---- EasyFS 持久化文件系统库（内核运行时依赖）
+├── easy-fs-fuse/                   ---- EasyFS 镜像打包与测试工具（不编入内核）
 ├── third_party/virtio-drivers/     ---- 本地增强的VirtIO驱动（MIT）
 ├── tools/oscomp/                   ---- 镜像、官方盘、专项回归与性能测试脚本
 ├── docs/
