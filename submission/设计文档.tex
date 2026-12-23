@@ -171,25 +171,25 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 \vspace{0.8em}
 \begin{table}[H]
 \centering
-\caption{系统主要模块完成情况}
+\caption{系统主要模块组成与职责}
 \small
 \begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.0cm}|Y|}
 \hline
-模块 & 主要实现 \\
+模块 & 主要实现与职责 \\
 \hline
-架构与并发 & RV64/LA64 HAL、SMP 调度与亲和性、八级锁序/Lockdep、\code{PostSwitch}、等待/唤醒与 I/O 多路复用 \\
+系统调用与入口 & Linux ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
 \hline
-任务与进程 & 线程/进程控制块、clone/clone3、信号与 futex、caller-context fork、共享地址空间、vfork、exec、auto-reap、凭据 \\
+进程管理 & 任务与线程控制块、SMP 调度与亲和性、进程生命周期与凭据、Futex 与 IPC \\
 \hline
-内存管理 & 物理页分配、内核堆、按需 ELF、CoW、VMA 文件/匿名映射、\code{mremap}/\code{madvise}、定向 TLB shootdown、页表回收 \\
+内存管理 & VMA 与共享内存、按需 ELF、CoW、页表与 TLB、伙伴分配、SLUB、页表回收 \\
 \hline
-文件系统 & 五层 VFS、EXT4 可写与事务 worker、EXT4 只读+Overlay、tmpfs、EasyFS 持久化、页缓存/脏页回写与 fsync \\
+文件系统 & 五层 VFS、页缓存与脏页归属、按类回写、可写 Ext4 与事务 worker、Overlay、tmpfs、procfs、EasyFS \\
 \hline
-设备与网络 & VirtIO 块设备/异步 FLUSH、网卡与 smoltcp、Unix 域套接字、PLIC/EIOINTC、字符/块设备抽象 \\
+信号机制 & 双层待决与屏蔽、跨架构 \code{rt_sigframe}、可中断等待、自动重启、SIGCHLD 自动回收 \\
 \hline
-服务质量与观测 & 线程级 \code{IoClass}、最近写者脏页归属、配额、消融开关、I/O 分类观测、文件系统延迟观测、等待分解与机制计数 \\
+设备驱动和网络模块 & VirtIO Block 与 Net、异步 FLUSH 与批写、PCI 与串口、PLIC 与 EIOINTC、smoltcp、Unix 域套接字、poll、ppoll、epoll \\
 \hline
-验证与工具 & 内嵌评测运行器、宿主 crate 测试、官方盘与专项脚本、QEMU 压力矩阵、易失写缓存故障注入、证据自动汇总 \\
+架构与契约基座 & RV64 与 LA64 HAL、同步原语与 PerCpu、ABI 与 VFS 契约、驱动接口、调度算法 \\
 \hline
 \end{tabularx}
 \end{table}
