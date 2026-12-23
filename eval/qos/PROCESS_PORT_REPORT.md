@@ -168,3 +168,10 @@ batched full-page EOF publication bug found by the new host probe.
 - Results: `eval/qos/results/port-rv-g31/`, `eval/qos/results/port-rv-g31-long/`.
   Raw evidence: `eval/qos/raw/process-port/g31-smp-boot-and-stress/`.
   Details: `eval/qos/G31_QOS_SMP_REPORT.md`.
+- **LA64 true-SMP pilot (g31):** rebuilt with `make kernel-la SMP=1`, QEMU
+  `-smp 2`, 3 rounds x A0/A4/A1 = 9/9 rc=0 with both harts online.
+  A1 p50/p99 = 5055.1/9890.7 us, Normal p50 8671.9 us, 13.12 MiB/s;
+  A0 6666.6/13857.2 us at 14.57 MiB/s; A4 7216.3/14421.8 us at 14.56.
+  A1 p50 -24.2%/-30.0%, p99 -28.6%/-31.4% vs A0/A4, throughput -10.0%/-9.9%.
+  Raw: `eval/qos/raw/process-port/g31-smp-boot-and-stress/la64-final/`;
+  parsed: `eval/qos/results/port-la64-g31/`. Still a 3-round n<700 pilot.

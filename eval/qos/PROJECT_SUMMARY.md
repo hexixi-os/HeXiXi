@@ -393,8 +393,14 @@ g31 改动：页缓存 `DirtyEntry` 增加 512 B 扇区位图，Critical inline 
 - 回归：host ext4_probe、VFS ABI、fs_latency、page_cache_reclaim 全通过。
   结果 `eval/qos/results/port-rv-g31/`、`eval/qos/results/port-rv-g31-long/`，
   原始 `eval/qos/raw/process-port/g31-smp-boot-and-stress/`，详情
-  `eval/qos/G31_QOS_SMP_REPORT.md`。LA64 只重新用 SMP=1 构建通过，未重跑
-  LA 性能矩阵。
+  `eval/qos/G31_QOS_SMP_REPORT.md`。LA64 也用 `SMP=1` 重新构建并在真 SMP
+  QEMU 上完成 3 轮 pilot（9/9 rc=0，双 hart online）：A1 Critical
+  p50/p99=5055.1/9890.7 µs、Normal p50 8671.9 µs、吞吐 13.12 MiB/s；
+  A0 6666.6/13857.2 µs@14.57、A4 7216.3/14421.8 µs@14.56；A1 p50 低
+  24.2%/30.0%、p99 低 28.6%/31.4%、吞吐约低 10%。结果在
+  `eval/qos/results/port-la64-g31/` 与
+  `eval/qos/raw/process-port/g31-smp-boot-and-stress/la64-final/`；
+  仍为 3 轮 n<700 pilot，不作正式等效/旧错误口径绝对比较。
 ---
 
 ## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植

@@ -68,7 +68,9 @@ g31 用 `make all SMP=1` 重新构建，并在 QEMU `-smp 2` 上重跑全部正�
      0 error、verify=1（r1/r2/r3 日志在 `stress/`）。
 5. **构建脚本纠正**：RV/LA 本地构建均使用 `make all SMP=1`（RV）/
    `make kernel-la SMP=1`（LA）；QEMU 的 `-smp 2` 由运行脚本单独传入。
-   本轮 LA64 也重新用 SMP=1 构建通过（未重跑 LA 性能矩阵）。
+   本轮 LA64 也用 SMP=1 重新构建通过，并在 QEMU `-smp 2` 上重跑 3 轮 ×
+   A0/A4/A1 共 9 个 QEMU（全部 rc=0，日志均有 `[smp] hart 0/1 online`），
+   结果见第 6.1 节。
 
 ## 3. 正式 RV64 true-SMP 5 轮交错矩阵（最终）
 
@@ -174,6 +176,26 @@ fdatasync 落入 backing file），8 s 后 QEMU SIGKILL，丢弃未提交缓存�
 
 日志在 `eval/qos/raw/process-port/g31-smp-boot-and-stress/regress/`。
 
+## 6.1 LA64 true-SMP 3 轮 pilot（g31，修正构建后）
+
+- 内核：`eval/qos/raw/process-port/g31-smp-boot-and-stress/kernel-la64.sha256`；
+- 原始/运行日志：`eval/qos/raw/process-port/g31-smp-boot-and-stress/la64-final/`；
+- 解析：`eval/qos/results/port-la64-g31/`；
+- QEMU `-smp 2`、LA64 内核以 `make kernel-la SMP=1` 构建；9/9 rc=0，日志均见
+  `[smp] hart 0 online (boot)` / `[smp] hart 1 online`。
+
+| 组 | n | Critical p50 µs [95% CI] | p90 µs | p99 µs [95% CI] | max µs | Normal p50 / p99 µs | 后台吞吐 MiB/s | 最长间隔 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 650 | 6666.6 [6517.5, 6830.8] | 9247.0 | 13857.2 [12344.6, 14707.0] | 15198.7 | 6725.6 / 14133.1 | 14.57 | 107.3 |
+| A4 | 657 | 7216.3 [7093.5, 7394.1] | 9945.8 | 14421.8 [13152.4, 18375.5] | 20291.9 | 6929.3 / 13676.9 | 14.56 | 103.2 |
+| **A1** | **667** | **5055.1 [4949.6, 5171.0]** | **6886.0** | **9890.7 [8685.1, 10534.5]** | **12449.9** | **8671.9 / 15647.4** | **13.12** | **48.7** |
+
+A1 相对同轮 A0/A4：Critical p50 低约 24.2%/30.0%，p99 低约 28.6%/31.4%，
+吞吐约低 10.0%/9.9%；LA64 p99 现在确实优于同轮 A0/A4（此前旧构建的 A1 p99
+与 A0 持平是单活核旧结果，不再引用）。但 LA64 仍只有 3 轮、每组 n<700，
+p99 的 CI 较宽，且没有 p999；只作跨架构 pilot，不作为与 RV64 5 轮正式矩阵
+同等强度的结论，也不与旧错误口径做绝对跨版本比较。
+
 ## 7. 结论与边界
 
 - g31 达成了 Critical p50≈5 ms、p99≈7.4 ms、吞吐≥12 MiB/s（5 s 正式矩阵），
@@ -183,5 +205,5 @@ fdatasync 落入 backing file），8 s 后 QEMU SIGKILL，丢弃未提交缓存�
   SMP RV64 正式矩阵。启动挂起根因是 `SMP` 构建标志误用，不是新数据路径。
 - 长跑暴露 A1 稳态后台吞吐约 6.6 MiB/s（低于 5 s 窗口），且存在长跑 p99
   离群；生产化前需继续解决后台预算/稳态吞吐权衡。
-- 未做真实硬件、真机掉电或物理故障注入；LA64 只重新构建通过，未在本轮
-  重跑 LA 性能矩阵。
+- 未做真实硬件、真机掉电或物理故障注入；LA64 本轮只完成构建和 3 轮
+  true-SMP pilot（9/9 rc=0），样本量不足以作正式等效结论。
