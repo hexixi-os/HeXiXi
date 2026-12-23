@@ -26,7 +26,7 @@
 
 TwinTail OS（代码仓沿用 HeXiXi OS）是以 rCore-Tutorial-v3 为教学起点、用 Rust 实现的双架构宏内核。系统形成了五层 Cargo Workspace、无大内核锁的并发架构、进程/内存/文件/网络/设备等核心模块，并把性能分析、机制设计、故障注入与可复现验证贯穿到开发过程中。
 
-1. **双架构宏内核与进程语义。**系统支持 RV64/LA64、SMP、按需 ELF/CoW、VMA 映射、页缓存、可写 EXT4/Overlay、VirtIO 与网络；锁修复前的进程移植最终批次在标准构建下通过双架构进程/内存专项、`process_fork_abi`、`process_probe`、`fork_cow`、`mmap_vma` 及代表性跨子系统回归。最新锁修复后，RV64 调度策略专项及双架构 `SMP=1 LOCKDEP=1` 构建通过，LA64 锁依赖进程 fork 专项未再报告锁问题但止于既有非锁超时，不能算该专项全量通过。2025 初赛官方原盘的历史验证为 24/24 组完成、12 组满分。
+1. **双架构宏内核与进程语义。**系统支持 RV64/LA64、SMP、按需 ELF/CoW、VMA 映射、页缓存、可写 EXT4/Overlay、VirtIO 与网络；锁修复前的进程移植最终批次在标准构建下通过双架构进程/内存专项、`process_fork_abi`、`process_probe`、`fork_cow`、`mmap_vma` 及代表性跨子系统回归。最新锁修复后，进一步修复了 LA64 exec-terminate trap 状态、并发 exec 的 winner 仲裁及 clock cold copyout 的地址空间竞争：LA64 `SMP=1 LOCKDEP=1` `process_fork_abi` 复测 4/4 全量通过，LA64 普通内核 SMP2 1/1、RV64 `SMP=1 LOCKDEP=1` 1/1 通过。2025 初赛官方原盘的历史验证为 24/24 组完成、12 组满分。
 2. **真实 SMP 的关键机制结果。**通过等待分解定位越队与阻塞位置，修复 `SleepMutex` 的 FIFO ticket 交接，并完成 Ext4 事务 worker 的队列、锁外执行、按 inode 同步屏障、异步脏页限流与批量路径；随后扩大 Background 脏页预算、缩短驱逐作业，并为 Critical 的元数据稳定原位覆盖加入有界 inline 快速路径。最终 g31 真实 SMP、RV64 五轮交错矩阵中，A1 的 Critical `fsync` p50/p99 为 **4.755/7.432 ms**，低于同内核 A0 的 8.034/19.094 ms 与 A4 的 7.973/18.921 ms；A1 后台吞吐 **12.50 MiB/s**，较 A0/A4 的 13.91/13.90 MiB/s 低约 10.1%。收益不是所有类别同时受益：A1 的 Normal p50 为 9.988 ms，高于 A0/A4 的 9.210/8.764 ms；30 s 长跑中 A1 后台吞吐为 6.57 MiB/s，短矩阵吞吐不能外推为稳态保证。
 3. **Ext4 事务重构、耐久性与当前证据。**Ext4 重构以单一事务执行者、有界队列、锁外块 I/O、按 inode 屏障与有序异步 FLUSH、异步脏页限流、批写和连续分配重写写回路径；报告明确事务是串行 job 模型，不宣称已实现 journal。最终 g31 内核在易失写缓存模型下通过 **20/20 强故障注入**，同 inode 并发与屏障压力三轮零错误并校验通过；这不等同于真机或物理掉电认证。早期 J3/J4 专用内核的故障注入数据保留为演进证据。
 
@@ -37,7 +37,7 @@ TwinTail OS（代码仓沿用 HeXiXi OS）是以 rCore-Tutorial-v3 为教学起�
 | 最终真实 SMP RV64 五轮矩阵 | [g31 汇总](../eval/qos/results/port-rv-g31/matrix_summary.md) | [g31 原始数据](../eval/qos/raw/process-port/g31-smp-boot-and-stress/) |
 | 30 s 长跑 | [g31 长跑汇总](../eval/qos/results/port-rv-g31-long/matrix_summary.md) | 同上 |
 | LA64 真实 SMP 三轮 pilot | [LA64 g31 汇总](../eval/qos/results/port-la64-g31/matrix_summary.md) | 同上 |
-| 最新进程锁边界修复 | [G32 锁修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | [g32 原始日志](../eval/qos/raw/process-port/g32-lockfix/)；RV64 调度策略专项及双架构锁依赖构建通过，LA64 锁依赖进程 fork 专项仍在既有非锁超时处终止 |
+| 最新进程锁边界修复 | [G32 锁修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md)、[最终 exec 修复报告](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | LA64 LOCKDEP process_fork_abi 4/4 通过，LA64 普通 SMP2 与 RV64 LOCKDEP 通过；[g37 原始日志](../eval/qos/raw/process-port/g37-exec-final/) |
 | 早期 QoS 十轮负结果 | [QoS 阶段结果](../eval/qos/results/matrix_summary.md) | [QoS 评估报告](../eval/qos/evaluation_report.md)、[证据账本](../eval/qos/evidence_ledger.md) |
 | Ext4 J0–J4 较早专用内核 | [J0–J2 报告](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | `eval/qos/raw/` 下 `j2/`、`j3/`、`j3-strong/`；`eval/qos/results/` 下 `j2final/`、`j3final/` |
 | 最新机制与阶段修正 | [G29](../eval/qos/G29_QOS_TRADEOFF_REPORT.md)、[G30](../eval/qos/G30_QOS_INLINE_REPORT.md)、[G31](../eval/qos/G31_QOS_SMP_REPORT.md)、[总总结](../eval/qos/PROJECT_SUMMARY.md) | `eval/qos/raw/process-port/g29…g31`；g29/g30 的 SMP 标签已撤回为 UP |

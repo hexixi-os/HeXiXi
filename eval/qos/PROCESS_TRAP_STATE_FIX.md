@@ -34,3 +34,17 @@ It still times out later in the `exec-contended/exec-race` portion (no PANIC,
 no lockdep report). This is a real root-cause fix and a substantial advance,
 but **not a complete process_fork_abi pass**; this branch is intentionally
 not merged into main yet. Evidence: `eval/qos/raw/process-port/g36-trap-state/`.
+
+
+## Update: remaining issues fixed
+
+The later timeout in the `exec-contended/exec-race` portion was a second
+separate bug: simultaneous `exec` had no winner arbitration, so both threads
+marked each other to terminate and spun forever. Added one-shot
+`exec_in_progress` CAS in `ProcessControlBlock::exec`, with the loser exiting
+and the winner clearing the flag on success. After that, the test reached
+`mm-concurrent-cold-copyout-ok` and failed because clock_gettime copyout used
+the try-lock user-page resolver and returned EFAULT under address-space lock
+contention; clock_gettime/getres now use blocking prepared copyout. With all
+three fixes, LA64 lockdep process_fork_abi passes 4/4, LA64 normal SMP2 1/1,
+RV64 lockdep 1/1. See `PROCESS_EXEC_FINAL_FIX.md` and g37 logs.
