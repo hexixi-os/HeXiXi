@@ -319,12 +319,10 @@ impl TaskUserRes {
     }
 
     #[cfg(not(target_arch = "riscv64"))]
-    pub(super) fn assign_shared_trap_slot(&mut self) -> bool {
+    pub(super) fn assign_shared_trap_slot(&mut self, memory: &mut MemorySet) -> bool {
         let slot = alloc_shared_trap_slot();
         let va = trap_cx_bottom_from_tid(slot);
-        let Some(process) = self.process.upgrade() else { return false };
-        let mut memory = process.memory_exclusive_access();
-        if !memory.space.try_insert_framed_area(va.into(), (va + PAGE_SIZE).into(), MapPermission::R | MapPermission::W) {
+        if !memory.try_insert_framed_area(va.into(), (va + PAGE_SIZE).into(), MapPermission::R | MapPermission::W) {
             return false;
         }
         self.trap_slot = slot;
@@ -373,21 +371,26 @@ impl TaskUserRes {
     }
 
     #[cfg(not(target_arch = "riscv64"))]
-    pub fn trap_cx_ppn(&self) -> PhysPageNum {
-        let process = self.process.upgrade().unwrap();
-        let mut memory = process.memory_exclusive_access();
+    pub(super) fn trap_cx_ppn_in(&self, memory: &mut MemorySet) -> PhysPageNum {
         let trap_cx_bottom_va: VirtAddr = trap_cx_bottom_from_tid(self.trap_slot).into();
-        if let Some(ppn) = memory.space.translate(trap_cx_bottom_va.into()) {
+        if let Some(ppn) = memory.translate(trap_cx_bottom_va.into()) {
             return ppn;
         }
         // A private fork child inherits the parent's trap slot; shared/exec
         // paths may install a new slot and populate the trap context later.
         // Materialize the missing framed context page on demand.
         let top = trap_cx_bottom_va.0 + crate::config::PAGE_SIZE;
-        assert!(memory.space.try_insert_framed_area(
+        assert!(memory.try_insert_framed_area(
             trap_cx_bottom_va, VirtAddr::from(top), MapPermission::R | MapPermission::W,
         ));
-        memory.space.translate(trap_cx_bottom_va.into()).unwrap()
+        memory.translate(trap_cx_bottom_va.into()).unwrap()
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub fn trap_cx_ppn(&self) -> PhysPageNum {
+        let process = self.process.upgrade().unwrap();
+        let mut memory = process.memory_exclusive_access();
+        self.trap_cx_ppn_in(&mut memory.space)
     }
 
     pub fn ustack_base(&self) -> usize {

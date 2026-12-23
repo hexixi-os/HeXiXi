@@ -1,8 +1,8 @@
 # TwinTail OS 参赛材料
 
-> 代码快照：`feat/fs-io-class` @ `17731704`
-> 最终证据归档：`222659cb`
-> 文档版本：2026-12-22
+> 代码基线：`main` @ `35fdfa0d`，`feat/fs-io-class` 已合并
+> 最新证据：真实 SMP 的 g31 矩阵、长跑、并发压力与 20/20 强故障注入
+> 文档版本：2026-12-23
 
 本目录是面向评委的阅读入口。**完整可构建工程是仓库本身**；这里不复制第二份源码，只提供主设计文档、过程性资料和“主张—代码—实验—日志”索引。根目录 [README](../README.md) 给出项目画像与快速开始，[文档索引](../docs/INDEX.md) 给出全部工程文档的分类入口。
 
@@ -18,7 +18,7 @@
 
 主文档源文件为 [设计文档.tex](设计文档.tex)，使用 XeLaTeX + ctex 编译；生成的主文档为 19 页 A4，正文保持黑白学术技术报告体例，框架与机制图采用彩色矢量分区，并在关键设计处附实际源码节选。作品正式名为 **TwinTail OS**：**Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的低尾延迟优化，并以类感知分级和事务化持久性作为系统特色。封面采用报名信息中的学校、队伍名、成员和指导教师。正文中的图、表和代码清单均为矢量或原生排版，PDF 可检索。
 
-另提供 [可编辑 Word 版本](设计文档.docx)。正文、标题、表格、代码清单与参考文献均为原生 Word 对象，6 幅架构与实验图以高清图片嵌入；封面、目录、三节页码与页眉页脚均已排版。Word 版本采用宋体、微软雅黑、Times New Roman 与 Consolas，便于在 Windows Word 中继续编辑。
+另提供 [可编辑 Word 版本](设计文档.docx)。正文、标题、表格、代码清单与参考文献均为原生 Word 对象，6 幅架构与实验图以高清图片嵌入；封面、目录、三节页码与页眉页脚均已排版。Word 版本采用宋体、微软雅黑、Times New Roman 与 Consolas，便于在 Windows Word 中继续编辑；当前 Word 兼容渲染为 21 页，分页与 PDF 可因排版引擎不同而不同。
 
 字体按 Chronix 2025 设计文档的嵌入字体组合设置：中文正文与粗体为 **Noto Serif CJK SC Regular/Bold**，辅助无衬线字体为 **Noto Sans CJK SC Regular**，西文正文为 **Times New Roman**，代码为 **Consolas**，数学符号为 **NewCMMath**。三份 Noto 字体依 SIL OFL 1.1 放在 `submission/fonts/`（许可证同目录）；Times New Roman 与 Consolas 使用 Windows 已安装字体，不随仓库分发。在 `submission/` 目录下执行 `xelatex 设计文档.tex` 两次即可重建（Windows TeX Live 需具备上述系统字体）。
 
@@ -27,19 +27,19 @@
 TwinTail OS（代码仓沿用 HeXiXi OS）是以 rCore-Tutorial-v3 为教学起点、用 Rust 实现的双架构宏内核。系统形成了五层 Cargo Workspace、无大内核锁的并发架构、进程/内存/文件/网络/设备等核心模块，并把性能分析、机制设计、故障注入与可复现验证贯穿到开发过程中。
 
 1. **双架构宏内核与进程语义。**系统支持 RV64/LA64、SMP、按需 ELF/CoW、VMA 映射、页缓存、可写 EXT4/Overlay、VirtIO 与网络；最终快照的双架构进程/内存专项、`process_fork_abi`、`process_probe`、`fork_cow`、`mmap_vma` 及代表性跨子系统回归通过。2025 初赛官方原盘的历史验证为 24/24 组完成、12 组满分。
-2. **I/O 延迟分级的最终结果。**通过等待分解定位 Ext4 写锁越队问题并修复 `SleepMutex`，同协议 A1 的 Critical `fsync` p99 从 951.99 ms 降至 64.02 ms；进一步完成 Ext4 事务 worker J0–J4。最终代码快照 `17731704` 的 RV64 五轮正式矩阵中，A1 的 Critical `fsync` p50/p99 为 **11.487/17.983 ms**，低于同内核 A0 的 12.449/24.229 ms 与 A4 的 12.245/25.230 ms；LA64 三轮实验结果方向一致。该收益以显式的后台吞吐配额为代价：A1 为 4.61 MiB/s，A0/A4 为 13.84/13.83 MiB/s，体现低尾延迟与后台吞吐间的设计取舍。
-3. **Ext4 事务重构与耐久性。**J0–J4 以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回路径；较早 J3/J4 专用内核通过 30/30 易失缓存顺序测试与 15/15 更强故障注入。最终快照已完成性能/消融矩阵与功能回归；强故障注入与真机/物理掉电认证仍按其实际版本和范围表述。
+2. **真实 SMP 的关键机制结果。**通过等待分解定位越队与阻塞位置，修复 `SleepMutex` 的 FIFO ticket 交接，并完成 Ext4 事务 worker 的队列、锁外执行、按 inode 同步屏障、异步脏页限流与批量路径；随后扩大 Background 脏页预算、缩短驱逐作业，并为 Critical 的元数据稳定原位覆盖加入有界 inline 快速路径。最终 g31 真实 SMP、RV64 五轮交错矩阵中，A1 的 Critical `fsync` p50/p99 为 **4.755/7.432 ms**，低于同内核 A0 的 8.034/19.094 ms 与 A4 的 7.973/18.921 ms；A1 后台吞吐 **12.50 MiB/s**，较 A0/A4 的 13.91/13.90 MiB/s 低约 10.1%。收益不是所有类别同时受益：A1 的 Normal p50 为 9.988 ms，高于 A0/A4 的 9.210/8.764 ms；30 s 长跑中 A1 后台吞吐为 6.57 MiB/s，短矩阵吞吐不能外推为稳态保证。
+3. **Ext4 事务重构、耐久性与当前证据。**Ext4 重构以单一事务执行者、有界队列、锁外块 I/O、按 inode 屏障与有序异步 FLUSH、异步脏页限流、批写和连续分配重写写回路径；报告明确事务是串行 job 模型，不宣称已实现 journal。最终 g31 内核在易失写缓存模型下通过 **20/20 强故障注入**，同 inode 并发与屏障压力三轮零错误并校验通过；这不等同于真机或物理掉电认证。早期 J3/J4 专用内核的故障注入数据保留为演进证据。
 
-## 最终快照的证据在哪里
+## 最新 main 的证据在哪里
 
 | 主张 | 结果文件 | 原始/过程文件 |
 |---|---|---|
-| 最终 RV64 五轮矩阵 | [最终内核汇总](../eval/qos/results/port-rv-final/matrix_summary.md) | [g28 原始数据](../eval/qos/raw/process-port/g28-full-matrix/) |
-| 同时间旧 `wp3` 基线 | [旧基线汇总](../eval/qos/results/port-rv-base/matrix_summary.md) | 同上 |
-| 最终 LA64 三轮 pilot | [LA64 汇总](../eval/qos/results/port-la64-final/matrix_summary.md) | 同上 |
+| 最终真实 SMP RV64 五轮矩阵 | [g31 汇总](../eval/qos/results/port-rv-g31/matrix_summary.md) | [g31 原始数据](../eval/qos/raw/process-port/g31-smp-boot-and-stress/) |
+| 30 s 长跑 | [g31 长跑汇总](../eval/qos/results/port-rv-g31-long/matrix_summary.md) | 同上 |
+| LA64 真实 SMP 三轮 pilot | [LA64 g31 汇总](../eval/qos/results/port-la64-g31/matrix_summary.md) | 同上 |
 | 早期 QoS 十轮负结果 | [QoS 阶段结果](../eval/qos/results/matrix_summary.md) | [QoS 评估报告](../eval/qos/evaluation_report.md)、[证据账本](../eval/qos/evidence_ledger.md) |
 | Ext4 J0–J4 较早专用内核 | [J0–J2 报告](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | `eval/qos/raw/` 下 `j2/`、`j3/`、`j3-strong/`；`eval/qos/results/` 下 `j2final/`、`j3final/` |
-| 进程移植与当前回归 | [移植报告](../eval/qos/PROCESS_PORT_REPORT.md)、[总总结](../eval/qos/PROJECT_SUMMARY.md) | `eval/qos/raw/process-port/g24…g27`、`g28-full-matrix` |
+| 最新机制与阶段修正 | [G29](../eval/qos/G29_QOS_TRADEOFF_REPORT.md)、[G30](../eval/qos/G30_QOS_INLINE_REPORT.md)、[G31](../eval/qos/G31_QOS_SMP_REPORT.md)、[总总结](../eval/qos/PROJECT_SUMMARY.md) | `eval/qos/raw/process-port/g29…g31`；g29/g30 的 SMP 标签已撤回为 UP |
 
 ## 复现入口
 

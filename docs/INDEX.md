@@ -1,6 +1,6 @@
 # HeXiXi OS 文档索引
 
-> 核对日期：2026-12-22。代码快照：`feat/fs-io-class`，代码提交 `17731704`。
+> 核对日期：2026-12-23。当前代码基线：`main`，提交 `35fdfa0d`；`feat/fs-io-class` 已合并到 main。
 > 本文只负责导航；结论、数字及其适用版本仍以各专题报告和原始证据为准。
 
 ## 先读哪几份
@@ -60,7 +60,7 @@
 | 关注点 | 入口 |
 |---|---|
 | Workspace 与分层 | 根目录 `Cargo.toml`、`crates/` |
-| 启动与评测装配 | `os/src/main.rs`、`os/src/arch/`、`os/src/trap/`、`user/src/bin/oscomp_runner.rs` |
+| 启动与评测装配 | `os/src/main.rs`、`crates/hx-arch/`、`os/src/trap/`、`user/src/bin/oscomp_runner.rs` |
 | 进程与线程 | `os/src/task/`、`os/src/syscall/process.rs`、`os/src/syscall/thread.rs` |
 | 地址空间与 VMA | `os/src/mm/`、`os/src/task/process.rs` 的 `ProcessMemory` |
 | 同步与调度 | `crates/hx-sync/`、`crates/hx-sched/`、`os/src/sync/` |
