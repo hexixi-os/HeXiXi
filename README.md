@@ -2,7 +2,7 @@
 
 **TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以最终真实 SMP 证据为准；最终进程执行与锁依赖专项已全量通过，版本与边界见下文。
 
-> **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
+> **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](TwinTailOS设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
 ## 项目概述
 
@@ -12,7 +12,7 @@
 2. **Ext4 事务 worker J0–J4**：由易失写缓存故障注入发现的持久性缺陷出发，完成单 owner 有界队列、锁外块 I/O、fsync barrier/有序异步 FLUSH、异步 dirty throttle、批写与连续分配。
 3. **ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的移植**：caller-context fork、Arc 共享地址空间、vfork、exec 可逆准备与 sibling 收敛、按需镜像栈、auto-reap、单一凭据来源、`process_probe` 与 LA64 trap slot，以及随后的凭据与共享 trap slot 锁边界修复。
 
-项目把源码、提交历史、测试脚本、被评内核哈希、原始日志和失败记录作为同一套可核对交付物。设计取舍与限制见 [设计文档](submission/设计文档.pdf)，不要从功能条目数量推断性能或完整 Linux 兼容性。
+项目把源码、提交历史、测试脚本、被评内核哈希、原始日志和失败记录作为同一套可核对交付物。设计取舍与限制见 [设计文档](TwinTailOS设计文档.pdf)，不要从功能条目数量推断性能或完整 Linux 兼容性。
 
 ## 最新 main 的验证：真实 SMP 的收益与边界
 
@@ -24,7 +24,7 @@
 | 最终内核的故障与压力验证 | 易失写缓存模型下强故障注入 **20/20 PASS**；同 inode 并发与屏障压力三轮零错误并校验通过 | 软件易失缓存故障注入不等于真机、物理掉电或所有生产条件的认证 |
 | 历史版本 | g28 的 A1 吞吐为 4.61 MiB/s，g29 回收吞吐代价，g30 引入 Critical inline 路径；g29/g30 的 SMP 标签已撤回为单活核结果 | 这些是演进证据；旧 g28 结果不再作为最终结论，也不能把 g29/g30 称作 SMP=2 正式结果 |
 
-最终 RV64 矩阵：`docs/evidence/results/port-rv-g31/`；30 s 长跑：`docs/evidence/results/port-rv-g31-long/`；LA64 pilot：`docs/evidence/results/port-la64-g31/`；原始日志：`docs/evidence/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](docs/evidence/PROJECT_SUMMARY.md) §5.10、[G31 报告](docs/evidence/G31_QOS_SMP_REPORT.md) 与 [设计文档](submission/设计文档.pdf)。
+最终 RV64 矩阵：`docs/evidence/results/port-rv-g31/`；30 s 长跑：`docs/evidence/results/port-rv-g31-long/`；LA64 pilot：`docs/evidence/results/port-la64-g31/`；原始日志：`docs/evidence/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](docs/evidence/PROJECT_SUMMARY.md) §5.10、[G31 报告](docs/evidence/G31_QOS_SMP_REPORT.md) 与 [设计文档](TwinTailOS设计文档.pdf)。
 
 最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
 
