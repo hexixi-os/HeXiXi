@@ -792,9 +792,9 @@ LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的�
 
   \node[item] at (0,-4.16) {Network ABI};
   \node[ok] at (4.285,-4.16) {通过\\SMP=2};
-  \node[limited] at (5.785,-4.16) {通过\\单核};
+  \node[ok] at (5.785,-4.16) {通过\\SMP=2};
   \node[na] at (7.285,-4.16) {};
-  \node[detail] at (8.2,-4.16) {通过；LA64 仅 SMP1，未做多核压力认证};
+  \node[detail] at (8.2,-4.16) {RV64 10/10；LA64 10/10；双核 LOCKDEP 3/3；LA64 仅 loopback（宿主 QEMU 缺 user-net）};
 
   \node[item] at (0,-5.10) {Ext4 宿主探针};
   \node[na] at (4.285,-5.10) {};

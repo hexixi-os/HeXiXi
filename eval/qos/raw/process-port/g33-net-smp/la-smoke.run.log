@@ -1,0 +1,2 @@
+VirtIO echo failed: QEMU exited before the guest listened
+ERROR: VirtIO TCP 回显失败，见 /home/rc/wt/qos-eval/port/net-smp-cert/la-smoke.log

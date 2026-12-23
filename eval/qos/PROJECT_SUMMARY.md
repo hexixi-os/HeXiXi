@@ -482,7 +482,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 为确认后期凭据/进程改动未破坏其他子系统，当前 HEAD 重跑：
 
 - **VFS ABI**：RV64 PASS、LA64 PASS
-- **Network ABI**：RV64 SMP2 PASS、LA64 SMP1 PASS
+- **Network ABI**：RV64 SMP2 10/10 PASS（含 10/10 VirtIO 宿主 TCP echo）、
+  LA64 SMP2 10/10 PASS（loopback ABI；宿主 LA QEMU 无 user-net 后端，不做宿主 echo）；
+  双架构 SMP2+LOCKDEP 各 3/3 PASS；日志 `eval/qos/raw/process-port/g33-net-smp/`。
 - **Ext4 host probe**：PASS（txn queue bounds/priority/barrier/wakeup/duplicate completion、
   sparse/unwritten/extent 读取）
 - **RV64 fs_latency**：PASS（dirty_throttle count=0 采样但整体通过）
@@ -529,7 +531,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
    shared slot 的精细化回收/长跑资源验证仍有限。
 4. **exec 阻塞 sibling 采用 retire trampoline 正常退出路径**，不是旧参考完整
    `exec_owner/accepts_new_tasks/siblings_quiescent` 状态机命名；并发边界仍需长期压力。
-5. **LA64 网络仅单核脚本验证**；LA64 完整压力/矩阵、真机/真实掉电均未做。
+5. **LA64 Network ABI 已补 SMP2 重复压力与 LOCKDEP 认证**（各10/10、3/3）；
+   但宿主 LoongArch QEMU 缺 user-net 后端，未做 LA64 VirtIO 宿主 TCP echo，
+   LA64 真机/真实掉电与完整官方盘组仍未做。
 6. **QoS 持久性**：QoS 阶段曾发现 fsync/FLUSH 持久性缺陷，后续 J0–J4 修复并做易失写缓存
    强测试；最终 HEAD 未重跑全部强故障注入，发布前应补最终确认。
 
