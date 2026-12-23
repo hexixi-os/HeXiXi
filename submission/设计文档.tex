@@ -68,7 +68,7 @@
 
 \setlength{\parindent}{2em}
 \setlength{\parskip}{0pt}
-\setstretch{1.22}
+\setstretch{1.21}
 \setlength{\emergencystretch}{2.5em}
 \setlist{itemsep=0.18em,topsep=0.35em,leftmargin=2em}
 
@@ -743,9 +743,9 @@ fork 从调用线程上下文复制 trap/FPU/TLS/信号掩码/alt stack/亲和�
 
 vfork 使用 per-clone \code{VforkCompletion}，在子任务发布前注册完成对象，并协调完成/唤醒许可与仅 termination 的取消，避免父任务错过已完成事件。exec 先完整验证并准备新 ELF/资源，坏 ELF 失败可回滚、不能破坏原进程；成功后终止同线程组其他 sibling。阻塞且已离核的 sibling 不再被另一 CPU 直接丢弃 TCB，内核改写其任务上下文，使其重新入队后在本任务内核栈顶经 retire trampoline 进入 \code{finish_exec_retire}，执行组、文件、TID 清理与 \code{PostSwitch} 回收；这里不是等待兄弟线程运行到普通安全点。存活 sibling 通过 trap-return/park 检查收敛，exec 提升 caller leader slot、释放旧 TID，避免 TID0 重复释放与共享资源误分离。
 
-镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。
+镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。凭据路径还收紧了锁边界。调度权限检查先快照 leader 的 \code{uid}/\code{euid} 再取目标任务锁，capability bounding set 路径不再额外持有进程内锁。
 
-LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
+LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。共享地址空间 fork 先取得子进程的 \code{ProcessMemory} 锁，再将同一 \code{MemorySet} 用于槽位分配与 PPN 查询，保持地址空间先于任务内锁的方向，消除共享 trap slot 路径的逆序与递归获取。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
 
 上述机制已在 TwinTail OS 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示 TwinTail OS 的跨架构完整性。
 
@@ -819,14 +819,16 @@ LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的�
 \label{fig:regression}
 \end{figure}
 
-图中证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+图中证据来自进程移植最终批次、凭据单一来源、全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+
+图中全绿结果来自锁修复前的功能批次。最新锁修复后，RV64 调度策略专项及双架构 \code{SMP=1 LOCKDEP=1} 构建通过；LA64 锁依赖进程 fork 专项运行到 \code{exec-shared-files-abi-ok} 未再报锁逆序或递归，但仍停在既有非锁超时处，不能写成该专项全量通过。
 
 % ---------------------------------------------------------------------------
 \section{工程实践与未来工作}
 
 \subsection{开发过程与迭代方法}
 
-TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。这些工作已合并至 main。本项目将在线仓库提交记录、可重跑脚本、原始日志、TwinTail OS 源码哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。这些工作已合并至 main。本项目把在线仓库提交记录、可重跑脚本、原始日志与 TwinTail OS 源码哈希作为与源码同等重要的交付物；正文性能数字须与版本一起阅读。
 
 \begin{table}[H]
 \centering
@@ -854,7 +856,7 @@ ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程�
 \begin{itemize}
   \tightlist
   \item \textbf{先固定可证伪问题与门槛，再看结果。}预先写清主指标、公平基线、样本和停止条件，能阻止负结果换指标内部前后对照冒充净收益。
-  \item \textbf{每次只改变能被定位的东西。}保留同等资源预算与执行路径，使行为差异能够归因于具体机制。FIFO 修复只改变锁的交接语义而不改类配额；Ext4 事务重构通过队列边界、阻塞位置、reservation 计数与失败回滚检查机制是否真正生效。
+  \item \textbf{每次只改变能被定位的东西。}保留同等资源与路径，让差异归因于机制。FIFO 修复只改锁交接语义，不改配额；Ext4 重构以队列边界、阻塞位置、reservation 计数与回滚检查验证有效。
   \item \textbf{数值必须与版本和日志同行。}同一 A1 字符串在不同内核、不同资源上限下含义不同；脱离 commit、样本、环境与资源预算的数字不能复用。
   \item \textbf{把回退和失败当作一等产物。}保存导致失败的内核哈希、失败轮次、回退提交和未合入尝试，避免之后重复声称已修复或误把试验代码作为最终实现。
   \item \textbf{代码规范服务于可核对性。}注释解释锁序、所有权、不变量与失败路径；文档给源码位置和命令；脚本给原始数据入口；报告只讲证据支持的结论。
