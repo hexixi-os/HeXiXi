@@ -1,0 +1,60 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x489000..0x889000 (4 MiB)
+[mm] frame allocator: 0x9f9000..0xff00000 = 62727 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   bad-exec-image ino=12 type=file size=18
+[ext4]   basic_testcode.sh ino=13 type=file size=19
+[ext4]   fs-a ino=14 type=dir size=4096
+[ext4]   fs-jail ino=15 type=dir size=4096
+[ext4]   fs-mount ino=18 type=dir size=4096
+[ext4]   oscomp_runner ino=19 type=file size=285120
+[ext4]   process_fork_abi ino=20 type=file size=481824
+image-stack-demand-cow-ok
+fp-exec-reset-ok
+fp-fork-switch-signal-ok
+clone-exec-wait-class-ok
+clone-exit-signal-abi-ok
+clone-exit-validation-abi-ok
+fork-nonleader-abi-ok
+fork-leader-with-sibling-abi-ok
+fs-context-fork-copy-ok
+fs-context-cross-group-clone-ok
+fs-context-cross-group-clone3-ok
+fs-context-private-thread-proc-mount-ok
+fs-context-teaching-thread-shared-ok
+fs-context-shared-through-exec-ok
+sighand-invalid-flags-ok
+sighand-cross-group-clone-ok
+sighand-cross-group-clone3-ok
+sighand-cross-page-ok
+sighand-private-copy-clear-ok
+sighand-exec-detaches-ok
+sighand-atomic-swaps-ok
+shared-vm-exit-abi-ok
+shared-vm-new-image-abi-ok
+shared-vm-parent-survives-exec-abi-ok
+vfork-exit-caller-abi-ok
+vfork-new-image-abi-ok
+vfork-exec-caller-abi-ok
+vfork-kill-caller-abi-ok
+vfork-fast-exit-abi-ok
+
+[kernel] PANIC pid=3 at os/src/task/id.rs:350 msg=called `Option::unwrap()` on a `None` value
+[kernel] last syscalls: 57 131 131 25 25 25 435 61
+---START BACKTRACE---
+#0:ra=0x90000000002694f0
+#1:ra=0x9000000000204fd8
+#2:ra=0x9000000000204fa0
+#3:ra=0x9000000000204dc8
+#4:ra=0x90000000002b4478
+#5:ra=0x90000000002b5684
+#6:ra=0x900000000028e434
+#7:ra=0x900000000034f660
+#8:ra=0x9000000000350114
+#9:ra=0x90000000003ad0e8
+---END   BACKTRACE---

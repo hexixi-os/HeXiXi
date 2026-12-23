@@ -1,0 +1,2 @@
+    Finished release [optimized + debuginfo] target(s) in 0.03s
+ERROR: Process fork ABI regression failed, see /home/rc/wt/qos-eval/port/g1-process-fork.qemu.log

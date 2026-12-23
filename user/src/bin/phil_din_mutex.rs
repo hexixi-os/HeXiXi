@@ -63,7 +63,7 @@ fn philosopher_dining_problem(id: *const usize) {
     exit(0)
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main() -> i32 {
     let mut v = Vec::new();
     let ids: Vec<_> = (0..N).collect();
@@ -71,7 +71,7 @@ pub fn main() -> i32 {
     for i in 0..N {
         assert_eq!(mutex_blocking_create(), i as isize);
         v.push(thread_create(
-            linker_symbol_addr!(philosopher_dining_problem),
+            philosopher_dining_problem as usize,
             &ids.as_slice()[i] as *const _ as usize,
         ));
     }

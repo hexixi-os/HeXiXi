@@ -1,0 +1,22 @@
+cargo_test_hx-sched rc=0
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_hx-sync rc=0
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+host_ext4_lockdep rc=0
+Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+Writable EXT4 persistence roundtrip passed (65659 bytes)
+fsync full-range persistence passed (8229 bytes)
+background EXT4 page writeback persistence passed (16421 bytes)
+Page-cache dirty classes, quotas and background writeback passed
+QoS per-layer ablation switches and global fallback passed
+Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed
+Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed
+Ext4 txn queue bounds, priority, barrier, wakeup and duplicate completion passed

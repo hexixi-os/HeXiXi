@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/process-lifecycle-verify/user)
+    Finished release [optimized + debuginfo] target(s) in 1.07s
+Process fork ABI passed (riscv64): /home/rc/wt/qos-eval/pl/old-process-fork.qemu.log

@@ -29,12 +29,12 @@ pub fn thread_c() -> ! {
     exit(3)
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main() -> i32 {
     let v = vec![
-        thread_create(linker_symbol_addr!(thread_a), 0),
-        thread_create(linker_symbol_addr!(thread_b), 0),
-        thread_create(linker_symbol_addr!(thread_c), 0),
+        thread_create(thread_a as usize, 0),
+        thread_create(thread_b as usize, 0),
+        thread_create(thread_c as usize, 0),
     ];
     for tid in v.iter() {
         let exit_code = waittid(*tid as usize);

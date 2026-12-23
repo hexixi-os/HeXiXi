@@ -1,0 +1,429 @@
+# 从 rCore-Tutorial-v3 到当前 HeXiXi OS：全部工作总结
+
+日期：2026-12-22（含当日最终集成快照的全矩阵复跑）
+仓库：`feat/fs-io-class` / `/home/rc/wt/wt-fs-io-class`  
+当前代码快照：`17731704 test(vfs/net/ext4): record representative cross-subsystem regressions`
+最终矩阵归档提交：`222659cb docs(qos): record full RV64 final/baseline and LA64 QoS matrices`
+
+> 本文按时间线汇总从最初 rCore 教学内核适配、HeXiXi OS 工程化、跨层延迟分级研究，
+> 到 Ext4 事务 worker J0–J4、ProcessLifecycle Stage 3–18 移植及最终回归的全部工作。
+> 详细阶段报告：
+> - [`../../docs/HeXiXi-工作总结-20261209.md`](../../docs/HeXiXi-工作总结-20261209.md)
+> - [`evaluation_report.md`](evaluation_report.md)
+> - [`J0_J1_J2_REPORT.md`](J0_J1_J2_REPORT.md)
+> - [`J3_J4_REPORT.md`](J3_J4_REPORT.md)
+> - [`PROCESS_PORT_REPORT.md`](PROCESS_PORT_REPORT.md)
+> - [`ARCH_REFACTOR_NOTES.md`](ARCH_REFACTOR_NOTES.md)
+
+---
+
+## 1. 一句话总览
+
+把一个 **rCore-Tutorial-v3 教学内核** 逐步推进为能跑官方 oscomp 2025 EXT4 原盘 24 组的
+**HeXiXi OS**；完成五层模块化架构、去 BKL/多核锁序、按需 ELF/CoW/页缓存/资源管理重构；
+随后开展线程级 I/O 延迟分类与 QoS 的机制研究，得到**可复核的负结果、FIFO 锁公平性正结果
+和系统观测/消融方法**；再完成 **Ext4 事务 worker J0–J4** 与 **ProcessLifecycle Stage 3–18
+到 `ProcessMemory` 架构的完整移植**，最终双架构进程/内存/probe 回归及当前 HEAD 的 VFS、
+网络、Ext4/QoS 代表性回归通过。
+
+---
+
+## 2. 时间线
+
+| 时间 | 阶段 | 主要成果 |
+|---|---|---|
+| 2026-11-16 ~ 11-23 | 从 rCore 从零适配 oscomp | 7 轮迭代、9 个提交，12 组全部 START/END；惰性 mmap、时钟抢占、信号、stat 快路径、动态内核堆 |
+| 11-23 ~ 11-25 | 三分支评判与合并 | 合并 official-disk 与 page-cache 分支，解决 9 个冲突文件；fork trap_cx、openat 修复 |
+| 11-25 ~ 12-02 | 上游追踪 + 12 组跑分 + A/B 对照 | 五层 Cargo Workspace、去 BKL、PostSwitch、IPv4/LA64/SMP、按需 ELF/CoW/页缓存；发现并回退无效假设 |
+| 12-03 | 官方原盘验证 | 24/24 组完成、12 组满分、0 panic；basic musl/glibc 均 102/102 |
+| 12-09 ~ 12-18 | 跨层 I/O 延迟分级研究（QoS） | 线程级 IoClass、LWW owner、配额/预约、消融与观测；FIFO SleepMutex 正结果；完整链路负结果与 H1/H2/H4 归因 |
+| 12-18 ~ 12-20 | Ext4 事务 worker J0/J1/J2 | 单 owner 有界队列、锁外块 I/O、fsync barrier、异步有序 FLUSH；30/30 易失缓存测试 |
+| 12-20 ~ 12-21 | Ext4 事务 worker J3/J4 | 异步 dirty throttle、批量写/连续分配/多 in-flight；强故障注入 15/15、30/30；正式矩阵与 LA64 验证 |
+| 12-18 ~ 12-22 | ProcessLifecycle Stage 3–18 移植 | 到当前 `ProcessMemory` 架构的 fork/shared mm/vfork/exec/ImageStack/auto-reap/credentials/probe 等；双架构 process_fork 全通过 |
+| 12-22（当前 HEAD） | 最终硬化与代表性回归 | LA64 trap slot、exec 阻塞 sibling 正常退出 trampoline、单一凭据来源；VFS/网络/Ext4/QoS 代表性回归通过 |
+
+---
+
+## 3. 第一阶段：rCore / HeXiXi 适配与架构重构（11 月中旬–12 月初）
+
+### 3.1 从零适配 oscomp：12 组全通
+
+- 7 轮迭代、9 个提交，约 **+2,549 / −271 行**。
+- 解决的关键问题包括：
+  - 惰性 mmap、缺页补页、内核栈延迟回收，修复主 TCB 在自身内核栈析构导致的 StorePageFault；
+  - 时钟抢占、rlimit、虚拟设备，cyclictest 4/4；
+  - stat 快路径（overlay 先查）解决 lmbench 2ms 拖慢；
+  - SIGCHLD 用户 handler、kill 语义；
+  - 通用信号 handler、mmap PROT、mprotect 真实现；
+  - 动态内核堆、overlay 精确 reserve、ENOUGH 注入。
+- 结果：本地模拟盘 12 组全部 START/END 并正常关机。
+
+### 3.2 三分支评判与合并
+
+- 三分支：`oscomp-adaptation`（基线）、`feat/official-disk`、`feat/oscomp-ext4-mmap-page-cache`。
+- 实测：official-disk 99/102 与基线相当；page-cache 93/102 但 unixbench 约 2×、fork+execve
+  3846→1346µs；手工解决 9 个冲突文件合并。
+- 合并后额外修复 fork 复制完整 trap_cx、`open_direct` 的 `O_DIRECTORY` 解析，basic 93→99。
+- 合并结果后被上游接收；fork+execve 3846→1346µs，写带宽 66→290 MB/s。
+
+### 3.3 上游追踪与五层架构
+
+- 上游依次引入 LoongArch64/SMP/动态 ELF/线程 ABI、IPv4/tmpfs/LTP 修复、五层 VFS、
+  移除 BKL/可写 EXT4/外中断等。
+- **五层 Cargo Workspace**：
+
+| 层 | Crate | 职责 |
+|---|---|---|
+| L4 | `os` | 装配入口/启动/oscomp runner |
+| L3 | Linux syscall 层 | 系统调用 ABI |
+| L2 | mm/task/fs/net/drivers/ipc | 核心子系统 |
+| L1 | `hx-arch`、`hx-sync` | HAL、锁/WaitQueue/PerCpu |
+| L0 | `hx-abi`、`hx-mm-types`、`hx-driver-core`、`hx-vfs-core` | 纯契约/算法，`#![forbid(unsafe_code)]`，host 测试 |
+
+- 已落地 6 个基座 crate；L0 host 测试 46/46；内核代码约 4.8 万行（当时统计）。
+
+### 3.4 去 BKL 与关键工程机制
+
+- **PostSwitch**：把入队/唤醒/析构延迟到切离旧内核栈之后，解决去 BKL 后的旧栈 UAF。
+- **八级全局锁序**：进程树/PID → VFS → 地址空间 → PageCache → 文件/信号/凭据 →
+  Pipe/Socket → WaitQueue/调度 → 叶子锁。
+- **按需资源观**：ELF 按需页缓存加载、CoW 只复制驻留页、共享零页、两阶段无锁 I/O 缺页、
+  VMA O(logV+K)、按叶页表回收/TLB batch。
+- **阻塞观**：I/O 对象统一 `Pollable`/`WakeCallback`，接 epoll/ppoll；双核 Pipe 调度派发
+  历史记录 207,792→43 次。
+- 历史上记录的性能数字（如 ELF 643×、fork 12.5×、页缓存 −67.9%）在后续评估中都被要求
+  复核口径；不能把旧数字直接当作当前 HEAD 已证。当前 QoS 报告里已做部分重采说明。
+
+### 3.5 官方 2025 原盘 24 组验证（12-03）
+
+- 下载官方 `sdcard-rv.img`，使用官方参数 `oscomp.legacy=1`。
+- 结果：**24/24 组完成、12 组满分、0 panic、正常关机**。
+  - musl 满分 7 组：basic 102/102、lua 9/9、busybox 55/55、libctest 217/217、
+    cyclictest 4/4、iperf 6/6、netperf 5/5。
+  - glibc 满分 5 组：basic 102/102、lua 9/9、busybox 55/55、cyclictest 4/4、iperf 6/6。
+  - 其余：ltp-musl TPASS 3912、ltp-glibc TPASS 3564；unixbench/iozone/libcbench 通过；
+    glibc libctest 176/217；netperf-glibc 0/5（缺动态重定位支持）。
+- 重要自我纠错：最初误报 basic not found 是内核问题，实际是漏传 `oscomp.legacy=1`；
+  为此做过的 `open_executable_path` 改动已回退并证明完全多余。
+- 早期遗留：SMP=2 libcbench pthread 卡死；glibc netperf/libctest 失败；LA64 当时未验证。
+
+---
+
+## 4. 第二阶段：跨层 I/O 延迟分级 / QoS 研究（12-09 ~ 12-18）
+
+### 4.1 机制实现
+
+- **线程级 IoClass**：Critical/Normal/Background 由调度属性进入块设备队列、脏页配额/
+  回写与 fsync 预约。
+- **LWW 脏页 owner**：按最近写者 class 记录每页 owner，清脏/截断清除；三档配额不变量。
+- **WP1 改造成果**：`a630a571` LWW owner、逐层消融 mask、等待分解和机制计数；
+  `/proc/fs_latency` 9+3 类直方图、`/proc/io_qos` 等可观测接口。
+- **FIFO SleepMutex**（`25da1ad7`）：修复 try-acquire+wake_one 的 barging，使 Ext4 全局
+  `write_lock` 按 ticket FIFO 交接；修复后同协议 A1 Critical fsync p50 103.15→18.81ms
+  （−81.8%）、p99 951.99→64.02ms（−93.3%），是明确的工程/公平性正结果。
+- 观测/消融方法：`qos_ablation` 三位 mask、可关闭延迟采样、逐层等待分解；H1 增加
+  `ext4_write_lock` 分 class 等待直方图。
+
+### 4.2 正式结果与负结论
+
+- 最终 FIFO 内核 RV64 SMP2、72MiB background、2MiB/s 写限速、每组 10 轮：
+
+| 组 | Critical fsync p50 | p99 | p999 | 后台吞吐 MiB/s | 后台最长无进展 |
+|---|---:|---:|---:|---:|---:|
+| A0 全关 | 9.41 ms | 22.53 ms | 113.06 ms | 13.27 | 352 ms |
+| A4 去 dirty | 10.43 ms | 24.01 ms | 37.19 ms | 13.28 | 355 ms |
+| A1 完整 | 15.42 ms | 63.72 ms | 200.03 ms | 8.80 | 3008 ms |
+
+- 完整跨层链路相对最强局部基线仍为负：A1 p50/p99 显著差于 A0/A4，后台吞吐下降约 33.7%。
+- **H1 归因**：A1 Critical `write_lock` 等待均值 10.96ms > A4 7.01ms > A0 4.96ms；
+  块软件排队仅 35–38µs；`dirty_throttle` 次数 A1 21868 vs A4 206/A0 376。v2 模型预测通过。
+- **H2 睡眠 handoff**：A1 p99 25.37ms、后台吞吐 3.57MiB/s，未过预注册门槛，代码已回退。
+- **H4 同 inode fsync 前台优先**：full msync p99 1833.75ms 远差于 priooff 176.28ms；
+  tail 恶化，作为负结果保留在独立消融 bit3。
+- **A5 ioprio**：内核未实现 ioprio_set/get，QEMU ENOSYS，未做对照，不能宣称优。
+- **LA64 QoS 3 轮 pilot**：方向与 RV64 一致负结果（A1 p50 16.76ms 差于 A0 9.20ms）。
+- **观测开销**：采样开/关小样本 p50 +9.1%、p99 +2.0%、吞吐 −6.5%，不称“低开销”。
+- **模式/结论定位**：主要创新从“跨层延迟分级收益”修正为**条件性/负机制研究 + 工程贡献
+  （FIFO 锁公平性、LWW 语义、可观测与消融方法）**；不能声称 A1 已降低尾延迟。
+
+> **阶段边界（12-22 更新）**：以上负结论是 **J0–J4 事务 worker 重构之前**的 QoS 专项内核结果，保留为研究演进与失败证据。最终集成快照 `17731704` 已重新跑完整 RV64/LA64 消融矩阵，尾延迟方向发生变化，必须与本节分开阅读，见 §5.7。
+
+### 4.3 持久性发现与后续演化
+
+- WP2B 用 LD_PRELOAD 易失写缓存故障注入发现既有 fsync/FLUSH 顺序缺陷：
+  wp3 2/16 FAIL、基线 1/8 FAIL；尝试的 v2–v11 FLUSH/锁拆分修复均因回归或严重停顿被回退
+  （详见 `ARCH_REFACTOR_NOTES.md`）。
+- 这一缺陷随后成为 **Ext4 事务 worker J0–J4** 的起点：J0/J1/J2 的事务 worker、锁外 I/O、
+  有序异步 FLUSH，以及 J3/J4 对写回/截断/元数据竞态的修复，最终在较早 J3/J4 内核上通过
+  30 轮易失测试和 15 轮更强故障注入（见第 5 节）。
+
+### 4.4 QoS 证据与文档
+
+- `WP0_baseline.md`、`WP2_fifo_mutex.md`、`WP2_H2_sleep_handoff.md`、`WP2B_durability.md`、
+  `WP2B_powerloss_sim.md`、`A5_ioprio_scope.md`、`H4_same_inode.md`、
+  `WP3_la64_pressure.md`、`mechanism_model_v2.md`、`evaluation_report.md`、
+  `WP3_engineering_contributions.md`、`evidence_ledger.md`、`mechanism_invariants.md`、
+  `related_work.md`、`demo_2min.md`。
+- 原始日志：`eval/qos/raw/{baseline-6cc0d88d,wp1,wp2,wp2b,wp3,wp4,wp5,wp6,exp}`；
+  结果：`eval/qos/results/`（matrix_summary、h1、h2try、stats0、la64、charts 等）。
+
+---
+
+## 5. 第三阶段：Ext4 事务 worker J0–J4（12-18 ~ 12-21）
+
+### 5.1 J0：单 owner 事务 worker + 有界队列
+
+- 新增 `os/src/fs/ext4/txn.rs`：`Ext4Job`/`JobKind`/`JobResult`/`TxnQueue`（队列容量 64）。
+- 单 worker 由 `spawn_kernel_worker` 启动；全量写入口迁为 job：`WriteRange`、`Truncate`、
+  `UpdateMeta`、`Fallocate`、`Create`、`CreateSymlink`、`Link`、`Unlink`、`Rename`、
+  `ReclaimInode`。
+- 队列按 Critical→Normal→Background，带背景防饥饿上限；worker 内用 `txn_job_active`
+  识别，避免嵌套自锁；启动无 TCB 时协作 `run_one()` 排空。
+
+### 5.2 J1：锁外块 I/O
+
+- 删除 write.rs 全部 10 处 `lock_write()` 临界区；worker 成为唯一 Ext4 变更执行者。
+- 修复 `Ext4Inode::write_at` 先发布 `live_size`/inode size 再标脏，解决易失缓存测试暴露的
+  页写满边界丢记录竞态。
+
+### 5.3 J2：fsync barrier + 异步有序 FLUSH
+
+- `sync_data/sync_range/sync_all_inodes` 走 `sync_device_barrier`；同 inode 无旧 job 用快路径
+  FLUSH，有旧 job 入队 Barrier。
+- 本地 fork `virtio-drivers` 增加 `flush_blocks_nb`/`complete_flush_blocks`；按请求顺序号保证
+  FLUSH 覆盖更早写，后续写等待 FLUSH。
+- 修复后 30 轮易失写缓存测试 30/30；host Ext4 测试（lru/adaptive/none）PASS。
+
+### 5.4 J3：异步 dirty throttle
+
+- `InodePageCache` 增加 `CacheTxnOps` 抽象；Ext4 `Ext4CacheOps` 将 flush/evict/truncate
+  提交 job，调用者不持 reservation、不做同步块 I/O。
+- dirty throttle 只检查阈值→唤醒后台 worker→等待阈值回落；dirty 配额严格有界。
+- 修复 truncate 的 live_size/inode size 发布竞态；`link_count==0` 写非零 i_dtime，重用清零。
+
+### 5.5 J4：批写/连续分配/多 in-flight
+
+- Ext4 `write_file_pages_batch_locked` 最多 8 页共享一次 inode 加载与写回。
+- 后台 eviction 4 页批量 job；新增 `alloc_blocks_contiguous_locked` 连续分配、一次 bitmap/
+  group descriptor/superblock 更新、跳过新块同步清零。
+- `BlockDevice::write_blocks_batch`；VirtIOBlock 多请求同时入 virtqueue 再逐个等待，保持
+  class/顺序号/FLUSH 语义。
+
+### 5.6 J0–J4 验证
+
+- Host：`test_ext4.sh`（lru/adaptive/none）PASS；LOCKDEP PASS；`hx-sched` 9+4、
+  `hx-sync` 13 PASS；`test_exec_files_host.sh` 4/4 PASS（恢复 ExecFiles 规划 API）。
+- RV64 易失写缓存：**30/30 PASS**；更强故障注入（覆盖/并发/截断/重命名元数据）：
+  **15/15 PASS**，e2fsck 后 clean。
+- RV64 正式性能矩阵（J3/J4 最终内核、SMP2、256MiB、2MiB/s、5 轮/组）：
+
+| 组 | Critical p50 µs | p99 µs | max µs | 后台吞吐 MiB/s | 后台最长间隔 ms |
+|---|---:|---:|---:|---:|---:|
+| A0 (mask7) | 11084.7 | 23816.2 | 34120.3 | 14.24 | 113.7 |
+| A4 (mask4) | 11079.8 | 23908.6 | 25701.8 | 14.27 | 123.0 |
+| A1 (mask0) | 11117.1 | 17607.0 | 20562.0 | 4.82 | 68.7 |
+
+- A1 p99 对比同时间基线 A1 **17.61ms vs 49.93ms（−64.7%）**；严格 dirty cap 的吞吐权衡
+  4.82 vs A0/A4 14.2 MiB/s 为有意结果，报告如实记录。
+- 机制计数：最终 A0/A4/A1 四类 reservation 计数（foreground_immediate/foreground_waits/
+  background_taken/background_yields）全部为 0；基线 A1 为 2322/18/3051/1393。
+- LA64：构建成功，Ext4 压力 PASS，C 工具链补齐，`fs_latency`、`page_cache_reclaim`、
+  `vfs_abi`、`persistent_fs` PASS。
+- 详细内容/日志：`eval/qos/J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`，
+  `eval/qos/raw/j2/`、`j3/`、`j3-strong/`、`results/j2final/`、`j3final/`。
+
+---
+
+### 5.7 最终集成快照的 RV64 与 LA64 全矩阵复跑（2026-12-22）
+
+- 代码快照仍为 `17731704`；本轮仅重新测量与归档，不改内核功能。结果、逐轮 CSV/JSON、原始 QEMU 日志在
+  `eval/qos/results/port-rv-final/`、`port-rv-base/`、`port-la64-final/` 与
+  `eval/qos/raw/process-port/g28-full-matrix/`，提交 `222659cb`。摘要：
+  `eval/qos/PROCESS_PORT_REPORT.md` 的 “Full QoS matrices rerun (current HEAD)”。
+- RV64：当前最终内核与旧 `wp3` 基线交错；5 轮/组，SMP=2、256 MiB、2 MiB/s。正式最终矩阵每轮均 OK。
+  导出一轮 `port-rv-final-a1-r1` 曾触发 110 s 瞬态超时；保留失败日志后以 180 s 重跑成功，解析采用成功轮。
+
+当前最终快照的 RV64 结果（每组 5 轮合并原始样本；p50/p99 单位 ms）：
+
+| 组 | mask | n | p50 [95% CI] | p99 [95% CI] | p999 | max | 后台 MiB/s | 后台最长间隔 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1167 | 12.449 [12.053, 12.799] | 24.229 [23.603, 24.984] | 26.054 | 27.053 | 13.84 | 171.8 |
+| A4 | 4 | 1158 | 12.245 [11.960, 12.491] | 25.230 [24.070, 26.129] | 34.918 | 35.210 | 13.83 | 214.4 |
+| A1 | 0 | 1186 | **11.487 [11.222, 11.681]** | **17.983 [17.650, 18.562]** | **20.403** | **21.168** | **4.61** | **87.5** |
+
+- **最终快照上的新结论**：相对同内核 A0/A4，A1 的 p50 分别低约 7.7%/6.2%，p99 分别低约
+  25.8%/28.7%，p999 也更低；p50/p99 的 bootstrap 95% 区间不重叠。尾延迟目标在最终集成实现上出现了
+  **有条件的正向结果**，不再是 J0–J4 前“A1 三项都差于基线”的形态。
+- **代价同样明确**：A1 后台吞吐 4.61 MiB/s，相对 A0/A4 的 13.84/13.83 低约 66.7%；
+  A1 的 `dirty_throttle_background` 均值约 448/轮，A0/A4 为 0。A1 回写页以 Background 限额内的
+  1886/130/301（B/N/C）为主。结论应表述为“尾延迟改善与配额/吞吐代价并存”，不能写成免费加速或综合净收益。
+- **相对旧基线 A1**：旧 `wp3` A1 p50/p99 为 11.600/51.691 ms（n=1010，p99 区间约
+  [48.263, 52.271] ms，且有 1055 ms 的 p999 与 1.578 s 最大离群），当前 A1 为 11.487/17.983 ms，
+  即 p50 基本持平（约 $-1.0\%$）、p99 约 $-65.2\%$；当前吞吐 4.61 对旧基线 9.18 MiB/s（旧基线各轮
+  5.14–13.06 波动且部分轮越过配额，不能把它当作配额语义相同的吞吐目标）。
+- **LA64 pilot**：当前最终内核 3 轮/组、SMP=2、256 MiB，全部 rc=0。A0/A4/A1 的 n=218/313/326，
+  p50=10.896/13.561/**5.941** ms，p99=24.617/30.502/**8.434** ms，后台吞吐
+  14.57/14.51/**4.96** MiB/s。方向与 RV64 一致（A1 尾延迟较低、吞吐约低 66%），但只有 3 轮、
+  每组 n<1000，不报 p999，也没有同时间 LA64 基线 A/B，故只作跨架构 pilot 支持，不作正式等效结论。
+- 证据边界：本轮完成了最终快照的 **性能/消融矩阵**；最终快照上的 30/30、15/15 强故障注入仍未重跑，
+  它们仍绑定较早 J3/J4 专用内核。也不能仅凭 A1 与 A0/A4 的相关差异声称全部改善只来自某一层；
+  消融提供了方向性证据，H1/H2/H4 是旧 QoS 内核上的独立机制证据。
+
+---
+
+## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植
+
+> 原 `feat/process-lifecycle`（旧 `Mm`/旧地址空间接口）已实现 Stage 1–18 并测试通过；
+> `6cc0d88d` 合并后当前 `feat/fs-io-class` 的 `ProcessMemory` 重构使这些内核模块未接线。
+> 本阶段把 Stage 3–18 重新移植到当前 `ProcessMemory` 架构。Stage 1–18 文档在
+> `docs/PROCESS_*.md`，移植计划 `docs/PROCESS_LIFECYCLE_PORT_PLAN.md`、`MERGE_PROCESS_LIFECYCLE_20261218.md`。
+
+### 6.1 主要功能落地
+
+- **Stage 3 caller-context fork**：从调用线程复制 trap/FPU/TLS/signal mask/alt stack/
+  affinity/sched/files/fs；非 leader / 有 sibling 的 caller 可 fork；CoW-safe parent TID
+  copyout。
+- **Stage 4 Arc shared mm**：`ProcessControlBlock.memory_set` 改 Arc；跨组 CLONE_VM 支持；
+  共享子进程退出不回收父地址空间；exec 重新绑定本 PCB 的地址空间 Arc，不原地修改共享
+  MemorySet；shared shm 仅在独占时 detach。
+- **Stage 5 vfork**：per-clone `VforkCompletion`、register-before-child-publish、完成与
+  wake permit 协调、termination-only 取消；raw/clone3 vfork + sibling 场景通过。
+- **Stage 6A/B/C exec handoff**：
+  - 坏 ELF 可逆准备、错误顺序修复；
+  - 存活 sibling 收敛：`exec_terminate` 安全点、trap_return/park 检查；
+  - 阻塞 sibling 改走 kernel retire trampoline，自行执行正常退出清理与 PostSwitch recycle，
+    不再跨 CPU 直接丢弃 TCB；
+  - caller leader slot 提升、旧 TID 释放、TID0 防重复释放；
+  - convergence races、exec detach、shared files、one winner 全部通过。
+- **Stage 6 ImageStack**：`VmaBacking::ImageStack` + `prepare_image_stack`，保留完整栈 VMA、
+  预缺页顶部工作集，load/mremap/replace guard。
+- **Stage 10 auto-reap/过继**：SIGCHLD `SIG_IGN` / `SA_NOCLDWAIT` 自动回收、不发布 wait
+  事件、init 过继、已保留僵尸在过继时按 init 策略处理、reaped PID 过滤、并发 waiter claim。
+- **Stage 11/12 clone exit**：legacy clone exit signal、flags 校验、exec reset SIGCHLD 并
+  wake parent。
+- **Stage 14 probe**：`process_probe` feature、Task probe 身份、syscall 1099、5 个 failpoint
+  （STACK/CONTEXT/PUBLISH/PAIR/INSTALL）、fail/install/cancel/wait/spawn/exit/exec trace。
+- **Stage 15 credentials**：per-task `Credentials` 单一来源；删除 legacy uid/gid/caps/
+  groups/keepcaps/no_new_privs 字段及 leader 字段同步；权限检查迁移到 current_credentials()
+  或 leader_cred；procfs `/proc/self` 与 `/proc/thread-self` 按 leader/task 快照显示。
+- **Stage 16–18 / 其他**：FP/FPU、FD、spawn 等由原测试与完整 `process_fork_abi` 覆盖通过；
+  `ExecFiles` 规划 API、FileBinding installed/draft、detach_into 等恢复；host exec files 4/4。
+- **LA64 专属**：
+  - `TaskUserRes.trap_slot` 与进程内 TID 解耦；
+  - 共享 mm 任务使用独立 trap slot；共享 slot 可回收池，release 时归还；
+  - exec launch-TID trap 页不进入共享 slot 池；
+  - 缺失 trap slot 页懒创建，解决私有 fork/共享 exec 过渡；
+  - `ptr::addr_of!` + `ptr::replace` 通过 LA64 Rust 1.98 lint。
+
+### 6.2 关键提交（Stage 3–18 移植与硬化）
+
+`e8bd096f` ImageStack；`2d2cbdd9` clone exit；`7ffb7079` caller fork；`ca6b4356` shared mm；
+`7064d87c` shared mm exit；`13041e26` exec prep；`90986252` exec convergence/detach；
+`7cdbeb0f` vfork；`bf316a5e` credentials；`3c204474` legacy permission compatibility；
+`61881e46` Stage10 auto-reap；`8c67c72f` Stage14 probe；`d12ab3e6`/`91be097e`/`fbfcf9ba`
+exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` slot recycle；
+`779647c6` retire trampoline；`e4f788e2` 移除 legacy credential mirror；
+`8bcf96e2`/`5b883c75` 最终日志；`17731704` 当前 HEAD 代表性回归。
+
+### 6.3 当前 HEAD 进程/内存验证
+
+当前 HEAD `17731704`，工作树干净；最终内核与哈希：
+
+| 内核 | 路径 | sha256 |
+|---|---|---|
+| RV64 默认 | `/home/rc/wt/qos-eval/port/kernel-g1` | `d9b68399d0f64d4774b260ddf7821a46871936f9fbd44ab85638c471263d5ec8` |
+| RV64 PROCESS_PROBE=1 | `/home/rc/wt/qos-eval/port/kernel-probe` | `f7c971feaacca5583f02932ee97a1ab81507016e0e3c3976e17896b95c37ed5a` |
+| LA64 默认 | `/home/rc/wt/qos-eval/port/kernel-la` | `64be28819727d0f90a42ac10f9a1dfeea36ddad7887bf9a3153f5af976990e23` |
+| LA64 PROCESS_PROBE=1 | `/home/rc/wt/qos-eval/port/kernel-probe-la` | `ac07143d3320c2fffe0591da658159fa935b2f7b4b7ea505c610fe467da95578` |
+
+全部 PASS：
+
+- RV64 + LA64 `process_fork_abi`（所有 marker）
+- RV64 + LA64 `PROCESS_PROBE=1 process_probe`
+- RV64 + LA64 `fork_cow`
+- RV64 + LA64 `mmap_vma`
+
+最近日志：`eval/qos/raw/process-port/g24-final/`、`g25-credentials-single/`、`g26-final-green/`。
+
+### 6.4 当前 HEAD 代表性跨子系统回归
+
+为确认后期凭据/进程改动未破坏其他子系统，当前 HEAD 重跑：
+
+- **VFS ABI**：RV64 PASS、LA64 PASS
+- **Network ABI**：RV64 SMP2 PASS、LA64 SMP1 PASS
+- **Ext4 host probe**：PASS（txn queue bounds/priority/barrier/wakeup/duplicate completion、
+  sparse/unwritten/extent 读取）
+- **RV64 fs_latency**：PASS（dirty_throttle count=0 采样但整体通过）
+- **RV64 page_cache_reclaim**：PASS
+
+日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/`。  
+边界：**完整 QoS 消融矩阵已在最终代码快照重跑**（RV64 正式 5 轮/组与 LA64 3 轮 pilot，见 §5.7）；
+较早 J3/J4 的 30/30、15/15 强故障注入与专用内核矩阵仍绑定 `d55ae0ca…` RV64 / `31ad97c7…` LA64，
+不是当前 HEAD 的重新认证。当前 HEAD 的进程/内存专项与上表代表性回归继续有效。
+
+---
+
+## 7. 最终状态、贡献与未完成项
+
+### 7.1 已交付/已证
+
+- **工程平台**：rCore→HeXiXi 的官方原盘 24/24 通过记录、五层架构、去 BKL/PostStack/
+  锁序、页缓存/按需 ELF/CoW/调度/网络/FS 等基础设施。
+- **QoS 研究**：
+  - FIFO SleepMutex 公平性修复（同协议 A1 p50 −81.8%、p99 −93.3%）是明确工程正结果；
+  - LWW owner、三档配额、消融/观测/等待分解方法已验证可用；
+  - 在 **J0–J4 之前**的 QoS 内核上，完整跨层机制 A1 相对 A0/A4 为**负结果**；H1 归因通过，H2/H4 失败回退，A5 未做。
+  - 不能把 FIFO 前后绝对改善混淆为机制收益；最终集成快照上的新矩阵另见 §5.7。
+- **Ext4 事务 worker J0–J4**：单 owner 有界队列、锁外 I/O、fsync barrier/异步 FLUSH、
+  异步 dirty throttle、批量写/连续分配；较早最终内核上 30/30、15/15 故障注入通过，
+  较早专用内核上正式矩阵和 LA64 验证完成；最终集成快照又完成了 RV64/LA64 全矩阵复跑（§5.7），
+  尾延迟方向为正但 dirty 配额吞吐权衡仍明确。
+- **ProcessLifecycle Stage 3–18 到 ProcessMemory**：双架构完整 process_fork ABI、probe、
+  fork_cow、mmap_vma 全通过；凭据单一来源、LA64 trap slot、vfork、exec 收敛、auto-reap
+  等已落地并提交。
+- **当前 HEAD 代表性 VFS/网络/Ext4/QoS 回归**全通过；并在同一代码快照上完成 RV64 全矩阵
+  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7）。
+
+### 7.2 未完成 / 仍需注意
+
+1. **最终 HEAD 的性能/消融矩阵已完成复跑，但强故障注入/耐久性认证尚未在最终 HEAD 重跑**；
+   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。最终快照的新矩阵显示 A1 尾延迟较低、后台吞吐代价约
+   −66.7%，需按“条件性尾延迟改善 + 显式吞吐权衡”报告，不能写成全面净收益。
+2. **Probe 简化计数/注入**：`live_stacks()` 稳定返回 1、context count 用 PID 表长度近似、
+   PAIR/INSTALL 注入点在 sys_pipe 早期；测试通过但不等同旧分支完整诊断精度。
+3. **LA64 shared trap slot exec 旧共享 slot 回收策略**：普通释放有可回收池，但 exec 后旧
+   shared slot 的精细化回收/长跑资源验证仍有限。
+4. **exec 阻塞 sibling 采用 retire trampoline 正常退出路径**，不是旧参考完整
+   `exec_owner/accepts_new_tasks/siblings_quiescent` 状态机命名；并发边界仍需长期压力。
+5. **LA64 网络仅单核脚本验证**；LA64 完整压力/矩阵、真机/真实掉电均未做。
+6. **QoS 持久性**：QoS 阶段曾发现 fsync/FLUSH 持久性缺陷，后续 J0–J4 修复并做易失写缓存
+   强测试；最终 HEAD 未重跑全部强故障注入，发布前应补最终确认。
+
+### 7.3 关键文档/日志索引
+
+- 早期：`docs/HeXiXi-工作总结-20261209.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`、
+  `docs/TEST_STATUS.md`、`docs/DESIGN_MANUAL.md`、`docs/PROCESS_*.md`。
+- QoS：`eval/qos/evaluation_report.md`、`evidence_ledger.md`、`WP0_baseline.md`、
+  `WP2_fifo_mutex.md`、`WP2B_powerloss_sim.md`、`H4_same_inode.md`、`WP3_la64_pressure.md`、
+  `ARCH_REFACTOR_NOTES.md`、`mechanism_model_v2.md`、`related_work.md`。
+- Ext4：`eval/qos/J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`，`raw/j2|j3|j3-strong`，
+  `results/j2base|j2final|j3base|j3final`。
+- Process：`eval/qos/PROCESS_PORT_REPORT.md`、`PROCESS_PROBE_PORT_PLAN.md`，
+  `raw/process-port/g1..g27/`。
+- 当前综合报告：本文件 `eval/qos/PROJECT_SUMMARY.md`（提交 `66424f59` 起）。
+
+---
+
+## 8. 结论
+
+整个项目已形成一条清晰演进链：
+
+**rCore 教学内核适配 → HeXiXi 官方原盘 24/24 工程底座 → 五层架构/多核/按需资源 →
+线程级 QoS 机制研究与诚实负结果 → FIFO 锁公平性工程正结果 → Ext4 事务 worker J0–J4
+的持久化/QoS 重构 → ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的完整移植与硬化 → 当前
+HEAD 双架构进程专项全绿及 VFS/网络/Ext4/QoS 代表性回归通过。**
+
+当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试（新性能/消融矩阵已完成），并完成上述
+probe/LA slot/exec 状态机边界的长期硬化。在研究表述上，应区分三个阶段：**早期 QoS 内核上完整链路为负、
+FIFO 修复为正；J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；最终集成快照上 RV64 正式矩阵
+与 LA64 pilot 复现了尾延迟改善方向，但后台吞吐约 −66.7%，是有代价的条件性正结果，不是综合净收益。**

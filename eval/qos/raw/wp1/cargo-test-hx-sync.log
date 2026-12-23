@@ -1,0 +1,26 @@
+    Finished test [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/debug/deps/hx_sync-155b60ff741f2f4f)
+
+running 13 tests
+test hooks::test_mock::pending_signal_only_interrupts_interruptible_park ... ok
+test irq::tests::nested_irq_guards_preserve_lifo_and_out_of_order_drops ... ok
+test percpu::tests::per_cpu_alignment_and_slot_separation ... ok
+test percpu::tests::per_cpu_current_indexes_active_cpu ... ok
+test rwlock::tests::concurrent_readers_and_writers_preserve_consistency ... ok
+test rwlock::tests::multiple_readers_and_exclusive_writer ... ok
+test spin::tests::multithreaded_contention_preserves_invariants ... ok
+test wait_queue::tests::broadcast_excludes_registrations_from_previous_batch ... ok
+test wait_queue::tests::callback_registration_filtering_and_token_drop_cleanup ... ok
+test wait_queue::tests::pollable_trait_drives_custom_epoll_like_waiter ... ok
+test sleep_mutex::tests::sleep_mutex_serializes_threads_without_disabling_irqs ... ok
+test spin::tests::nested_spinlocks_manage_irq_correctly ... ok
+test wait_queue::tests::wait_until_wakes_times_out_and_handles_eintr ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests hx-sync
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

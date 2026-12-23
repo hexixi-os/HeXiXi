@@ -6,7 +6,7 @@ extern crate alloc;
 #[macro_use]
 extern crate user_lib;
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main(argc: usize, argv: &[&str]) -> i32 {
     println!("argc = {}", argc);
     for (i, arg) in argv.iter().enumerate() {

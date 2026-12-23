@@ -15,9 +15,16 @@ impl TaskContext {
             s: [0; 12],
         }
     }
+    pub fn goto_kernel(entry: usize, kstack_ptr: usize) -> Self {
+        Self {
+            ra: entry,
+            sp: kstack_ptr,
+            s: [0; 12],
+        }
+    }
     pub fn goto_trap_return(kstack_ptr: usize) -> Self {
         Self {
-            ra: linker_symbol_addr!(trap_return),
+            ra: trap_return as *const () as usize,
             sp: kstack_ptr,
             s: [0; 12],
         }

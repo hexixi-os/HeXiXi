@@ -1,0 +1,15 @@
+wp2final-a2-r4 mask=1 region=72 status=OK wall=11s
+wp2final-a3-r4 mask=2 region=72 status=OK wall=10s
+wp2final-a3-r5 mask=2 region=72 status=OK wall=10s
+wp2final-a2-r5 mask=1 region=72 status=OK wall=10s
+wp2final-a2-r6 mask=1 region=72 status=OK wall=11s
+wp2final-a3-r6 mask=2 region=72 status=OK wall=13s
+wp2final-a3-r7 mask=2 region=72 status=OK wall=12s
+wp2final-a2-r7 mask=1 region=72 status=OK wall=12s
+wp2final-a2-r8 mask=1 region=72 status=OK wall=10s
+wp2final-a3-r8 mask=2 region=72 status=OK wall=10s
+wp2final-a3-r9 mask=2 region=72 status=OK wall=10s
+wp2final-a2-r9 mask=1 region=72 status=OK wall=13s
+wp2final-a2-r10 mask=1 region=72 status=OK wall=10s
+wp2final-a3-r10 mask=2 region=72 status=OK wall=11s
+=== A2A3 EXTRA DONE ===

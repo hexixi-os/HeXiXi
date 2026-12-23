@@ -6,7 +6,7 @@ extern crate user_lib;
 extern crate alloc;
 
 use alloc::{fmt::format, vec::Vec};
-use user_lib::{OpenFlags, close, get_time, gettid, open, write};
+use user_lib::{close, get_time, gettid, open, write, OpenFlags};
 use user_lib::{exit, thread_create, waittid};
 
 fn worker(size_kib: usize) {
@@ -27,7 +27,7 @@ fn worker(size_kib: usize) {
     exit(0)
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main(argc: usize, argv: &[&str]) -> i32 {
     assert_eq!(argc, 2, "wrong argument");
     let size_mb = 1usize;
@@ -38,12 +38,8 @@ pub fn main(argc: usize, argv: &[&str]) -> i32 {
     let start = get_time();
 
     let mut v = Vec::new();
-    let size_mb = 1usize;
     for _ in 0..workers {
-        v.push(thread_create(
-            linker_symbol_addr!(worker),
-            size_kb / workers,
-        ));
+        v.push(thread_create(worker as usize, size_kb / workers));
     }
     for tid in v.iter() {
         assert_eq!(0, waittid(*tid as usize));

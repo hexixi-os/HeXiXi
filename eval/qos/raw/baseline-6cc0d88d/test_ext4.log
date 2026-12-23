@@ -1,0 +1,210 @@
+   Compiling bitflags v1.3.2
+   Compiling hx-abi v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-abi)
+   Compiling hx-mm-types v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-mm-types)
+   Compiling hx-driver-core v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-driver-core)
+   Compiling hx-sync v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-sync)
+   Compiling hx-vfs-core v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-vfs-core)
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.Qwhlz39Aru)
+warning: variable `throttled` is assigned to, but never used
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1061:13
+     |
+1061 |         let mut throttled = false;
+     |             ^^^^^^^^^^^^^
+     |
+     = note: consider using `_throttled` instead
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1070:21
+     |
+1070 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1085:21
+     |
+1085 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1118:21
+     |
+1118 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1133 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1133:21
+     |
+1133 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1143 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1143:21
+     |
+1143 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: `ext4_probe` (bin "ext4_probe") generated 6 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.60s
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.Qwhlz39Aru)
+warning: variable `throttled` is assigned to, but never used
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1061:13
+     |
+1061 |         let mut throttled = false;
+     |             ^^^^^^^^^^^^^
+     |
+     = note: consider using `_throttled` instead
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1070:21
+     |
+1070 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1085:21
+     |
+1085 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1118:21
+     |
+1118 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1133 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1133:21
+     |
+1133 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1143 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1143:21
+     |
+1143 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: `ext4_probe` (bin "ext4_probe") generated 6 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.69s
+   Compiling ext4_probe v0.1.0 (/tmp/tmp.Qwhlz39Aru)
+warning: variable `throttled` is assigned to, but never used
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1061:13
+     |
+1061 |         let mut throttled = false;
+     |             ^^^^^^^^^^^^^
+     |
+     = note: consider using `_throttled` instead
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1070:21
+     |
+1070 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1085:21
+     |
+1085 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1118:21
+     |
+1118 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1133 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1133:21
+     |
+1133 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1143 |                     throttled = true;
+     |                     ---------------- `throttled` is overwritten here before the previous value is read
+
+warning: value assigned to `throttled` is never read
+    --> /home/rc/wt/qos-eval/wt-baseline/tools/oscomp/tests/../../../os/src/fs/page_cache.rs:1143:21
+     |
+1143 |                     throttled = true;
+     |                     ^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: `ext4_probe` (bin "ext4_probe") generated 6 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.70s
+Page-cache none policy bypasses buffered reads and loads fault pages
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 12
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 13
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 14
+debugfs 1.47.0 (5-Feb-2023)
+Allocated inode: 15
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+debugfs 1.47.0 (5-Feb-2023)
+/dense: inode 15, 8388608 bytes match
+/dense: 32 KiB read in 8 requests, 64 sector reads
+/dense: one warm 4 KiB read, 0 sector reads
+/dense: read -> mmap 0 sector reads, mmap -> read 0 sector reads
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+/dense: 64 KiB coalesced into 1 device request
+Writable EXT4 persistence roundtrip passed (65659 bytes)
+fsync full-range persistence passed (8229 bytes)
+background EXT4 page writeback persistence passed (16421 bytes)
+Page-cache batch and range writeback preserve concurrent dirtying
+Page-cache load failure discards the placeholder and permits retry
+Page-cache dirty classes, quotas and background writeback passed
+/dense: inode 15, 8388608 bytes match
+/dense: 32 KiB read in 8 requests, 64 sector reads
+/dense: one warm 4 KiB read, 0 sector reads
+/dense: read -> mmap 0 sector reads, mmap -> read 0 sector reads
+/dense: 256 cached frames, LRU / pinning / bypass / reclaim passed
+Native Ext4 directory, symlink, and read-only file open passed
+/dense: 64 KiB coalesced into 1 device request
+debugfs 1.47.0 (5-Feb-2023)
+/sparse: inode 12, 8292 bytes match
+debugfs 1.47.0 (5-Feb-2023)
+/unwritten: inode 13, 8292 bytes match
+debugfs 1.47.0 (5-Feb-2023)
+/tree: inode 14, 49152 bytes match

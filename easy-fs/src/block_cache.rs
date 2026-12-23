@@ -1,55 +1,16 @@
-use core::alloc::Layout;
-use core::mem::ManuallyDrop;
-use core::ptr::{addr_of, addr_of_mut};
-use core::slice;
-
 use super::{BlockDevice, BLOCK_SZ};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use lazy_static::*;
 use spin::Mutex;
 
-/// Use `ManuallyDrop` to ensure data is deallocated with an alignment of `BLOCK_SZ`
-struct CacheData(ManuallyDrop<Box<[u8; BLOCK_SZ]>>);
-
-impl CacheData {
-    pub fn new() -> Self {
-        let data = unsafe {
-            let raw = alloc::alloc::alloc(Self::layout());
-            Box::from_raw(raw as *mut [u8; BLOCK_SZ])
-        };
-        Self(ManuallyDrop::new(data))
-    }
-
-    fn layout() -> Layout {
-        Layout::from_size_align(BLOCK_SZ, BLOCK_SZ).unwrap()
-    }
-}
-
-impl Drop for CacheData {
-    fn drop(&mut self) {
-        let ptr = self.0.as_mut_ptr();
-        unsafe { alloc::alloc::dealloc(ptr, Self::layout()) };
-    }
-}
-
-impl AsRef<[u8]> for CacheData {
-    fn as_ref(&self) -> &[u8] {
-        let ptr = self.0.as_ptr() as *const u8;
-        unsafe { slice::from_raw_parts(ptr, BLOCK_SZ) }
-    }
-}
-
-impl AsMut<[u8]> for CacheData {
-    fn as_mut(&mut self) -> &mut [u8] {
-        let ptr = self.0.as_mut_ptr() as *mut u8;
-        unsafe { slice::from_raw_parts_mut(ptr, BLOCK_SZ) }
-    }
-}
+#[repr(align(8))]
+struct AlignedBlock([u8; BLOCK_SZ]);
 
 pub struct BlockCache {
-    cache: CacheData,
+    cache: Box<AlignedBlock>,
     block_id: usize,
     block_device: Arc<dyn BlockDevice>,
     modified: bool,
@@ -58,9 +19,8 @@ pub struct BlockCache {
 impl BlockCache {
     /// Load a new BlockCache from disk.
     pub fn new(block_id: usize, block_device: Arc<dyn BlockDevice>) -> Self {
-        // for alignment and move effciency
-        let mut cache = CacheData::new();
-        block_device.read_block(block_id, cache.as_mut());
+        let mut cache = Box::new(AlignedBlock([0; BLOCK_SZ]));
+        block_device.read_block(block_id, &mut cache.0);
         Self {
             cache,
             block_id,
@@ -69,22 +29,14 @@ impl BlockCache {
         }
     }
 
-    fn addr_of_offset(&self, offset: usize) -> *const u8 {
-        addr_of!(self.cache.as_ref()[offset])
-    }
-
-    fn addr_of_offset_mut(&mut self, offset: usize) -> *mut u8 {
-        addr_of_mut!(self.cache.as_mut()[offset])
-    }
-
     pub fn get_ref<T>(&self, offset: usize) -> &T
     where
         T: Sized,
     {
         let type_size = core::mem::size_of::<T>();
         assert!(offset + type_size <= BLOCK_SZ);
-        let addr = self.addr_of_offset(offset) as *const T;
-        unsafe { &*addr }
+        assert_eq!(offset % core::mem::align_of::<T>(), 0);
+        unsafe { &*self.cache.0.as_ptr().add(offset).cast::<T>() }
     }
 
     pub fn get_mut<T>(&mut self, offset: usize) -> &mut T
@@ -93,9 +45,9 @@ impl BlockCache {
     {
         let type_size = core::mem::size_of::<T>();
         assert!(offset + type_size <= BLOCK_SZ);
+        assert_eq!(offset % core::mem::align_of::<T>(), 0);
         self.modified = true;
-        let addr = self.addr_of_offset_mut(offset) as *mut T;
-        unsafe { &mut *addr }
+        unsafe { &mut *self.cache.0.as_mut_ptr().add(offset).cast::<T>() }
     }
 
     pub fn read<T, V>(&self, offset: usize, f: impl FnOnce(&T) -> V) -> V {
@@ -109,8 +61,7 @@ impl BlockCache {
     pub fn sync(&mut self) {
         if self.modified {
             self.modified = false;
-            self.block_device
-                .write_block(self.block_id, self.cache.as_ref());
+            self.block_device.write_block(self.block_id, &self.cache.0);
         }
     }
 }
@@ -123,8 +74,18 @@ impl Drop for BlockCache {
 
 const BLOCK_CACHE_SIZE: usize = 16;
 
+#[derive(PartialEq, Eq)]
+struct BlockKey {
+    device: usize,
+    block: usize,
+}
+
+fn device_key(device: &Arc<dyn BlockDevice>) -> usize {
+    Arc::as_ptr(device) as *const () as usize
+}
+
 pub struct BlockCacheManager {
-    queue: VecDeque<(usize, Arc<Mutex<BlockCache>>)>,
+    queue: VecDeque<(BlockKey, Arc<Mutex<BlockCache>>)>,
 }
 
 impl BlockCacheManager {
@@ -139,31 +100,28 @@ impl BlockCacheManager {
         block_id: usize,
         block_device: Arc<dyn BlockDevice>,
     ) -> Arc<Mutex<BlockCache>> {
-        if let Some(pair) = self.queue.iter().find(|pair| pair.0 == block_id) {
-            Arc::clone(&pair.1)
-        } else {
-            // substitute
-            if self.queue.len() == BLOCK_CACHE_SIZE {
-                // from front to tail
-                if let Some((idx, _)) = self
-                    .queue
-                    .iter()
-                    .enumerate()
-                    .find(|(_, pair)| Arc::strong_count(&pair.1) == 1)
-                {
-                    self.queue.drain(idx..=idx);
-                } else {
-                    panic!("Run out of BlockCache!");
-                }
-            }
-            // load block into mem and push back
-            let block_cache = Arc::new(Mutex::new(BlockCache::new(
-                block_id,
-                Arc::clone(&block_device),
-            )));
-            self.queue.push_back((block_id, Arc::clone(&block_cache)));
-            block_cache
+        let key = BlockKey {
+            device: device_key(&block_device),
+            block: block_id,
+        };
+        if let Some((_, cache)) = self.queue.iter().find(|(current, _)| *current == key) {
+            return Arc::clone(cache);
         }
+        while self.queue.len() >= BLOCK_CACHE_SIZE {
+            if let Some(index) = self
+                .queue
+                .iter()
+                .position(|(_, cache)| Arc::strong_count(cache) == 1)
+            {
+                self.queue.remove(index);
+            } else {
+                // A flush can temporarily hold references to every cached block.
+                break;
+            }
+        }
+        let cache = Arc::new(Mutex::new(BlockCache::new(block_id, block_device)));
+        self.queue.push_back((key, Arc::clone(&cache)));
+        cache
     }
 }
 
@@ -181,9 +139,17 @@ pub fn get_block_cache(
         .get_block_cache(block_id, block_device)
 }
 
-pub fn block_cache_sync_all() {
-    let manager = BLOCK_CACHE_MANAGER.lock();
-    for (_, cache) in manager.queue.iter() {
+pub fn block_cache_sync_device(device: &Arc<dyn BlockDevice>) {
+    let device = device_key(device);
+    // Release the manager lock before waiting for any block lock.
+    let caches: Vec<_> = BLOCK_CACHE_MANAGER
+        .lock()
+        .queue
+        .iter()
+        .filter(|(key, _)| key.device == device)
+        .map(|(_, cache)| Arc::clone(cache))
+        .collect();
+    for cache in caches {
         cache.lock().sync();
     }
 }

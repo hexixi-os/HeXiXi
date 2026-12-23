@@ -1,0 +1,2 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.01s
+tools/oscomp/test_fs_latency.sh: line 39: loongarch64-linux-gnu-gcc: command not found

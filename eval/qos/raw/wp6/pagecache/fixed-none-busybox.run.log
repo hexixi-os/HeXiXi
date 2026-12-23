@@ -1,0 +1,1 @@
+page-cache-result scenario=busybox policy=None hits=0 misses=169 evictions=0 bypasses=169 refaults=0 resident=0 pinned=0 history=0 sectors=1098 hot_hits=0 hot_misses=0 us=215051 capacity=256 endcap=256

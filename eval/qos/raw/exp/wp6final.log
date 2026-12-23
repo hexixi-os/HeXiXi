@@ -1,0 +1,10 @@
+wp6final-a0-r1 mask=7 region=72 status=OK wall=12s
+wp6final-a4-r1 mask=4 region=72 status=OK wall=11s
+wp6final-a1-r1 mask=0 region=72 status=OK wall=21s
+wp6final-a4-r2 mask=4 region=72 status=OK wall=12s
+wp6final-a1-r2 mask=0 region=72 status=OK wall=20s
+wp6final-a0-r2 mask=7 region=72 status=OK wall=12s
+wp6final-a1-r3 mask=0 region=72 status=OK wall=56s
+wp6final-a0-r3 mask=7 region=72 status=OK wall=12s
+wp6final-a4-r3 mask=4 region=72 status=OK wall=11s
+=== wp6final DONE ===

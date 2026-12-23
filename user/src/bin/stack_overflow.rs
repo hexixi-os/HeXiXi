@@ -4,15 +4,12 @@
 #[macro_use]
 extern crate user_lib;
 
-#[allow(unconditional_recursion)]
-fn f(depth: usize) {
-    if depth % 10 == 0 {
-        println!("depth = {}", depth);
-    }
-    f(depth + 1);
+fn f(d: usize) {
+    println!("d = {}", d);
+    f(d + 1);
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main() -> i32 {
     println!("It should trigger segmentation fault!");
     f(0);

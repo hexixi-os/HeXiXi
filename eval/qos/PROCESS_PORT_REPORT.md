@@ -1,0 +1,69 @@
+# Process lifecycle Stage 3–18 port to ProcessMemory
+
+Final status: RV64 and LA64 `process_fork_abi` pass; RV64 `PROCESS_PROBE=1
+process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
+
+## Commits
+
+- `e8bd096f` Stage 6 ImageStack demand stack
+- `2d2cbdd9` Stage 11/12 clone exit signals and reset
+- `7ffb7079` Stage 3 fork from calling thread
+- `ca6b4356` Stage 4 Arc-backed shared address space
+- `7064d87c` shared-MM exit does not recycle parent address space
+- `13041e26` Stage 6A reversible exec validation
+- `90986252` Stage 6B/C exec convergence and address-space detach
+- `7cdbeb0f` Stage 5 vfork completion wait
+- `bf316a5e`, `3c204474` Stage 15 per-task credentials and permission compatibility
+- `d12ab3e6`, `91be097e`, `fbfcf9ba` Stage 6C blocked-sibling retirement
+- `61881e46` Stage 10 SIGCHLD auto-reap/adoption
+- `8c67c72f` Stage 14 process_probe diagnostic failpoints
+- `8bcf96e2` final RV64 logs
+- `94450666`, `fdb6f210`, `a1162101` LA64 trap-slot support and lazy trap page mapping
+
+## Evidence
+
+- `eval/qos/raw/process-port/g16-autoreap/`: RV64 complete process_fork pass
+- `eval/qos/raw/process-port/g17-probe/`: RV64 PROCESS_PROBE=1 pass
+- `eval/qos/raw/process-port/g18-final-rv/`: RV64 fork/mmap/process_fork pass
+- `eval/qos/raw/process-port/g20-la-shared-trap/` and `g21-la-final/`: LA64
+  shared trap-slot progress and complete process_fork pass
+
+## Follow-up hardening
+
+- LA64 fork_cow, mmap_vma, PROCESS_PROBE=1 process_probe and process_fork_abi
+  all pass (logs in `g22-la-full/` and `g24-final/`).
+- LA64 shared trap slots now come from a recyclable pool; exec launch-TID trap
+  pages are kept out of that pool.
+- Parked exec siblings are re-enqueued through a kernel retire trampoline that
+  executes the normal exit path (groups/files/TID cleanup + PostSwitch recycle)
+  instead of dropping the TCB from another CPU.
+- Per-task Credentials is now the single credential source: legacy
+  ProcessControlBlockInner uid/gid/caps/groups fields and leader update mirror
+  were removed; permission checks read current_credentials() or leader_cred.
+- At the g22–g27 port/hardening stage, the broad LA64 filesystem/QoS matrix
+  beyond the process-focused suites had not yet been rerun. The later g28 run
+  below adds a three-round LA64 QoS ablation pilot; it does not replace the
+  earlier process-only scope.
+
+## Representative cross-subsystem regressions (current HEAD)
+
+- VFS ABI: RV64 PASS, LA64 PASS
+- Network ABI: RV64 (SMP2) PASS, LA64 (SMP1) PASS
+- Ext4 host probe (queue bounds, priority, barrier, wakeup, extent/sparse): PASS
+- fs-latency RV64 (fsync/page-cache/dirty throttle probe): PASS
+- Page-cache reclaim RV64: PASS
+- Logs: eval/qos/raw/process-port/g27-vfs-net-ext4-rep/
+- At the g27 stage these were representative current-HEAD regressions; the full
+  QoS pressure/ablation matrix was rerun later on the same code snapshot and
+  is recorded below (g28). Strong fault-injection durability certification on
+  the final snapshot is still pending and remains bound to the earlier J3/J4
+  dedicated kernel.
+
+## Full QoS matrices rerun (current HEAD)
+
+- RV64 current kernel vs wp3 baseline: 5 interleaved rounds x A0/A4/A1 = 30 QEMU runs, all successful after one A1 timer-retry. Results: `eval/qos/results/port-rv-final/`, `port-rv-base/`.
+- LA64 current kernel: 3 interleaved rounds x A0/A4/A1 = 9 QEMU runs, all rc=0. Results: `eval/qos/results/port-la64-final/`.
+- RV64 final A1 Critical fsync p50=11487.1us, p99=17983.4us, background throughput 4.61 MiB/s; final A0 p99=24229.4us, A4 p99=25229.6us. Baseline A1 p50=11599.8us, p99=51691.3us (with outliers), throughput 9.18 MiB/s.
+- LA64 final A1 p50=5940.6us, p99=8433.9us, throughput 4.96 MiB/s; A0/A4 p99=24617.2/30501.6us.
+- Raw logs, run logs and parsed summaries: `eval/qos/raw/process-port/g28-full-matrix/`.
+- Note: the first RV64 `port-rv-final-a1-r1` attempt hit QOS_TIMEOUT=110s under a transient slow run and was rerun with timeout 180s; the successful rerun was used for the parsed matrix.

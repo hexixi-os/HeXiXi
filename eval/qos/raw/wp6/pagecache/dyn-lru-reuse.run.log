@@ -1,0 +1,1 @@
+page-cache-result scenario=reuse policy=Lru hits=256 misses=129 evictions=0 bypasses=0 refaults=0 resident=154 pinned=18 history=0 sectors=1032 hot_hits=0 hot_misses=0 us=104438 capacity=15126 endcap=15126

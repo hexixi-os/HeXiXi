@@ -1,0 +1,16 @@
+matrix72-a0-r1 mask=7 region=72 status=OK wall=11s
+matrix72-a4-r1 mask=4 region=72 status=OK wall=15s
+matrix72-a1-r1 mask=0 region=72 status=OK wall=11s
+matrix72-a4-r2 mask=4 region=72 status=OK wall=10s
+matrix72-a1-r2 mask=0 region=72 status=OK wall=19s
+matrix72-a0-r2 mask=7 region=72 status=OK wall=11s
+matrix72-a1-r3 mask=0 region=72 status=OK wall=13s
+matrix72-a0-r3 mask=7 region=72 status=OK wall=12s
+matrix72-a4-r3 mask=4 region=72 status=OK wall=11s
+matrix72-a0-r4 mask=7 region=72 status=OK wall=15s
+matrix72-a4-r4 mask=4 region=72 status=OK wall=11s
+matrix72-a1-r4 mask=0 region=72 status=OK wall=11s
+matrix72-a4-r5 mask=4 region=72 status=OK wall=11s
+matrix72-a1-r5 mask=0 region=72 status=OK wall=16s
+matrix72-a0-r5 mask=7 region=72 status=OK wall=12s
+=== MATRIX72 DONE ===

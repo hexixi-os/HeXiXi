@@ -1,0 +1,1 @@
+page-cache-result scenario=mixed32 policy=Lru hits=0 misses=3201 evictions=2970 bypasses=0 refaults=0 resident=256 pinned=18 history=512 sectors=25608 hot_hits=0 hot_misses=96 us=2419977 capacity=256 endcap=256

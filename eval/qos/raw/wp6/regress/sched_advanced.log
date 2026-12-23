@@ -1,0 +1,12 @@
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+sched-advanced subtick ok (default=100000 sub=2000)
+sched-advanced cbs ok (normal=266157925 deadline=53422158 cpus=1)
+sched-advanced rt-throttle ok (rt=369950720 fair=13417129)
+sched-advanced rt-tunables ok (starved=0 fair_at_5pct=246992831 rt=13537280)
+sched-advanced groups ok (g2/g1=210324663/45964811 swapped_g1/g2=207730876/45370040)
+sched-advanced latency critical count=192 sum_ns=1885871000 max_ns=951150800 p50_ns=262144 p90_ns=8388608 p99_ns=268435456
+sched-advanced latency normal count=909 sum_ns=4612488600 max_ns=956903600 p50_ns=262144 p90_ns=8388608 p99_ns=16777216
+sched-advanced latency background count=236 sum_ns=2592084000 max_ns=935895000 p50_ns=262144 p90_ns=8388608 p99_ns=268435456
+sched-advanced latency-toggle ok (disabled=192 enabled=377)
+sched-advanced-ok
+sched-advanced-ok (riscv64) /home/rc/oscomp-work/sched-advanced.log

@@ -1,0 +1,8 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.08s
+fs-latency page_load 77 -> 342, block_queue 216 -> 355, fsync 0 -> 1
+fs-latency proc block_queue count=438 sum_ns=107267760 max_ns=8055300 p50_ns=131072 p90_ns=262144 p99_ns=524288
+fs-latency proc page_load count=358 sum_ns=67492700 max_ns=8603340 p50_ns=131072 p90_ns=262144 p99_ns=524288
+fs-latency proc fsync count=1 sum_ns=50787640 max_ns=50787640 p50_ns=33554432 p90_ns=33554432 p99_ns=33554432
+fs-latency proc dirty_throttle count=0 sum_ns=0 max_ns=0 p50_ns=0 p90_ns=0 p99_ns=0
+fs-latency-ok
+fs-latency-ok (loongarch64) /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/la/fs_latency.qemu.log

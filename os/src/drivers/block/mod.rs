@@ -1,28 +1,38 @@
+mod secondary;
 mod virtio_blk;
 
+pub use hx_driver_core::{validate_block_range, BlockDevice, SECTOR_SIZE};
+pub use secondary::secondary_disk;
 pub use virtio_blk::VirtIOBlock;
 
 use crate::board::BlockDeviceImpl;
 use alloc::sync::Arc;
-use easy_fs::BlockDevice;
 use lazy_static::*;
 
 lazy_static! {
-    pub static ref BLOCK_DEVICE: Arc<dyn BlockDevice> = Arc::new(BlockDeviceImpl::new());
+    pub static ref BLOCK_DEVICE: Arc<dyn BlockDevice> = BlockDeviceImpl::new();
 }
 
-#[allow(unused)]
-pub fn block_device_test() {
-    let block_device = BLOCK_DEVICE.clone();
-    let mut write_buffer = [0u8; 512];
-    let mut read_buffer = [0u8; 512];
-    for i in 0..512 {
-        for byte in write_buffer.iter_mut() {
-            *byte = i as u8;
-        }
-        block_device.write_block(i as usize, &write_buffer);
-        block_device.read_block(i as usize, &mut read_buffer);
-        assert_eq!(write_buffer, read_buffer);
+/// Thin compatibility adapter exposing an [`hx_driver_core::BlockDevice`] to the legacy
+/// `easy-fs` crate without coupling the rest of the kernel to `easy_fs::BlockDevice`.
+pub struct EasyFsBlockAdapter(Arc<dyn BlockDevice>);
+
+impl EasyFsBlockAdapter {
+    pub fn new(device: Arc<dyn BlockDevice>) -> Arc<Self> {
+        Arc::new(Self(device))
     }
-    println!("block device test passed!");
+}
+
+impl easy_fs::BlockDevice for EasyFsBlockAdapter {
+    fn read_block(&self, block_id: usize, buf: &mut [u8]) {
+        self.0
+            .read_blocks(block_id as u64, buf)
+            .expect("easy-fs block device read failed");
+    }
+
+    fn write_block(&self, block_id: usize, buf: &[u8]) {
+        self.0
+            .write_blocks(block_id as u64, buf)
+            .expect("easy-fs block device write failed");
+    }
 }

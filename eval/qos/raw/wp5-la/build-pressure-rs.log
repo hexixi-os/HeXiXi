@@ -1,0 +1,70 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+warning: unused `#[macro_use]` import
+ --> src/bin/qos_pressure_rs.rs:7:1
+  |
+7 | #[macro_use]
+  | ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> src/bin/qos_pressure_rs.rs:609:5
+    |
+609 |     unsafe {
+    |     ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: creating a shared reference to mutable static
+   --> src/bin/qos_pressure_rs.rs:262:56
+    |
+262 |             write_plain(1, core::slice::from_raw_parts(OUT.as_ptr(), OUT_N));
+    |                                                        ^^^^^^^^^^^^ shared reference to mutable static
+    |
+    = note: shared references to mutable statics are dangerous; it's undefined behavior if the static is mutated or if a mutable reference is created for it while the shared reference lives
+    = note: for more information, see <https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html>
+    = note: `#[warn(static_mut_refs)]` (part of `#[warn(rust_2024_compatibility)]`) on by default
+
+warning: creating a shared reference to mutable static
+   --> src/bin/qos_pressure_rs.rs:272:25
+    |
+272 |             if OUT_N == OUT.len() {
+    |                         ^^^^^^^^^ shared reference to mutable static
+    |
+    = note: shared references to mutable statics are dangerous; it's undefined behavior if the static is mutated or if a mutable reference is created for it while the shared reference lives
+    = note: for more information, see <https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html>
+
+warning: creating a shared reference to mutable static
+   --> src/bin/qos_pressure_rs.rs:331:34
+    |
+331 |             [fd as i32 as usize, PAGE_BUF.as_ptr() as usize, PAGE, 0, 0, 0],
+    |                                  ^^^^^^^^^^^^^^^^^ shared reference to mutable static
+    |
+    = note: shared references to mutable statics are dangerous; it's undefined behavior if the static is mutated or if a mutable reference is created for it while the shared reference lives
+    = note: for more information, see <https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html>
+
+warning: direct cast of function item into an integer
+   --> src/bin/qos_pressure_rs.rs:555:49
+    |
+555 |     let crit_tid = thread_create(critical_entry as usize, 0);
+    |                                                 ^^^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+555 |     let crit_tid = thread_create(critical_entry as *const () as usize, 0);
+    |                                                 ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/bin/qos_pressure_rs.rs:556:47
+    |
+556 |     let norm_tid = thread_create(normal_entry as usize, 0);
+    |                                               ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+556 |     let norm_tid = thread_create(normal_entry as *const () as usize, 0);
+    |                                               ++++++++++++
+
+warning: `user_lib` (bin "qos_pressure_rs") generated 7 warnings (run `cargo fix --bin "qos_pressure_rs" -p user_lib` to apply 2 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.65s

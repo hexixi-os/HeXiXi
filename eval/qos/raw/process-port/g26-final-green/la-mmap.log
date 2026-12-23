@@ -1,0 +1,160 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x48a000..0x88a000 (4 MiB)
+[mm] frame allocator: 0x9fa000..0xff00000 = 62726 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=16
+[ext4]   mmap-fixture.bin ino=13 type=file size=16395
+[ext4]   mmap_vma_test ino=14 type=file size=515336
+[ext4]   oscomp_runner ino=15 type=file size=285120
+mmap-vma arch=loongarch64
+vma-restore dontfork (1, 3, 1)
+vma-restore wipe (1, 3, 1)
+vma-restore lock (1, 3, 1)
+[fault] pid=3 StorePageFault sepc=0x12170 stval=0x30001000 sp=0x141bc0 ra=0x1fff8 s0=0x141bf0
+mmap-vma-restore-ok
+mmap-vma-first-fit-ok
+mmap-vma-dontneed-range-ok
+vmlck initial-kB=Some(0)
+vmlck munlockall=0 dontneed=0
+vmlck onfault delta-kB=16 resident=1
+vmlck repeat delta-kB=16 resident=4
+vmlck middle delta-kB=8 resident=4
+vmlck parent delta-kB=8 resident=4
+vmlck unlockall delta-kB=0 resident=2
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x30000000 sp=0x141bc0 ra=0x22530 s0=0x141bf0
+[fault] pid=3 StorePageFault sepc=0x12170 stval=0x30003000 sp=0x141bc0 ra=0x2255c s0=0x141bf0
+vmlck discard delta-kB=0 resident=0
+vmlck shared+1 delta-kB=12 resident=1
+vmlck shared-unlock delta-kB=0 resident=1
+vmlck shared-1 delta-kB=8 resident=2
+vmlck unmap-tail delta-kB=4 resident=1
+mmap-vma-vmlck-ok
+memlock zero root-no-cap=-1 uid1000-no-cap=-1 uid1000-cap=0
+memlock case=0 exit=17
+memlock A,A,B,C=-12 kB=Some(8)
+memlock case=1 exit=17
+memlock case=2 exit=17
+memlock fixed-grow=-11 kB=Some(8)
+memlock case=3 exit=17
+memlock case=4 exit=17
+memlock file quota/EOF resident=0/1
+memlock case=5 exit=17
+memlock race errno=(12, 0) kB=Some(8)
+memlock case=6 exit=17
+[mm] frame allocation denied free=1254 reserve=1254
+memlock OOM=-12 first-resident=1 kB=Some(4)
+memlock case=7 exit=17
+map-locked 1MiB kB=Some(1024) resident=(1, 1)
+mmap-vma-map-locked-ok
+memlock case=8 exit=17
+mmap-vma-memlock-ok
+populate future=0 flags=0x22 rc=0x10000000 bits=(0, 0) kB=Some(0)
+populate future=0 flags=0x8022 rc=0x10000000 bits=(1, 1) kB=Some(0)
+populate future=0 flags=0x10022 rc=0x10000000 bits=(0, 0) kB=Some(0)
+populate future=0 flags=0x18022 rc=0x10000000 bits=(0, 0) kB=Some(0)
+populate future=0 flags=0x2022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=0 flags=0xa022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=0 flags=0x12022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=0 flags=0x1a022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x22 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x8022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x10022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x18022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x2022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0xa022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x12022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=2 flags=0x1a022 rc=0x10000000 bits=(1, 1) kB=Some(8)
+populate future=6 flags=0x22 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x8022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x10022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x18022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x2022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0xa022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x12022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+populate future=6 flags=0x1a022 rc=0x10000000 bits=(0, 0) kB=Some(8)
+[fault] pid=5 LoadPageFault sepc=0x12180 stval=0x30000000 sp=0x141b70 ra=0x1c0e0 s0=0x141ba0
+[fault] pid=5 LoadPageFault sepc=0x12180 stval=0x30001000 sp=0x141b70 ra=0x1c518 s0=0x141ba0
+populate shared/none/file/EOF ok
+[mm] frame allocation denied free=1254 reserve=1254
+populate OOM rc=0x40000000 ends=10 kB=0
+mmap-vma-populate-ok
+pagemap open=3
+mmap-vma-pagemap-ok populate=256/256
+madv-populate 22/23 rc=(0, 0) resident=(1, 1)
+madv-populate 22 denied=-22/100 hole=-12/1-1
+madv-cow 22 file=false frames=62402/62402/62273
+madv-cow 22 file=true frames=62398/62398/62270
+madv-populate 23 denied=-22/100 hole=-12/1-1
+madv-cow 23 file=false frames=62270/62142/62142
+madv-cow 23 file=true frames=62398/62270/62270
+madv-zero frames read=129 write=0 store=0
+madv-file private/shared EOF=-14/10 isolation ok
+[mm] frame allocation denied free=1254 reserve=1254
+[mm] frame allocation denied free=1254 reserve=1254
+[mm] frame allocation denied free=1254 reserve=1254
+madv-oom write=-12 cow=-12 file=-12 ends=(1, 0)
+madv-race op=0 errno=0
+madv-race op=1 errno=0
+madv-race op=2 errno=0
+mmap-vma-madv-populate-ok
+mlockall flags=0 rc=-22 kB=0/0 resident=(0, 0, 0, 0, 0) advice=(0, 0)
+mlockall case=0 exit=17
+mlockall flags=1 rc=0 kB=1252/1252 resident=(1, 0, 1, 1, 0) advice=(-22, 0)
+mlockall case=1 exit=17
+mlockall flags=2 rc=0 kB=0/4 resident=(0, 1, 0, 0, 0) advice=(0, -22)
+mlockall case=2 exit=17
+mlockall flags=3 rc=0 kB=1252/1256 resident=(1, 1, 1, 1, 0) advice=(-22, -22)
+mlockall case=3 exit=17
+mlockall flags=4 rc=-22 kB=0/0 resident=(0, 0, 0, 0, 0) advice=(0, 0)
+mlockall case=4 exit=17
+mlockall flags=5 rc=0 kB=1252/1252 resident=(0, 0, 0, 0, 0) advice=(-22, 0)
+mlockall case=5 exit=17
+mlockall flags=6 rc=0 kB=0/4 resident=(0, 0, 0, 0, 0) advice=(0, -22)
+mlockall case=6 exit=17
+mlockall flags=7 rc=0 kB=1252/1256 resident=(0, 0, 0, 0, 0) advice=(-22, -22)
+mlockall case=7 exit=17
+mlockall flags=8 rc=-22 kB=0/0 resident=(0, 0, 0, 0, 0) advice=(0, 0)
+mlockall case=8 exit=17
+mlockall zero root=-1 user=-1 invalid=-22 tiny=-12
+mlockall case=9 exit=17
+mlockall oom=false rc=-12 first=1 kB=Some(4)
+mlockall case=10 exit=17
+[mm] frame allocation denied free=1254 reserve=1254
+mlockall oom=true rc=-12 first=1 kB=Some(4)
+mlockall case=11 exit=17
+mlockall future=2 heap/remap/shm/file=1 stack=1024 kB=20
+mlockall case=12 exit=17
+mlockall future=6 heap/remap/shm/file=0 stack=1024 kB=20
+mlockall case=13 exit=17
+mlockall future quota brk unchanged fixed=8 EOF=-12
+mlockall case=14 exit=17
+mlockall exec reset
+mlockall case=15 exit=17
+mlockall future race=(11, 0) kB=Some(4)
+mlockall case=16 exit=17
+mlockall zero flags=1 lock=328 touch=0 write=0
+mlockall case=17 exit=17
+mlockall zero flags=5 lock=0 touch=64 write=0
+mlockall case=18 exit=17
+[mm] frame allocation denied free=1254 reserve=1254
+mlockall future OOM=-12 fixed preserved
+mlockall case=19 exit=17
+mmap-vma-mlockall-ok
+zero-lock onfault=false read=65 lock=64 touch=0 write=0
+zero-lock onfault=true read=65 lock=0 touch=64 write=0
+mmap-vma-zero-ok
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x10002000 sp=0x141bc0 ra=0x24758 s0=0x141bf0
+[fault] pid=3 StorePageFault sepc=0x12170 stval=0x10002000 sp=0x141bc0 ra=0x24800 s0=0x141bf0
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x10002000 sp=0x141bc0 ra=0x24890 s0=0x141bf0
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x10007000 sp=0x141bc0 ra=0x248fc s0=0x141bf0
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x1000d000 sp=0x141bc0 ra=0x252ac s0=0x141bf0
+[fault] pid=3 LoadPageFault sepc=0x12180 stval=0x10010000 sp=0x141bc0 ra=0x25424 s0=0x141bf0
+mmap-vma-clear-tid-ok
+mmap-vma-leaf-unmap-ok
+mmap-vma-test-ok
+[kernel] Idle process exit with exit_code 0 ...

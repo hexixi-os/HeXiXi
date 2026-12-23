@@ -1,0 +1,45 @@
+make -C os env
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+(rustup target list | grep "riscv64gc-unknown-none-elf (installed)") || rustup target add riscv64gc-unknown-none-elf
+riscv64gc-unknown-none-elf (installed)
+command -v rust-objcopy >/dev/null 2>&1 || cargo install cargo-binutils --version 0.3.3
+rustup component add rust-src
+info: component rust-src is up to date
+rustup component add llvm-tools-preview
+info: component llvm-tools-preview is up to date
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+make -C os kernel-bin OSCOMP=1
+make[1]: Entering directory '/home/rc/wt/wt-fs-io-class/os'
+make -C ../user oscomp-runner
+make[2]: Entering directory '/home/rc/wt/wt-fs-io-class/user'
+cargo rustc --locked --release --target-dir target --bin oscomp_runner -- -C opt-level=s -C strip=symbols
+    Finished release [optimized + debuginfo] target(s) in 0.02s
+make[2]: Leaving directory '/home/rc/wt/wt-fs-io-class/user'
+   Compiling os v0.1.0 (/home/rc/wt/wt-fs-io-class/os)
+warning: unused variable: `class`
+   --> os/src/drivers/block/virtio_blk.rs:204:13
+    |
+204 |         let class = pending.class;
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_class`
+    |
+    = note: `#[warn(unused_variables)]` on by default
+
+warning: constant `CRITICAL_MAX_REQUEST` is never used
+  --> os/src/fs/qos.rs:37:18
+   |
+37 | pub(crate) const CRITICAL_MAX_REQUEST: usize = FOREGROUND_MAX_REQUEST;
+   |                  ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` on by default
+
+warning: function `dirty_owner_downgrades` is never used
+   --> os/src/fs/qos.rs:225:15
+    |
+225 | pub(crate) fn dirty_owner_downgrades() -> usize {
+    |               ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `os` (bin "os") generated 3 warnings
+    Finished release [optimized + debuginfo] target(s) in 1m 55s
+make[1]: Leaving directory '/home/rc/wt/wt-fs-io-class/os'
+cp target/riscv64gc-unknown-none-elf/release/os.bin "/home/rc/wt/qos-eval/wp1/kernel-rv"
+/home/rc/wt/qos-eval/wp1/kernel-rv: 1683088 bytes

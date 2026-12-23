@@ -1,0 +1,3 @@
+   Compiling user_lib v0.1.0 (/home/rc/wt/wt-fs-io-class/user)
+    Finished release [optimized + debuginfo] target(s) in 0.32s
+ERROR: QEMU did not exit successfully, see /home/rc/wt/wt-fs-io-class/eval/qos/raw/j3/regress/process_probe.qemu.log

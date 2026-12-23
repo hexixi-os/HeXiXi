@@ -1,0 +1,61 @@
+   Compiling hx-sched v0.1.0 (/home/rc/wt/qos-eval/wt-baseline/crates/hx-sched)
+    Finished test [unoptimized + debuginfo] target(s) in 3.03s
+     Running unittests src/lib.rs (target/debug/deps/hx_sched-2f443f7cf17ac561)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/fair.rs (target/debug/deps/fair-ef3fdf64ea1f44c9)
+
+running 16 tests
+test cancel_key_removes_exact_entry ... ok
+test advance_floor_monotonically_lifts_stale_vruntime ... ok
+test charge_and_deadline_scale_inversely_with_weight ... ok
+test dequeue_picks_earliest_deadline_among_eligible ... ok
+test dequeue_breaks_ties_by_vruntime_then_sequence ... ok
+test empty_queue_and_min_deadline ... ok
+test floor_advances_monotonically_and_clamps_stale_vruntime ... ok
+test min_vruntime_reports_queue_minimum ... ok
+test min_eligible_deadline_ignores_entries_above_weighted_average ... ok
+test nice_weights_match_linux_table_and_are_monotonic ... ok
+test double_weight_task_gets_about_twice_the_cpu ... ok
+test short_slice_is_selected_before_long_slice_at_equal_vruntime ... ok
+test virtual_time_average_weights_entities_by_weight ... ok
+test steal_back_matching_takes_least_urgent_match ... ok
+test remove_scans_in_key_order_and_reuses_node ... ok
+test equal_weight_tasks_share_cpu_evenly ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/group.rs (target/debug/deps/group-d9e1b03b320d940a)
+
+running 9 tests
+test activate_external_starts_a_group_for_a_stolen_task ... ok
+test active_group_enqueue_is_not_duplicated_in_top_queue ... ok
+test clear_active_reinserts_group_with_remaining_tasks ... ok
+test advance_task_floor_clamps_a_later_wakeup ... ok
+test deadline_is_shifted_with_the_clamped_vruntime ... ok
+test deadlines_are_visible_per_group_and_globally ... ok
+test remove_cancel_and_steal_cleanup_groups ... ok
+test group_weights_one_to_four_give_four_to_one_cpu_share ... ok
+test equal_group_weights_share_by_group_not_task_count ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/scheduling.rs (target/debug/deps/scheduling-1248ca3956fec9ff)
+
+running 4 tests
+test dispatches_fifo_and_preserves_order_after_removal ... ok
+test placement_preserves_locality_but_uses_idle_or_less_loaded_cpus ... ok
+test steals_the_newest_eligible_task_and_reuses_its_node ... ok
+test time_slice_expires_across_counter_wrap_and_resets_on_dispatch ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-sched
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

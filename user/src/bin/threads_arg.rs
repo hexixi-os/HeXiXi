@@ -21,7 +21,7 @@ fn thread_print(arg: *const Argument) -> ! {
     exit(arg.rc)
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main() -> i32 {
     let mut v = Vec::new();
     let args = [
@@ -31,7 +31,7 @@ pub fn main() -> i32 {
     ];
     for arg in args.iter() {
         v.push(thread_create(
-            linker_symbol_addr!(thread_print),
+            thread_print as usize,
             arg as *const _ as usize,
         ));
     }

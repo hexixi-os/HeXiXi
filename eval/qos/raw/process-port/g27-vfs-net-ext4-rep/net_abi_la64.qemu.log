@@ -1,0 +1,14 @@
+[kernel] Hello, world!
+[kernel] Using default RAM end: 0xff00000
+[mm] boot heap: 0x48a000..0x88a000 (4 MiB)
+[mm] frame allocator: 0x9fa000..0xff00000 = 62726 pages
+[ext4] block_size=4096 inode_size=256
+[ext4] root inode: dir=true size=4096
+[ext4]   . ino=2 type=dir size=4096
+[ext4]   .. ino=2 type=dir size=4096
+[ext4]   lost+found ino=11 type=dir size=16384
+[ext4]   basic_testcode.sh ino=12 type=file size=15
+[ext4]   net_abi_test ino=13 type=file size=242904
+[ext4]   oscomp_runner ino=14 type=file size=285120
+[net-abi] PASS
+[kernel] Idle process exit with exit_code 0 ...

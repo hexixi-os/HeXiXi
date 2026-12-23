@@ -1,0 +1,917 @@
+\documentclass[UTF8,fontset=none,11pt,a4paper]{ctexart}
+
+\usepackage{geometry}
+\geometry{left=2.35cm,right=2.35cm,top=2.45cm,bottom=2.35cm,headheight=15pt}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setCJKmainfont[Path=fonts/,UprightFont=NotoSerifCJKsc-Regular.otf,BoldFont=NotoSerifCJKsc-Bold.otf,ItalicFont=NotoSerifCJKsc-Regular.otf]{NotoSerifCJKsc}
+\setCJKsansfont[Path=fonts/,UprightFont=NotoSansCJKsc-Regular.otf,BoldFont=NotoSansCJKsc-Regular.otf]{NotoSansCJKsc}
+\setCJKmonofont[Path=fonts/,UprightFont=NotoSansCJKsc-Regular.otf]{NotoSansCJKsc}
+\setmainfont[Path=C:/Windows/Fonts/,UprightFont=times.ttf,BoldFont=timesbd.ttf,ItalicFont=timesi.ttf,BoldItalicFont=timesbi.ttf]{Times New Roman}
+\setsansfont[Path=fonts/,UprightFont=NotoSansCJKsc-Regular.otf,BoldFont=NotoSansCJKsc-Regular.otf]{NotoSansCJKsc}
+\setmonofont[Path=C:/Windows/Fonts/,UprightFont=consola.ttf,BoldFont=consolab.ttf]{Consolas}
+\setmathfont{NewCMMath-Regular.otf}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{array,booktabs,tabularx,longtable}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{seqsplit}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{indentfirst}
+
+\definecolor{ink}{HTML}{000000}
+\definecolor{accent}{HTML}{222222}
+\definecolor{muted}{HTML}{444444}
+\definecolor{light}{HTML}{F5F5F5}
+\definecolor{linegray}{HTML}{8C8C8C}
+\definecolor{warn}{HTML}{333333}
+\definecolor{diagblue}{HTML}{1F5FA8}
+\definecolor{diagteal}{HTML}{087F8C}
+\definecolor{diagamber}{HTML}{AE6A00}
+\definecolor{diagrose}{HTML}{A23B72}
+\definecolor{bgblue}{HTML}{EAF3FF}
+\definecolor{bgiteal}{HTML}{E6F7F5}
+\definecolor{bgamber}{HTML}{FFF4D6}
+\definecolor{bgrose}{HTML}{FDECF3}
+\definecolor{bggray}{HTML}{F1F3F5}
+\definecolor{archpink}{HTML}{F8C7D2}
+\definecolor{archpinkline}{HTML}{8F3F58}
+\definecolor{archorange}{HTML}{FBD9AB}
+\definecolor{archorangeline}{HTML}{91591A}
+\definecolor{archyellow}{HTML}{FDE9A2}
+\definecolor{archyellowline}{HTML}{8A6B05}
+\definecolor{archgreen}{HTML}{C4E9CB}
+\definecolor{archgreenline}{HTML}{2F7450}
+\definecolor{archviolet}{HTML}{D4CCF3}
+\definecolor{archvioletline}{HTML}{5C4B97}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accent,
+  citecolor=accent,
+  pdftitle={TwinTail OS 设计文档},
+  pdfauthor={TwinTail OS 项目组},
+  pdfsubject={操作系统设计赛参赛设计文档}
+}
+
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0pt}
+\setstretch{1.22}
+\setlength{\emergencystretch}{2.5em}
+\setlist{itemsep=0.18em,topsep=0.35em,leftmargin=2em}
+
+\titleformat{\section}{\Large\bfseries\color{ink}\centering}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{ink}}{\thesubsubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.5em}{1.0em}
+\titlespacing*{\subsection}{0pt}{1.15em}{0.55em}
+\titlespacing*{\subsubsection}{0pt}{0.9em}{0.4em}
+\titleformat{\paragraph}[runin]{\normalfont\normalsize\bfseries\color{ink}}{}{0pt}{}
+\titlespacing*{\paragraph}{2em}{0pt}{0.5em}
+
+\captionsetup{font=small,labelfont=normalfont,labelsep=space,skip=8pt}
+\renewcommand{\arraystretch}{1.50}
+\setlength{\arrayrulewidth}{1.0pt}
+\newcolumntype{Y}{>{\centering\arraybackslash}X}
+\DeclareRobustCommand{\code}[1]{\texttt{\detokenize{#1}}}
+\DeclareRobustCommand{\pathref}[1]{\nolinkurl{#1}}
+\sloppy
+\newcommand{\tightlist}{\setlength{\itemsep}{0.1em}\setlength{\parskip}{0pt}}
+\newcommand{\smalltable}{\small\renewcommand{\arraystretch}{2.05}\setlength{\extrarowheight}{1.5pt}}
+\newcommand{\keypoint}[2]{\paragraph{#1}#2}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{accent}\bfseries,
+  commentstyle=\color{muted},
+  stringstyle=\color{warn},
+  backgroundcolor=\color{light},
+  frame=single,
+  rulecolor=\color{linegray},
+  numbers=left,
+  numberstyle=\tiny\color{muted},
+  numbersep=7pt,
+  breaklines=true,
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  captionpos=b,
+  xleftmargin=1.6em,
+  framexleftmargin=1.4em,
+  aboveskip=0.8em,
+  belowskip=0.6em
+}
+\renewcommand{\lstlistingname}{代码}
+\captionsetup[lstlisting]{labelsep=space}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{muted} TwinTail OS 设计文档}
+\fancyhead[R]{\small\color{muted} 2026 年 12 月}
+\fancyfoot[C]{\small\color{muted} \thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\begin{document}
+
+\begin{titlepage}
+\thispagestyle{empty}
+\centering
+\vspace*{1.8cm}
+{\fontsize{40}{52}\selectfont\bfseries TwinTail OS}\\[0.75cm]
+{\fontsize{31}{41}\selectfont\bfseries 设\hspace{0.3em}计\hspace{0.3em}文\hspace{0.3em}档}\\[2.5cm]
+{\fontsize{17}{25}\selectfont
+\renewcommand{\arraystretch}{1.55}
+\begin{tabular}{r@{\hspace{1.0em}}l}
+参赛学校 & 杭州电子科技大学\\
+参赛队名 & HeXiXi\\
+队伍成员 & 李子轩、陈怀宇、冯佳豪\\
+指导教师 & 刘真、杨浩\\
+\end{tabular}}\\[2.85cm]
+{\fontsize{16}{24}\selectfont 2026 年全国大学生计算机系统能力大赛}\\[0.45em]
+{\fontsize{16}{24}\selectfont 操作系统设计赛 · 华东区域赛}\\[0.45em]
+{\fontsize{16}{24}\selectfont 操作系统原理赛道}\\[0.75cm]
+{\fontsize{17}{25}\selectfont 2026 年 12 月}
+\vfill
+\end{titlepage}
+
+\pagenumbering{Roman}
+\setcounter{page}{1}
+
+\section*{摘要}
+\addcontentsline{toc}{section}{摘要}
+
+\begingroup
+\normalsize
+\setstretch{1.14}
+\setlength{\parskip}{0pt}
+TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。它从 rCore-Tutorial-v3 教学内核出发，围绕低尾延迟 I/O、持久化文件系统和完整进程生命周期展开，代码按五层 Cargo Workspace 将纯契约与算法、架构与同步、内核子系统、系统调用接口和装配入口解耦。
+
+\textbf{总体架构与基础支撑。}Linux 系统调用层统一分发进程、内存、文件、信号、设备与网络请求，系统主要模块与基座的组成和职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
+
+\textbf{低尾延迟 I/O 与 FIFO 锁公平性。}针对 Critical \code{fsync} 受后台写回干扰的问题，系统将线程调度属性映射为 \code{IoClass}，与最近写者脏页归属、三档配额和按类回写、等待分解及逐层消融结合。\code{SleepMutex} 的交接改为 FIFO ticket，使等待者按到达顺序进入临界区。RV64 的 5 轮交错消融中，A1 的 Critical \code{fsync} p50 比 A0（全关）与 A4（仅关闭脏页与回写层）分别低约 7.7\% 与 6.2\%，p99 分别低约 25.8\% 与 28.7\%；但 A1 的后台吞吐为 4.61 MiB/s，比 A0 与 A4 的 13.84 与 13.83 MiB/s 低约 66.7\%。尾延迟改善与吞吐代价并存，结论是有条件的权衡。
+
+\textbf{Ext4 事务 worker 与持久性重构。}针对 \code{fsync} 返回后仍可能丢失数据的故障，以单一事务执行者统一 Ext4 变更、页缓存回写与设备同步，并依次引入统一事务队列、锁外块 I/O、按 inode 的同步屏障与有序异步 FLUSH、异步脏页限流、批量写与连续分配，重构写回和持久化路径。
+
+\textbf{进程生命周期移植与验证边界。}在 \code{ProcessMemory} 上重建进程生命周期，覆盖 caller-context fork、共享地址空间、vfork、exec 收敛、按需镜像栈、SIGCHLD 自动回收、单一凭据来源与 LA64 trap slot，并经双架构进程、内存专项和代表性跨子系统回归验证。RV64 结果来自三组各 5 轮交错测量；LA64 每组 3 轮 pilot 的方向一致，但样本量不足 1000，不作正式等效结论。本文未在 TwinTail OS 上开展强故障注入，也未做真机或物理掉电测试。
+
+\noindent\textbf{关键词}\quad 宏内核；RISC-V64；LoongArch64；I/O 延迟分级；Ext4；事务处理；进程管理；操作系统设计
+\endgroup
+
+\vspace{0.8em}
+\begin{table}[H]
+\centering
+\caption{系统主要模块组成与职责}
+\small
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.0cm}|Y|}
+\hline
+模块 & 主要实现与职责 \\
+\hline
+系统调用与入口 & Linux ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
+\hline
+进程管理 & 任务与线程控制块、SMP 调度与亲和性、进程生命周期与凭据、Futex 与 IPC \\
+\hline
+内存管理 & VMA 与共享内存、按需 ELF、CoW、页表与 TLB、伙伴分配、SLUB、页表回收 \\
+\hline
+文件系统 & 五层 VFS、页缓存与脏页归属、按类回写、可写 Ext4 与事务 worker、Overlay、tmpfs、procfs、EasyFS \\
+\hline
+信号机制 & 双层待决与屏蔽、跨架构 \code{rt_sigframe}、可中断等待、自动重启、SIGCHLD 自动回收 \\
+\hline
+设备驱动和网络模块 & VirtIO Block 与 Net、异步 FLUSH 与批写、PCI 与串口、PLIC 与 EIOINTC、smoltcp、Unix 域套接字、poll、ppoll、epoll \\
+\hline
+架构与契约基座 & RV64 与 LA64 HAL、同步原语与 PerCpu、ABI 与 VFS 契约、驱动接口、调度算法 \\
+\hline
+\end{tabularx}
+\end{table}
+
+\clearpage
+\tableofcontents
+\newpage
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+% ---------------------------------------------------------------------------
+\section{概述}
+
+\subsection{项目背景}
+
+TwinTail OS 是基于 rCore-Tutorial-v3\cite{rcore}进行开发的。该版本提供了清晰的 RISC-V 教学内核起点，但其目标主要在于展示操作系统的基本原理与分阶段实验，距离可通过官方原盘评测、支持真实持久性语义和低尾延迟保障的双架构内核仍有较大工程距离。结合本项目的开发过程，基线的主要不足可以归纳为以下四个方面。
+
+\paragraph{架构与并发基础不足。}基线以 RISC-V 单架构教学内核为主，多核并发与跨架构支持有限，底层契约、硬件抽象和驱动接口更多服务于分阶段教学。要成为可评测的双架构内核，还需要补齐 LoongArch64 适配、无大内核锁 SMP、可复用的分层基座，以及页缓存、可写 Ext4 与异步块设备路径。
+
+\paragraph{尾延迟与持久性不足。}基线提供通用调度、同步和文件系统教学实现，却没有面向线程的 I/O 分类、脏页 owner、按类配额与回写、消融开关和等待分解。教学文件系统主要保证功能演示，不覆盖真实磁盘的 fsync 与 FLUSH 顺序、崩溃后的数据一致性、截断与并发写回的发布规则，也没有量化后台回写造成的尾延迟与吞吐代价。
+
+\paragraph{进程语义不足。}基线覆盖基本任务管理、内存隔离和系统调用，但没有完整实现 Linux 的进程生命周期与异常语义，例如从调用线程上下文 fork、共享地址空间、vfork 完成、阻塞 sibling 的 exec 收敛、SIGCHLD 自动回收以及统一凭据。
+
+\paragraph{验证与观测不足。}基线缺少面向双架构的性能消融、易失写缓存故障注入和可复跑的证据归档，难以区分功能完成、性能收益与失效边界。上述不足分别对应第 2 章的总体架构，第 3 章的 I/O 延迟分级、Ext4 事务重构与进程生命周期移植，以及第 4、5 章的验证边界与工程实践。
+
+\subsection{整体框架}
+
+TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体架构，用户态经系统调用进入内核，由五个核心组件协作处理，底层提供硬件抽象、同步原语与契约基座。详细设计见第 2 章。
+
+\begin{figure}[H]
+\centering
+\scalebox{0.96}{%
+\begin{tikzpicture}[
+  font=\small,
+  wide/.style={draw=ink!55,line width=0.65pt,rounded corners=1.2mm,align=center,minimum width=13.72cm,minimum height=0.62cm,inner sep=4pt},
+  comphead/.style={draw=ink!55,line width=0.65pt,rounded corners=0.9mm,align=center,minimum width=2.62cm,minimum height=0.58cm,inner sep=3pt,font=\small\bfseries},
+  compitem/.style={draw=ink!55,line width=0.5pt,rounded corners=0.8mm,align=center,minimum width=2.48cm,minimum height=0.385cm,inner sep=1.2pt,font=\fontsize{6.6}{7.9}\selectfont},
+  hwbox/.style={draw=ink!45,line width=0.55pt,rounded corners=0.8mm,align=center,minimum width=2.3cm,minimum height=0.55cm,inner sep=2pt,font=\footnotesize,fill=bggray}
+]
+\node[wide,fill=bggray] (app) at (0,0) {用户态应用程序与 libc};
+\draw[dashed,line width=0.6pt,draw=ink!65] (-6.85,-0.54) -- (6.85,-0.54);
+\foreach \x in {-5.55,-2.775,0,2.775,5.55} {
+  \draw[-{Latex[length=1.8mm]},draw=ink!70,line width=0.6pt] (\x,-0.34) -- (\x,-0.86);
+}
+\node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
+\node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
+\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[comphead,draw=archpinkline,fill=archpink] at (-5.55,-2.76) {进程管理};
+\node[comphead,draw=archorangeline,fill=archorange] at (-2.775,-2.76) {内存管理};
+\node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
+\node[comphead,draw=archvioletline,fill=archviolet] at (2.775,-2.76) {信号机制};
+\node[comphead,draw=archgreenline,fill=archgreen] at (5.55,-2.76) {设备与网络};
+\filldraw[draw=archpinkline,fill=archpink!22,rounded corners=1mm,line width=0.6pt] (-6.86,-3.11) rectangle (-4.24,-5.56);
+\filldraw[draw=archorangeline,fill=archorange!22,rounded corners=1mm,line width=0.6pt] (-4.085,-3.11) rectangle (-1.465,-5.56);
+\filldraw[draw=archyellowline,fill=archyellow!22,rounded corners=1mm,line width=0.6pt] (-1.31,-3.11) rectangle (1.31,-5.56);
+\filldraw[draw=archvioletline,fill=archviolet!22,rounded corners=1mm,line width=0.6pt] (1.465,-3.11) rectangle (4.085,-5.56);
+\filldraw[draw=archgreenline,fill=archgreen!22,rounded corners=1mm,line width=0.6pt] (4.24,-3.11) rectangle (6.86,-5.56);
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-3.41) {任务、线程与控制块};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-3.885) {SMP 调度与亲和性};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-4.36) {公平、实时与期限};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-4.835) {生命周期、凭据与回收};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-5.31) {Futex、IPC 与文件锁};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-3.41) {进程内存与 VMA};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-3.885) {共享内存与按需映射};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-4.36) {按需 ELF、CoW 与页表};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-4.835) {TLB 失效与页表回收};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-5.31) {伙伴分配与 SLUB};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.41) {五层 VFS 与对象缓存};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.885) {页缓存与脏页归属};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.36) {按类回写、fsync 优先};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.835) {Ext4、Overlay 与事务};
+\node[compitem,draw=archyellowline,fill=archyellow!75,font=\fontsize{6.1}{7.3}\selectfont] at (0,-5.31) {tmpfs、procfs、EasyFS};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-3.41) {双层待决与屏蔽};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-3.885) {信号递送与现场恢复};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-4.36) {跨架构 rt\_sigframe};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-4.835) {SA\_RESTART 自动重启};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-5.31) {SIGCHLD 自动回收};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-3.41) {VirtIO Block 与 Net};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-3.885) {FLUSH、批写与轮询};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-4.36) {PLIC/EIOINTC/时钟};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-4.835) {PCI、串口与字符设备};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-5.31) {TCP/UDP、Unix、epoll};
+\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-6.04) {\textbf{架构与同步基座}\quad 双架构 HAL  RV64 与 LA64 \quad 同步原语 锁、等待队列与 PerCpu};
+\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.79) {\textbf{纯契约与算法基座}\quad ABI 契约\quad 地址与页表类型\quad 驱动接口\quad VFS 与页缓存契约\quad 调度算法};
+\node[hwbox] at (-5.55,-7.70) {CPU};
+\node[hwbox] at (-2.775,-7.70) {RAM};
+\node[hwbox] at (0,-7.70) {磁盘};
+\node[hwbox] at (2.775,-7.70) {中断控制器};
+\node[hwbox] at (5.55,-7.70) {串口};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,0) {用户态};
+\node[anchor=west,font=\scriptsize,text=muted,align=left] at (7.1,-1.58) {内核入口\\与系统调用};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-4.34) {核心模块};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-6.04) {基础支撑};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-7.70) {硬件平台};
+\end{tikzpicture}
+}
+\caption{TwinTail OS 总体架构。用户态经系统调用进入内核，五个功能模块分别负责进程管理、内存管理、文件系统、信号机制、设备与网络；架构与同步基座、纯契约与算法基座支撑双架构复用和宿主验证。}
+\label{fig:layers}
+\end{figure}
+
+\subsection{核心亮点}
+
+第 3 章围绕三项关键机制展开，分别面向低尾延迟的可解释优化、Ext4 持久性路径的事务化重构，以及 \code{ProcessMemory} 上的进程语义重建。三项工作均在关键机制设计与实现中给出机制、实现路径和验证结果。
+
+\begin{itemize}
+  \item \textbf{跨层 I/O 延迟分级与 FIFO 锁公平性。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额与回写以及逐层消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。相关机制见第 3.1 节，TwinTail OS 上尾延迟改善与后台吞吐下降的权衡见第 3.2 节。
+  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单一执行者事务队列、锁外块 I/O、按 inode 同步屏障、有序异步 FLUSH、异步脏页限流、批写与连续分配重构写回与持久化路径，见第 3.2 节。
+  \item \textbf{进程生命周期移植。}在 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过 TwinTail OS 的双架构进程、内存专项与代表性跨子系统回归，见第 3.3 节。
+\end{itemize}
+
+\subsection{团队分工}
+
+团队由李子轩、陈怀宇、冯佳豪组成，在指导教师刘真、杨浩的指导下分工协作。根据仓库提交记录，各成员的主要工作如下。
+
+\paragraph{李子轩。}前期主要负责 Linux 用户态兼容和官方盘适配，完成只读 Ext4 驱动、系统调用补齐、线程创建与 futex 基础、信号投递及基础评测脚本，并整理阶段测试结果与文档。
+
+\paragraph{陈怀宇。}负责官方盘测试链与工具脚本，修复 Ext4 多块组和稀疏文件读取问题，在进程语义方向主要完成调用方上下文 fork、共享地址空间、vfork 完成协议、exec 收敛、SIGCHLD 自动回收、凭据快照、陷入槽位和进程诊断等工作。
+
+\paragraph{冯佳豪。}负责内核总体集成与双架构底座，完成五层 Workspace 重构、无大内核锁 SMP、LoongArch64 支持、页缓存与可写 Ext4、VFS、调度及内存管理等模块，并持续维护构建、回归和设计文档。
+
+后期的 QoS 机制研究、Ext4 事务重构、最终矩阵测量和报告整理由全队协作完成。
+
+\subsection{参考与改进}
+
+本作品以 rCore-Tutorial-v3 教学内核为工程起点。对其他公开内核项目，本项目仅借鉴架构与设计思路，不复制其参赛内核源码。各项参考在 TwinTail OS 中的具体改动如下。
+
+\begin{itemize}
+  \tightlist
+  \item \textbf{rCore-Tutorial-v3。}选择其作为工程起点，保留上游提交历史、GPL-3.0 许可证、部分驱动、教学文件系统与 ABI 入口\cite{rcore}。相较最初的教学实现，本项目已将代码整理为五层 Cargo Workspace，补齐 RV64 与 LoongArch64 双架构、SMP、无大内核锁并发、VFS 与页缓存、可写 Ext4 以及较完整的进程生命周期，任务调度、同步原语和写回路径均经过重构。
+  \item \textbf{ArceOS 与 Starry。}参考两者的多 Crate DAG、组件化分层和宿主可测试思路\cite{arceos}。本项目把纯契约与算法下沉为 hx-abi、hx-mm-types、hx-driver-core、hx-vfs-core 与 hx-sched 等独立基座，使同步、调度和 VFS 契约能够脱离裸机在宿主验证。上层只依赖下层接口，再按功能需要装配到内核。
+  \item \textbf{NoAxiom。}参考其双架构硬件抽象与五层 VFS 划分。本项目以 hx-arch 统一 RV64 和 LA64 的平台抽象，将文件系统契约拆为文件系统、目录项、索引节点、打开文件与页缓存视图，并接入可写 Ext4、Overlay、tmpfs 与 EasyFS，形成统一的文件访问路径。
+  \item \textbf{Phoenix 与 Linux。}参考两者将执行流与进程资源对象解耦的设计。本项目让任务控制块专注于调度和陷入上下文，把地址空间、文件描述符表、信号处理状态、文件系统上下文与凭据交给独立对象管理，并据此重做调用线程上下文 fork、共享地址空间、vfork、exec 收敛与退出回收。
+  \item \textbf{Asterinas OSTD。}参考其最小可信边界和 unsafe 收拢思路。本项目将硬件寄存器访问、汇编入口、页表编解码、TLB 失效、PerCpu 与信号帧等集中到 hx-arch 和 hx-sync，纯契约与算法基座不引入 unsafe，上层通过安全接口复用同一套任务、内存与文件系统代码。
+  \item \textbf{DragonOS 与 Linux。}参考两者的宏内核锁序与工程约束。本项目建立八级全局锁序和运行时锁依赖检查，明确进程树、VFS、地址空间、页缓存、文件与等待队列之间的加锁方向，并把关键不变量、模块边界和验证记录纳入设计文档。
+\end{itemize}
+
+除上述内核设计思路外，系统使用 Rust 生态的 smoltcp 与伙伴分配器等公开组件。VirtIO 驱动基于 virtio-drivers 0.7.0 的 MIT 许可实现进行本地修改，保留原版权和许可证。Linux 系统调用手册与内核文档用于对齐系统调用、fsync 与 Ext4 语义\cite{linuxman,ext4doc,virtio}。通用机制本身不作首创声明，本文的主要增量集中在双架构底座上的针对性改造、机制重构与工程整合。
+
+\section{总体架构}
+
+本节说明完整内核的总体组成，从系统调用入口与执行路径开始，依次介绍进程管理、内存管理、文件系统、信号机制、设备驱动和网络模块。
+
+\subsection{系统调用接口与执行路径}
+
+TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，Linux 系统调用层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
+
+\paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。
+
+\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，代码按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。各层 crate 的名称、所属层次与职责见第 4.3 节。
+
+\subsection{进程管理}
+
+\paragraph{任务与调度。}每个任务由 \code{TaskControlBlock} 和进程 \code{ProcessControlBlock} 管理，分别记录自身陷入与调度上下文、所属进程、文件、信号、凭据绑定以及组退出统计。进程内线程共享地址空间与线程组资源，不同进程通过独立的地址空间绑定隔离。SMP 调度器为每个 CPU 维护独立就绪队列，其中实时策略按优先级排队，截止期策略按期限排队，普通、批处理与空闲策略运行在 EEVDF-lite 加权公平队列上。空闲 CPU 通过任务窃取在双架构多核间迁移就绪任务；处理器亲和性设置将任务约束到允许的 CPU，调度策略与 I/O 类别由调度属性关联。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={每 CPU 就绪队列的主要字段（进程管理实现节选）},label={lst:arch-sched}]
+/// Per-CPU ready queue: an RT priority map plus the EEVDF-lite fair queue.
+/// RT policies are ordered by priority (larger number first) and FIFO within
+/// one priority; RR additionally preempts on the per-task quantum.
+struct LocalRunQueue {
+    groups: GroupQueue<Option<Arc<TaskControlBlock>>>,
+    rt: BTreeMap<(u32, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    rt_seq: u64,
+    deadline: BTreeMap<(usize, u64), QueueEntry<Option<Arc<TaskControlBlock>>>>,
+    deadline_seq: u64,
+}
+\end{lstlisting}
+\end{minipage}
+
+\paragraph{进程生命周期。}进程控制块管理线程组、信号、凭据、文件上下文与退出回收。clone 和 clone3 按标志选择共享或独立的地址空间、文件表、信号处理状态和线程组，fork、vfork、exec 覆盖进程创建、替换与正常回收。父进程等待与退出回收覆盖 wait4、waitid、SIGCHLD 自动回收、孤儿过继和组退出通知；exec 对阻塞的同伴线程做可逆准备与收敛。
+
+\paragraph{无大内核锁与延迟回收。}去掉大内核锁后，任务一旦入队、唤醒或释放，就可能被另一 CPU 立即选中。项目以 \code{PostSwitch} 把这类动作延迟到确实切离旧内核栈之后，防止旧栈或栈上对象被提前复用。全局锁按进程树、PID、VFS、地址空间、PageCache、文件与信号凭据、Pipe 与 Socket、WaitQueue 与调度、叶子锁的顺序分层，并以运行时锁依赖检查约束逆序获取。
+
+\paragraph{同步原语与等待队列。}\code{SleepMutex} 用于可睡眠、可能跨越块 I/O 的临界区，\code{IrqSpinLock} 只用于短临界区。等待队列把睡眠与唤醒抽象成可挂到 Pipe、Socket、页缓存回写与进程等待事件上的回调，并与 epoll、ppoll 对接。这个设计后来暴露并帮助定位了 Ext4 写锁上的公平性问题，相关改进见第 3.1 节。
+
+\paragraph{进程间通信与事件等待。}内核提供私有与共享的 futex、健壮锁列表、SysV 共享内存、信号量集和消息队列，以及 eventfd、timerfd、signalfd、内存文件描述符与文件锁。Pipe 和各事件描述符接入统一的可轮询接口，并进入 poll、ppoll 与水平或边沿触发 epoll，阻塞点由回调式等待队列驱动。
+
+\subsection{内存管理}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={地址空间对象的主要字段（内存管理实现节选）},label={lst:arch-memory}]
+pub struct MemorySet {
+    page_table: PageTable,
+    areas: Vec<MapArea>,
+    vmas: VmaSpace,
+    mapping_epoch: usize,
+    pub(crate) future_lock: LockMode,
+    tlb: AddressSpaceTlb,
+}
+\end{lstlisting}
+\end{minipage}
+
+物理页由伙伴分配器与每 CPU 本地缓存供给，内核对象使用简化的 SLUB 堆。每个进程的地址空间由 \code{ProcessMemory} 持有 \code{MemorySet}、共享内存附加、\code{brk} 与 \code{mmap} 状态；\code{MapArea} 与 VMA 区分文件页、匿名页与镜像栈，页表与驻留页、页缓存分层管理。缺页路径覆盖文件页装载、匿名页分配、写时复制和非法地址拒绝；批量解除映射可回收空页表，并基于活跃 CPU 位图进行定向或批量 TLB 失效处理。按需 ELF、共享零页、\code{mlock} 与 \code{mlockall} 等机制建立在这套对象模型上。上述按需机制与失败回滚、资源独占释放一起设计，保证坏 ELF 或失败的 fork、exec 不破坏原进程状态。
+
+\subsection{文件系统}
+
+VFS 将 \code{Dentry}、\code{Inode}、\code{OpenFile} 的通用契约放在 \code{hx-vfs-core}，可写 Ext4、只读 Ext4 加可写 Overlay、tmpfs、procfs、devfs 与持久化 EasyFS 等实现具体文件系统。页缓存按 inode 关联，采用多分片、动态容量与可选的 LRU、Adaptive 策略，支持并发单次装载、脏页版本与归属管理以及按类回写；写回路径与页缓存在第 3.2 节进一步说明。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={文件系统实例的核心接口（文件系统实现节选）},label={lst:arch-vfs}]
+pub trait FileSystem: Send + Sync + Any {
+    fn root_dentry(&self) -> Arc<Dentry>;
+    fn statfs(&self) -> SysResult<StatFs>;
+    fn sync(&self) -> SysResult<()> { Ok(()) }
+    fn is_read_only(&self) -> bool { false }
+}
+\end{lstlisting}
+\end{minipage}
+
+\subsection{信号机制}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={跨架构信号帧的编解码接口（信号机制实现节选）},label={lst:arch-signal}]
+pub trait ArchSignalFrame {
+    type Context: TrapFrameOps;
+
+    const MINSIGSTKSZ: usize;
+    const FRAME_SIZE: usize;
+    const SIGRETURN_TRAMPOLINE: &'static [u8];
+
+    fn encode_mcontext(tf: &Self::Context, dst: &mut [u8]);
+    fn decode_mcontext(src: &[u8], tf: &mut Self::Context) -> SysResult<()>;
+}
+\end{lstlisting}
+\end{minipage}
+
+\paragraph{双层待决与跨架构信号帧。}信号按进程级和线程级两层维护。进程级待决集合接收发往线程组的信号，线程级待决集合与屏蔽字处理定向线程信号和同步异常信号，并按资源限额控制排队数量。返回用户态前，内核检查未屏蔽的待决信号，在用户栈或备用信号栈构造兼容 Linux 的 \code{rt_sigframe}，保存通用寄存器与浮点状态，并把返回地址指向 \code{rt_sigreturn} 跳板。处理函数返回后由 \code{rt_sigreturn} 恢复上下文和信号屏蔽字。
+
+\paragraph{可中断等待与自动回收。}基于等待队列的阻塞系统调用在收到信号时返回中断错误码；若信号处理设置了自动重启标志，内核保存重启上下文，在用户处理完成后恢复参数寄存器并重新执行该系统调用。SIGCHLD 被设为忽略或父进程设置自动回收标志时，退出子进程可直接回收而不留下僵尸；exec 会重置继承的信号状态并唤醒等待的父进程。
+
+\subsection{设备驱动和网络模块}
+
+\paragraph{设备驱动。}块层通过 \code{BlockDevice} 契约对接 VirtIO，本地 VirtIO 驱动统一服务 RV64 MMIO 与 LA64 PCI，并扩展有序异步 FLUSH 与批量多请求提交。字符设备、串口控制台和时钟中断等基础设备由驱动框架接入，外部中断由 PLIC 或 EIOINTC 分发，中断处理与轮询状态统一到设备抽象。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={块设备读写与刷写接口（设备驱动实现节选）},label={lst:arch-blockdev}]
+pub trait BlockDevice: Send + Sync {
+    fn num_blocks(&self) -> u64;
+    fn read_blocks(&self, start_block: u64, buf: &mut [u8]) -> SysResult<()>;
+    fn write_blocks(&self, start_block: u64, buf: &[u8]) -> SysResult<()>;
+    fn flush(&self) -> SysResult<()> {
+        Ok(())
+    }
+}
+\end{lstlisting}
+\end{minipage}
+
+\paragraph{网络协议栈。}网络模块基于 \code{smoltcp} 提供 IPv4 TCP 和 UDP，支持回环与 VirtIO 网卡，并实现流式、数据报与顺序包的 Unix 域套接字。网卡中断触发非阻塞轮询并与进程上下文协作，poll、ppoll 以及水平或边沿触发 epoll 通过统一事件接口等待可读可写事件。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={网卡中断的非阻塞轮询（网络模块实现节选）},label={lst:arch-netirq}]
+pub(crate) fn poll_from_irq() {
+    if let Some(mut guard) = NETWORK.try_lock() {
+        IRQ_POLL_PENDING.store(false, Ordering::Relaxed);
+        if let Some(network) = guard.as_mut() {
+            if network.socket_count != 0 || !network.closing.is_empty() {
+                network.last_timer_poll = Some(timer::get_time_ms());
+                network.poll();
+            }
+        }
+    } else {
+        IRQ_POLL_PENDING.store(true, Ordering::Release);
+    }
+}
+\end{lstlisting}
+\end{minipage}
+
+\subsection{架构与契约基座}
+
+\paragraph{双架构硬件抽象。}架构基座以统一 HAL 接口隔离 RV64 与 LA64 的目标相关代码。启动入口、特权级切换、陷入保存与恢复、页表编码、TLB 失效、PerCpu、时钟、中断控制器和用户信号帧分别由架构接口封装，包括 \code{ArchCpu}、\code{ArchMmu} 与 \code{ArchSignalFrame}。RV64 的 OpenSBI、PLIC 与 LA64 的 IOCSR Mailbox、EIOINTC 在各自后端实现同一套接口，任务调度、内存管理和文件系统主体无需复制两套架构实现。新增架构只需提供这些接口，即可复用上层内核。
+
+\paragraph{同步与可复用契约。}同步基座提供中断安全自旋锁、可睡眠互斥锁、等待队列、可轮询事件接口和 PerCpu 数据，承载系统调用睡眠唤醒、接口等待与页缓存回写。纯契约与算法基座另行定义 Linux ABI 错误码与返回约定、地址与页表类型、块字符网络设备与中断契约、VFS 与页缓存视图，以及可宿主测试的运行队列和调度策略。契约层不依赖裸机，同步、调度与文件系统接口可在宿主验证，内核主体只依赖抽象接口，从而降低架构差异和模块耦合。
+
+\section{关键机制设计与实现}
+
+\subsection{跨层 I/O 延迟分级与 FIFO 锁公平性}
+
+本文研究的问题是，当 Critical 任务执行小记录 \code{write}+\code{fsync}，同时 Background 执行持续大块脏页写回时，能否利用调度属性在 CPU、块层与页缓存/回写层进行类感知，从而改善 Critical 的尾延迟，同时保持后台进展和总吞吐。
+
+围绕这一问题，实现首先将调度属性映射为线程级 \code{IoClass}，批处理调度策略与空闲调度策略归为 Background；实时/截止期策略或负延迟偏好值归为 Critical；其他为 Normal。随后把该分类带到块请求、每页脏页 owner、回写与 \code{fsync} 预约中。关键不是给前台更高优先级这一口号，而是三个可检查的问题，分类是否真正跨层传递？各层是否有独立的消融开关定位贡献？观察到的改善是否只是在比较不同资源预算？这一问题与通用 I/O 调度（如 mClock\cite{mclock2010}）关注的服务质量目标相近；本文的区别在于把类别信息贯穿任务调度、块层、脏页配额/回写与 Ext4 事务，并以逐层消融检查代价。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={线程 I/O 类别推导（I/O 类别推导源码）},label={lst:ioclass}]
+pub(crate) const fn from_sched(policy: u32, latency_nice: i32) -> Self {
+    if matches!(policy, SCHED_BATCH | SCHED_IDLE) {
+        Self::Background
+    } else if matches!(policy, 1 | 2 | 6) || latency_nice < 0 {
+        Self::Critical
+    } else {
+        Self::Normal
+    }
+}
+\end{lstlisting}
+\end{minipage}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  n/.style={draw=linegray,rounded corners=1.6mm,align=center,text width=3.15cm,minimum height=1.05cm,fill=white},
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt},
+  bit/.style={font=\footnotesize\ttfamily,text=diagblue}
+]
+\node[n,fill=bgblue,draw=diagblue] (s) at (0,0) {任务调度策略\\调度类别\\延迟偏好值};
+\node[n,right=0.92cm of s,fill=bgiteal,draw=diagteal] (c) {线程级 \code{IoClass}\\Critical / Normal / Background};
+\node[n,right=1.0cm of c,fill=bgamber,draw=diagamber] (b) {块层\\类队列、配额、\\请求尺寸上限};
+\node[n,below=1.35cm of c,fill=bgrose,draw=diagrose] (d) {页缓存与回写\\最近写者脏页归属、三档脏页\\预留与 \code{fsync} 优先};
+\node[n,right=0.92cm of d,fill=bggray,draw=ink] (dev) {VirtIO Block\\class/序号/有序 FLUSH};
+\draw[a] (s) -- (c);
+\draw[a] (c) -- (b);
+\draw[a] (c) -- (d);
+\draw[a] (d) -- (dev);
+\node[bit,below=0.12cm of s] {bit0 对应 CPU 提示};
+\node[bit,below=0.15cm of b] {bit1 对应块层};
+\node[bit,below=0.12cm of d] {bit2 对应脏页回写};
+\end{tikzpicture}
+\caption{线程级 I/O 分类的三层作用路径与消融位。运行时消融配置接口只用于实验，不是稳定的用户 API。}
+\label{fig:qos}
+\end{figure}
+
+\paragraph{最近写者脏页归属与有界配额。}在实现中，页缓存为被写脏的页记录最近写者的 I/O 类别（Last-Writer-Wins），在清脏、截断或回收时同步移除归属标记；Background/Normal/Critical 分别计入脏页上限。设计目的，是避免谁先把页标脏就永久算作谁的归属错误，使后台超限时主要回收后台自己的页，给前台保留进展空间。关键正确性条件是，页的脏状态与归属标记、计数必须成对更新，writeback 仅在数据确实写出且版本未变时清脏。
+
+\paragraph{回写、预约与可观测性。}Critical 做 \code{fsync} 时，需要等待已有写回并尽量优先完成自身数据；Normal/Background 触发 dirty throttle 时通过预约与后台回写分担脏页。实现中还保留每类请求大小上限（Background 单请求至多 16 KiB，前台 64 KiB）与请求计数。I/O 分类观测、文件系统延迟观测等只读接口暴露分类、阈值、回写页数、预约与等待计数；等待分解覆盖 Ext4 写锁、自身回写、等待他人回写、块层软件排队与设备服务等环节，避免把总延迟用直方图的粗桶当作头部结论。
+
+\paragraph{消融是为了排除全部开关一起开所以有效的叙事。}三个主消融位分别关闭 CPU 调度提示、块层类机制、脏页分类/回写与 \code{fsync} 优先。每位只切断对应层的作用，保留其他层与必要的全局上限，从 A0（全关）、A4（去脏页层）到 A1（全开）形成可比较部署形态。实验页缓存采样可独立开关，用于检查观测自身的开销。
+
+尾延迟不仅取决于回写总量，也取决于等待发生在哪一层。等待分解把阻塞时间拆到自身回写、等待他人回写、Ext4 全局写锁、块软件排队与设备服务，并配合回写计数检查后台限流是否把同步事务带进调用线程。分析表明，后台自限流在调用线程同步执行 Ext4 事务，会反复争抢同一把写锁，等待因此跨层放大。
+
+同步原语的交接方式也会放大这一竞争。旧 \code{SleepMutex} 采用先试取锁再只唤醒一个等待者的交接方式，新到者可在被唤醒者运行前抢锁，后台循环释放后立即再取，使已排队的 Critical \code{fsync} 反复越队。现改为 FIFO ticket 锁，到达者领取递增 ticket，仅当服务号等于自己的票号时进入临界区，释放只推进服务号；有等待者时非阻塞试取不插队。持锁仍睡眠让出 CPU，不把长临界区变成关中断忙等。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={FIFO ticket 获取路径节选（睡眠互斥锁实现）},label={lst:fifo}]
+let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+loop {
+    if self.serving.load(Ordering::Acquire) == ticket {
+        break;
+    }
+    self.waiters.wait_until_uninterruptible(|| {
+        self.serving.load(Ordering::Acquire) == ticket
+    });
+}
+\end{lstlisting}
+\end{minipage}
+
+按序排队、禁止越队的设计与经典 ticket 锁及可扩展同步原语的分析相呼应\cite{anderson1990,mcs1991}。它修复的是通用同步原语的饥饿性质，不为某条基准写死优先级。该修复保留在 TwinTail OS 的统一同步基座中，整体尾延迟与吞吐的权衡见第 3.2 节。
+
+% ---------------------------------------------------------------------------
+\subsection{Ext4 事务 worker 与持久性重构}
+
+\paragraph{重构的五个环节。}Ext4 事务 worker 的重构按五个环节递进展开。首先建立统一的事务队列和单一执行者，其次把块 I/O 移出全局写锁，随后建立按 inode 的同步屏障与有序异步 FLUSH，再把脏页限流与写回预约改为异步事务，最后增加批量写、连续分配和多请求并行。后续各部分按这些机制名称展开。
+
+Ext4 重构的问题起点是 \code{fsync} 返回不等于数据已经持久。崩溃一致性研究指出，调用返回成功不足以保证应用级持久性\cite{pillai2014}。如果 Ext4 的变更、页缓存回写、\code{fsync} 顺序与块设备 FLUSH 由不同调用者在锁内同步执行，就难以同时获得可串行化、可等待的耐久性与低尾延迟。
+
+针对上述持久性缺陷，重构把 Ext4 的变更、页缓存回写与设备同步收拢到单一事务执行者，并区分队列、锁外执行与设备屏障三个层次。图~\ref{fig:txn}给出事务 worker 的主线，以及任务入队、锁外执行和按 inode 同步屏障对应的位置。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  b/.style={draw=linegray,rounded corners=1.6mm,align=center,minimum height=1.0cm,fill=white},
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt}
+]
+\node[b,text width=2.8cm,fill=bgblue,draw=diagblue] (caller) at (0,0) {系统调用/页缓存\\提交 job 并等待结果};
+\node[b,text width=4.0cm,right=0.85cm of caller,fill=bgiteal,draw=diagteal] (q) {\textbf{TxnQueue}（容量 64）\\按 class 选队，防饥饿上限\\per-job result 只发布一次};
+\node[b,text width=4.0cm,right=0.85cm of q,fill=bgamber,draw=diagamber] (w) {\textbf{单一 Ext4 worker}\\拥有 job 数据、唯一变更者\\恢复提交者 IoClass};
+\node[b,text width=3.05cm,below=1.1cm of q,fill=bgrose,draw=diagrose] (fs) {EXT4 数据/元数据\\页缓存 owner、脏页版本};
+\node[b,text width=3.05cm,below=1.1cm of w,fill=bggray,draw=ink] (blk) {VirtIO Block\\class、请求序号、\\有序 FLUSH};
+\draw[a] (caller) -- node[above,font=\footnotesize]{入队} (q);
+\draw[a] (q) -- (w);
+\draw[a] (w) -- (fs);
+\draw[a] (fs) -- (blk);
+\draw[a] (caller.south) -- ++(0,-0.5) -| node[pos=0.25,below,font=\footnotesize]{同步屏障与异步回写} (w.south);
+\end{tikzpicture}
+\caption{Ext4 事务 worker 主线。job 持有自己的缓冲区，调用者睡眠等待时不必持有 Ext4 写锁或借用其栈。}
+\label{fig:txn}
+\end{figure}
+
+\paragraph{统一事务队列与单一执行者。}EXT4 的磁盘布局与日志语义以 Linux 内核文档为参考\cite{ext4doc}。新增独立事务队列模块，定义 \code{Ext4Job}、\code{JobKind}、\code{JobResult}、\code{TxnQueue}。调用线程在 Ext4 写入路径等入口构造拥有的 job（参数和写数据拷贝/转移进 job），入队后在各自结果上等待；worker 是唯一执行者。队列上限 64 个待执行 job，满时提交者在 WaitQueue 睡眠、不持队列自旋锁；类调度为 Critical$\rightarrow$Normal$\rightarrow$Background，并以连续越过上限防 Background 被饿死。启动阶段尚无 TCB 时由协作式单步排空函数处理，避免不可调度时阻塞。JobResult 的完成方法以幂等方式发布首个结果，重复完成只记诊断计数，不覆盖值或重复唤醒。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={事务队列容量与防饥饿约束（事务队列实现节选）},label={lst:txnq}]
+pub(crate) const JOB_QUEUE_CAPACITY: usize = 64;
+const MAX_BACKGROUND_STREAK: u8 = 4;
+const MAX_FOREGROUND_SKIP_BACKGROUND: u8 = 4;
+const MAX_CRITICAL_STREAK: u8 = 4;
+\end{lstlisting}
+\end{minipage}
+
+\paragraph{锁外块 I/O。}所有需要取旧全局写锁的 Ext4 变更入口均迁入 job，写范围、截断、元数据更新、\code{fallocate}、创建/符号链接/链接/删除/重命名、inode 回收；Ext4 写入路径中移除了 10 处持全局写锁的临界区。worker 执行块 I/O 时不再持有该全局锁，调用者也不会持锁阻塞。迁移同时修复 Ext4Inode 写入方法的发布顺序，先把增长的文件逻辑长度与 inode 大小发布，再把页标脏；否则写刚好填满页尾时，后台可能按旧 size 只写前缀并清 dirty，造成 \code{fsync} 后尾部记录丢失。
+
+\paragraph{按 inode 的同步屏障与有序异步 FLUSH。}数据同步、范围同步与全 inode 同步改为按 inode 发起设备屏障同步。若当前 inode 没有更早的排队或执行中 job，调用者在队列状态中预留一个 per-inode barrier 序号后直接发起设备 FLUSH，省去额外 worker 往返；若仍有旧 job，则入队 \code{Barrier}，由 worker 排空该 inode 的旧变更后再 FLUSH，阻止后续同 inode 写越过 barrier。全局 barrier 与 per-inode barrier 语义分开。底层遵循 VirtIO 虚拟队列的请求语义\cite{virtio}，在本地 \code{virtio-drivers} 中新增异步 FLUSH 的提交与完成接口；块层为请求分配顺序号，使 FLUSH 只等待更早的写（不等待无关读），FLUSH 提交后的写等待其完成，保证设备可见顺序。
+
+锁外执行与屏障保证变更的串行化和设备可见顺序，但调用线程仍可能持有回写预约执行同步 I/O。异步脏页限流把脏页控制与回写预约解耦，批量提交再降低单次事务的固定开销并提高吞吐。
+
+\paragraph{异步脏页限流与回写预约解耦。}\code{InodePageCache} 增加 \code{CacheTxnOps}，由 Ext4 的 \code{Ext4CacheOps} 实现范围刷写、页驱逐与截断页三类异步提交操作。Ext4 offload 路径只提交 FlushRange、EvictPages、TruncatePages 等 job，并等待其完成；调用线程不再自己执行块 I/O，也不持页缓存 writeback 预约跨越事务。脏页限流逻辑在 offload 路径只检查阈值、唤醒后台回写 worker、等待阈值回落，dirty 配额仍严格有界。worker 通过 TCB 的事务任务活动标记识别自己正在执行 Ext4 job，避免内部 flusher 在单 worker 上嵌套入队自锁。
+
+截断路径还需要保证发布顺序。若等 worker 完成 truncate job 后才发布新文件逻辑长度与 inode 大小，下一后台回写 job 可能已用旧 size 写回 inode，使已确认的截断在崩溃后回退。修复在任何尾页重新标脏或释放 job 前先发布新 size，失败回滚；同时链接计数归零时写非零删除时间字段，inode 重用清零，使 \code{e2fsck} 能识别已删除或孤儿 inode。
+
+\paragraph{批量写、连续分配与多请求并行。}Ext4 新增批量写文件页接口，一个 job 内最多 8 页共享一次 inode 装载与一次 inode 表写回；后台 eviction 以有界 4 页 job 提交并异步等待，前台 Critical FlushRange 仍可插入，限制后台单 job 的头阻塞。连续空闲块分配接口为整批全块写寻找连续空闲块，以一次 bitmap/group descriptor/superblock 更新完成分配；全块即将覆盖的数据块跳过分配时同步清零，仍按既有 extent 规则合并。驱动器契约新增批量块写入接口，\code{VirtIOBlock} 把一批写请求全部提交 virtqueue 后再逐个等待，同时维持 class、顺序号与 FLUSH 语义；不支持批量或缓冲区不可直接 DMA 时回退顺序接口。
+
+\paragraph{TwinTail OS 的设置与证据口径。}本文评估的 TwinTail OS 包含上述五个环节的事务重构与全部进程改动，结果归档于提交 \code{222659cb}。分组为 A0 全部关闭、A4 仅关闭脏页与回写层、A1 全部开启。两个架构均使用 QEMU、SMP=2、256 MiB 内存与 2 MiB/s 写限速；RV64 上三组各 5 轮交错，LA64 上三组各 3 轮 pilot。负载为一个 Critical 线程约每 20 ms 写入 256 B 并 \code{fsync}，一个 Normal 线程约每 50 ms 写并 \code{fsync}，一个 Background 线程以批处理调度策略持续覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms。延迟取 Critical \code{fsync} 的原始样本，分位数按精确最近秩计算，95\% 区间用固定种子 pooled bootstrap（2000 次，seed 20261218），p999 仅在 $n\ge1000$ 时报告。RV64 三组各 5 轮均成功；一轮 A1 曾超时，保留失败日志后重跑成功，解析只用成功轮。LA64 每组样本量不足 1000，故不报告 p999，不作正式等效结论。
+
+\begin{table}[H]
+\centering
+\caption{TwinTail OS 的 RV64 消融矩阵（5 轮/组合并原始样本；QEMU SMP=2、256 MiB、2 MiB/s）}
+\label{tab:finalrv}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{|c|c|c|c|c|c|c|c|}
+\hline
+组 & n & p50/ms [95\% CI] & p99/ms [95\% CI] & p999/ms & max/ms & 后台 MiB/s & 间隔/ms\\
+\hline
+A0 & 1167 & 12.449 [12.053, 12.799] & 24.229 [23.603, 24.984] & 26.054 & 27.053 & 13.84 & 171.8\\
+\hline
+A4 & 1158 & 12.245 [11.960, 12.491] & 25.230 [24.070, 26.129] & 34.918 & 35.210 & 13.83 & 214.4\\
+\hline
+A1 & 1186 & 11.487 [11.222, 11.681] & 17.983 [17.650, 18.562] & 20.403 & 21.168 & 4.61 & 87.5\\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small]
+  \begin{scope}[x=1cm,y=0.095cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,33) node[anchor=south,font=\footnotesize] {ms};
+    \foreach \v in {0,10,20,30} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,24.229);
+    \draw[ink!80,line width=0.55pt] (0.95,23.603) -- (0.95,24.984);
+    \draw[ink!80,line width=0.55pt] (0.86,23.603) -- (1.04,23.603);
+    \draw[ink!80,line width=0.55pt] (0.86,24.984) -- (1.04,24.984);
+    \node[font=\footnotesize] at (0.95,27.0) {24.229};
+    \node[below,align=center,font=\scriptsize] at (0.95,0) {A0\\全关};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,25.230);
+    \draw[ink!80,line width=0.55pt] (2.05,24.070) -- (2.05,26.129);
+    \draw[ink!80,line width=0.55pt] (1.96,24.070) -- (2.14,24.070);
+    \draw[ink!80,line width=0.55pt] (1.96,26.129) -- (2.14,26.129);
+    \node[font=\footnotesize] at (2.05,28.1) {25.230};
+    \node[below,align=center,font=\scriptsize] at (2.05,0) {A4\\去脏页层};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,17.983);
+    \draw[ink!80,line width=0.55pt] (3.15,17.650) -- (3.15,18.562);
+    \draw[ink!80,line width=0.55pt] (3.06,17.650) -- (3.24,17.650);
+    \draw[ink!80,line width=0.55pt] (3.06,18.562) -- (3.24,18.562);
+    \node[font=\footnotesize] at (3.15,20.7) {17.983};
+    \node[below,align=center,font=\scriptsize] at (3.15,0) {A1\\全开};
+  \end{scope}
+  \begin{scope}[shift={(5.15,0)},x=1cm,y=0.16cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,17.3);
+    \foreach \v in {0,4,8,12,16} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,13.84);
+    \node[font=\footnotesize] at (0.95,14.9) {13.84};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,13.83);
+    \node[font=\footnotesize] at (2.05,14.9) {13.83};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,4.61);
+    \node[font=\footnotesize] at (3.15,5.8) {4.61};
+  \end{scope}
+  \node[font=\small\bfseries] at (2.06,3.75) {Critical fsync p99 延迟};
+  \node[font=\small\bfseries] at (7.2,3.75) {后台写吞吐};
+\end{tikzpicture}
+\caption{TwinTail OS 的 RV64 消融结果。RV64 QEMU、SMP=2、256 MiB、写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 尾延迟更低，但后台吞吐明显下降。}
+\label{fig:tradeoff}
+\end{figure}
+
+图~\ref{fig:tradeoff}将尾延迟与后台吞吐并列展示，完整统计见表~\ref{tab:finalrv}。相对同内核 A0/A4，A1 的 p50 分别低约 7.7\%/6.2\%，p99 分别低约 25.8\%/28.7\%，p999/max 也更低；p50、p99 的 bootstrap 95\% 区间不重叠。这说明在 TwinTail OS 上，尾延迟目标出现了\textbf{有条件的正向结果}。
+
+\textbf{但是收益有明确代价。}A1 后台吞吐 4.61 MiB/s，比 A0/A4 的 13.84/13.83 低约 $66.7\%$；A1 的后台脏页限流次数均值约 448 次/轮，A0/A4 为 0。其回写页以 Background 限额内的 1886/130/301（B/N/C）为主，而 A0/A4 的脏页预算更宽。这个差别正是被研究的策略，严格按类配额限制后台脏页以保护 Critical 尾延迟，因而损失后台写吞吐。A1 的后台最长无进展反而更短（87.5 ms），说明吞吐低不等于后台被饿死；二者必须分开报告。结论只能是尾延迟改善与吞吐权衡并存，不能写成免费加速或综合净收益。
+
+\begin{table}[H]
+\centering
+\caption{TwinTail OS 的 LA64 跨架构 pilot（3 轮/组；n<1000，不报 p999、不作正式等效结论）}
+\label{tab:finalla}
+\smalltable
+\begin{tabular}{|c|c|c|c|c|c|c|}
+\hline
+组 & n & p50/ms & p99/ms & max/ms & 后台 MiB/s & 间隔/ms\\
+\hline
+A0 & 218 & 10.896 & 24.617 & 28.751 & 14.57 & 91.3\\
+\hline
+A4 & 313 & 13.561 & 30.502 & 31.882 & 14.51 & 92.1\\
+\hline
+A1 & 326 & 5.941 & 8.434 & 14.433 & 4.96 & 48.5\\
+\hline
+\end{tabular}
+\end{table}
+
+LA64 的方向与 RV64 一致，A1 的 p50/p99/max 更低，后台吞吐约低 66\%。但 LA64 只有 3 轮、每组 n 为 218/313/326，样本量不足以报告 p999。因此它是跨架构 pilot 支持，不是与 RV64 同等强度的正式等效结论。全部结果与逐轮样本保存在 TwinTail OS 的 RV64 与 LA64 结果归档中，原始日志保存在进程移植后的完整矩阵日志目录中。
+
+\textbf{尚未覆盖的边界。}TwinTail OS 已完成性能与消融矩阵及所列回归，未开展强故障注入，因此本文不报告 TwinTail OS 上的耐久性故障注入结论；也未做真机或物理掉电测试。A1 对 A0/A4 的差异说明 TwinTail OS 的尾延迟与吞吐权衡，不应仅凭该表把全部尾延迟变化归因于某一个子层。
+
+% ---------------------------------------------------------------------------
+\subsection{进程生命周期与进程语义移植}
+
+进程生命周期需要重新移植的直接原因是地址空间绑定已经改变。POSIX 进程语义涵盖从进程创建、地址空间共享到退出回收的完整生命周期，\code{fork}、\code{vfork}、\code{execve} 等用户可见行为遵循 Linux 手册语义\cite{linuxman}。但地址空间重构把进程内存绑定改为 \code{ProcessMemory}，进程控制块以共享的 \code{Arc<IrqSpinLock<ProcessMemory>>} 持有地址空间、共享内存附加、brk 与 mmap 状态，既有 \code{Mm} 接口不再存在。因此本次移植保留当前内存架构，重做进程、exec、vfork、凭据、回收与诊断路径，并同时处理 RV64 与 LA64 的结构差异。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[caption={\code{ProcessControlBlock} 的所有权与锁边界（进程控制块实现节选）},label={lst:pcb}]
+pub struct ProcessControlBlock {
+    // immutable
+    pub pid: Arc<PidHandle>,
+    // Once the wait relation is removed, lookups must not find this process
+    // even before the registry entry can be unlinked outside the PCB locks.
+    reaped: AtomicBool,
+    // mutable
+    pub(crate) group_exited: AtomicBool,
+    pub(super) cached_user_token: AtomicUsize,
+    inner: IrqSpinLock<ProcessControlBlockInner>,
+    memory_set: Arc<IrqSpinLock<ProcessMemory>>,
+}
+\end{lstlisting}
+\end{minipage}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  b/.style={draw=linegray,rounded corners=1.6mm,align=center,minimum height=0.95cm,fill=white},
+  a/.style={-{Latex[length=2mm]},draw=diagblue,line width=0.9pt}
+]
+\node[b,text width=3.15cm,font=\footnotesize,fill=bgblue,draw=diagblue] (pcb) at (0,0) {ProcessControlBlock\\进程身份、线程表、信号\\凭据、等待关系};
+\node[b,text width=4.15cm,font=\footnotesize,right=1.05cm of pcb,fill=bgiteal,draw=diagteal] (pm) {Arc<IrqSpinLock\\<ProcessMemory>>\\MemorySet + shm\\ + brk/mmap};
+\node[b,text width=3.1cm,right=1.05cm of pm,fill=bgamber,draw=diagamber] (vma) {VMA / 驻留页 / 页表\\文件、匿名、ImageStack\\CoW / 按需缺页};
+\node[b,text width=3.1cm,below=1.0cm of pm,fill=bgrose,draw=diagrose] (la) {LA64 trap slot / trap frame\\与共享地址空间分开管理};
+\draw[a] (pcb) -- node[above,font=\footnotesize]{持有} (pm);
+\draw[a] (pm) -- (vma);
+\draw[a,dashed] (pm) -- node[right,font=\footnotesize]{每任务上下文} (la);
+\end{tikzpicture}
+\caption{\code{ProcessMemory} 将可共享地址空间与进程身份/调度状态分开，为 caller-context fork、共享地址空间克隆与 exec 重新绑定提供基础。}
+\label{fig:proc}
+\end{figure}
+
+\paragraph{Caller-context fork 与共享地址空间。}fork 从调用线程上下文复制 trap/FPU/TLS/信号掩码/alt stack/亲和性/调度与文件状态，因此非 leader 或仍有 sibling 的调用者也能正确创建子进程；父进程 TID 的写出使用 CoW-safe 的 \code{copyout}。地址空间集合对象改为引用计数后，可支持跨线程组共享地址空间克隆与共享子进程；共享子退出不回收父的地址空间，只有最后一个独占持有者释放时才回收。exec 不再原地改写可能共享的 \code{MemorySet}，而是为本进程重新绑定新的地址空间；共享 shm 仅在独占绑定时 detach。
+
+\paragraph{vfork、exec 可逆准备与 sibling 收敛。}vfork 使用 per-clone \code{VforkCompletion}，在子任务发布前注册完成对象，并协调完成/唤醒许可与仅 termination 的取消，避免父任务错过已完成事件。exec 先完整验证并准备新 ELF/资源，坏 ELF 失败可回滚、不能破坏原进程；成功后终止同线程组其他 sibling。阻塞在不可抢占位置的 sibling 不再被另一 CPU 直接丢弃 TCB，而是改走内核 retire trampoline，在自身安全点转入正常退出路径，执行组/文件/TID 清理与 \code{PostSwitch} 回收。存活 sibling 通过 trap-return/park 检查收敛，exec 提升 caller leader slot、释放旧 TID，避免 TID0 重复释放与共享资源误分离。
+
+\paragraph{按需镜像栈、回收与凭据。}镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。
+
+\paragraph{LA64 trap slot 与进程诊断。}LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
+
+上述机制已在 TwinTail OS 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示 TwinTail OS 的跨架构完整性。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+  head/.style={draw=linegray,fill=bggray,rounded corners=0.8mm,minimum height=0.58cm,align=center,font=\small\bfseries,inner sep=2pt},
+  item/.style={draw=linegray,fill=white,rounded corners=0.8mm,align=left,font=\scriptsize,inner sep=3pt,text width=3.34cm,anchor=west},
+  ok/.style={draw=diagteal!80,fill=bgiteal,rounded corners=1mm,align=center,font=\scriptsize\bfseries,inner sep=2pt,text width=1.08cm},
+  limited/.style={draw=diagamber!85,fill=bgamber,rounded corners=1mm,align=center,font=\scriptsize\bfseries,inner sep=2pt,text width=1.08cm},
+  na/.style={draw=linegray!45,fill=bggray,rounded corners=1mm,inner sep=2pt,text width=1.08cm},
+  detail/.style={draw=linegray,fill=white,rounded corners=0.8mm,align=left,font=\scriptsize,inner sep=3pt,text width=7.18cm,anchor=west},
+  legend/.style={font=\scriptsize,anchor=west,inner sep=1pt}
+]
+  \node[head,text width=3.42cm] at (1.73,0) {验证项目};
+  \node[head,text width=1.18cm] at (4.285,0) {RV64};
+  \node[head,text width=1.18cm] at (5.785,0) {LA64};
+  \node[head,text width=1.18cm] at (7.285,0) {宿主};
+  \node[head,text width=7.12cm] at (11.8,0) {覆盖内容与结果};
+
+  \node[item] at (0,-0.86) {进程 fork ABI 专项};
+  \node[ok] at (4.285,-0.86) {通过};
+  \node[ok] at (5.785,-0.86) {通过};
+  \node[na] at (7.285,-0.86) {};
+  \node[detail] at (8.2,-0.86) {caller fork、共享 mm、vfork、exec 收敛与退休、auto-reap、凭据等全部 marker 通过};
+
+  \node[item] at (0,-1.78) {进程诊断功能\\（构建时启用）};
+  \node[ok] at (4.285,-1.78) {通过};
+  \node[ok] at (5.785,-1.78) {通过};
+  \node[na] at (7.285,-1.78) {};
+  \node[detail] at (8.2,-1.78) {双架构诊断专项通过};
+
+  \node[item] at (0,-2.55) {写时复制 fork 专项、\\mmap 的 VMA 专项};
+  \node[ok] at (4.285,-2.55) {通过};
+  \node[ok] at (5.785,-2.55) {通过};
+  \node[na] at (7.285,-2.55) {};
+  \node[detail] at (8.2,-2.55) {CoW fork 与 VMA 映射专项通过};
+
+  \node[item] at (0,-3.32) {VFS ABI};
+  \node[ok] at (4.285,-3.32) {通过};
+  \node[ok] at (5.785,-3.32) {通过};
+  \node[na] at (7.285,-3.32) {};
+  \node[detail] at (8.2,-3.32) {VFS ABI 回归通过};
+
+  \node[item] at (0,-4.16) {Network ABI};
+  \node[ok] at (4.285,-4.16) {通过\\SMP=2};
+  \node[limited] at (5.785,-4.16) {通过\\单核};
+  \node[na] at (7.285,-4.16) {};
+  \node[detail] at (8.2,-4.16) {通过；LA64 仅 SMP1，未做多核压力认证};
+
+  \node[item] at (0,-5.10) {Ext4 宿主探针};
+  \node[na] at (4.285,-5.10) {};
+  \node[na] at (5.785,-5.10) {};
+  \node[ok] at (7.285,-5.10) {通过};
+  \node[detail] at (8.2,-5.10) {队列容量、优先级、barrier、唤醒、重复完成；sparse、unwritten、extent 读取通过};
+
+  \node[item] at (0,-6.08) {文件系统延迟统计、\\页缓存回收测试};
+  \node[ok] at (4.285,-6.08) {通过};
+  \node[na] at (5.785,-6.08) {};
+  \node[na] at (7.285,-6.08) {};
+  \node[detail] at (8.2,-6.08) {回归通过；脏页限流计数为 0 属采样现象，不据此推断 QoS 收益};
+
+  \node[draw=diagteal!80,fill=bgiteal,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (1.45,-7.05) {};
+  \node[legend] at (1.72,-7.05) {通过};
+  \node[draw=diagamber!85,fill=bgamber,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (4.35,-7.05) {};
+  \node[legend] at (4.62,-7.05) {通过但范围有限};
+  \node[draw=linegray!45,fill=bggray,rounded corners=0.6mm,minimum width=0.46cm,minimum height=0.24cm] at (8.15,-7.05) {};
+  \node[legend] at (8.42,-7.05) {未运行或不适用};
+\end{tikzpicture}
+\caption{TwinTail OS 的跨架构功能与回归覆盖矩阵。在 RV64、LA64 的 QEMU 目标和宿主测试环境执行。方块文字为通过或范围限制，灰色空白表示未运行或不适用。覆盖项对应第 2 章的进程管理、内存管理、文件系统、设备驱动和网络模块，其中进程与地址空间专项支撑第 3 章的机制实现。}
+\label{fig:regression}
+\end{figure}
+
+图中证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+
+% ---------------------------------------------------------------------------
+\section{工程实践与未来工作}
+
+\subsection{开发过程与迭代方法}
+
+TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。当前主线位于文件系统与 I/O 分级分支。本项目将在线仓库提交记录、可重跑脚本、原始日志、TwinTail OS 源码哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+
+\begin{table}[H]
+\centering
+\caption{项目演进的四个阶段}
+\smalltable
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{2.55cm}|>{\centering\arraybackslash}p{3.15cm}|Y|}
+\hline
+阶段 & 时间 & 主要工作 \\
+\hline
+适配与工程底座 & 11 月中旬至 12 月初 & 从 12 组模拟盘适配、分支合并到五层 Workspace、去 BKL、页缓存与按需 ELF、CoW、双架构与 SMP，形成可运行的工程底座。\\
+\hline
+QoS 机制研究 & 12 月 9 日至 18 日 & 研究线程级 I/O 分类、最近写者脏页归属、配额与回写、消融与等待分解，并完成 FIFO ticket 同步交接。\\
+\hline
+Ext4 事务重构 & 12 月 18 日至 21 日 & 完成 Ext4 事务 worker 重构，包括单一执行者事务队列、锁外块 I/O、按 inode 同步屏障与异步 FLUSH、异步脏页限流、批写与连续分配。\\
+\hline
+ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程生命周期到 \code{ProcessMemory} 的移植，包括 fork、共享内存、vfork、exec、ImageStack、auto-reap、凭据和 LA64 trap-slot 硬化，并完成 TwinTail OS 的 RV64 与 LA64 消融测量。\\
+\hline
+\end{tabularx}
+\end{table}
+
+项目保留开发过程中的阶段报告、原始串口日志、主机回归输出、TwinTail OS 的 SHA-256 与失败笔记，用于追溯设计依据。本文的性能与验证结论统一以 TwinTail OS 为准，完整开发索引见提交历史。
+
+\subsection{可复用的工程经验}
+
+\begin{itemize}
+  \tightlist
+  \item \textbf{先固定可证伪问题与门槛，再看结果。}预先写清主指标、公平基线、样本和停止条件，能阻止负结果换指标内部前后对照冒充净收益。
+  \item \textbf{每次只改变能被定位的东西。}保留同等资源预算与执行路径，使行为差异能够归因于具体机制。FIFO 修复只改变锁的交接语义而不改类配额；Ext4 事务重构通过队列边界、阻塞位置、reservation 计数与失败回滚检查机制是否真正生效。
+  \item \textbf{数值必须与版本和日志同行。}同一 A1 字符串在不同内核、不同资源上限下含义不同；脱离 commit、样本、环境与资源预算的数字不能复用。
+  \item \textbf{把回退和失败当作一等产物。}保存导致失败的内核哈希、失败轮次、回退提交和未合入尝试，避免之后重复声称已修复或误把试验代码作为最终实现。
+  \item \textbf{代码规范服务于可核对性。}注释解释锁序、所有权、不变量与失败路径；文档给源码位置和命令；脚本给原始数据入口；报告只讲证据支持的结论。
+\end{itemize}
+
+\subsection{模块化工程组织}
+
+TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
+
+\begin{table}[ht]
+\centering
+\caption{Workspace 主要 crate 与职责}
+\label{tab:crates}
+\smalltable
+\begin{tabularx}{\textwidth}{|>{\centering\arraybackslash}p{3.60cm}|>{\centering\arraybackslash}p{2.65cm}|Y|}
+\hline
+crate / 目录 & 所属层次 & 职责 \\
+\hline
+\code{hx-abi} & 契约基座 & Linux ABI 通用错误码、\code{SysResult} 等接口契约 \\
+\hline
+\code{hx-mm-types} & 契约基座 & 物理/虚拟地址、PPN/VPN、页表通用类型 \\
+\hline
+\code{hx-driver-core} & 契约基座 & 块/字符/网络设备与中断契约；批量块接口 \\
+\hline
+\code{hx-vfs-core} & 契约基座 & 文件系统、目录项、inode、打开文件与页缓存视图契约 \\
+\hline
+\code{hx-sched} & 契约基座 & 可宿主测试的运行队列/调度策略算法，支撑 SMP 调度 \\
+\hline
+\code{hx-arch} & 架构与同步基座 & RV64 / LA64 硬件抽象；目标架构相关代码的集中边界 \\
+\hline
+\code{hx-sync} & 架构与同步基座 & 中断安全自旋锁、\code{SleepMutex}、\code{WaitQueue}、\code{Pollable}、PerCpu \\
+\hline
+\code{os} & 内核子系统与装配 & 内核核心、系统调用接口、启动与评测装配 \\
+\hline
+\code{user} / \code{easy-fs} / \code{easy-fs-fuse} & 工具与测试 & 用户态库与回归、教学盘、持久化数据盘与镜像打包 \\
+\hline
+\end{tabularx}
+\end{table}
+
+表~\ref{tab:crates} 中的 hx 前缀来自队伍名 HeXiXi，是项目内部的 crate 命名约定，不属于操作系统通用术语。图~\ref{fig:layers} 采用功能名称标注各基座，实际代码名称与职责的对应关系保留在表~\ref{tab:crates} 中。
+
+\subsection{未来工作}
+
+第一优先级是在最终提交对应的同一代码/内核哈希上补做两档强故障注入并归档；随后扩大 LA64 轮数/样本量、增加同时间基线 A/B，并再做长期 exec/trap-slot 资源观测与真机弱存储持久性。最终 RV64 矩阵已显示 A1 尾延迟较低但后台吞吐约降 $66.7\%$，后续可研究在保持尾延迟的同时减少 dirty 配额带来的吞吐代价，而不是把该代价隐藏。算法上，可按 inode 分片多 worker、真正的按范围 reservation、减少元数据/写放大逐项验证；在这些实验完成前不把它们写成已实现。任何 QoS 收益扩大都必须重新满足预先定义的公平对照与代价门槛，不能通过改基线命名或只选择有利指标达成。
+
+% ---------------------------------------------------------------------------
+\section{总结}
+
+TwinTail OS 已经从一个教学内核成长为具有清晰模块边界、可系统测试和持续演进的宏内核工程。项目围绕锁公平性、回写路径和进程语义形成设计、实现与验证的闭环，以 FIFO ticket 交接修复同步原语的插队问题，以单一事务 worker 重构 Ext4 写回路径，并在 TwinTail OS 上给出尾延迟与后台吞吐的定量权衡；同时完成双架构硬件抽象、事务持久性设计以及进程生命周期移植。
+
+TwinTail OS 的全矩阵表明，在完整的 Ext4 事务与进程实现上，类感知分级配置 A1 的尾延迟低于同内核 A0/A4，并在 LA64 pilot 上复现方向；同时后台吞吐下降约三分之二，说明尾延迟保障与后台吞吐之间存在真实的工程权衡。后续工作将补做 TwinTail OS 上的强故障注入，扩大 LA64 样本量，验证真机边界，并研究能否在不放弃尾延迟收益的前提下降低吞吐代价。通过清晰的版本管理、可复现实验和量化的代价分析，本系统为进一步的性能优化与工程应用提供了可靠基础。
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{99}
+\small
+\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}\setlength{\parskip}{0pt}
+\addcontentsline{toc}{section}{参考资料}
+\bibitem{rcore} rCore OS Team. \emph{rCore-Tutorial-v3，基于 Rust 的 RISC-V 操作系统教程与内核}. \url{https://github.com/rcore-os/rCore-Tutorial-v3}.
+\bibitem{arceos} rCore OS Team. \emph{ArceOS，组件化操作系统开源项目}. \url{https://github.com/rcore-os/arceos}.
+\bibitem{linuxman} Linux man-pages project. \emph{Linux Programmer's Manual}，包含 \code{clone(2)}, \code{execve(2)}, \code{fsync(2)}, \code{mmap(2)} 等条目. \url{https://www.kernel.org/doc/man-pages/}.
+\bibitem{ext4doc} Linux Kernel Documentation. \emph{ext4 Data Structures and Algorithms}. \url{https://www.kernel.org/doc/html/latest/filesystems/ext4/}.
+\bibitem{virtio} OASIS. \emph{Virtual I/O Device (VIRTIO) Version 1.2 Specification}, 2022. \url{https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html}.
+\bibitem{anderson1990} T. E. Anderson. The Performance of Spin Lock Alternatives for Shared-Memory Multiprocessors. \emph{IEEE Transactions on Parallel and Distributed Systems}, 1(1), 6-16, 1990.
+\bibitem{mcs1991} J. M. Mellor-Crummey and M. L. Scott. Algorithms for Scalable Synchronization on Shared-Memory Multiprocessors. \emph{ACM Transactions on Computer Systems}, 9(1), 21-65, 1991.
+\bibitem{pillai2014} V. Pillai, A. Alagappan, L. Lu, V. Chidambaram, A. C. Arpaci-Dusseau, and R. H. Arpaci-Dusseau. All File Systems Are Not Created Equal. On the Complexity of Crafting Crash-Consistent Applications. \emph{Proc. USENIX OSDI}, 2014.
+\bibitem{mclock2010} A. Gulati, A. Merchant, and P. J. Varman. mClock. Handling Throughput Variability for Hypervisor IO Scheduling. \emph{Proc. USENIX OSDI}, 2010.
+\end{thebibliography}
+
+\end{document}

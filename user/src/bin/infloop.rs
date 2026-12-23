@@ -4,7 +4,7 @@
 
 extern crate user_lib;
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main(_argc: usize, _argv: &[&str]) -> ! {
     loop {}
 }

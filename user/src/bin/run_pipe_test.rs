@@ -6,9 +6,9 @@ extern crate user_lib;
 
 use user_lib::{exec, fork, wait};
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub fn main() -> i32 {
-    for i in 0..5 {
+    for i in 0..1000 {
         if fork() == 0 {
             exec("pipe_large_test\0", &[core::ptr::null::<u8>()]);
         } else {

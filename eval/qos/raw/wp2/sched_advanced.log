@@ -1,0 +1,12 @@
+    Finished release [optimized + debuginfo] target(s) in 0.03s
+sched-advanced subtick ok (default=100000 sub=2000)
+sched-advanced cbs ok (normal=217020013 deadline=43519810 cpus=2)
+sched-advanced rt-throttle ok (rt=281329664 fair=10955917)
+sched-advanced rt-tunables ok (starved=0 fair_at_5pct=382782052 rt=20226048)
+sched-advanced groups ok (g2/g1=178227650/39987702 swapped_g1/g2=183708080/40388838)
+sched-advanced latency critical count=193 sum_ns=2646337100 max_ns=950974900 p50_ns=1048576 p90_ns=8388608 p99_ns=536870912
+sched-advanced latency normal count=922 sum_ns=4666277700 max_ns=957429300 p50_ns=262144 p90_ns=8388608 p99_ns=16777216
+sched-advanced latency background count=301 sum_ns=491436500 max_ns=18484900 p50_ns=65536 p90_ns=2097152 p99_ns=16777216
+sched-advanced latency-toggle ok (disabled=193 enabled=375)
+sched-advanced-ok
+sched-advanced-ok (riscv64) /home/rc/wt/wt-fs-io-class/eval/qos/raw/wp2/sched_advanced.qemu.log
