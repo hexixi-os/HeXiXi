@@ -22,7 +22,7 @@
 | 6 | [送审核对报告](../docs/review/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
 | 7 | [项目总总结](../docs/evidence/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
-**答辩材料位于仓库根目录：** [TwinTail-OS-答辩.pptx](../TwinTail-OS-答辩.pptx)（25页可编辑）与 [TwinTail-OS-答辩.pdf](../TwinTail-OS-答辩.pdf)（预览）。
+**答辩材料位于仓库根目录：** [TwinTail-OS-答辩.pptx](../TwinTail-OS-答辩.pptx)（23页可编辑）与 [TwinTail-OS-答辩.pdf](../TwinTail-OS-答辩.pdf)（预览）。
 
 最终设计文档为仓库根目录的 [TwinTailOS设计文档.pdf](../TwinTailOS设计文档.pdf)，共 **21 页**，正文与附录不含 AI 声明；AI 声明另作为独立 PDF 提交，验证版本、内核 SHA-256 与证据入口另列为过程材料。
 根目录同时放有最终答辩 PPT、预览、[过程性资料](../过程性资料.pdf)及 [AI 辅助工具使用声明](../TwinTailOS-AI辅助工具使用声明.pdf)。

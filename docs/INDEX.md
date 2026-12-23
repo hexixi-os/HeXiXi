@@ -6,7 +6,7 @@
 ## 先读哪几份
 
 1. [最终设计文档 PDF](../TwinTailOS设计文档.pdf)：21页最终送审报告（不含AI声明页）。
-2. [答辩 PPT](../TwinTail-OS-答辩.pptx) · [预览 PDF](../TwinTail-OS-答辩.pdf)：25页，位于仓库根目录。
+2. [答辩 PPT](../TwinTail-OS-答辩.pptx) · [预览 PDF](../TwinTail-OS-答辩.pdf)：23页，位于仓库根目录。
 3. [过程性资料](../过程性资料.pdf)：阶段演进、失败回退、关键提交与复现入口，位于仓库根目录。
 4. [参赛材料说明](../submission/README.md)、[代码与证据索引](../submission/代码与证据索引.md)、[独立 AI 使用声明](../TwinTailOS-AI辅助工具使用声明.pdf)、[验证版本与内核哈希](../submission/验证版本与内核哈希.md)。
 5. [送审核对报告](review/送审核对报告-20261224.md)：代码/文档/PPT对照、复验记录与边界。
