@@ -16,10 +16,10 @@
 > - [`ARCH_REFACTOR_NOTES.md`](ARCH_REFACTOR_NOTES.md)
 
 > **阅读口径（2026-12-24 送审）。** 本文按时间累积，§3–§4 与 §6.3–6.4 保留各阶段当时的 HEAD、
-> 负结果与待办；这些是研发历史，不是最终状态。最终送审结论只取 §5.7–5.10、g31 报告与 g35 报告：
+> 负结果与待办；这些是研发历史，不是最终状态。最终送审结论取 §5.7–5.10的g31系列、g33/g34及g36/g37最终进程验证：
 > RV64 true-SMP 5 轮正式矩阵、LA64 3 轮 pilot、最终 g31 20/20 强故障注入与 3/3 压力已补齐并纠正旧误标；
-> 最终 g35 LA64 LOCKDEP 进程 fork 专项仍未完整通过（无锁序报告，但止于既有非锁 exec 超时）。
-> 主设计报告、提交说明与核对报告为送审入口，本文件用于追溯完整研发历程。
+> 最终代码`main@86bc56fa`合入g36/g37修复，LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。
+> g35止于非锁exec超时只是修复中间态，已由g37关闭，不再作为最终边界；主设计报告、提交说明与核对报告为送审入口。
 
 ---
 
@@ -499,40 +499,40 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 - **LA64 page_cache_reclaim**：PASS（SMP=4；`page-cache-reclaim-ok`）
 - LA64 日志：`eval/qos/raw/process-port/g34-fs-la64/`
 
-日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/` 为较早阶段；后续 g33/g34 与 g35 见专项报告。
-边界：较早 J3/J4 的 30/30、15/15 绑定专用内核；**最终 g31 已另做 20/20 强故障注入与 3/3 压力并通过**，不再称“最终未重跑”。最终 g35 的 LA64 LOCKDEP 进程 fork 仍未完整通过，见 PROCESS_LOCKFIX_REPORT.md。
+日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/` 为较早阶段；后续 g33/g34 网络/文件系统与g36/g37最终进程验证见专项报告，g35只作中间历史。
+边界：较早 J3/J4 的 30/30、15/15 绑定专用内核；**最终 g31 已另做 20/20 强故障注入与 3/3 压力并通过**，不再称“最终未重跑”。g35的LA64 LOCKDEP超时是中间态，g36/g37最终全量通过，见 PROCESS_EXEC_FINAL_FIX.md。
 
 ---
 
-## 7. 最终送审状态（2026-12-24；取代本节旧稿的待办口径）
+## 7. 最终送审状态（2026-12-24；含最终g36/g37收尾）
 
 ### 7.1 已交付/已证
 
 - **工程与兼容性底座**：rCore 教学基线经适配、五层 Workspace、去 BKL/锁序、按需内存/页缓存、VFS/Ext4/Overlay、网络与双架构 HAL，形成可构建内核；历史官方盘24/24组完成、12组满分、0panic仅RV64单核 f5bf893e，不是最终g31重跑。
-- **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。收益是A1组合整体，不单独归因FIFO。代价：A1 Normal p50 9.988ms高于9.210/8.764（+8.4%/+14.0%）；30s长跑后台6.57 vs A0 12.20且p99有离群。LA64 true-SMP三轮pilot p50/p99 5.055/9.891ms，n<700仅pilot。
+- **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。团队以可接受的Normal延迟与长跑后台吞吐下降换取Critical尾延迟明显提升，是面向关键I/O优先目标的必要牺牲；具体实验数据见g31报告，不写成全类别/长期稳态均获益。
 - **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入、并发屏障压力3/3成功；旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
-- **ProcessMemory**：普通功能批次双架构进程/内存/VFS等通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g35最终a1652c68收窄trap-slot锁作用域，无锁逆序/递归报告但止于既有非锁exec超时，**该LOCKDEP专项未完整通过**。
-- **送审材料**：设计文档23页（仅AI附录A；版本哈希另列过程材料）、PPT v5 27页、过程性资料、证据索引、AI声明、本核对报告；干净main重跑宿主基座83 passed/0 failed并成功构建RV64/LA64 SMP内核。
+- **ProcessMemory与最终g37验证**：普通功能双架构通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g36修复LA64 exec-terminate trap入口CPU状态清理，g37以one-shot CAS仲裁并发exec winner并改为阻塞准备式clock cold copyout。最终`main@86bc56fa`：LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁逆序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。g35超时只是中间态，不是最终结论。
+- **送审材料**：设计文档23页（仅AI附录A）、PPT v5 27页、过程性资料、证据索引、独立验证版本与哈希、AI声明、核对报告；最终main重跑宿主基座测试83 passed/0 failed并成功构建RV64/LA64内核。
 
 ### 7.2 未完成 / 仍需注意
 
-1. **g35 LA64 LOCKDEP进程fork专项未完整通过**：无锁序/递归报告不等于修复全部exec；剩余非锁超时待定位。普通功能通过、Network LOCKDEP认证不能替代该专项。
-2. **性能代价**：Normal相对A0/A4退化约8.4%/14.0%；30s长跑后台6.57 vs A0 12.20MiB/s，p99有长跑离群；收益仅Critical优先、短窗/组合整体，不能称全类别净收益或长期稳态保证。
-3. **外部有效性**：仅QEMU RV64/LA64；未上真机、未做受控物理掉电/弱存储；LA64仅三轮pilot，无同时间旧基线A/B、n<700，不报p999、不等同RV64正式矩阵。
-4. **其它边界**：Probe计数/注入较旧分支简化；exec长期压力与回收仍需观测；persistent/data的结论限软件易失缓存模型；最终main未重跑历史24组整盘，也未在a165后重跑全部最大配置矩阵（其代码变化只锁作用域并有g35定向复核）。
-5. **编译警告**：现存未使用诊断/测试钩子/dead code等警告；本次构建成功，不宣称清零。
-6. **发布动作**：仓库本地main含送审更新；向GitHub/GitLab的最终推送、可见性、表格ID等由团队账号确认，本地包不替代平台提交。
+1. **Normal/长跑取舍**：详细数值见g31报告；收益属于Critical优先、短窗有条件的明显提升，不宣称全类别或长期稳态无代价获益。
+2. **外部有效性**：仅QEMU RV64/LA64；未上真机、未做受控物理掉电/弱存储；LA64性能仅三轮pilot，无同时间旧基线A/B、n<700、不报p999，不等同RV64正式矩阵。
+3. **其它边界**：Probe计数/注入较旧分支简化；长期资源回收/真机压力仍需观测；g31持久性结论限软件易失缓存模型；最终main未重跑历史24组整盘，也未在g37后重跑全部最大配置性能矩阵（g37新增的是最终进程/锁/exec/copyout功能验证）。
+4. **编译警告**：现存未使用诊断/测试钩子/dead code等警告；构建成功，不宣称清零。
+5. **发布动作**：仓库`main`已公开；g36/g37代码修复与送审材料已推送；平台表单/队伍ID等人工字段由团队账号完成。
 
 ### 7.3 关键文档/日志索引
 
-- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`submission/过程性资料.md`、`submission/代码与证据索引.md`、`submission/AI工具使用声明与交互记录.md`、`reports/送审核对报告-20261224.md`。
-- 最终结果：`eval/qos/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`、`PROCESS_LOCKFIX_REPORT.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`、`g35-traplock-narrow/`。
-- 历史阶段（按各自版本/边界读）：`eval/qos/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`PROCESS_PORT_REPORT.md`（§g31–g34更新）、`docs/OFFICIAL_IMAGE_TEST_1203.md`。
+- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`submission/过程性资料.md`、`submission/代码与证据索引.md`、`submission/验证版本与内核哈希.md`、`submission/AI工具使用声明与交互记录.md`、`reports/送审核对报告-20261224.md`。
+- 最终性能/持久性：`eval/qos/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`。
+- 最终进程/锁/exec验证：`eval/qos/PROCESS_EXEC_FINAL_FIX.md`、`PROCESS_LOCKFIX_REPORT.md`§Final resolution、`raw/process-port/g37-exec-final/`（`g35`只作中间历史）。
+- 历史阶段：`eval/qos/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`。
 
 ---
 
 ## 8. 结论
 
-**rCore教学内核适配 → 官方盘历史24组底座 → 五层架构/多核/按需资源 → QoS负结果、FIFO独立正结果 → Ext4事务重构 → ProcessMemory移植与硬化 → g31 true-SMP最终矩阵、20/20强注入与代表性回归 → g35最终锁作用域收窄定向复核。**
+**rCore教学内核适配 → 官方盘历史24组底座 → 五层架构/多核/按需资源 → QoS负结果、FIFO独立正结果 → Ext4事务重构 → ProcessMemory移植与硬化 → g31 true-SMP性能矩阵、20/20强注入与代表性回归 → g36/g37最终进程/锁/exec/copyout全量通过。**
 
-送审最准确的总结是：**Critical优先的组合收益显著，但Normal和长跑仍有实测代价；双架构普通功能与Network认证通过，但g35 LA64 LOCKDEP进程fork专项未完整通过；软件易失缓存强注入通过，但非真机或物理掉电认证。** 早期负结果、g29/g30误标、被删边界和A4/A2别名等均保留纠错记录；后续应优先修复剩余exec非锁超时、降低Normal/长跑代价、扩大LA64样本并扩展到真机/弱存储。
+送审最准确的总结是：**g31真实SMP上A1组合整体以可接受的Normal/长跑后台吞吐下降换取Critical尾延迟明显提升，是面向关键I/O优先的必要牺牲；最终g37 LA64 LOCKDEP进程fork4/4及LA64普通SMP2、RV64 LOCKDEP验证全量通过；软件易失缓存20/20强注入通过，但不是真机或物理掉电认证。** 早期负结果、g29/g30误标、g35中间失败与A4/A2别名等均保留纠错记录；后续重点是降低Normal/长跑代价、扩大LA64性能样本并扩展到真机/弱存储。

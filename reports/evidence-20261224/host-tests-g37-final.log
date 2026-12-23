@@ -1,0 +1,209 @@
+    Finished test [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/lib.rs (target/debug/deps/easy_fs-328450af6b5a1453)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_backend.rs (target/debug/deps/native_backend-15488f296b213197)
+
+running 9 tests
+test cache_keeps_devices_separate_and_flushes_only_the_requested_disk ... ok
+test directory_mutations_reject_invalid_names_and_cycles ... ok
+test free_space_tracks_file_growth_and_reaping ... ok
+test rename_preserves_source_when_destination_directory_cannot_grow ... ok
+test mount_checks_geometry_before_using_image ... ok
+test full_disk_leaves_file_and_directory_unchanged ... ok
+test replaced_and_unlinked_inodes_stay_alive_until_reaped ... ok
+test same_directory_replacement_preserves_inode_when_target_is_last_entry ... ok
+test truncate_releases_indirect_blocks_and_zeros_the_retained_tail ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_abi-f2a90c6eb1a8951b)
+
+running 6 tests
+test fs::tests::c_struct_layouts_match_64bit_linux ... ok
+test fs::tests::open_flags_access_modes ... ok
+test errno::tests::errno_values_match_linux_asm_generic ... ok
+test fs::tests::seek_from_validation ... ok
+test errno::tests::errno_ret_roundtrip ... ok
+test time::tests::timespec_and_timeval_validation ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/lp64_layout.rs (target/debug/deps/lp64_layout-54e094d85956488c)
+
+running 2 tests
+test filesystem_structs_match_linux_lp64_offsets ... ok
+test process_structs_match_linux_lp64_offsets ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_arch-8ab8f56b5c315bfd)
+
+running 5 tests
+test boot::tests::parse_bootargs_extracts_group_and_legacy_flag ... ok
+test codec::tests::generic_page_table_with_real_codecs ... ok
+test codec::tests::rv64_pte_roundtrip_and_smp_ad_bits ... ok
+test codec::tests::signal_mcontext_roundtrip_rv64_and_la64 ... ok
+test codec::tests::la64_pte_roundtrip_and_directory ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_driver_core-addde97de95b3a9b)
+
+running 3 tests
+test tests::block_device_multi_sector_4k_io_and_flush ... ok
+test tests::net_char_and_irq_device_contracts ... ok
+test tests::block_device_rejects_unaligned_oob_and_readonly ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_mm_types-3de4cff275fd0b1f)
+
+running 9 tests
+test addr::tests::phys_addr_masking_and_conversion ... ok
+test addr::tests::virt_addr_canonical_and_rounding ... ok
+test addr::tests::vpn_indexes_decomposition ... ok
+test flags::tests::implicit_read_is_not_a_pte_flag ... ok
+test flags::tests::map_perm_matches_pte_flag_positions ... ok
+test page_table::tests::deferred_reclaim_unlinks_each_empty_table_once ... ok
+test page_table::tests::oom_during_branch_allocation_rolls_back_cleanly ... ok
+test page_table::tests::map_translate_remap_set_flags_and_reclaim ... ok
+test range::tests::vpn_range_iteration_and_overlap ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_sched-2f443f7cf17ac561)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/fair.rs (target/debug/deps/fair-ef3fdf64ea1f44c9)
+
+running 16 tests
+test charge_and_deadline_scale_inversely_with_weight ... ok
+test cancel_key_removes_exact_entry ... ok
+test advance_floor_monotonically_lifts_stale_vruntime ... ok
+test dequeue_breaks_ties_by_vruntime_then_sequence ... ok
+test dequeue_picks_earliest_deadline_among_eligible ... ok
+test empty_queue_and_min_deadline ... ok
+test double_weight_task_gets_about_twice_the_cpu ... ok
+test equal_weight_tasks_share_cpu_evenly ... ok
+test floor_advances_monotonically_and_clamps_stale_vruntime ... ok
+test min_eligible_deadline_ignores_entries_above_weighted_average ... ok
+test min_vruntime_reports_queue_minimum ... ok
+test nice_weights_match_linux_table_and_are_monotonic ... ok
+test remove_scans_in_key_order_and_reuses_node ... ok
+test short_slice_is_selected_before_long_slice_at_equal_vruntime ... ok
+test steal_back_matching_takes_least_urgent_match ... ok
+test virtual_time_average_weights_entities_by_weight ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/group.rs (target/debug/deps/group-d9e1b03b320d940a)
+
+running 9 tests
+test activate_external_starts_a_group_for_a_stolen_task ... ok
+test active_group_enqueue_is_not_duplicated_in_top_queue ... ok
+test clear_active_reinserts_group_with_remaining_tasks ... ok
+test advance_task_floor_clamps_a_later_wakeup ... ok
+test deadlines_are_visible_per_group_and_globally ... ok
+test deadline_is_shifted_with_the_clamped_vruntime ... ok
+test remove_cancel_and_steal_cleanup_groups ... ok
+test group_weights_one_to_four_give_four_to_one_cpu_share ... ok
+test equal_group_weights_share_by_group_not_task_count ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/scheduling.rs (target/debug/deps/scheduling-1248ca3956fec9ff)
+
+running 4 tests
+test dispatches_fifo_and_preserves_order_after_removal ... ok
+test steals_the_newest_eligible_task_and_reuses_its_node ... ok
+test time_slice_expires_across_counter_wrap_and_resets_on_dispatch ... ok
+test placement_preserves_locality_but_uses_idle_or_less_loaded_cpus ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_sync-155b60ff741f2f4f)
+
+running 13 tests
+test percpu::tests::per_cpu_alignment_and_slot_separation ... ok
+test hooks::test_mock::pending_signal_only_interrupts_interruptible_park ... ok
+test irq::tests::nested_irq_guards_preserve_lifo_and_out_of_order_drops ... ok
+test rwlock::tests::concurrent_readers_and_writers_preserve_consistency ... ok
+test spin::tests::nested_spinlocks_manage_irq_correctly ... ok
+test rwlock::tests::multiple_readers_and_exclusive_writer ... ok
+test sleep_mutex::tests::sleep_mutex_serializes_threads_without_disabling_irqs ... ok
+test percpu::tests::per_cpu_current_indexes_active_cpu ... ok
+test spin::tests::multithreaded_contention_preserves_invariants ... ok
+test wait_queue::tests::broadcast_excludes_registrations_from_previous_batch ... ok
+test wait_queue::tests::callback_registration_filtering_and_token_drop_cleanup ... ok
+test wait_queue::tests::pollable_trait_drives_custom_epoll_like_waiter ... ok
+test wait_queue::tests::wait_until_wakes_times_out_and_handles_eintr ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src/lib.rs (target/debug/deps/hx_vfs_core-9d0152248f0eca94)
+
+running 7 tests
+test tests_memfs::hard_link_nlink_and_negative_dcache_refresh ... ok
+test tests_memfs::rename_respects_noreplace_and_preserves_hard_links ... ok
+test tests_memfs::path_resolution_symlinks_and_eloop_detection ... ok
+test tests_memfs::rename_semantics_cross_dir_errors_and_exdev ... ok
+test tests_memfs::page_cache_dirty_flush_truncate_and_open_file_decoupling ... ok
+test tests_memfs::registry_dynamic_mount_and_nested_mount_traversal ... ok
+test tests_memfs::renamed_directory_keeps_open_dentry_and_cached_descendants ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests easy-fs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-abi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-arch
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-driver-core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-mm-types
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-sched
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-sync
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests hx-vfs-core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
