@@ -208,6 +208,19 @@ static CRITICAL_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static BACKGROUND_THROTTLED: AtomicUsize = AtomicUsize::new(0);
 static BACKGROUND_WORKER_PASSES: AtomicUsize = AtomicUsize::new(0);
 
+pub(crate) fn record_inline_flush_attempt() {
+    INLINE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn record_inline_flush_success() {
+    INLINE_SUCCESS.fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn record_inline_flush_busy_fallback() {
+    INLINE_BUSY_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn record_inline_flush_shape_fallback() {
+    INLINE_SHAPE_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn record_block_request(class: IoClass) {
     match class {
         IoClass::Background => {
@@ -246,6 +259,11 @@ static RESERVATION_FOREGROUND_IMMEDIATE: AtomicUsize = AtomicUsize::new(0);
 static RESERVATION_FOREGROUND_WAITS: AtomicUsize = AtomicUsize::new(0);
 static RESERVATION_BACKGROUND_TAKEN: AtomicUsize = AtomicUsize::new(0);
 static RESERVATION_BACKGROUND_YIELDS: AtomicUsize = AtomicUsize::new(0);
+
+static INLINE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static INLINE_SUCCESS: AtomicUsize = AtomicUsize::new(0);
+static INLINE_BUSY_FALLBACK: AtomicUsize = AtomicUsize::new(0);
+static INLINE_SHAPE_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 static WRITEBACK_BACKGROUND: AtomicUsize = AtomicUsize::new(0);
 static WRITEBACK_NORMAL: AtomicUsize = AtomicUsize::new(0);
@@ -340,6 +358,7 @@ pub(crate) fn snapshot() -> Vec<u8> {
             "background_throttled={}\n",
             "foreground_max_request={}\nbackground_max_request={}\ncritical_max_request={}\n",
             "background_worker_passes={}\n",
+            "inline_flush_attempts={}\ninline_flush_success={}\ninline_flush_busy_fallback={}\ninline_flush_shape_fallback={}\n",
             "ablation_mask={}\ncpu_class_enabled={}\nblock_class_enabled={}\ndirty_class_enabled={}\nfsync_priority_enabled={}\n",
             "dirty_throttle_background={}\ndirty_throttle_normal={}\ndirty_throttle_critical={}\n",
             "critical_over_budget={}\ndirty_owner_downgrades={}\n",
@@ -356,6 +375,10 @@ pub(crate) fn snapshot() -> Vec<u8> {
         max_request_bytes(IoClass::Background),
         max_request_bytes(IoClass::Critical),
         BACKGROUND_WORKER_PASSES.load(Ordering::Relaxed),
+        INLINE_ATTEMPTS.load(Ordering::Relaxed),
+        INLINE_SUCCESS.load(Ordering::Relaxed),
+        INLINE_BUSY_FALLBACK.load(Ordering::Relaxed),
+        INLINE_SHAPE_FALLBACK.load(Ordering::Relaxed),
         mask,
         usize::from(cpu_class_enabled()),
         usize::from(block_class_enabled()),

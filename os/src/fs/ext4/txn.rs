@@ -1078,17 +1078,25 @@ impl CacheTxnOps for Ext4CacheOps {
         if crate::fs::qos::fsync_priority_enabled()
             && crate::fs::qos::current_io_class().is_critical()
         {
+            crate::fs::qos::record_inline_flush_attempt();
             if let Some(cache_ref) = cache.upgrade() {
                 let ino = cache_ref.inode_id_value();
                 if storage.txn.begin_inline_data_flush(ino) {
                     let result = cache_ref.try_flush_range_inline(start_page, end_page);
                     storage.txn.end_inline_data_flush(ino);
                     match result {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
+                        Ok(true) => {
+                            crate::fs::qos::record_inline_flush_success();
+                            return Ok(());
+                        }
+                        Ok(false) => crate::fs::qos::record_inline_flush_shape_fallback(),
                         Err(err) => return Err(err),
                     }
+                } else {
+                    crate::fs::qos::record_inline_flush_busy_fallback();
                 }
+            } else {
+                crate::fs::qos::record_inline_flush_shape_fallback();
             }
         }
         match storage.submit_txn_job(JobKind::FlushRange {

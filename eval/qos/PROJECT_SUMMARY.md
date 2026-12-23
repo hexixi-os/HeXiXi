@@ -270,6 +270,8 @@
   消融提供了方向性证据，H1/H2/H4 是旧 QoS 内核上的独立机制证据。
 
 
+> **更正（g31，2026-12-23）**：§5.8/§5.9 中标注 SMP=2 的 g29/g30 矩阵实际用 `make all SMP=2` 构建，而 `os/Makefile` 只在 `SMP=1` 时启用 `smp` feature；它们是有效的单活核（UP）结果，SMP=2 标签撤回。g31 已用 `make all SMP=1` 重新构建并重跑真实 SMP 矩阵，详见 §5.10 与 `eval/qos/G31_QOS_SMP_REPORT.md`。
+
 ### 5.8 G29：QoS 吞吐代价回收与 fsync 写放大优化（2026-12-23）
 
 g28 的 A1 虽比 A0/A4 尾延迟低，但后台吞吐只有 4.61 MiB/s（−66.7%），代价过大。
@@ -352,6 +354,47 @@ barrier，保证 FLUSH/barrier 顺序。另增加只写 bitmap 变更扇区的
   11173.3/37754.9 µs@14.42：p50 与吞吐方向一致，但 p99 与 A0 基本持平且
   有一轮离群，n<400，不宣称 LA64 p99 显著改善。
 
+
+### 5.10 G31：真实 SMP 正式矩阵、长跑/并发/强故障验证（2026-12-23）
+
+真实 SMP 构建纠正：`os/Makefile` 仅 `SMP=1` 添加 `--features smp`，此前 g29/g30
+的 `make all SMP=2` 结果是单活核（UP）而非 SMP=2，旧标签撤回。偶发启动挂起根因
+是 OpenSBI `Boot HART ID=1` 时 UP 内核只有 boot hart 运行，所有任务同时阻塞后
+单核 idle 无法唤醒；正确启用 `smp` feature 后，即使 boot hart=1，hart0 也
+online，最终矩阵 15/15 全部完成无挂起。
+
+g31 改动：页缓存 `DirtyEntry` 增加 512 B 扇区位图，Critical inline 只写 dirty
+扇区；`/proc/io_qos` 增加 inline attempt/success/busy/shape 计数；host probe
+增加满页/256 B 部分扇区 inline 持久化、tail/hole/>8 页回退形状；新增同 inode
+并发 fsync/truncate + `sync()/syncfs()` barrier 压力程序。
+
+最终 RV64 true-SMP 5 轮交错矩阵（15/15 QEMU 完成）：
+
+| 组 | mask | n | Critical p50 µs | Critical p99 µs | p999 µs | Normal p50 µs | 后台 MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1184 | 8034.4 | 19094.0 | 20654.2 | 9210.4 | 13.91 |
+| A4 | 4 | 1183 | 7973.4 | 18920.5 | 21607.6 | 8763.7 | 13.90 |
+| A1 | 0 | 1183 | **4754.5** | **7432.1** | **8832.7** | **9987.8** | **12.50** |
+
+- A1 vs A0/A4：Critical p50 −40.8%/−40.4%、p99 −61.1%/−60.7%、吞吐 −10.1%。
+  按给定绝对门槛：Critical p50≈5 ms、p99≈8 ms、吞吐≥12、Normal p50≤11.5 ms
+  均达到；但真实 SMP 的 A0/A4 Normal p50 为 9.21/8.76 ms，A1 Normal 仍高
+  8.4%/14.0%。尝试 Normal 也 inline 可将 Normal p50 降到 4.85 ms，却使
+  Critical p99 升到 12.26 ms，因不满足 Critical 门槛而拒绝。
+- 标准 A1 每轮 inline attempts/success 307–308，busy/shape fallback=0；
+  A0/A4 attempts=0。host probe 证明 tail/hole/>8 页在写前返回 false 并由
+  worker 回退持久化；256 B 部分扇区写正确只落脏扇区。
+- **长跑**（30 s，3×A1+1×A0）：A1 Critical p50 4801.7 µs、p99 10324.2 µs
+  （一轮离群 20656.6）、Normal p50 8509.7 µs；但 A1 后台稳态吞吐仅
+  **6.57 MiB/s**（A0 12.20），短矩阵 12.50 不可外推为长稳态保证。
+- **强故障注入**：最终 g31 内核 20/20 PASS（易失写缓存 + 同 inode 并发
+  writer/truncate/rename + 8 s SIGKILL + 重启 ACK 校验 + e2fsck clean）。
+  同 inode/barrier 压力 3/3 `STRESS_OK`、errors=0、verify=1。
+- 回归：host ext4_probe、VFS ABI、fs_latency、page_cache_reclaim 全通过。
+  结果 `eval/qos/results/port-rv-g31/`、`eval/qos/results/port-rv-g31-long/`，
+  原始 `eval/qos/raw/process-port/g31-smp-boot-and-stress/`，详情
+  `eval/qos/G31_QOS_SMP_REPORT.md`。LA64 只重新用 SMP=1 构建通过，未重跑
+  LA 性能矩阵。
 ---
 
 ## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植
@@ -517,3 +560,6 @@ Critical metadata-stable inline 数据写路径把 RV64 p50/p99 进一步降到 
 12.14 MiB/s，相对 g29 p50 降 40.6%、p99 降 48.0%，代价是 Normal p50 由 10.471 升到 12.866 ms。
 因此当前结论是“Critical 优先的有条件大幅收益 + 显式 Normal 代价”，不是所有类别的全面净收益；
 剩余设备 FLUSH/块层排序与 Normal 公平性仍需优化。**
+
+
+**g31 后续更正与结论增量：** 上述 g29/g30 数字因构建脚本误传 SMP=2 而实为单活核结果，不能作为 SMP=2 证据；g31 以 SMP=1 构建、QEMU -smp 2 重跑后，真实 SMP A1 的 Critical p50/p99 为 **4.755/7.432 ms**、Normal p50 **9.988 ms**、后台吞吐 **12.50 MiB/s**；相较 true-SMP A0/A4，Critical p50 低约 40.8%/40.4%、p99 低约 61.1%/60.7%，吞吐低约 10.1%，但 Normal p50 仍高约 8.4%/14.0%。启动挂起根因是错误构建标志导致 boot-hart1 单活核 idle，正确启用 smp feature 后修复；当前 g31 内核 20/20 强易失缓存故障注入通过，但 30 s 长跑 A1 后台稳态吞吐仅约 6.57 MiB/s，仍需继续处理。

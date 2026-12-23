@@ -1178,21 +1178,29 @@ impl Ext4Storage {
         &self,
         ino: u32,
         writes: &[(u64, &[u8])],
+        dirty_sectors: &[u16],
     ) -> SysResult<bool> {
         self.check_writable()?;
         if writes.is_empty() {
             return Ok(true);
         }
+        if writes.len() != dirty_sectors.len() {
+            return Ok(false);
+        }
         let disk = self.inode(ino).ok_or(Errno::ENOENT)?;
         let block_size = self.block_size;
         let dev_block = self.device.block_size();
-        if dev_block == 0 || block_size % dev_block != 0 {
-                return Ok(false);
+        if dev_block != 512 || block_size % 512 != 0 {
+            return Ok(false);
         }
-        let sectors_per_fs_block = (block_size / dev_block) as u64;
+        let sectors_per_fs_block = (block_size / 512) as u64;
         let mut batch: Vec<(u64, &[u8])> = Vec::with_capacity(writes.len());
-        for &(offset, data) in writes {
+        for (idx, &(offset, data)) in writes.iter().enumerate() {
             if offset % block_size as u64 != 0 || data.len() != block_size {
+                return Ok(false);
+            }
+            let mask = dirty_sectors[idx];
+            if mask == 0 || (mask as u64) >> sectors_per_fs_block != 0 {
                 return Ok(false);
             }
             let end = offset
@@ -1202,13 +1210,25 @@ impl Ext4Storage {
                 return Ok(false);
             }
             let logical = u32::try_from(offset / block_size as u64).map_err(|_| Errno::EFBIG)?;
-            match self.map_block(&disk, u64::from(logical)) {
-                BlockMapping::Physical(phys) => {
-                    batch.push((phys.saturating_mul(sectors_per_fs_block), data));
+            let phys = match self.map_block(&disk, u64::from(logical)) {
+                BlockMapping::Physical(phys) => phys,
+                BlockMapping::Hole | BlockMapping::Unwritten => return Ok(false),
+            };
+            let base = phys.saturating_mul(sectors_per_fs_block);
+            let mut bit = 0usize;
+            while bit < sectors_per_fs_block as usize {
+                if mask & (1u16 << bit) == 0 {
+                    bit += 1;
+                    continue;
                 }
-                BlockMapping::Hole | BlockMapping::Unwritten => {
-                    return Ok(false);
+                let start = bit;
+                while bit < sectors_per_fs_block as usize && mask & (1u16 << bit) != 0 {
+                    bit += 1;
                 }
+                batch.push((
+                    base + start as u64,
+                    &data[start * 512..bit * 512],
+                ));
             }
         }
         self.device.write_blocks_batch(&batch)?;

@@ -130,3 +130,41 @@ batched full-page EOF publication bug found by the new host probe.
 - Results: `eval/qos/results/port-rv-g30/`, `eval/qos/results/port-la64-g30/`.
   Raw logs/regressions: `eval/qos/raw/process-port/g30-qos-inline-priority/`.
   Details: `eval/qos/G30_QOS_INLINE_REPORT.md`.
+
+## G31 true-SMP correction, latency/stability validation (supersedes g29/g30 SMP labels)
+
+- **Erratum:** g29/g30 matrices used a build helper with `make all SMP=2`, but
+  `os/Makefile` enables the `smp` feature only for `SMP=1`. Those measurements
+  were actually UP on `-smp 2`; internal ablation comparisons remain valid as UP
+  data, but their SMP=2 label is withdrawn.
+- **Boot hang root cause:** all 11 affected runs had OpenSBI `Boot HART ID=1`
+  (only one active kernel hart), vs 81 completed runs with ID=0. With the `smp`
+  feature enabled, hart 0 comes online even when boot hart is 1; all 4 boot-hart1
+  runs in the validation matrix completed, then final matrix 15/15 completed.
+- **g31 changes:** dirty-sector masks let inline Critical write only changed
+  512 B sectors; inline attempt/success/busy/shape counters added to `/proc/io_qos`;
+  host probe now checks full-page and partial-sector inline persistence plus
+  fallback shapes (tail<4K, sparse hole, >8 dirty pages); new
+  `qos_barrier_stress.c` races same-inode fsync/truncate with sync()/syncfs().
+- **Final RV64 true-SMP matrix (5 rounds x A0/A4/A1, 15/15 OK):**
+  A0 p50/p99 = 8034.4/19094.0 us, Normal p50 9210.4 us, 13.91 MiB/s;
+  A4 7973.4/18920.5 us, Normal 8763.7 us, 13.90 MiB/s;
+  A1 **4754.5/7432.1 us**, Normal **9987.8 us**, **12.50 MiB/s**.
+  A1 vs A0/A4: p50 -40.8%/-40.4%, p99 -61.1%/-60.7%, throughput -10.1%.
+  The explicit absolute targets (Critical p50~5 ms, p99~8 ms, throughput>=12,
+  Normal p50<=11.5 ms) are met, but after the SMP correction A0 Normal p50 is
+  9.21 ms, so A1 Normal is still 8.4%/14.0% above A0/A4.
+- **Inline coverage:** A1 inline attempts/success 307-308 per round, zero busy
+  or shape fallbacks on the standard shape; A0/A4 attempts 0. Ineligible host
+  shapes return false before write and persist via transaction fallback.
+- **Long run (30 s, 3 A1 + 1 A0):** A1 Critical p50 4801.7 us, p99 10324.2 us
+  (one round outlier 20656.6), Normal p50 8509.7 us, but steady background
+  throughput only 6.57 MiB/s (vs A0 12.20): the 5 s throughput cannot be
+  extrapolated to long-run.
+- **Strong fault injection on final g31 kernel:** 20/20 PASS (volatile-cache
+  LD_PRELOAD, concurrent same-inode writers/truncate/rename, SIGKILL 8 s,
+  reboot verify + e2fsck clean). Barrier stress 3/3 `STRESS_OK`, errors=0,
+  verify=1.
+- Results: `eval/qos/results/port-rv-g31/`, `eval/qos/results/port-rv-g31-long/`.
+  Raw evidence: `eval/qos/raw/process-port/g31-smp-boot-and-stress/`.
+  Details: `eval/qos/G31_QOS_SMP_REPORT.md`.

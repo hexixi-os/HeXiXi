@@ -1,4 +1,6 @@
 # G29：回收 QoS A1 的吞吐代价并降低 fsync 自身的元数据写放大
+> **Erratum (g31, 2026-12-23):** the matrices in this report were built with a helper passing `make all SMP=2`; `os/Makefile` enables the `smp` feature only for `SMP=1`, so these were single-active-hart results despite QEMU `-smp 2`. Their internal ablations remain valid as UP data, but the SMP=2 label is withdrawn. See `G31_QOS_SMP_REPORT.md` for the corrected true-SMP matrix and root cause of the intermittent boot hang.
+
 
 本报告是 g28 全矩阵之后的 QoS 优化与复测记录。目标是在保持 A1
 （全开）相对 A0（全关）/A4（仅关 dirty/回写层）的 Critical `fsync`

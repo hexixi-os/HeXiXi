@@ -234,7 +234,7 @@ impl Ext4Storage {
             });
             let inline_backing = Arc::clone(self);
             let inline_live = Arc::clone(&live_size);
-            cache = cache.with_inline_flusher(move |page_indices, data| {
+            cache = cache.with_inline_flusher(move |page_indices, data, sectors| {
                 let file_size = inline_live.load(Ordering::Acquire);
                 let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(page_indices.len());
                 for (slot, &page_idx) in page_indices.iter().enumerate() {
@@ -246,7 +246,7 @@ impl Ext4Storage {
                     let begin = slot * PAGE_SIZE;
                     writes.push((start, &data[begin..begin + PAGE_SIZE]));
                 }
-                inline_backing.write_file_pages_inplace_locked(ino, &writes)
+                inline_backing.write_file_pages_inplace_locked(ino, &writes, sectors)
             });
         }
         if !self.readonly {

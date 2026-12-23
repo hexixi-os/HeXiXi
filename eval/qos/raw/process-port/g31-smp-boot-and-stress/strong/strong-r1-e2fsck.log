@@ -1,0 +1,12 @@
+e2fsck 1.47.0 (5-Feb-2023)
+Pass 1: Checking inodes, blocks, and sizes
+Inode 19 extent tree (at level 1) could be shorter.  Optimize? yes
+
+Pass 1E: Optimizing extent trees
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+
+/tmp/tmp.D00Lam29LE/e2fsck-1.img: ***** FILE SYSTEM WAS MODIFIED *****
+/tmp/tmp.D00Lam29LE/e2fsck-1.img: 24/32768 files (8.3% non-contiguous), 6476/32768 blocks

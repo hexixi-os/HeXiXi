@@ -1,4 +1,6 @@
 # G30：Critical fsync 的 metadata-stable 原位数据快速路径
+> **Erratum (g31, 2026-12-23):** the matrices in this report were built with a helper passing `make all SMP=2`; `os/Makefile` enables the `smp` feature only for `SMP=1`, so these were single-active-hart results despite QEMU `-smp 2`. Their internal ablations remain valid as UP data, but the SMP=2 label is withdrawn. See `G31_QOS_SMP_REPORT.md` for the corrected true-SMP matrix and root cause of the intermittent boot hang.
+
 
 g29 已把 A1 的后台吞吐代价从 −66.7% 收回到约 −10%，并把 RV64 Critical fsync
 p50/p99 降到 8.511/14.861 ms。g29 的等待分解显示，剩余最大成本不再是设备

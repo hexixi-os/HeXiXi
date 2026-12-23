@@ -761,6 +761,10 @@ struct TrackedPage {
 struct DirtyEntry {
     generation: u64,
     class: IoClass,
+    /// Dirty 512-byte sectors in this page. A small overwrite only dirties the
+    /// touched sectors; the inline Critical fast path uses this to avoid
+    /// writing a full 4 KiB page (and holding the worker reservation longer).
+    sectors: u16,
 }
 
 #[derive(Default)]
@@ -772,8 +776,13 @@ struct InodePages {
 
 impl InodePages {
     fn mark_dirty(&mut self, page_idx: u64, class: IoClass) {
+        self.mark_dirty_sectors(page_idx, class, u16::MAX);
+    }
+
+    fn mark_dirty_sectors(&mut self, page_idx: u64, class: IoClass, sectors: u16) {
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
         let previous = self.dirty.get(&page_idx).map(|entry| entry.class);
+        let previous_sectors = self.dirty.get(&page_idx).map_or(0, |entry| entry.sectors);
         // Owner class is the class of the most recent dirtying writer
         // (last-writer-wins), not the highest class ever seen. A lower-class
         // overwrite is therefore charged to the lower class' quota instead of
@@ -789,7 +798,14 @@ impl InodePages {
             }
             dirty_add(class);
         }
-        self.dirty.insert(page_idx, DirtyEntry { generation: self.dirty_gen, class });
+        self.dirty.insert(
+            page_idx,
+            DirtyEntry {
+                generation: self.dirty_gen,
+                class,
+                sectors: previous_sectors | sectors,
+            },
+        );
     }
 
     fn dirty_entry(&self, page_idx: u64) -> Option<DirtyEntry> {
@@ -925,7 +941,7 @@ pub struct InodePageCache {
     /// Optional metadata-stable in-place flusher.  Returns `Ok(false)` before
     /// writing anything when the mapped data shape cannot be handled inline.
     inline_flusher: Option<
-        Box<dyn Fn(&[u64], &[u8]) -> SysResult<bool> + Send + Sync>,
+        Box<dyn Fn(&[u64], &[u8], &[u16]) -> SysResult<bool> + Send + Sync>,
     >,
     txn_offload: Option<Arc<dyn CacheTxnOps>>,
     /// Weak self-reference used when submitting offload jobs from `&self`.
@@ -975,7 +991,7 @@ impl InodePageCache {
 
     pub(crate) fn with_inline_flusher(
         mut self,
-        flusher: impl Fn(&[u64], &[u8]) -> SysResult<bool> + Send + Sync + 'static,
+        flusher: impl Fn(&[u64], &[u8], &[u16]) -> SysResult<bool> + Send + Sync + 'static,
     ) -> Self {
         self.inline_flusher = Some(Box::new(flusher));
         self
@@ -1072,6 +1088,16 @@ impl InodePageCache {
     }
 
     pub(super) fn pin_dirty(&self, page_idx: u64, frame: Arc<FrameTracker>, class: IoClass) {
+        self.pin_dirty_sectors(page_idx, frame, class, u16::MAX);
+    }
+
+    pub(super) fn pin_dirty_sectors(
+        &self,
+        page_idx: u64,
+        frame: Arc<FrameTracker>,
+        class: IoClass,
+        sectors: u16,
+    ) {
         let mut pages = self.pages.lock();
         let entry = pages.tracked.entry(page_idx).or_insert_with(|| TrackedPage {
             frame: Arc::downgrade(&frame),
@@ -1082,7 +1108,7 @@ impl InodePageCache {
             entry.frame = Arc::downgrade(&frame);
         }
         entry.unsynced = Some(frame);
-        pages.mark_dirty(page_idx, class);
+        pages.mark_dirty_sectors(page_idx, class, sectors);
     }
 
     fn release_clean_pin(entry: &mut TrackedPage, cached: Option<&Arc<FrameTracker>>) {
@@ -1251,16 +1277,19 @@ impl InodePageCache {
         }
         let mut scratch = alloc::vec![0u8; dirty.len() * PAGE_SIZE];
         let mut generations = Vec::with_capacity(dirty.len());
+        let mut masks = Vec::with_capacity(dirty.len());
         let mut active = Vec::with_capacity(dirty.len());
         for &page_idx in &dirty {
-            let (generation, frame) = {
+            let (generation, mask, frame) = {
                 let pages = self.pages.lock();
                 let frame = pages
                     .tracked
                     .get(&page_idx)
                     .and_then(|entry| entry.frame.upgrade());
+                let entry = pages.dirty_entry(page_idx);
                 (
-                    pages.dirty_entry(page_idx).map(|entry| entry.generation),
+                    entry.map(|entry| entry.generation),
+                    entry.map_or(0, |entry| entry.sectors),
                     frame,
                 )
             };
@@ -1277,8 +1306,9 @@ impl InodePageCache {
             }
             active.push(page_idx);
             generations.push(generation);
+            masks.push(mask);
         }
-        if !flusher(&active, &scratch[..active.len() * PAGE_SIZE])? {
+        if !flusher(&active, &scratch[..active.len() * PAGE_SIZE], &masks)? {
             return Ok(false);
         }
         for (slot, &page_idx) in active.iter().enumerate() {
@@ -1350,7 +1380,15 @@ impl InodePageCache {
             unsafe {
                 core::ptr::copy(src.as_ptr(), frame.ppn.bytes_ptr().add(offset), n);
             }
-            self.pin_dirty(page_idx, frame, class);
+            let sectors = (((offset % 512) + n + 511) / 512) as u32;
+            let first_sector = offset / 512;
+            let mask = if sectors == 0 {
+                0
+            } else {
+                let bits = ((1u32 << sectors) - 1) << first_sector;
+                bits as u16
+            };
+            self.pin_dirty_sectors(page_idx, frame, class, mask);
             self.throttle_dirty(class);
             wake_background_writer();
         }
