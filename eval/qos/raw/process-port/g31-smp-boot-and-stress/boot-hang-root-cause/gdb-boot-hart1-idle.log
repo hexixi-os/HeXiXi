@@ -1,0 +1,48 @@
+Reading symbols from /home/rc/wt/wt-fs-io-class/target/riscv64gc-unknown-none-elf/release/os...
+Remote debugging using :1234
+0x000000008000b64a in ?? ()
+  Id   Target Id                    Frame 
+* 1    Thread 1.1 (CPU#0 [halted ]) 0x000000008000b64a in ?? ()
+  2    Thread 1.2 (CPU#1 [halted ]) core::sync::atomic::atomic_load<u8> (
+    dst=0xffffffc0803c3600 <<os::task::manager::CPU_SCHED as core::ops::deref::Deref>::deref::__stability::LAZY+1024>, 
+    order=core::sync::atomic::Ordering::Acquire)
+    at /rustc/f6f9d5e73d5524b6281c10a5c89b7db35c330634/library/core/src/sync/atomic.rs:3004
+
+Thread 2 (Thread 1.2 (CPU#1 [halted ])):
+#0  core::sync::atomic::atomic_load<u8> (dst=0xffffffc0803c3600 <<os::task::manager::CPU_SCHED as core::ops::deref::Deref>::deref::__stability::LAZY+1024>, order=core::sync::atomic::Ordering::Acquire) at /rustc/f6f9d5e73d5524b6281c10a5c89b7db35c330634/library/core/src/sync/atomic.rs:3004
+#1  core::sync::atomic::AtomicU8::load () at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/spin-0.9.9/src/once.rs:409
+#2  spin::once::status::AtomicStatus::load () at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/spin-0.9.9/src/once.rs:101
+#3  spin::once::Once<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin>::get<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin> (self=<optimized out>) at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/spin-0.9.9/src/once.rs:409
+#4  spin::once::Once<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin>::try_call_once<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin, spin::once::{impl#4}::call_once::{closure_env#0}<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin, fn() -> hx_sync::percpu::PerCpu<os::task::manager::CpuSched>>, core::convert::Infallible> (self=<optimized out>, f=...) at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/spin-0.9.9/src/once.rs:214
+#5  spin::once::Once<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin>::call_once<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, spin::relax::Spin, fn() -> hx_sync::percpu::PerCpu<os::task::manager::CpuSched>> (self=<optimized out>, f=<optimized out>) at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/spin-0.9.9/src/once.rs:174
+#6  lazy_static::lazy::Lazy<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>>::get<hx_sync::percpu::PerCpu<os::task::manager::CpuSched>, fn() -> hx_sync::percpu::PerCpu<os::task::manager::CpuSched>> () at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/lazy_static-1.5.1/src/lib.rs:145
+#7  os::task::manager::{impl#4}::deref::__stability () at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/lazy_static-1.5.1/src/lib.rs:143
+#8  os::task::manager::{impl#4}::deref (self=<optimized out>) at /home/rc/.cargo/registry/src/mirrors.ustc.edu.cn-fea977eee65eeba5/lazy_static-1.5.1/src/lib.rs:145
+#9  os::task::manager::clear_idle () at os/src/task/manager.rs:594
+#10 os::task::processor::run_tasks () at os/src/task/processor.rs:168
+#11 0xffffffc080379d78 in os::rust_main () at os/src/main.rs:97
+(More stack frames follow...)
+
+Thread 1 (Thread 1.1 (CPU#0 [halted ])):
+#0  0x000000008000b64a in ?? ()
+
+Thread 2 (Thread 1.2 (CPU#1 [halted ])):
+pc             0xffffffc080365a82	0xffffffc080365a82 <os::task::processor::run_tasks+11958>
+sp             0xffffffc0803bd740	0xffffffc0803bd740
+ra             0xffffffc080365a66	0xffffffc080365a66 <os::task::processor::run_tasks+11930>
+
+Thread 1 (Thread 1.1 (CPU#0 [halted ])):
+pc             0x8000b64a	0x8000b64a
+sp             0x80048f00	0x80048f00
+ra             0x8000b650	0x8000b650
+=> 0x8000b64a:	mv	a0,s1
+   0x8000b64c:	jal	0x80005548
+   0x8000b650:	bne	a0,s2,0x8000b646
+   0x8000b654:	csrw	mie,s3
+   0x8000b658:	ld	s2,16(sp)
+   0x8000b65a:	ld	s3,8(sp)
+   0x8000b65c:	j	0x8000b618
+   0x8000b65e:	li	a0,-1006
+Detaching from program: /home/rc/wt/wt-fs-io-class/target/riscv64gc-unknown-none-elf/release/os, process 1
+Ending remote debugging.
+[Inferior 1 (process 1) detached]

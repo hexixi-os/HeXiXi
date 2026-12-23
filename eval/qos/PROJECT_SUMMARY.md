@@ -269,6 +269,138 @@
   它们仍绑定较早 J3/J4 专用内核。也不能仅凭 A1 与 A0/A4 的相关差异声称全部改善只来自某一层；
   消融提供了方向性证据，H1/H2/H4 是旧 QoS 内核上的独立机制证据。
 
+
+> **更正（g31，2026-12-23）**：§5.8/§5.9 中标注 SMP=2 的 g29/g30 矩阵实际用 `make all SMP=2` 构建，而 `os/Makefile` 只在 `SMP=1` 时启用 `smp` feature；它们是有效的单活核（UP）结果，SMP=2 标签撤回。g31 已用 `make all SMP=1` 重新构建并重跑真实 SMP 矩阵，详见 §5.10 与 `eval/qos/G31_QOS_SMP_REPORT.md`。
+
+### 5.8 G29：QoS 吞吐代价回收与 fsync 写放大优化（2026-12-23）
+
+g28 的 A1 虽比 A0/A4 尾延迟低，但后台吞吐只有 4.61 MiB/s（−66.7%），代价过大。
+g29 做了三项修改：Background dirty cap 由总预算的 1/4（16 MiB）提高到完整
+non-Critical 预算 56 MiB，仍保留 8 MiB Critical 保留区；Ext4 `EvictPages`
+作业由 4 页缩短为 2 页以降低 Critical flush 的队首阻塞；原位覆盖且 inode
+元数据未变时省略 inode 表扇区读改写。另新增 `ext4_flush_job_wait` 等待分解。
+
+- 正式 RV64 矩阵：5 轮 × A0/A4/A1 = 15 次 QEMU，全部 rc=0、无超时、无 panic，
+  结果在 `eval/qos/results/port-rv-g29/`，原始日志和回归在
+  `eval/qos/raw/process-port/g29-qos-tradeoff/`，详情见
+  `eval/qos/G29_QOS_TRADEOFF_REPORT.md`。
+
+| 组 | mask | n | Critical p50 µs [95% CI] | p99 µs [95% CI] | p999 µs | max µs | 后台 MiB/s | 最长间隔 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1171 | 9370.2 [9137.6, 9595.9] | 20318.2 [19582.6, 21880.2] | 25019.4 | 31433.1 | 13.51 | 221.2 |
+| A4 | 4 | 1177 | 9019.5 [8803.7, 9295.9] | 20767.2 [19835.2, 22659.6] | 30448.5 | 32567.1 | 13.52 | 233.6 |
+| A1 | 0 | 1186 | **8510.7 [8225.0, 8724.3]** | **14860.5 [13714.7, 16232.3]** | **19229.3** | **19506.1** | **12.12** | **126.8** |
+
+- 相对同内核 A0/A4，A1 的 p50 低 9.2%/5.6%、p99 低 26.9%/28.4%；
+  后台吞吐只低 **10.3%/10.4%**（g28 为 −66.7%）。相对 g28 A1 自身，
+  p50 从 11.487 降到 **8.511 ms（−25.9%）**，p99 从 17.983 降到
+  **14.861 ms（−17.4%）**，吞吐从 4.61 回升到 **12.12 MiB/s（+162.9%）**。
+  g28 旧数据仍归档于 `eval/qos/results/port-rv-final/` 与
+  `eval/qos/raw/process-port/g28-full-matrix/`，不删除。
+- 同期 A0/A4 的 p50 也下降到 9.370/9.020 ms，说明 inode 写放大优化对三组都有效；
+  g29 的改进是绝对延迟与吞吐代价的改善，不等于全部差异只由 QoS 子层产生。
+- 机制与分解：A1 `dirty_background_limit=14336` 页（56 MiB），Critical reserve
+  2048 页不变；dirty throttle B/N/C 均值 563/105/0，reservation 计数仍全为 0。
+  `fsync_own_writeback` 均值由 g28 的 4.88 ms 降到 3.05 ms（A0/A4 同降到
+  3.22/3.27 ms）；G29 A1 `fsync` 均值 11.13 ms 中，`ext4_flush_job_wait`
+  8.53 ms（含 own writeback 3.05 ms）、`fsync_device_flush` 2.59 ms。
+  仍然存在约 5.5 ms 的 Ext4 单 owner 队列/作业切换等待，是下一步目标。
+- RV64 回归：VFS ABI、fs_latency、page_cache_reclaim、host ext4_probe 全通过。
+- LA64 同代码 3 轮 pilot：9/9 rc=0；A1 p50/p99=5.754/12.314 ms，吞吐 12.57 MiB/s，
+  相对同轮 A0/A4 p99 更低、吞吐只低约 11%；但该 pilot n<301、p99 CI 很宽，
+  且 p99 高于旧 LA64 快照的 8.43 ms，不能宣称 LA64 绝对 p99 改进。结果在
+  `eval/qos/results/port-la64-g29/` 和
+  `eval/qos/raw/process-port/g29-qos-tradeoff/la64-final/`。
+
+### 5.9 G30：Critical fsync inline 原位数据快速路径（2026-12-23）
+
+g29 的等待分解显示剩余主耗时是 Ext4 单 owner 队列等待。g30 在
+`fsync_priority_enabled()` 的完整 QoS 层中，对 Critical metadata-stable 原位
+覆盖增加有边界的快速路径：只接受最多 8 个 full-block、already-mapped、
+inside-size 的 dirty 页，先在提交任务内完成全部预检，再直接写数据块，不入
+Ext4 worker 队列；不满足条件则在写任何字节前回退原 `FlushRange` 作业。
+`TxnQueue::inline_active` 在快速路径期间暂停 worker 选择新作业和 fast
+barrier，保证 FLUSH/barrier 顺序。另增加只写 bitmap 变更扇区的
+`write_block_changes`，并修复 contiguous-hole 批量路径未发布满页 EOF 的 bug。
+
+- 正式 RV64 矩阵：5 轮 × A0/A4/A1 = 15 个有效 QEMU 轮次。A1 全部一次通过；
+  A4-r2 首次在 boot 后线程创建前偶发挂起，保留超时日志并以 240 s 重跑成功。
+- 结果在 `eval/qos/results/port-rv-g30/`，原始日志/回归在
+  `eval/qos/raw/process-port/g30-qos-inline-priority/`，详情
+  `eval/qos/G30_QOS_INLINE_REPORT.md`。
+
+| 组 | mask | n | Critical p50 µs [95% CI] | p99 µs [95% CI] | p999 µs | max µs | Normal p50 µs | 后台 MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1168 | 9786.8 [9518.9, 10026.6] | 21928.8 [20127.8, 22974.2] | 24292.9 | 24858.1 | 11486.0 | 13.49 |
+| A4 | 4 | 1176 | 9312.7 [9115.6, 9548.5] | 21223.1 [20821.2, 22261.5] | 24437.0 | 32011.6 | 11341.5 | 13.49 |
+| A1 | 0 | 1184 | **5051.5 [5016.7, 5090.5]** | **7728.2 [7265.3, 8986.3]** | **12272.1** | **14058.4** | 12865.8 | **12.14** |
+
+- 相对同内核 A0/A4：A1 p50 低 **48.4%/45.8%**、p99 低 **64.8%/63.6%**、
+  p999 低 **49.5%/49.8%**，后台吞吐仅低 **10.0%/10.0%**（13.49→12.14 MiB/s）。
+- 相对 g29 A1：p50 8510.7→**5051.5 µs（−40.6%）**，p99
+  14860.5→**7728.2 µs（−48.0%）**，p999 −36.2%，吞吐 12.12→12.14 基本
+  持平。g30 A1 `fsync` 均值从 11.13 降到 8.20 ms，
+  `ext4_flush_job_wait` 均值从 8.53 降到 5.07 ms；`fsync_device_flush` 均值
+  2.59→3.12 ms，剩余成本转到设备 FLUSH 等待之前已入队的后台写。
+- **代价**：A1 Normal fsync p50 g30 为 **12865.8 µs**，
+  g29 为 10470.9 µs（+22.9%），高于 A0/A4 的 11486.0/11341.5 µs；Normal p99
+  19.16 ms 仍低于 A0/A4 的 24.74/23.43 ms。inline Critical 期间暂停 worker
+  选择新作业会拖慢部分 Normal 作业；g30 明确是以 Normal 中位延迟为代价的
+  Critical 优先配置，不是所有类别同时受益。
+- RV64 回归：VFS ABI、fs_latency、page_cache_reclaim、host ext4_probe
+  （含新增 inline 4096-byte 重挂载持久化与 EOF bug 回归）全部通过。
+- LA64 同代码 3 轮 pilot（9/9 rc=0）：A1 p50/p99 4554.0/16534.8 µs，
+  吞吐 12.92 MiB/s，对同轮 A0 7911.8/16610.8 µs@14.50、A4
+  11173.3/37754.9 µs@14.42：p50 与吞吐方向一致，但 p99 与 A0 基本持平且
+  有一轮离群，n<400，不宣称 LA64 p99 显著改善。
+
+
+### 5.10 G31：真实 SMP 正式矩阵、长跑/并发/强故障验证（2026-12-23）
+
+真实 SMP 构建纠正：`os/Makefile` 仅 `SMP=1` 添加 `--features smp`，此前 g29/g30
+的 `make all SMP=2` 结果是单活核（UP）而非 SMP=2，旧标签撤回。偶发启动挂起根因
+是 OpenSBI `Boot HART ID=1` 时 UP 内核只有 boot hart 运行，所有任务同时阻塞后
+单核 idle 无法唤醒；正确启用 `smp` feature 后，即使 boot hart=1，hart0 也
+online，最终矩阵 15/15 全部完成无挂起。
+
+g31 改动：页缓存 `DirtyEntry` 增加 512 B 扇区位图，Critical inline 只写 dirty
+扇区；`/proc/io_qos` 增加 inline attempt/success/busy/shape 计数；host probe
+增加满页/256 B 部分扇区 inline 持久化、tail/hole/>8 页回退形状；新增同 inode
+并发 fsync/truncate + `sync()/syncfs()` barrier 压力程序。
+
+最终 RV64 true-SMP 5 轮交错矩阵（15/15 QEMU 完成）：
+
+| 组 | mask | n | Critical p50 µs | Critical p99 µs | p999 µs | Normal p50 µs | 后台 MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A0 | 7 | 1184 | 8034.4 | 19094.0 | 20654.2 | 9210.4 | 13.91 |
+| A4 | 4 | 1183 | 7973.4 | 18920.5 | 21607.6 | 8763.7 | 13.90 |
+| A1 | 0 | 1183 | **4754.5** | **7432.1** | **8832.7** | **9987.8** | **12.50** |
+
+- A1 vs A0/A4：Critical p50 −40.8%/−40.4%、p99 −61.1%/−60.7%、吞吐 −10.1%。
+  按给定绝对门槛：Critical p50≈5 ms、p99≈8 ms、吞吐≥12、Normal p50≤11.5 ms
+  均达到；但真实 SMP 的 A0/A4 Normal p50 为 9.21/8.76 ms，A1 Normal 仍高
+  8.4%/14.0%。尝试 Normal 也 inline 可将 Normal p50 降到 4.85 ms，却使
+  Critical p99 升到 12.26 ms，因不满足 Critical 门槛而拒绝。
+- 标准 A1 每轮 inline attempts/success 307–308，busy/shape fallback=0；
+  A0/A4 attempts=0。host probe 证明 tail/hole/>8 页在写前返回 false 并由
+  worker 回退持久化；256 B 部分扇区写正确只落脏扇区。
+- **长跑**（30 s，3×A1+1×A0）：A1 Critical p50 4801.7 µs、p99 10324.2 µs
+  （一轮离群 20656.6）、Normal p50 8509.7 µs；但 A1 后台稳态吞吐仅
+  **6.57 MiB/s**（A0 12.20），短矩阵 12.50 不可外推为长稳态保证。
+- **强故障注入**：最终 g31 内核 20/20 PASS（易失写缓存 + 同 inode 并发
+  writer/truncate/rename + 8 s SIGKILL + 重启 ACK 校验 + e2fsck clean）。
+  同 inode/barrier 压力 3/3 `STRESS_OK`、errors=0、verify=1。
+- 回归：host ext4_probe、VFS ABI、fs_latency、page_cache_reclaim 全通过。
+  结果 `eval/qos/results/port-rv-g31/`、`eval/qos/results/port-rv-g31-long/`，
+  原始 `eval/qos/raw/process-port/g31-smp-boot-and-stress/`，详情
+  `eval/qos/G31_QOS_SMP_REPORT.md`。LA64 也用 `SMP=1` 重新构建并在真 SMP
+  QEMU 上完成 3 轮 pilot（9/9 rc=0，双 hart online）：A1 Critical
+  p50/p99=5055.1/9890.7 µs、Normal p50 8671.9 µs、吞吐 13.12 MiB/s；
+  A0 6666.6/13857.2 µs@14.57、A4 7216.3/14421.8 µs@14.56；A1 p50 低
+  24.2%/30.0%、p99 低 28.6%/31.4%、吞吐约低 10%。结果在
+  `eval/qos/results/port-la64-g31/` 与
+  `eval/qos/raw/process-port/g31-smp-boot-and-stress/la64-final/`；
+  仍为 3 轮 n<700 pilot，不作正式等效/旧错误口径绝对比较。
 ---
 
 ## 6. 第四阶段：ProcessLifecycle Stage 3–18 → ProcessMemory 移植
@@ -382,13 +514,15 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
   fork_cow、mmap_vma 全通过；凭据单一来源、LA64 trap slot、vfork、exec 收敛、auto-reap
   等已落地并提交。
 - **当前 HEAD 代表性 VFS/网络/Ext4/QoS 回归**全通过；并在同一代码快照上完成 RV64 全矩阵
-  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7）。
+  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7–§5.9）。
 
 ### 7.2 未完成 / 仍需注意
 
 1. **最终 HEAD 的性能/消融矩阵已完成复跑，但强故障注入/耐久性认证尚未在最终 HEAD 重跑**；
-   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。最终快照的新矩阵显示 A1 尾延迟较低、后台吞吐代价约
-   −66.7%，需按“条件性尾延迟改善 + 显式吞吐权衡”报告，不能写成全面净收益。
+   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。g28 的 A1 后台吞吐代价为 −66.7%，
+   g29 收敛到约 −10.3%；g30 在同等吞吐代价下把 RV64 A1 Critical p50/p99 降到
+   5.051/7.728 ms，但 Normal p50 升至 12.866 ms。因此仍应按“Critical 优先的
+   有条件收益 + 显式代价”报告，不能写成免费加速或所有类别综合净收益。
 2. **Probe 简化计数/注入**：`live_stacks()` 稳定返回 1、context count 用 PID 表长度近似、
    PAIR/INSTALL 注入点在 sys_pipe 早期；测试通过但不等同旧分支完整诊断精度。
 3. **LA64 shared trap slot exec 旧共享 slot 回收策略**：普通释放有可回收池，但 exec 后旧
@@ -423,7 +557,15 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 的持久化/QoS 重构 → ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的完整移植与硬化 → 当前
 HEAD 双架构进程专项全绿及 VFS/网络/Ext4/QoS 代表性回归通过。**
 
-当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试（新性能/消融矩阵已完成），并完成上述
-probe/LA slot/exec 状态机边界的长期硬化。在研究表述上，应区分三个阶段：**早期 QoS 内核上完整链路为负、
-FIFO 修复为正；J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；最终集成快照上 RV64 正式矩阵
-与 LA64 pilot 复现了尾延迟改善方向，但后台吞吐约 −66.7%，是有代价的条件性正结果，不是综合净收益。**
+当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试，并完成上述 probe/LA slot/exec
+状态机边界的长期硬化。在研究表述上，应区分阶段：**早期 QoS 内核上完整链路为负、FIFO 修复为正；
+J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；g28 集成快照的 RV64/LA64 矩阵复现尾延迟方向但
+吞吐代价 −66.7%；g29 通过扩大 Background dirty 预算、缩短驱逐作业和省略原位覆盖的 inode 重写，
+把 RV64 p50 降到 8.511 ms、后台吞吐回升到 12.12 MiB/s（相对 A0/A4 仅 −10.3%）；g30 又用受限的
+Critical metadata-stable inline 数据写路径把 RV64 p50/p99 进一步降到 5.051/7.728 ms，吞吐维持
+12.14 MiB/s，相对 g29 p50 降 40.6%、p99 降 48.0%，代价是 Normal p50 由 10.471 升到 12.866 ms。
+因此当前结论是“Critical 优先的有条件大幅收益 + 显式 Normal 代价”，不是所有类别的全面净收益；
+剩余设备 FLUSH/块层排序与 Normal 公平性仍需优化。**
+
+
+**g31 后续更正与结论增量：** 上述 g29/g30 数字因构建脚本误传 SMP=2 而实为单活核结果，不能作为 SMP=2 证据；g31 以 SMP=1 构建、QEMU -smp 2 重跑后，真实 SMP A1 的 Critical p50/p99 为 **4.755/7.432 ms**、Normal p50 **9.988 ms**、后台吞吐 **12.50 MiB/s**；相较 true-SMP A0/A4，Critical p50 低约 40.8%/40.4%、p99 低约 61.1%/60.7%，吞吐低约 10.1%，但 Normal p50 仍高约 8.4%/14.0%。启动挂起根因是错误构建标志导致 boot-hart1 单活核 idle，正确启用 smp feature 后修复；当前 g31 内核 20/20 强易失缓存故障注入通过，但 30 s 长跑 A1 后台稳态吞吐仅约 6.57 MiB/s，仍需继续处理。

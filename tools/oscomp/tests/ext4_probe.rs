@@ -529,6 +529,142 @@ fn check_fsync_full_range_persists(image_path: &std::ffi::OsStr) {
 }
 
 
+/// 回归：metadata-stable 原位覆盖走提交任务内联数据写路径，不改 inode 元数据。
+fn check_inline_inplace_flush_persists(image_path: &std::ffi::OsStr) {
+    let rw_path = format!("{}.inline.img", image_path.to_str().unwrap());
+    std::fs::copy(image_path, &rw_path).unwrap();
+    let host_file = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file));
+    let fs = ext4::Ext4Fs::mount_device_rw(Arc::clone(&dev), false).unwrap();
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    let file_inode = root_inode
+        .create("inline_probe", CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
+        .unwrap();
+    let first = vec![0x31u8; config::PAGE_SIZE];
+    let second: Vec<u8> = (0..config::PAGE_SIZE).map(|i| ((i * 7 + 9) & 0xff) as u8).collect();
+    assert_eq!(file_inode.write_at(0, &first).unwrap(), first.len());
+    file_inode.sync_range(0, usize::MAX).unwrap();
+    // Same size, full-page, already-mapped overwrite: eligible inline.
+    assert_eq!(file_inode.write_at(0, &second).unwrap(), second.len());
+    let ext_inode = file_inode.as_any().downcast_ref::<ext4::Ext4Inode>().unwrap();
+    assert!(ext_inode.try_inline_flush_for_test(0, u64::MAX).unwrap());
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    file_inode.sync_range(0, usize::MAX).unwrap();
+
+    // Partial overwrite: only the first 512-byte sector is dirty and must be
+    // written; the rest of the page must remain byte-for-byte unchanged.
+    let mut third = second.clone();
+    for byte in &mut third[..256] {
+        *byte = 0xA5;
+    }
+    assert_eq!(file_inode.write_at(0, &third[..256]).unwrap(), 256);
+    assert!(ext_inode.try_inline_flush_for_test(0, u64::MAX).unwrap());
+    assert_eq!(page_cache::dirty_total_pages(), 0);
+    file_inode.sync_range(0, usize::MAX).unwrap();
+
+    let host_file2 = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev2: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file2));
+    let fs2 = ext4::Ext4Fs::mount_device_rw(dev2, true).unwrap();
+    let root2 = fs2.root_dentry();
+    let dentry2 = hx_vfs_core::resolve_path(&root2, &root2, "/inline_probe", true).unwrap();
+    let inode2 = dentry2.inode().unwrap();
+    assert_eq!(inode2.metadata().unwrap().size, third.len() as u64);
+    let mut readback = vec![0u8; third.len()];
+    assert_eq!(inode2.read_at(0, &mut readback).unwrap(), readback.len());
+    assert_eq!(readback, third);
+
+    drop(inode2);
+    drop(dentry2);
+    drop(root2);
+    drop(fs2);
+    drop(file_inode);
+    drop(root_inode);
+    drop(root);
+    drop(fs);
+    let _ = std::fs::remove_file(&rw_path);
+    println!("metadata-stable inline in-place flush persisted ({} bytes)", second.len());
+}
+
+/// 回归：inline 快速路径对形状不满足的写返回 false（不清理 dirty、不写数据），
+/// 回退原事务 owner 后数据仍能完整持久化。
+fn check_inline_fallback_shapes(image_path: &std::ffi::OsStr) {
+    let rw_path = format!("{}.inline-shapes.img", image_path.to_str().unwrap());
+    std::fs::copy(image_path, &rw_path).unwrap();
+    let host_file = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file));
+    let fs = ext4::Ext4Fs::mount_device_rw(Arc::clone(&dev), false).unwrap();
+    let root = fs.root_dentry();
+    let root_inode = root.inode().unwrap();
+    let mk = |name: &str| -> Arc<dyn Inode> {
+        root_inode
+            .create(name, CreateSpec { kind: FileType::Regular, mode: 0o644, uid: 0, gid: 0, rdev: (0, 0) })
+            .unwrap()
+    };
+    let force_fallback = |inode: &Arc<dyn Inode>| {
+        let ext = inode.as_any().downcast_ref::<ext4::Ext4Inode>().unwrap();
+        assert!(!ext.try_inline_flush_for_test(0, u64::MAX).unwrap());
+    };
+
+    // 1) Tail length < page: file_size is not a full 4 KiB page.
+    let small = mk("inline_small");
+    let small_data = vec![0x33u8; 256];
+    assert_eq!(small.write_at(0, &small_data).unwrap(), small_data.len());
+    force_fallback(&small);
+    assert!(page_cache::dirty_total_pages() > 0, "fallback must leave dirty state");
+    small.sync_range(0, usize::MAX).unwrap();
+
+    // 2) Sparse hole: the dirty page exists but its block is not mapped.
+    let hole = mk("inline_hole");
+    hole.truncate(4096).unwrap();
+    let hole_data = vec![0x44u8; 256];
+    assert_eq!(hole.write_at(0, &hole_data).unwrap(), hole_data.len());
+    force_fallback(&hole);
+    hole.sync_range(0, usize::MAX).unwrap();
+
+    // 3) More than eight dirty pages in one inode.
+    let many = mk("inline_many");
+    let base = vec![0x11u8; 10 * config::PAGE_SIZE];
+    many.truncate(base.len()).unwrap();
+    assert_eq!(many.write_at(0, &base).unwrap(), base.len());
+    many.sync_range(0, usize::MAX).unwrap();
+    let mut changed = base.clone();
+    changed[..9 * config::PAGE_SIZE].fill(0x22);
+    assert_eq!(many.write_at(0, &changed).unwrap(), changed.len());
+    force_fallback(&many);
+    many.sync_range(0, usize::MAX).unwrap();
+
+    // Reopen read-only and verify every shape was persisted by the fallback.
+    let host_file2 = OpenOptions::new().read(true).write(true).open(&rw_path).unwrap();
+    let dev2: Arc<dyn BlockDevice> = Arc::new(RwFileDevice(host_file2));
+    let fs2 = ext4::Ext4Fs::mount_device_rw(dev2, true).unwrap();
+    let root2 = fs2.root_dentry();
+    let open_ro = |name: &str| -> Arc<dyn Inode> {
+        let d = hx_vfs_core::resolve_path(&root2, &root2, name, true).unwrap();
+        d.inode().unwrap()
+    };
+    let mut small_got = vec![0u8; small_data.len()];
+    assert_eq!(open_ro("/inline_small").read_at(0, &mut small_got).unwrap(), small_got.len());
+    assert_eq!(small_got, small_data);
+    let mut hole_got = vec![0u8; hole_data.len()];
+    assert_eq!(open_ro("/inline_hole").read_at(0, &mut hole_got).unwrap(), hole_got.len());
+    assert_eq!(hole_got, hole_data);
+    let mut many_got = vec![0u8; changed.len()];
+    assert_eq!(open_ro("/inline_many").read_at(0, &mut many_got).unwrap(), many_got.len());
+    assert_eq!(many_got, changed);
+
+    drop(root2);
+    drop(fs2);
+    drop(many);
+    drop(hole);
+    drop(small);
+    drop(root_inode);
+    drop(root);
+    drop(fs);
+    let _ = std::fs::remove_file(&rw_path);
+    println!("metadata-stable inline fallback shapes persisted (tail/hole/>8 pages)");
+}
+
 /// 回归：脏页不经过 fsync，仅由后台回写批次写入真实 ext4 数据块。
 fn check_background_writeback_persists(image_path: &std::ffi::OsStr) {
     let rw_path = format!("{}.bg-wb.img", image_path.to_str().unwrap());
@@ -617,7 +753,7 @@ fn check_dirty_qos() {
     let limit = page_cache::background_dirty_limit();
     let noncritical_limit = budget - reserve;
     assert_eq!(reserve, budget / 8);
-    assert_eq!(limit, budget / 4);
+    assert_eq!(limit, noncritical_limit);
     assert_eq!(reserve * 8, budget);
 
     // Owner class is last-writer-wins within one dirty epoch. A Critical write
@@ -707,7 +843,7 @@ fn check_dirty_qos() {
     let normal_fill = noncritical_limit - limit;
     for i in 0..normal_fill as u64 {
         cache
-            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .write_cached_page_class(4000 + i, 0, &[2], true, IoClass::Normal)
             .unwrap();
     }
     assert_eq!(
@@ -746,7 +882,7 @@ fn check_dirty_qos() {
     }
     for i in 0..normal_fill as u64 {
         cache
-            .write_cached_page_class(200 + i, 0, &[2], true, IoClass::Normal)
+            .write_cached_page_class(4000 + i, 0, &[2], true, IoClass::Normal)
             .unwrap();
     }
     for i in 0..reserve as u64 {
@@ -1197,6 +1333,8 @@ fn main() {
         if page_cache::policy_name() == "lru" {
             check_writable_roundtrip(image);
             check_fsync_full_range_persists(image);
+            check_inline_inplace_flush_persists(image);
+            check_inline_fallback_shapes(image);
             check_background_writeback_persists(image);
             check_redirty_during_writeback();
             check_failed_page_load();

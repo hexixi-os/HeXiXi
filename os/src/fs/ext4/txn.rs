@@ -307,6 +307,10 @@ struct QueueState {
     active: Option<Arc<Ext4Job>>,
     /// Inline per-inode barriers already issued by submitting tasks: (order, ino).
     fast_barriers: Vec<(u64, u32)>,
+    /// Inodes whose metadata-stable data flush is executing in the submitting
+    /// task.  While non-empty, the single owner must not start another job so
+    /// a later barrier cannot pass an in-flight inline data write.
+    inline_active: Vec<u32>,
 }
 
 struct TxnQueueInner {
@@ -339,6 +343,7 @@ impl TxnQueue {
                         critical_streak: 0,
                         active: None,
                         fast_barriers: Vec::new(),
+                        inline_active: Vec::new(),
                     },
                     6,
                     "EXT4 txn queue",
@@ -351,6 +356,47 @@ impl TxnQueue {
 
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity
+    }
+
+    /// Reserve the transaction queue for a metadata-stable in-place data flush
+    /// executed by the submitting task.  Only allowed when no older job/barrier
+    /// touches this inode (or is a global barrier).  On success all worker job
+    /// selection pauses until `end_inline_data_flush` is called.
+    pub(crate) fn begin_inline_data_flush(&self, ino: u32) -> bool {
+        if ino == 0 {
+            return false;
+        }
+        let mut state = self.inner.state.lock();
+        let busy = |job: &Ext4Job| {
+            job_touches_ino(&job.kind, ino)
+                || matches!(barrier_scope(job), Some(BarrierScope::Global))
+        };
+        if state.inline_active.contains(&ino)
+            || state.active.as_ref().map_or(false, |job| busy(job))
+            || state.jobs.iter().any(|job| busy(job))
+            || state.fast_barriers.iter().any(|&(_, target)| target == ino)
+        {
+            return false;
+        }
+        state.inline_active.push(ino);
+        true
+    }
+
+    /// Release the inline data-flush reservation and wake the worker so newer
+    /// jobs or barriers may be selected in order.
+    pub(crate) fn end_inline_data_flush(&self, ino: u32) {
+        let removed = {
+            let mut state = self.inner.state.lock();
+            if let Some(index) = state.inline_active.iter().position(|&x| x == ino) {
+                state.inline_active.remove(index);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            notify_worker();
+        }
     }
 
     #[allow(dead_code)]
@@ -655,7 +701,7 @@ impl TxnQueue {
                     || matches!(barrier_scope(job), Some(BarrierScope::Global))
             });
             let fast_touches = state.fast_barriers.iter().any(|&(_, target)| target == ino);
-            if active_touches || pending_touches || fast_touches {
+            if !state.inline_active.is_empty() || active_touches || pending_touches || fast_touches {
                 return None;
             }
             let order = state.next_order;
@@ -758,7 +804,7 @@ fn job_allowed(state: &QueueState, job: &Ext4Job) -> bool {
 }
 
 fn select_next(state: &mut QueueState) -> Option<Arc<Ext4Job>> {
-    if state.jobs.is_empty() {
+    if state.jobs.is_empty() || !state.inline_active.is_empty() {
         return None;
     }
     // Global barriers (sync_all/syncfs and queue-only test barriers) keep the
@@ -902,7 +948,8 @@ mod kernel {
     pub(super) fn has_pending() -> bool {
         snapshot().iter().any(|queue| {
             let state = queue.state.lock();
-            state.jobs.iter().any(|job| job_allowed(&state, job))
+            state.inline_active.is_empty()
+                && state.jobs.iter().any(|job| job_allowed(&state, job))
         })
     }
 
@@ -1028,6 +1075,30 @@ impl CacheTxnOps for Ext4CacheOps {
         end_page: u64,
     ) -> SysResult<()> {
         let storage = self.storage.upgrade().ok_or(Errno::EIO)?;
+        if crate::fs::qos::fsync_priority_enabled()
+            && crate::fs::qos::current_io_class().is_critical()
+        {
+            crate::fs::qos::record_inline_flush_attempt();
+            if let Some(cache_ref) = cache.upgrade() {
+                let ino = cache_ref.inode_id_value();
+                if storage.txn.begin_inline_data_flush(ino) {
+                    let result = cache_ref.try_flush_range_inline(start_page, end_page);
+                    storage.txn.end_inline_data_flush(ino);
+                    match result {
+                        Ok(true) => {
+                            crate::fs::qos::record_inline_flush_success();
+                            return Ok(());
+                        }
+                        Ok(false) => crate::fs::qos::record_inline_flush_shape_fallback(),
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    crate::fs::qos::record_inline_flush_busy_fallback();
+                }
+            } else {
+                crate::fs::qos::record_inline_flush_shape_fallback();
+            }
+        }
         match storage.submit_txn_job(JobKind::FlushRange {
             cache,
             start: start_page,
@@ -1053,7 +1124,7 @@ impl CacheTxnOps for Ext4CacheOps {
         // job writes up to EVICT_JOB_PAGES pages with one shared inode metadata
         // write, while a Critical FlushRange can still overtake remaining jobs
         // between dispatches (bounded head-of-line <= one small job).
-        const EVICT_JOB_PAGES: usize = 4;
+        const EVICT_JOB_PAGES: usize = 2;
         let mut handles = Vec::new();
         let mut remaining = max_pages;
         while remaining > 0 {

@@ -116,6 +116,26 @@ impl Ext4Storage {
         write_at(self.device.as_ref(), block * self.block_size as u64, data)
     }
 
+    /// Persist only changed 512-byte sectors of a metadata block. Allocation
+    /// bitmaps are a full 4 KiB block but a normal allocation flips only one
+    /// or two adjacent bits, so writing the whole block needlessly multiplies
+    /// metadata write bytes and background eviction latency.
+    fn write_block_changes(&self, block: u64, before: &[u8], after: &[u8]) -> SysResult<()> {
+        if before.len() != self.block_size || after.len() != self.block_size {
+            return Err(Errno::EINVAL);
+        }
+        let base = block * self.block_size as u64;
+        let mut off = 0usize;
+        while off < after.len() {
+            let end = (off + 512).min(after.len());
+            if before[off..end] != after[off..end] {
+                write_at(self.device.as_ref(), base + off as u64, &after[off..end])?;
+            }
+            off = end;
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_device(&self) -> SysResult<()> {
         self.device.flush()
     }
@@ -302,6 +322,7 @@ impl Ext4Storage {
                 continue;
             }
             let mut bitmap = self.read_block(bitmap_blk);
+            let original_bitmap = bitmap.clone();
             let group_start =
                 self.first_data_block + u64::from(group) * u64::from(self.blocks_per_group);
             let max_in_group = self
@@ -319,7 +340,7 @@ impl Ext4Storage {
                 }
             }
             if let Some(bit) = found {
-                self.write_block(bitmap_blk, &bitmap)?;
+                self.write_block_changes(bitmap_blk, &original_bitmap, &bitmap)?;
                 // Clear BG_BLOCK_UNINIT (0x02) if set
                 let bg_flags = le16(&desc, 18) & !0x0002;
                 put_le16(&mut desc, 18, bg_flags);
@@ -361,6 +382,7 @@ impl Ext4Storage {
                 continue;
             }
             let mut bitmap = self.read_block(bitmap_blk);
+            let original_bitmap = bitmap.clone();
             let group_start =
                 self.first_data_block + u64::from(group) * u64::from(self.blocks_per_group);
             let max_in_group = self
@@ -391,7 +413,7 @@ impl Ext4Storage {
                 for bit in start..start + count {
                     bitmap[bit / 8] |= 1u8 << (bit % 8);
                 }
-                self.write_block(bitmap_blk, &bitmap)?;
+                self.write_block_changes(bitmap_blk, &original_bitmap, &bitmap)?;
                 let bg_flags = le16(&desc, 18) & !0x0002;
                 put_le16(&mut desc, 18, bg_flags);
                 self.set_desc_free_blocks(&mut desc, free.saturating_sub(count) as u32);
@@ -424,11 +446,12 @@ impl Ext4Storage {
             return Ok(());
         }
         let mut bitmap = self.read_block(bitmap_blk);
+        let original_bitmap = bitmap.clone();
         let byte = bit / 8;
         let mask = 1u8 << (bit % 8);
         if byte < bitmap.len() && bitmap[byte] & mask != 0 {
             bitmap[byte] &= !mask;
-            self.write_block(bitmap_blk, &bitmap)?;
+            self.write_block_changes(bitmap_blk, &original_bitmap, &bitmap)?;
             let free = self.desc_free_blocks(&desc);
             self.set_desc_free_blocks(&mut desc, free + 1);
             self.update_block_bitmap_csum(&mut desc, &bitmap);
@@ -459,6 +482,7 @@ impl Ext4Storage {
                 continue;
             }
             let mut bitmap = self.read_block(bitmap_blk);
+            let original_bitmap = bitmap.clone();
             let start_bit = if group == 0 {
                 self.first_ino.saturating_sub(1) as usize
             } else {
@@ -476,7 +500,7 @@ impl Ext4Storage {
                 }
             }
             if let Some(bit) = found {
-                self.write_block(bitmap_blk, &bitmap)?;
+                self.write_block_changes(bitmap_blk, &original_bitmap, &bitmap)?;
                 // Clear BG_INODE_UNINIT (0x01)
                 let bg_flags = le16(&desc, 18) & !0x0001;
                 put_le16(&mut desc, 18, bg_flags);
@@ -551,11 +575,12 @@ impl Ext4Storage {
             return Ok(());
         }
         let mut bitmap = self.read_block(bitmap_blk);
+        let original_bitmap = bitmap.clone();
         let byte = bit / 8;
         let mask = 1u8 << (bit % 8);
         if byte < bitmap.len() && bitmap[byte] & mask != 0 {
             bitmap[byte] &= !mask;
-            self.write_block(bitmap_blk, &bitmap)?;
+            self.write_block_changes(bitmap_blk, &original_bitmap, &bitmap)?;
             let free = self.desc_free_inodes(&desc);
             self.set_desc_free_inodes(&mut desc, free + 1);
             if is_dir {
@@ -990,11 +1015,26 @@ impl Ext4Storage {
         data: &[u8],
     ) -> SysResult<usize> {
         self.check_writable()?;
+        let before = inode.clone();
         let total = self.write_file_data_locked(inode, offset, data)?;
-        if total > 0 {
+        if total > 0 && !Self::same_inode_metadata(&before, inode) {
             self.write_inode_locked(inode)?;
         }
         Ok(total)
+    }
+
+    fn same_inode_metadata(a: &Inode, b: &Inode) -> bool {
+        a.ino == b.ino
+            && a.mode == b.mode
+            && a.uid == b.uid
+            && a.gid == b.gid
+            && a.size == b.size
+            && a.blocks == b.blocks
+            && a.flags == b.flags
+            && a.link_count == b.link_count
+            && a.inline_symlink == b.inline_symlink
+            && a.sectors_512 == b.sectors_512
+            && a.generation == b.generation
     }
 
     /// Batched worker-side data write: all pages in one job share a single
@@ -1006,7 +1046,8 @@ impl Ext4Storage {
         writes: &[(u64, &[u8])],
     ) -> SysResult<Inode> {
         self.check_writable()?;
-        let mut disk = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let original = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let mut disk = original.clone();
         let block_size = self.block_size;
         let hint_group = (disk.ino.saturating_sub(1)) / self.inodes_per_group;
         let mut wrote_any = false;
@@ -1089,6 +1130,18 @@ impl Ext4Storage {
                             failure = Some(err);
                             break;
                         }
+                        // The contiguous-hole batch path wrote the data blocks
+                        // directly, so it must also publish the extended EOF in
+                        // the inode metadata.  Without this, a file created empty
+                        // and overwritten in exact full blocks kept on-disk size 0.
+                        let batch_end = writes[i..j]
+                            .iter()
+                            .map(|(off, data)| off.saturating_add(data.len() as u64))
+                            .max()
+                            .unwrap_or(disk.size);
+                        if batch_end > disk.size {
+                            disk.size = batch_end;
+                        }
                         wrote_any = true;
                         i = j;
                         continue;
@@ -1106,13 +1159,80 @@ impl Ext4Storage {
                 }
             }
         }
-        if wrote_any {
-            let _ = self.write_inode_locked(&disk);
+        if wrote_any && !Self::same_inode_metadata(&original, &disk) {
+            self.write_inode_locked(&disk)?;
         }
         if let Some(err) = failure {
             return Err(err);
         }
         Ok(disk)
+    }
+
+    /// Inline metadata-stable variant of the batched page write.  It only
+    /// accepts full-block overwrites of already mapped blocks inside the
+    /// current inode size, and preflights every block before issuing any
+    /// device write.  No allocation, bitmap, extent or inode metadata state is
+    /// modified; a caller holding the Ext4 transaction owner/reservation may
+    /// therefore execute this data-only write without the single owner queue.
+    pub(super) fn write_file_pages_inplace_locked(
+        &self,
+        ino: u32,
+        writes: &[(u64, &[u8])],
+        dirty_sectors: &[u16],
+    ) -> SysResult<bool> {
+        self.check_writable()?;
+        if writes.is_empty() {
+            return Ok(true);
+        }
+        if writes.len() != dirty_sectors.len() {
+            return Ok(false);
+        }
+        let disk = self.inode(ino).ok_or(Errno::ENOENT)?;
+        let block_size = self.block_size;
+        let dev_block = self.device.block_size();
+        if dev_block != 512 || block_size % 512 != 0 {
+            return Ok(false);
+        }
+        let sectors_per_fs_block = (block_size / 512) as u64;
+        let mut batch: Vec<(u64, &[u8])> = Vec::with_capacity(writes.len());
+        for (idx, &(offset, data)) in writes.iter().enumerate() {
+            if offset % block_size as u64 != 0 || data.len() != block_size {
+                return Ok(false);
+            }
+            let mask = dirty_sectors[idx];
+            if mask == 0 || (mask as u64) >> sectors_per_fs_block != 0 {
+                return Ok(false);
+            }
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or(Errno::EFBIG)?;
+            if end > disk.size {
+                return Ok(false);
+            }
+            let logical = u32::try_from(offset / block_size as u64).map_err(|_| Errno::EFBIG)?;
+            let phys = match self.map_block(&disk, u64::from(logical)) {
+                BlockMapping::Physical(phys) => phys,
+                BlockMapping::Hole | BlockMapping::Unwritten => return Ok(false),
+            };
+            let base = phys.saturating_mul(sectors_per_fs_block);
+            let mut bit = 0usize;
+            while bit < sectors_per_fs_block as usize {
+                if mask & (1u16 << bit) == 0 {
+                    bit += 1;
+                    continue;
+                }
+                let start = bit;
+                while bit < sectors_per_fs_block as usize && mask & (1u16 << bit) != 0 {
+                    bit += 1;
+                }
+                batch.push((
+                    base + start as u64,
+                    &data[start * 512..bit * 512],
+                ));
+            }
+        }
+        self.device.write_blocks_batch(&batch)?;
+        Ok(true)
     }
 
     fn dir_add_entry_locked(
