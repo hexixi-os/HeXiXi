@@ -1,9 +1,9 @@
 # TwinTail OS 参赛材料
 
 > 参赛项目：2026 年操作系统设计赛华东区域赛 · 操作系统原理赛道（内核实现方向）
-> 最终代码基线：`main` @ `86bc56fa`（2026-12-24 00:51 +08:00），含g36/g37最终LA exec/copyout修复
+> 最终代码基线：`main` @ `86bc56fa`（2026-12-24 00:51 +08:00），含最终LA exec/copyout修复
 > 最终证据：g31/g31-long（真实 SMP 性能、长跑、20/20 强故障注入、3/3 屏障压力）、
-> g33（双核 Network ABI）、g34（LA64 延迟统计/页回收）、g36/g37（最终进程/锁/exec/copyout全量通过）
+> g33（双核 Network ABI）、g34（LA64 延迟统计/页回收）、g37（最终进程/锁/exec/copyout全量通过）
 > 材料版本：2026-12-24 送审版
 
 本目录是面向评委的阅读入口。**完整可构建工程就是仓库本身**；这里不重复放一份源码，
@@ -18,7 +18,7 @@
 | 2 | [过程性资料](过程性资料.md) | 如何分阶段推进，哪些失败、误标与回退被保留，如何修复 |
 | 3 | [代码与证据索引](代码与证据索引.md) | 每项设计主张对应哪个源码入口、测试脚本、结果与原始日志 |
 | 4 | [AI 工具使用声明与交互记录](AI工具使用声明与交互记录.md) | AI 工具/模型、用途与产出、交互记录摘要、核验去向与责任 |
-| 5 | [验证版本与内核哈希](验证版本与内核哈希.md) | 过程材料：g31/g33/g34及最终g36/g37被评内核SHA-256与证据目录（设计报告不设此附录） |
+| 5 | [验证版本与内核哈希](验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256与证据目录（设计报告不设此附录） |
 | 6 | [送审核对报告](../reports/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
 | 7 | [项目总总结](../eval/qos/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
@@ -60,11 +60,9 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
    普通功能专项、双核 Network ABI、LA64 延迟统计与页缓存回收、宿主 Ext4 探针等验证。
    Network ABI：两架构普通内核各 10/10、SMP=2+LOCKDEP=1 各 3/3 无锁序/递归报告；RV64 含宿主
    TCP 回显 10/10，LA64 仅 loopback/socket ABI（本机 LA64 QEMU 缺 user-net）。Ext4 探针只在宿主
-   通过，不是双架构目标机结果。**在 `a1652c68` 的锁作用域收窄之后，最终分支又修复了
-   LA64 exec-terminate trap 入口的 CPU 状态清理、并发 exec 的 winner 仲裁、以及 clock
-   cold copyout 的地址空间竞争。最终 LA64 `SMP=1 LOCKDEP=1` 进程 fork 专项复测 4/4
-   全量通过，LA64 普通内核 SMP2 1/1、RV64 LOCKDEP 1/1 通过，无锁逆序/递归报告。**
-   中间 g35 的 `exec-prepare-rollback-abi-ok` 超时只是修复过程中的状态，不是最终结论。
+   通过，不是双架构目标机结果。**最终内核修复了LA64 exec-terminate trap 入口的 CPU 状态清理、
+   并发 exec 的 winner 仲裁、以及 clock cold copyout 的地址空间竞争。最终 LA64 `SMP=1 LOCKDEP=1`
+   进程 fork 专项4/4全量通过，LA64 普通内核 SMP2 1/1、RV64 LOCKDEP 1/1 通过，无锁逆序/递归报告。**
 5. **历史官方盘成绩只作兼容性基线。** 2026-12-03 的 RV64 单核官方原盘回归为 24/24 组跑完、
    12 组满分、0 panic（提交 `f5bf893e`）；最终 g31/main 没有重跑整盘 24 组，不能写成最终成绩。
 
@@ -78,7 +76,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 | g31 强故障/压力/回归 | [G31 报告](../eval/qos/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
 | 双核 Network ABI | [NET_SMP_CERTIFICATION.md](../eval/qos/NET_SMP_CERTIFICATION.md) | [g33 原始日志](../eval/qos/raw/process-port/g33-net-smp/) | 普通各 10/10、LOCKDEP各3/3；LA64无宿主回显 |
 | LA64 fs_latency / reclaim | [PROCESS_PORT_REPORT.md](../eval/qos/PROCESS_PORT_REPORT.md) §g34 | [g34 原始日志](../eval/qos/raw/process-port/g34-fs-la64/) | `-smp2`/`-smp4` QEMU，内核 `SMP=1` 构建 |
-| 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../eval/qos/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1；g35 为中间未通过 |
+| 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../eval/qos/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1 |
 | 早期 FIFO 前后对照 | [WP2_fifo_mutex.md](../eval/qos/WP2_fifo_mutex.md) | 早期 QoS 内核 a630a571 与修复提交 25da1ad7 | 同协议 p99 951.99→64.02 ms；仅作独立公平性证据 |
 | 较早 Ext4 持久性与矩阵 | [J0–J2](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4](../eval/qos/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
 | 历史官方盘 | [官方盘实测](../docs/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |
@@ -109,7 +107,7 @@ bash tools/oscomp/test_net_abi.sh --help
 本次送审判核还在干净 `main @ ee3a2a54` 工作树重跑了上述宿主测试，
 并成功构建 `kernel-rv` 与 `kernel-la`；只改文档/脚本未改内核逻辑。
 原有编译警告（主要是未使用的测试钩子/诊断项）不作功能性失败，也不声称已清零。
-性能矩阵脚本、QEMU 参数与被评内核哈希以 g31/g33/g34/g36/g37 报告及原始 run log 为准；
+性能矩阵脚本、QEMU 参数与被评内核哈希以 g31/g33/g34/g37 报告及原始 run log 为准；
 不要使用脚本中可能保留的历史默认 `KERNEL` 路径对应当前结论。
 
 ## 5. 来源、许可与提交前人工事项
@@ -126,7 +124,7 @@ bash tools/oscomp/test_net_abi.sh --help
 - **人工信息**：封面/PPT 已按报名信息列杭州电子科技大学、HeXiXi、李子轩/陈怀宇/冯佳豪、
   指导教师刘真/杨浩、操作系统原理赛道。队伍 ID 及平台表单字段不在仓库内，提交时按报名账号填写。
 - **公开仓库已发布并核验**：`github.com/hexixi-os/HeXiXi` 的 `main` 已公开；最终代码合入
-  `86bc56fa`（g36/g37修复），之后送审材料提交已从本地 main 快进推送。GitHub API 核验仓库 `public`、
+  `86bc56fa`（最终LA exec/copyout修复），之后送审材料提交已从本地 main 快进推送。GitHub API 核验仓库 `public`、
   默认分支 `main`，最终材料提交以 `git log -1` 为准。
   队伍 ID、平台上传表单与报名证件仍需团队本人完成；华东区域赛作品提交截止为 **2026-12-24**，
   评审 12/25–12/31，入围名单 12/31 公布（章程原文）。

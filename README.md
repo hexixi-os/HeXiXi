@@ -1,6 +1,6 @@
 # TwinTail OS
 
-**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以 main 的 g31 真实 SMP 证据为准；最终 g37 进程执行与锁依赖专项已全量通过，版本与边界见下文。
+**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以最终真实 SMP 证据为准；最终进程执行与锁依赖专项已全量通过，版本与边界见下文。
 
 > **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](submission/过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
@@ -28,7 +28,7 @@
 
 最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
 
-最终代码合入 `86bc56fa`（2026-12-24 00:51 +08:00）：g31真实SMP矩阵、20/20强故障注入与3/3压力仍是最终性能/持久性证据；在 `a1652c68` 收窄LA64共享trap slot锁作用域之后，g36/g37又修复了exec-terminate trap入口CPU状态清理、并发exec winner仲裁及clock cold copyout地址空间竞争。最终LA64 `SMP=1 LOCKDEP=1` 进程fork专项复跑 **4/4全量通过**，无锁逆序/递归报告；LA64普通内核SMP2 1/1、RV64 LOCKDEP 1/1也通过。g35的`exec-prepare-rollback-abi-ok`超时只是修复过程的中间状态，不是最终结论。证据见 [最终进程修复报告](eval/qos/PROCESS_EXEC_FINAL_FIX.md)、[进程锁修复报告](eval/qos/PROCESS_LOCKFIX_REPORT.md)与 `eval/qos/raw/process-port/g37-exec-final/`。
+最终代码为`86bc56fa`（2026-12-24 00:51 +08:00）。最终内核修复了LA64 exec-terminate trap入口CPU状态清理、并发exec winner仲裁及clock cold copyout地址空间竞争；LA64 `SMP=1 LOCKDEP=1`进程fork专项 **4/4全量通过**，无锁逆序/递归报告，LA64普通内核SMP2 1/1、RV64 LOCKDEP 1/1也通过。g31真实SMP矩阵、20/20强故障注入与3/3压力是最终性能与耐久性证据。详见 [最终进程修复报告](eval/qos/PROCESS_EXEC_FINAL_FIX.md)与 `eval/qos/raw/process-port/g37-exec-final/`。
 
 ## 快速开始
 
@@ -79,7 +79,7 @@ bash tools/oscomp/test_vfs_abi.sh
 | [设计文档 Word](submission/设计文档.docx) | 可编辑 Word 源文件：正文、表格、图与附录；送审 PDF 由该 Word 版导出 |
 | [答辩 PPT v5](TwinTail-OS-答辩-v5.pptx) · [预览 PDF](TwinTail-OS-答辩-v5.pdf) | 放在仓库根目录的最终答辩材料：27页、可编辑图表/表格，含最终g37结果与AI声明附录 |
 | [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek Harness / deepseek-flash 的用途、产出、验证去向与责任边界 |
-| [验证版本与内核哈希](submission/验证版本与内核哈希.md) | 过程材料：g31/g33/g34及最终g36/g37被评内核SHA-256与证据目录；不放入设计报告附录 |
+| [验证版本与内核哈希](submission/验证版本与内核哈希.md) | 过程材料：最终性能、网络、文件系统与进程验证所用内核的SHA-256及证据目录；不放入设计报告附录 |
 | [送审核对报告](reports/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
 | [项目总总结](eval/qos/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
 | [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
@@ -90,7 +90,7 @@ bash tools/oscomp/test_vfs_abi.sh
 
 ## 分支与许可证
 
-- `main`：当前主线，包含 QoS、Ext4 事务重构、ProcessMemory 移植、g31 真实 SMP 加固及g36/g37最终LA exec/copyout修复；最终代码基线为 `86bc56fa`（2026-12-24 00:51 +08:00），之后提交只更新材料。`hexixi/main`公开仓库已同步。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
+- `main`：当前主线，包含 QoS、Ext4 事务重构、ProcessMemory 移植、最终真实 SMP 加固及LA exec/copyout修复；最终代码基线为 `86bc56fa`（2026-12-24 00:51 +08:00），之后提交只更新材料。`hexixi/main`公开仓库已同步。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
 - `feat/fs-io-class`：保留的开发分支，已合入上述代码。
 - `origin/main` 是上游 rCore 教学基线，不应当作本作品当前功能状态。
 - 上游及第三方代码保留其来源与许可证；本地 VirtIO 修改见 `third_party/virtio-drivers/`。根目录 [LICENSE](LICENSE) 随上游保留。

@@ -39,8 +39,8 @@
 | [G31 最终真 SMP 报告](../eval/qos/G31_QOS_SMP_REPORT.md) | g29/g30误标纠正、RV64五轮矩阵/30s长跑、LA64 pilot、20/20强注入与并发压力 |
 | [Network SMP2 认证](../eval/qos/NET_SMP_CERTIFICATION.md) | 双架构普通10/10、LOCKDEP各3/3；LA64仅loopback无host echo的边界 |
 | [ProcessLifecycle 移植报告](../eval/qos/PROCESS_PORT_REPORT.md) | Stage 3–18 到 `ProcessMemory` 的移植与验证 |
-| [最终进程exec/copyout修复报告](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | g36/g37最终修复trap入口CPU状态、并发exec winner仲裁、cold copyout；**LA64 LOCKDEP进程fork4/4全量通过**，LA64普通SMP2 1/1、RV64 LOCKDEP1/1 |
-| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | g32凭据/调度/slot修复；g35为中间状态（非锁exec超时），§Final resolution记载g37最终全量通过 |
+| [最终进程exec/copyout修复报告](../eval/qos/PROCESS_EXEC_FINAL_FIX.md) | 最终修复trap入口CPU状态、并发exec winner仲裁、cold copyout；**LA64 LOCKDEP进程fork4/4全量通过**，LA64普通SMP2 1/1、RV64 LOCKDEP1/1 |
+| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | 锁边界及最终进程修复记录；§Final resolution记载最终全量通过 |
 | [进程移植计划](PROCESS_LIFECYCLE_PORT_PLAN.md) | 移植范围与验收项 |
 | [进程 probe 移植计划](../eval/qos/PROCESS_PROBE_PORT_PLAN.md) | `process_probe` 的边界与验证 |
 | [进程模块改造验收](PROCESS_ACCEPTANCE.md) | 旧分支的阶段验收资料，用于追溯设计来源 |
@@ -82,5 +82,5 @@
 - “已证”必须能追到被评提交、测试脚本和原始证据；“只得到方向性支持”不写成“已证”。
 - J0–J4 的 **J3/J4 性能矩阵**绑定较早专用内核；它不能冒充当前代码快照的成绩。
 - 早期QoS完整组合为负、FIFO独立前后对照为正；最终g31真SMP上A1组合整体Critical尾延迟降低，但Normal与长跑吞吐有代价，不能单因归因FIFO，也不能外推全类别。
-- 最终g31已重做20/20软件易失缓存强注入，不再写“最终未重跑”；最终g37又解决g35剩余trap状态/并发exec/cold copyout问题，LA64 LOCKDEP进程fork4/4全量通过，g35只作历史中间态。
+- 最终g31已重做20/20软件易失缓存强注入；最终修复解决trap状态、并发exec与cold copyout问题，LA64 LOCKDEP进程fork4/4全量通过。
 - 原始日志和报告是事实来源；本索引、摘要或后续幻灯片若与证据冲突，先修文档，不修改历史数据。
