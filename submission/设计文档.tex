@@ -294,13 +294,12 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \subsection{核心亮点}
 
-项目的核心工作围绕一条完整的系统实现链展开，先建立可运行、可评测的双架构宏内核底座，再以可观测、可消融的 I/O 分级研究提高尾延迟可解释性，并由真实故障驱动 Ext4 事务与进程语义重构。
+第 3 章围绕三项关键机制展开，分别面向低尾延迟的可解释优化、Ext4 持久性路径的事务化重构，以及 \code{ProcessMemory} 上的进程语义重建。三项工作均在关键机制设计与实现中给出机制、实现路径和验证结果。
 
 \begin{itemize}
-  \item \textbf{双架构宏内核工程平台。}建立五层 Workspace、无大内核锁的多核并发、\code{PostSwitch}、页缓存与按需内存、VFS/EXT4/Overlay、VirtIO、网络及双架构 HAL，使系统可构建、可运行、可开展系统实验。
-  \item \textbf{同步原语与 I/O 延迟分级。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额/回写与消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。TwinTail OS 上该分级策略体现为尾延迟改善与后台吞吐下降的权衡（第 3.2 节）。
-  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径（第 3.2 节）。
-  \item \textbf{进程生命周期移植。}在当前 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过 TwinTail OS 的双架构进程/内存专项与代表性跨子系统回归。
+  \item \textbf{跨层 I/O 延迟分级与 FIFO 锁公平性。}设计线程级 \code{IoClass}、最近写者脏页归属、三档配额与回写以及逐层消融观测；针对锁等待中的插队问题，以 FIFO ticket 交接保证等待者按到达顺序进入临界区。相关机制见第 3.1 节，TwinTail OS 上尾延迟改善与后台吞吐下降的权衡见第 3.2 节。
+  \item \textbf{Ext4 事务 worker 与持久性重构。}从 \code{fsync} 返回后仍可能丢失数据的故障出发，以单 owner 有界队列、锁外块 I/O、按 inode barrier、有序异步 FLUSH、异步 dirty throttle、批写与连续分配重构写回与持久化路径，见第 3.2 节。
+  \item \textbf{进程生命周期移植。}在 \code{ProcessMemory} 架构上重做 caller-context fork、共享地址空间、vfork、exec 收敛与 sibling 退休、ImageStack、auto-reap、单一凭据来源、进程诊断功能与 LA64 trap slot，并通过 TwinTail OS 的双架构进程、内存专项与代表性跨子系统回归，见第 3.3 节。
 \end{itemize}
 
 \subsection{团队分工}
