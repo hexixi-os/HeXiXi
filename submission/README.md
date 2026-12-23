@@ -18,11 +18,13 @@
 | 2 | [过程性资料](过程性资料.md) | 如何分阶段推进，哪些失败、误标与回退被保留，如何修复 |
 | 3 | [代码与证据索引](代码与证据索引.md) | 每项设计主张对应哪个源码入口、测试脚本、结果与原始日志 |
 | 4 | [AI 工具使用声明与交互记录](AI工具使用声明与交互记录.md) | AI 工具/模型、用途与产出、交互记录摘要、核验去向与责任 |
-| 5 | [送审核对报告](../reports/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
-| 6 | [项目总总结](../eval/qos/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
+| 5 | [验证版本与内核哈希](验证版本与内核哈希.md) | 过程材料：g31/g33/g34/g35被评内核SHA-256与证据目录（设计报告不设此附录） |
+| 6 | [送审核对报告](../reports/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
+| 7 | [项目总总结](../eval/qos/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [测试状态](../docs/TEST_STATUS.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
-送审设计文档共 **24 页**（含附录）：封面不编页；摘要为 I、目录为 II、正文 1—19；
-附录 A 为 AI 使用声明与交互记录，附录 B 为验证版本、内核 SHA-256 与证据入口。
+送审设计文档共 **23 页**：封面不编页；摘要为 I、目录为 II、正文与参考资料为 1—19；
+末尾只保留附录 A“AI 辅助工具使用声明与交互记录”（第20页）。验证版本、内核 SHA-256 与证据入口
+改列为过程材料 [验证版本与内核哈希](验证版本与内核哈希.md)，不占用设计报告附录。
 [设计文档.docx](设计文档.docx) 是送审 PDF 的可编辑源稿；本版直接从 Word 导出，
 不再使用早先的 19 页 LaTeX 稿。旧稿可从 Git 历史恢复，避免两份不同代际的稿子混用。
 
@@ -67,7 +69,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 
 | 主张 | 结果入口 | 原始/过程入口 | 被评内核或边界 |
 |---|---|---|---|
-| RV64 真实 SMP 五轮矩阵 | [port-rv-g31/matrix_summary.md](../eval/qos/results/port-rv-g31/matrix_summary.md) | [g31 原始日志](../eval/qos/raw/process-port/g31-smp-boot-and-stress/) | `kernel-g1` SHA-256 `bf5e81f2…`，完整值见附录 B |
+| RV64 真实 SMP 五轮矩阵 | [port-rv-g31/matrix_summary.md](../eval/qos/results/port-rv-g31/matrix_summary.md) | [g31 原始日志](../eval/qos/raw/process-port/g31-smp-boot-and-stress/) | `kernel-g1` SHA-256 `bf5e81f2…`，完整值见过程材料《验证版本与内核哈希》 |
 | 30 s 长跑 | [port-rv-g31-long/matrix_summary.md](../eval/qos/results/port-rv-g31-long/matrix_summary.md) | 同上 `long/` | 3×A1+1×A0；短窗不能外推 |
 | LA64 pilot | [port-la64-g31/matrix_summary.md](../eval/qos/results/port-la64-g31/matrix_summary.md) | 同上 `la64-final/` | `kernel-la` SHA-256 `976dd371…`；n<700 |
 | g31 强故障/压力/回归 | [G31 报告](../eval/qos/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
@@ -78,7 +80,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 | 较早 Ext4 持久性与矩阵 | [J0–J2](../eval/qos/J0_J1_J2_REPORT.md)、[J3–J4](../eval/qos/J3_J4_REPORT.md) | `raw/j2`、`j3`、`j3-strong` | 专用内核上的 30/30、15/15 等；不替代 g31 最终结果 |
 | 历史官方盘 | [官方盘实测](../docs/OFFICIAL_IMAGE_TEST_1203.md) | docs 中原日志入口 | RV64 单核 f5bf893e，24/24 完成、12 满分；历史 |
 
-> 完整 SHA-256、提交号与证据目录同时列在设计文档附录 B。
+> 完整 SHA-256、提交号与证据目录见过程材料 [验证版本与内核哈希](验证版本与内核哈希.md)；设计报告只保留附录A（AI声明）。
 > 旧 g29/g30 的 SMP=2 标签已撤回为 UP（单活核）；最终只看经核验的 g31 系列。
 
 ## 4. 复现入口与环境

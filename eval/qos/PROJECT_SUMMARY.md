@@ -512,7 +512,7 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 - **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。收益是A1组合整体，不单独归因FIFO。代价：A1 Normal p50 9.988ms高于9.210/8.764（+8.4%/+14.0%）；30s长跑后台6.57 vs A0 12.20且p99有离群。LA64 true-SMP三轮pilot p50/p99 5.055/9.891ms，n<700仅pilot。
 - **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入、并发屏障压力3/3成功；旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
 - **ProcessMemory**：普通功能批次双架构进程/内存/VFS等通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g35最终a1652c68收窄trap-slot锁作用域，无锁逆序/递归报告但止于既有非锁exec超时，**该LOCKDEP专项未完整通过**。
-- **送审材料**：设计文档24页、PPT v5 27页、过程性资料、证据索引、AI声明、本核对报告；干净main重跑宿主基座83 passed/0 failed并成功构建RV64/LA64 SMP内核。
+- **送审材料**：设计文档23页（仅AI附录A；版本哈希另列过程材料）、PPT v5 27页、过程性资料、证据索引、AI声明、本核对报告；干净main重跑宿主基座83 passed/0 failed并成功构建RV64/LA64 SMP内核。
 
 ### 7.2 未完成 / 仍需注意
 
