@@ -6,7 +6,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 usage() {
     cat <<EOF
 用法: $0 [--virtio] [--smp 1|2] [--arch] [riscv64|loongarch64|all] [日志文件或 all 的日志目录]
-默认测试两个架构。--smp 仅用于 RISC-V；--virtio 额外验证宿主机回环到客机的 TCP 回显。
+默认测试两个架构。--smp 对 RV64/LA64 均有效（1 或 2）；--virtio 额外验证宿主机回环到客机的 TCP 回显。
 单架构可用 KERNEL、USER_BIN_DIR 和 QEMU 覆盖构建产物及模拟器。
 EOF
 }
@@ -51,9 +51,6 @@ case "$harts" in
     1|2) ;;
     *) die "仅支持 1 或 2 核" ;;
 esac
-if [ "$arch" = loongarch64 ] && [ "$harts" != 1 ]; then
-    die "LoongArch 仅支持单核"
-fi
 if [ "$arch" = all ] && [ -n "${KERNEL:-}${USER_BIN_DIR:-}${QEMU:-}" ]; then
     die "使用 KERNEL、USER_BIN_DIR 或 QEMU 时需要指定单个架构"
 fi
@@ -151,7 +148,9 @@ run_arch() (
                     --release --target "$target" --bin net_abi_test --bin oscomp_runner)
             fi
             if [ -z "${KERNEL:-}" ]; then
-                make -C "$REPO" kernel-la LA_KERNEL_OUT="$tmp/kernel"
+                local smp=0
+                if [ "$harts" = 2 ]; then smp=1; fi
+                make -C "$REPO" kernel-la SMP="$smp" LA_KERNEL_OUT="$tmp/kernel"
             fi
             ;;
     esac
@@ -189,7 +188,7 @@ run_arch() (
 
 if [ "$arch" = all ]; then
     run_arch riscv64 "${output:-$WORK}/net-abi-riscv64.log" "$harts"
-    run_arch loongarch64 "${output:-$WORK}/net-abi-loongarch64.log" 1
+    run_arch loongarch64 "${output:-$WORK}/net-abi-loongarch64.log" "$harts"
 else
     run_arch "$arch" "${output:-$WORK/net-abi-$arch.log}" "$harts"
 fi

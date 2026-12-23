@@ -1,6 +1,6 @@
 # HeXiXi OS 文档索引
 
-> 核对日期：2026-12-23。当前代码基线：`main`，提交 `35fdfa0d`；`feat/fs-io-class` 已合并到 main。
+> 核对日期：2026-12-23。当前代码基线：`main`，提交 `b30c1d95`，已包含最新代码提交 `9c6d7b3b` 的进程锁边界修复；`feat/fs-io-class` 已合并到 main。
 > 本文只负责导航；结论、数字及其适用版本仍以各专题报告和原始证据为准。
 
 ## 先读哪几份
@@ -34,6 +34,7 @@
 | [Ext4 J0–J2 报告](../eval/qos/J0_J1_J2_REPORT.md) | 单 owner worker、锁外块 I/O、barrier 与有序 FLUSH |
 | [Ext4 J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | 异步 dirty throttle、批写、连续分配、强故障注入与性能矩阵 |
 | [ProcessLifecycle 移植报告](../eval/qos/PROCESS_PORT_REPORT.md) | Stage 3–18 到 `ProcessMemory` 的移植与验证 |
+| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | G32 对凭据、调度权限与 LA64 共享 trap slot 的锁逆序和递归修复，以及定向验证边界 |
 | [进程移植计划](PROCESS_LIFECYCLE_PORT_PLAN.md) | 移植范围与验收项 |
 | [进程 probe 移植计划](../eval/qos/PROCESS_PROBE_PORT_PLAN.md) | `process_probe` 的边界与验证 |
 | [进程模块改造验收](PROCESS_ACCEPTANCE.md) | 旧分支的阶段验收资料，用于追溯设计来源 |

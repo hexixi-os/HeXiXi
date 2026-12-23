@@ -17,7 +17,7 @@ QEMU 加载 OpenSBI（RISC-V64）或直接加载 ELF（LoongArch64）后进入 `
 | `mm/` | Per-CPU 帧缓存与物理帧分配、内核堆、页表、VMA、定向 TLB Shootdown、按需 ELF 装载、CoW 与安全用户态拷贝 |
 | `trap/` | 用户态陷阱分发（系统调用、缺页、时钟/外部中断路由 `irq.rs`）与 `TrapContext` |
 | `task/` | 进程/线程控制块、fork/exec、Per-CPU RunQueue + Work Stealing 调度、`PostSwitch` 交接与信号状态 |
-| `syscall/` | 200+ Linux 系统调用实现（`fs`、`process`、`signal`、`thread`、`futex`、`sync`、`net`、`epoll`、`sysvipc`、`eventfd`） |
+| `syscall/` | 200+ 条 Linux ABI 兼容系统调用实现（`fs`、`process`、`signal`、`thread`、`futex`、`sync`、`net`、`epoll`、`sysvipc`、`eventfd`） |
 | `fs/` | 五层 VFS 挂载表、可写/只读 EXT4、内存 Overlay 与 `tmpfs`、EasyFS 持久化后端（`persistent/`）、16 分片动态页缓存、管道、设备与 `/proc` |
 | `net/` | smoltcp IPv4 TCP/UDP 协议栈、回环、`AF_UNIX` 域套接字与中断驱动轮询 |
 | `drivers/` | 统一 `virtio-drivers 0.7.0`（RV64 MMIO / LA64 PCI）、零拷贝直映 DMA、异步 VirtIO-Blk 与网卡驱动 |

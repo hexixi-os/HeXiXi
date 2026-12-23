@@ -68,7 +68,7 @@
 
 \setlength{\parindent}{2em}
 \setlength{\parskip}{0pt}
-\setstretch{1.22}
+\setstretch{1.21}
 \setlength{\emergencystretch}{2.5em}
 \setlist{itemsep=0.18em,topsep=0.35em,leftmargin=2em}
 
@@ -159,7 +159,7 @@
 \setlength{\parskip}{0pt}
 TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。它从 rCore-Tutorial-v3 教学内核出发，围绕低尾延迟 I/O、持久化文件系统和完整进程生命周期展开，代码按五层 Cargo Workspace 将纯契约与算法、架构与同步、内核子系统、系统调用接口和装配入口解耦。
 
-\textbf{总体架构与基础支撑。}Linux 系统调用层统一分发进程、内存、文件、信号、设备与网络请求，系统主要模块与基座的组成和职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
+\textbf{总体架构与基础支撑。}系统调用与 ABI 层统一分发进程、内存、文件、信号、设备与网络请求，主要模块与基座的职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
 
 \textbf{低尾延迟 I/O 与 FIFO 锁公平性。}针对 Critical \code{fsync} 受后台写回干扰的问题，系统将线程调度属性映射为 \code{IoClass}，与最近写者脏页归属、按类配额和回写、FIFO ticket 交接及逐层消融结合；后续扩大 Background 脏页预算、缩短驱逐作业，并为 Critical 的元数据不变原位覆盖增加有上限的 inline 数据写路径。在 RV64 真实 SMP 的 5 轮交错消融中，A1 的 Critical \code{fsync} p50/p99 为 4.755/7.432 ms，较 A0 的 8.034/19.094 ms 分别低 40.8\%/61.1\%，较 A4 的 7.973/18.921 ms 低 40.4\%/60.7\%；后台吞吐为 12.50 MiB/s，较 A0/A4 的 13.91/13.90 MiB/s 仅低约 10.1\%。代价是 A1 的 Normal p50 为 9.988 ms，仍高于 A0/A4 的 9.210/8.764 ms，且 30 s 长跑的后台吞吐为 6.57 MiB/s，短矩阵吞吐不能外推为稳态保证。
 
@@ -179,7 +179,7 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 \hline
 模块 & 主要实现与职责 \\
 \hline
-系统调用与入口 & Linux ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
+系统调用与入口 & 系统调用与 ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
 \hline
 进程管理 & 任务与线程控制块、SMP 调度与亲和性、进程生命周期与凭据、Futex 与 IPC \\
 \hline
@@ -238,7 +238,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 }
 \node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
 \node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
-\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{系统调用与 ABI 层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
 \node[comphead,draw=archpinkline,fill=archpink] at (-5.55,-2.76) {进程管理};
 \node[comphead,draw=archorangeline,fill=archorange] at (-2.775,-2.76) {内存管理};
 \node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
@@ -336,11 +336,11 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \subsection{系统调用接口与执行路径}
 
-TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，Linux 系统调用层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
+TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，系统调用与 ABI 层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。该层由 TwinTail OS 内核实现分发与服务处理，以 Linux ABI 作为兼容接口和语义参照，便于运行既有 libc 与应用。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。默认 make all 只构建单活核；多核需显式使用 make all SMP=1 或 make kernel-la SMP=1 启用 smp feature，QEMU 的虚拟 CPU 数不能替代该构建开关。
 
-\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，仓库按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。对独立基座的依赖方向由各 crate 的 Cargo 清单约束；内核子系统、系统调用接口与最终装配都位于单个 os crate 内，其分层主要是模块约定，并非严格的只向下依赖。各层 crate 的名称、所属层次与职责见第 4.3 节。
+\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，仓库按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、系统调用与 ABI 层以及装配入口分开。对独立基座的依赖方向由各 crate 的 Cargo 清单约束；内核子系统、系统调用接口与最终装配都位于单个 os crate 内，其分层主要是模块约定，并非严格的只向下依赖。各层 crate 的名称、所属层次与职责见第 4.3 节。
 
 \subsection{进程管理}
 
@@ -523,6 +523,56 @@ Critical 做 \code{fsync} 时，需要等待已有写回并尽量优先完成自
 
 三个主消融位分别关闭 CPU 调度提示、块层类机制、脏页分类/回写与 \code{fsync} 优先。每位只切断对应层的作用，保留其他层与必要的全局上限，从 A0（全关）、A4（去脏页层）到 A1（全开）形成可比较部署形态。实验页缓存采样可独立开关，用于检查观测自身的开销。
 
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small]
+  \begin{scope}[x=1cm,y=0.14cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,22.5) node[anchor=south,font=\footnotesize] {ms};
+    \foreach \v in {0,5,10,15,20} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,19.094);
+    \draw[ink!80,line width=0.55pt] (0.95,18.256) -- (0.95,19.511);
+    \draw[ink!80,line width=0.55pt] (0.86,18.256) -- (1.04,18.256);
+    \draw[ink!80,line width=0.55pt] (0.86,19.511) -- (1.04,19.511);
+    \node[font=\footnotesize] at (0.95,20.9) {19.094};
+    \node[below,align=center,font=\scriptsize] at (0.95,0) {A0\\全关};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,18.921);
+    \draw[ink!80,line width=0.55pt] (2.05,18.172) -- (2.05,19.953);
+    \draw[ink!80,line width=0.55pt] (1.96,18.172) -- (2.14,18.172);
+    \draw[ink!80,line width=0.55pt] (1.96,19.953) -- (2.14,19.953);
+    \node[font=\footnotesize] at (2.05,21.4) {18.921};
+    \node[below,align=center,font=\scriptsize] at (2.05,0) {A4\\去脏页层};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,7.432);
+    \draw[ink!80,line width=0.55pt] (3.15,6.953) -- (3.15,7.853);
+    \draw[ink!80,line width=0.55pt] (3.06,6.953) -- (3.24,6.953);
+    \draw[ink!80,line width=0.55pt] (3.06,7.853) -- (3.24,7.853);
+    \node[font=\footnotesize] at (3.15,10.1) {7.432};
+    \node[below,align=center,font=\scriptsize] at (3.15,0) {A1\\全开};
+  \end{scope}
+  \begin{scope}[shift={(5.15,0)},x=1cm,y=0.16cm]
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
+    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,17.3);
+    \foreach \v in {0,4,8,12,16} {
+      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
+      \node[left,font=\scriptsize] at (0,\v) {\v};
+    }
+    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,13.91);
+    \node[font=\footnotesize] at (0.95,14.95) {13.91};
+    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,13.90);
+    \node[font=\footnotesize] at (2.05,14.9) {13.90};
+    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,12.50);
+    \node[font=\footnotesize] at (3.15,13.65) {12.50};
+  \end{scope}
+  \node[font=\small\bfseries] at (2.06,3.75) {Critical fsync p99 延迟};
+  \node[font=\small\bfseries] at (7.2,3.75) {后台写吞吐};
+\end{tikzpicture}
+\caption{TwinTail OS 的 RV64 消融结果。RV64 QEMU 固定使用两个虚拟 CPU，内核以 SMP 启用构建，内存 256 MiB，写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 显著降低尾延迟，后台吞吐略低。}
+\label{fig:tradeoff}
+\end{figure}
+
 早期完整分级虽然降低了尾延迟，但将 Background 脏页限制在较窄额度使后台吞吐明显下降。后续将 Background dirty 上限提高到完整的非 Critical 预算 56 MiB，同时保留 8 MiB 的 Critical 预留区；将 Ext4 驱逐作业从 4 页缩短到 2 页，降低 Critical flush 的队首阻塞；对无元数据变化的原位覆盖省略 inode 表读改写，并新增 Ext4 flush job 等待统计。进一步，在完整 QoS 启用且提交线程为 Critical 时，对至多 8 个已映射、位于文件大小内且元数据稳定的满块脏页，经完整预检后由提交线程直接写回，绕过单一 worker 队列；不满足条件则在写任何数据前回退 FlushRange job。快速路径期间队列暂停选择新作业及快速屏障，以维持 FLUSH 顺序；页缓存为脏页维护 512 B 扇区位图，使 256 B 的 Critical 记录只提交实际污染的扇区。这一快速路径缩短了 Critical 数据等待队列的时间，同时以 Normal 中位延迟为代价。
 
 尾延迟不仅取决于回写总量，也取决于等待发生在哪一层。在事务重构之前，后台限流可能让调用线程同步执行 Ext4 事务，与前台争用同一把全局写锁，等待因此跨层放大；这一历史分析推动了锁外块 I/O 与单一事务执行者的重构。当前等待分解把阻塞时间拆到自身回写、等待他人回写、块软件排队、dirty throttle、设备服务与 Ext4 FlushRange 作业等待，并配合回写计数检查后台限流是否把同步事务带进调用线程。
@@ -621,56 +671,6 @@ A1 & 1183 & 4.755 [4.710, 4.795] & 7.432 [6.953, 7.853] & 8.833 & 10.978 & 12.50
 \end{tabular}
 \end{table}
 
-\begin{figure}[htbp]
-\centering
-\begin{tikzpicture}[font=\small]
-  \begin{scope}[x=1cm,y=0.14cm]
-    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
-    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,22.5) node[anchor=south,font=\footnotesize] {ms};
-    \foreach \v in {0,5,10,15,20} {
-      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
-      \node[left,font=\scriptsize] at (0,\v) {\v};
-    }
-    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,19.094);
-    \draw[ink!80,line width=0.55pt] (0.95,18.256) -- (0.95,19.511);
-    \draw[ink!80,line width=0.55pt] (0.86,18.256) -- (1.04,18.256);
-    \draw[ink!80,line width=0.55pt] (0.86,19.511) -- (1.04,19.511);
-    \node[font=\footnotesize] at (0.95,20.9) {19.094};
-    \node[below,align=center,font=\scriptsize] at (0.95,0) {A0\\全关};
-    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,18.921);
-    \draw[ink!80,line width=0.55pt] (2.05,18.172) -- (2.05,19.953);
-    \draw[ink!80,line width=0.55pt] (1.96,18.172) -- (2.14,18.172);
-    \draw[ink!80,line width=0.55pt] (1.96,19.953) -- (2.14,19.953);
-    \node[font=\footnotesize] at (2.05,21.4) {18.921};
-    \node[below,align=center,font=\scriptsize] at (2.05,0) {A4\\去脏页层};
-    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,7.432);
-    \draw[ink!80,line width=0.55pt] (3.15,6.953) -- (3.15,7.853);
-    \draw[ink!80,line width=0.55pt] (3.06,6.953) -- (3.24,6.953);
-    \draw[ink!80,line width=0.55pt] (3.06,7.853) -- (3.24,7.853);
-    \node[font=\footnotesize] at (3.15,10.1) {7.432};
-    \node[below,align=center,font=\scriptsize] at (3.15,0) {A1\\全开};
-  \end{scope}
-  \begin{scope}[shift={(5.15,0)},x=1cm,y=0.16cm]
-    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (4.1,0);
-    \draw[-{Latex[length=1.6mm]},draw=ink!70] (0,0) -- (0,17.3);
-    \foreach \v in {0,4,8,12,16} {
-      \draw[dashed,linegray!35] (0,\v) -- (3.95,\v);
-      \node[left,font=\scriptsize] at (0,\v) {\v};
-    }
-    \filldraw[draw=diagblue,fill=bgblue,line width=0.6pt] (0.675,0) rectangle (1.225,13.91);
-    \node[font=\footnotesize] at (0.95,14.95) {13.91};
-    \filldraw[draw=diagamber,fill=bgamber,line width=0.6pt] (1.775,0) rectangle (2.325,13.90);
-    \node[font=\footnotesize] at (2.05,14.9) {13.90};
-    \filldraw[draw=diagteal,fill=bgiteal,line width=0.6pt] (2.875,0) rectangle (3.425,12.50);
-    \node[font=\footnotesize] at (3.15,13.65) {12.50};
-  \end{scope}
-  \node[font=\small\bfseries] at (2.06,3.75) {Critical fsync p99 延迟};
-  \node[font=\small\bfseries] at (7.2,3.75) {后台写吞吐};
-\end{tikzpicture}
-\caption{TwinTail OS 的 RV64 消融结果。RV64 QEMU 固定使用两个虚拟 CPU，内核以 SMP 启用构建，内存 256 MiB，写限速 2 MiB/s；Critical 约每 20 ms 写 256 B 并 fsync，Normal 约每 50 ms 写并 fsync，Background 以批处理调度覆盖写 72 MiB 文件；每轮预热 1500 ms 后测量 5000 ms，A0/A4/A1 各 5 轮交错，合并原始样本。左图为 Critical fsync p99 与 95\% pooled bootstrap 区间，右图为后台平均写吞吐 MiB/s。A0 为全部关闭，A4 为仅关闭脏页层，A1 为全部开启。A1 显著降低尾延迟，后台吞吐略低。}
-\label{fig:tradeoff}
-\end{figure}
-
 图~\ref{fig:tradeoff}将尾延迟与后台吞吐并列展示，完整统计见表~\ref{tab:finalrv}。相对同内核 A0/A4，A1 的 Critical p50 分别低约 40.8\%/40.4\%，p99 分别低约 61.1\%/60.7\%，p999 分别低约 57.2\%/59.1\%，最大延迟分别低约 47.3\%/60.3\%；p50、p99 的 95\% 区间均不重叠。最终配置在真实 SMP 测量中同时取得了明显的 Critical 尾延迟收益和相对可控的短窗口吞吐代价。
 
 收益不是所有类别同时受益。A1 的后台吞吐为 12.50 MiB/s，比 A0/A4 的 13.91/13.90 MiB/s 低约 10.1\%，不再出现早期版本约三分之二的吞吐损失；但其 Normal p50 为 9.988 ms，高于 A0/A4 的 9.210/8.764 ms，分别高约 8.4\%/14.0\%，说明 Critical inline 快速路径占用事务执行者时会让出部分 Normal 中位延迟。30 s 长跑中 A1 的 Critical p50 为 4.802 ms，p99 受单轮离群影响为 10.324 ms；A1 后台稳态吞吐为 6.57 MiB/s，A0 为 12.20 MiB/s。短矩阵的 12.50 MiB/s 不能外推为长稳态保证，结论应是 Critical 优先的明确收益与 Normal、长跑代价并存，而不是所有类别全面受益。
@@ -743,9 +743,9 @@ fork 从调用线程上下文复制 trap/FPU/TLS/信号掩码/alt stack/亲和�
 
 vfork 使用 per-clone \code{VforkCompletion}，在子任务发布前注册完成对象，并协调完成/唤醒许可与仅 termination 的取消，避免父任务错过已完成事件。exec 先完整验证并准备新 ELF/资源，坏 ELF 失败可回滚、不能破坏原进程；成功后终止同线程组其他 sibling。阻塞且已离核的 sibling 不再被另一 CPU 直接丢弃 TCB，内核改写其任务上下文，使其重新入队后在本任务内核栈顶经 retire trampoline 进入 \code{finish_exec_retire}，执行组、文件、TID 清理与 \code{PostSwitch} 回收；这里不是等待兄弟线程运行到普通安全点。存活 sibling 通过 trap-return/park 检查收敛，exec 提升 caller leader slot、释放旧 TID，避免 TID0 重复释放与共享资源误分离。
 
-镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。
+镜像栈的 VMA 后备类型与准备逻辑保留完整栈 VMA 语义，预缺页顶部工作集，并正确处理 load、\code{mremap} 与替换 guard，避免把新程序栈退化成无名映射。auto-reap 在 SIGCHLD 被设为忽略或父进程设置自动回收标志时自动回收而不发布 wait 事件，支持 init 过继、已保留僵尸按 init 策略处理、已回收 PID 过滤与并发 waiter claim。clone exit signal/flags 校验、exec 重置 SIGCHLD 并唤醒父任务。凭据以 per-task \code{Credentials} 为单一来源，移除 PCB 中旧的 uid/gid/caps/groups 镜像字段，权限检查走当前任务或 leader 凭据，procfs 分别显示 leader/task 快照。凭据路径还收紧了锁边界。调度权限检查先快照 leader 的 \code{uid}/\code{euid} 再取目标任务锁，capability bounding set 路径不再额外持有进程内锁。
 
-LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
+LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的陷入槽位不再绑定进程内 TID，共享地址空间任务使用独立 trap slot，普通释放归还可回收池；exec 的 launch-TID trap 页不进入共享池；缺失槽页可懒创建以支持私有 fork 到共享 exec 的过渡。共享地址空间 fork 先取得子进程的 \code{ProcessMemory} 锁，再将同一 \code{MemorySet} 用于槽位分配与 PPN 查询，保持地址空间先于任务内锁的方向，消除共享 trap slot 路径的逆序与递归获取。进程诊断特性在指定构建中提供 syscall 1099 与 STACK/CONTEXT/PUBLISH/PAIR/INSTALL 故障注入及状态计数，用于验证失败回滚。该移植是诊断用途的简化版，部分观察粒度有限。
 
 上述机制已在 TwinTail OS 上经过双架构进程、内存与代表性跨子系统回归检验，结果汇总于图~\ref{fig:regression}。该图把验证对象对应到第 2 章的进程、内存、文件系统、设备与网络模块，既用于检验第 3 章进程生命周期与地址空间机制的实现效果，也展示 TwinTail OS 的跨架构完整性。
 
@@ -792,9 +792,9 @@ LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的�
 
   \node[item] at (0,-4.16) {Network ABI};
   \node[ok] at (4.285,-4.16) {通过\\SMP=2};
-  \node[limited] at (5.785,-4.16) {通过\\单核};
+  \node[ok] at (5.785,-4.16) {通过\\SMP=2};
   \node[na] at (7.285,-4.16) {};
-  \node[detail] at (8.2,-4.16) {通过；LA64 仅 SMP1，未做多核压力认证};
+  \node[detail] at (8.2,-4.16) {RV64 10/10；LA64 10/10；双核 LOCKDEP 3/3；LA64 仅 loopback（宿主 QEMU 缺 user-net）};
 
   \node[item] at (0,-5.10) {Ext4 宿主探针};
   \node[na] at (4.285,-5.10) {};
@@ -819,14 +819,16 @@ LA64 的用户 trap context 需要独立槽位。现在任务用户资源中的�
 \label{fig:regression}
 \end{figure}
 
-图中证据来自进程移植最终批次、凭据单一来源、最终全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+图中证据来自进程移植最终批次、凭据单一来源、全绿回归以及 VFS、网络与 Ext4 回归等批次的原始日志。这些日志证明本次所跑脚本与 marker 成功；它们不代替长期并发压力、真实硬件或全部官方原盘组别的认证。
+
+图中全绿结果来自锁修复前的功能批次。最新锁修复后，RV64 调度策略专项及双架构 \code{SMP=1 LOCKDEP=1} 构建通过；LA64 锁依赖进程 fork 专项运行到 \code{exec-shared-files-abi-ok} 未再报锁逆序或递归，但仍停在既有非锁超时处，不能写成该专项全量通过。
 
 % ---------------------------------------------------------------------------
 \section{工程实践与未来工作}
 
 \subsection{开发过程与迭代方法}
 
-TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。这些工作已合并至 main。本项目将在线仓库提交记录、可重跑脚本、原始日志、TwinTail OS 源码哈希作为与源码同等重要的交付物；正文中的性能数字均须连同版本一起阅读。
+TwinTail OS 的仓库包含 7 个独立基座 crate、\code{os} 内核 crate、教学文件系统 \code{easy-fs} 及打包器，以及用户态库与回归程序。这些工作已合并至 main。本项目把在线仓库提交记录、可重跑脚本、原始日志与 TwinTail OS 源码哈希作为与源码同等重要的交付物；正文性能数字须与版本一起阅读。
 
 \begin{table}[H]
 \centering
@@ -854,7 +856,7 @@ ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程�
 \begin{itemize}
   \tightlist
   \item \textbf{先固定可证伪问题与门槛，再看结果。}预先写清主指标、公平基线、样本和停止条件，能阻止负结果换指标内部前后对照冒充净收益。
-  \item \textbf{每次只改变能被定位的东西。}保留同等资源预算与执行路径，使行为差异能够归因于具体机制。FIFO 修复只改变锁的交接语义而不改类配额；Ext4 事务重构通过队列边界、阻塞位置、reservation 计数与失败回滚检查机制是否真正生效。
+  \item \textbf{每次只改变能被定位的东西。}保留同等资源与路径，让差异归因于机制。FIFO 修复只改锁交接语义，不改配额；Ext4 重构以队列边界、阻塞位置、reservation 计数与回滚检查验证有效。
   \item \textbf{数值必须与版本和日志同行。}同一 A1 字符串在不同内核、不同资源上限下含义不同；脱离 commit、样本、环境与资源预算的数字不能复用。
   \item \textbf{把回退和失败当作一等产物。}保存导致失败的内核哈希、失败轮次、回退提交和未合入尝试，避免之后重复声称已修复或误把试验代码作为最终实现。
   \item \textbf{代码规范服务于可核对性。}注释解释锁序、所有权、不变量与失败路径；文档给源码位置和命令；脚本给原始数据入口；报告只讲证据支持的结论。
@@ -862,7 +864,7 @@ ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程�
 
 \subsection{模块化工程组织}
 
-TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
+TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、系统调用与 ABI 层以及启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
 
 \begin{table}[ht]
 \centering

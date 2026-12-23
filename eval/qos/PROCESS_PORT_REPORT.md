@@ -48,7 +48,10 @@ process_probe` passes; `fork_cow` and `mmap_vma` pass on RV64.
 ## Representative cross-subsystem regressions (current HEAD)
 
 - VFS ABI: RV64 PASS, LA64 PASS
-- Network ABI: RV64 (SMP2) PASS, LA64 (SMP1) PASS
+- Network ABI: RV64 **SMP2 10/10 PASS** including host VirtIO TCP echo 10/10;
+  LA64 **SMP2 10/10 PASS** (loopback socket ABI; host `qemu-system-loongarch64`
+  lacks `-netdev user` so no host echo); SMP2 LOCKDEP 3/3 PASS on both
+  architectures, no lockdep reports. Logs: `eval/qos/raw/process-port/g33-net-smp/`.
 - Ext4 host probe (queue bounds, priority, barrier, wakeup, extent/sparse): PASS
 - fs-latency RV64 (fsync/page-cache/dirty throttle probe): PASS
 - Page-cache reclaim RV64: PASS

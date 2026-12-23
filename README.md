@@ -1,6 +1,6 @@
 # TwinTail OS
 
-**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文结果以 main 的 g31 真实 SMP 证据为准。
+**TwinTail OS** 是基于 Rust 的双架构宏内核操作系统，起源于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，支持 QEMU 上的 RISC-V64 与 LoongArch64。名称中 **Twin** 表示同时支持 RISC-V64 与 LoongArch64 的双架构设计，**Tail** 表示面向延迟敏感 I/O 的尾延迟优化；作品以类感知 I/O 分级、低尾延迟和事务化持久性为特色。代码仓与参赛队名沿用 HeXiXi OS / HeXiXi。`feat/fs-io-class` 已合并至 `main`，本文性能结果以 main 的 g31 真实 SMP 证据为准；最后进程锁边界修复的验证范围见下文。
 
 > **参赛材料入口：** [submission/README.md](submission/README.md) 给出阅读顺序与一页结论；[设计文档 PDF](submission/设计文档.pdf) 说明系统设计、实测结果与边界；[过程性资料](submission/过程性资料.md)记录失败、回退与关键提交；[代码与证据索引](submission/代码与证据索引.md)把设计主张对应到源码、测试和原始日志。
 
@@ -10,7 +10,7 @@
 
 1. **跨层 I/O 延迟分级研究**：线程级 `IoClass`、LWW 脏页 owner、按类配额/回写、消融与等待分解；修复 `SleepMutex` 抢锁饥饿，并保留完整的负结果与失败回退。
 2. **Ext4 事务 worker J0–J4**：由易失写缓存故障注入发现的持久性缺陷出发，完成单 owner 有界队列、锁外块 I/O、fsync barrier/有序异步 FLUSH、异步 dirty throttle、批写与连续分配。
-3. **ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的移植**：caller-context fork、Arc 共享地址空间、vfork、exec 可逆准备与 sibling 收敛、按需镜像栈、auto-reap、单一凭据来源、`process_probe` 与 LA64 trap slot。
+3. **ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的移植**：caller-context fork、Arc 共享地址空间、vfork、exec 可逆准备与 sibling 收敛、按需镜像栈、auto-reap、单一凭据来源、`process_probe` 与 LA64 trap slot，以及随后的凭据与共享 trap slot 锁边界修复。
 
 项目把源码、提交历史、测试脚本、被评内核哈希、原始日志和失败记录作为同一套可核对交付物。设计取舍与限制见 [设计文档](submission/设计文档.pdf)，不要从功能条目数量推断性能或完整 Linux 兼容性。
 
@@ -27,6 +27,8 @@
 最终 RV64 矩阵：`eval/qos/results/port-rv-g31/`；30 s 长跑：`eval/qos/results/port-rv-g31-long/`；LA64 pilot：`eval/qos/results/port-la64-g31/`；原始日志：`eval/qos/raw/process-port/g31-smp-boot-and-stress/`。详见 [项目总总结](eval/qos/PROJECT_SUMMARY.md) §5.10、[G31 报告](eval/qos/G31_QOS_SMP_REPORT.md) 与 [设计文档](submission/设计文档.pdf)。
 
 最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
+
+`main` 的最新代码提交为 `9c6d7b3b`，合并提交为 `b30c1d95`。该轮修复调度权限检查的逆序获取、capability bounding set 路径遗留的进程锁持有，以及 LA64 共享 trap slot 建立与 PPN 查询时的递归地址空间锁。RV64 调度策略专项及双架构 `SMP=1 LOCKDEP=1` 构建通过；LA64 锁依赖构建的进程 fork 专项运行到 `exec-shared-files-abi-ok` 未再报告锁逆序或递归，但仍在既有非锁超时处终止，不等同于该专项全量通过。证据见 [进程锁修复报告](eval/qos/PROCESS_LOCKFIX_REPORT.md) 与 `eval/qos/raw/process-port/g32-lockfix/`。
 
 ## 快速开始
 
@@ -84,7 +86,7 @@ bash tools/oscomp/test_vfs_abi.sh
 
 ## 分支与许可证
 
-- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植和 g31 真实 SMP 加固；最新代码基线为本轮核对的 `35fdfa0d`。
+- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植、g31 真实 SMP 加固和最后的进程锁边界修复；最新代码基线为本轮核对的 `b30c1d95`，最新代码提交为 `9c6d7b3b`。
 - `feat/fs-io-class`：保留的开发分支，已合入上述代码。
 - `origin/main` 是上游 rCore 教学基线，不应当作本作品当前功能状态。
 - 上游及第三方代码保留其来源与许可证；本地 VirtIO 修改见 `third_party/virtio-drivers/`。根目录 [LICENSE](LICENSE) 随上游保留。
