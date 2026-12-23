@@ -223,65 +223,72 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \begin{figure}[H]
 \centering
+\scalebox{0.96}{%
 \begin{tikzpicture}[
   font=\small,
-  wide/.style={draw=ink!55,line width=0.65pt,rounded corners=1.2mm,align=center,minimum width=12.9cm,minimum height=0.62cm,inner sep=4pt},
-  comphead/.style={draw=ink!55,line width=0.65pt,rounded corners=0.9mm,align=center,minimum width=2.45cm,minimum height=0.58cm,inner sep=3pt,font=\small\bfseries},
-  compitem/.style={draw=ink!55,line width=0.5pt,rounded corners=0.8mm,align=center,minimum width=2.2cm,minimum height=0.43cm,inner sep=2pt,font=\scriptsize},
-  hwbox/.style={draw=ink!45,line width=0.55pt,rounded corners=0.8mm,align=center,minimum width=2.2cm,minimum height=0.55cm,inner sep=2pt,font=\footnotesize,fill=bggray}
+  wide/.style={draw=ink!55,line width=0.65pt,rounded corners=1.2mm,align=center,minimum width=13.72cm,minimum height=0.62cm,inner sep=4pt},
+  comphead/.style={draw=ink!55,line width=0.65pt,rounded corners=0.9mm,align=center,minimum width=2.62cm,minimum height=0.58cm,inner sep=3pt,font=\small\bfseries},
+  compitem/.style={draw=ink!55,line width=0.5pt,rounded corners=0.8mm,align=center,minimum width=2.48cm,minimum height=0.385cm,inner sep=1.2pt,font=\fontsize{6.6}{7.9}\selectfont},
+  hwbox/.style={draw=ink!45,line width=0.55pt,rounded corners=0.8mm,align=center,minimum width=2.3cm,minimum height=0.55cm,inner sep=2pt,font=\footnotesize,fill=bggray}
 ]
 \node[wide,fill=bggray] (app) at (0,0) {用户态应用程序与 libc};
-\draw[dashed,line width=0.6pt,draw=ink!65] (-6.4,-0.54) -- (6.4,-0.54);
-\foreach \x in {-5.2,-2.6,2.6,5.2} {
+\draw[dashed,line width=0.6pt,draw=ink!65] (-6.85,-0.54) -- (6.85,-0.54);
+\foreach \x in {-5.55,-2.775,0,2.775,5.55} {
   \draw[-{Latex[length=1.8mm]},draw=ink!70,line width=0.6pt] (\x,-0.34) -- (\x,-0.86);
 }
 \node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
 \node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
 \node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
-\node[comphead,draw=archpinkline,fill=archpink] at (-5.2,-2.76) {进程与调度};
-\node[comphead,draw=archorangeline,fill=archorange] at (-2.6,-2.76) {内存管理};
+\node[comphead,draw=archpinkline,fill=archpink] at (-5.55,-2.76) {进程管理};
+\node[comphead,draw=archorangeline,fill=archorange] at (-2.775,-2.76) {内存管理};
 \node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
-\node[comphead,draw=archgreenline,fill=archgreen] at (2.6,-2.76) {设备与驱动};
-\node[comphead,draw=archvioletline,fill=archviolet] at (5.2,-2.76) {网络与 IPC};
-\filldraw[draw=archpinkline,fill=archpink!22,rounded corners=1mm,line width=0.6pt] (-6.425,-3.11) rectangle (-3.975,-5.43);
-\filldraw[draw=archorangeline,fill=archorange!22,rounded corners=1mm,line width=0.6pt] (-3.825,-3.11) rectangle (-1.375,-5.43);
-\filldraw[draw=archyellowline,fill=archyellow!22,rounded corners=1mm,line width=0.6pt] (-1.225,-3.11) rectangle (1.225,-5.43);
-\filldraw[draw=archgreenline,fill=archgreen!22,rounded corners=1mm,line width=0.6pt] (1.375,-3.11) rectangle (3.825,-5.43);
-\filldraw[draw=archvioletline,fill=archviolet!22,rounded corners=1mm,line width=0.6pt] (3.975,-3.11) rectangle (6.425,-5.43);
-\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-3.445) {任务与进程控制块};
-\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-3.995) {SMP 调度与均衡};
-\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-4.545) {进程生命周期};
-\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.2,-5.095) {信号与 futex};
-\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-3.445) {进程内存与 VMA};
-\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-3.995) {按需 ELF 与 CoW};
-\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-4.545) {页表、映射与 TLB};
-\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.6,-5.095) {伙伴分配与 SLUB};
-\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.445) {五层 VFS};
-\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.995) {页缓存与脏页回写};
-\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.545) {Ext4 与 Overlay};
-\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-5.095) {tmpfs 与 EasyFS};
-\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-3.445) {VirtIO Block 与 Net};
-\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-3.995) {异步 FLUSH 与批写};
-\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-4.545) {PLIC 与 EIOINTC};
-\node[compitem,draw=archgreenline,fill=archgreen!72] at (2.6,-5.095) {MMIO、PCI 与串口};
-\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.445) {smoltcp 协议栈};
-\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-3.995) {IPv4 TCP 与 UDP};
-\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-4.545) {Unix 域套接字};
-\node[compitem,draw=archvioletline,fill=archviolet!78] at (5.2,-5.095) {poll、ppoll、epoll};
-\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-5.96) {\textbf{架构与同步基座}\quad 双架构 HAL  RV64 与 LA64 \quad 同步原语 锁、等待队列与 PerCpu};
-\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.76) {\textbf{纯契约与算法基座}\quad ABI 契约\quad 地址与页表类型\quad 驱动接口\quad VFS 与页缓存契约\quad 调度算法};
-\node[hwbox] at (-5.2,-7.66) {CPU};
-\node[hwbox] at (-2.6,-7.66) {RAM};
-\node[hwbox] at (0,-7.66) {磁盘};
-\node[hwbox] at (2.6,-7.66) {中断控制器};
-\node[hwbox] at (5.2,-7.66) {串口};
-\node[anchor=west,font=\scriptsize,text=muted] at (6.62,0) {用户态};
-\node[anchor=west,font=\scriptsize,text=muted,align=left] at (6.62,-1.58) {内核入口\\与系统调用};
-\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-4.27) {核心子系统};
-\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-6.01) {基础支撑};
-\node[anchor=west,font=\scriptsize,text=muted] at (6.62,-7.66) {硬件平台};
+\node[comphead,draw=archvioletline,fill=archviolet] at (2.775,-2.76) {信号机制};
+\node[comphead,draw=archgreenline,fill=archgreen] at (5.55,-2.76) {设备与网络};
+\filldraw[draw=archpinkline,fill=archpink!22,rounded corners=1mm,line width=0.6pt] (-6.86,-3.11) rectangle (-4.24,-5.56);
+\filldraw[draw=archorangeline,fill=archorange!22,rounded corners=1mm,line width=0.6pt] (-4.085,-3.11) rectangle (-1.465,-5.56);
+\filldraw[draw=archyellowline,fill=archyellow!22,rounded corners=1mm,line width=0.6pt] (-1.31,-3.11) rectangle (1.31,-5.56);
+\filldraw[draw=archvioletline,fill=archviolet!22,rounded corners=1mm,line width=0.6pt] (1.465,-3.11) rectangle (4.085,-5.56);
+\filldraw[draw=archgreenline,fill=archgreen!22,rounded corners=1mm,line width=0.6pt] (4.24,-3.11) rectangle (6.86,-5.56);
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-3.41) {任务、线程与控制块};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-3.885) {SMP 调度与亲和性};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-4.36) {公平、实时与期限};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-4.835) {生命周期、凭据与回收};
+\node[compitem,draw=archpinkline,fill=archpink!60] at (-5.55,-5.31) {Futex、IPC 与文件锁};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-3.41) {进程内存与 VMA};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-3.885) {共享内存与按需映射};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-4.36) {按需 ELF、CoW 与页表};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-4.835) {TLB 失效与页表回收};
+\node[compitem,draw=archorangeline,fill=archorange!65] at (-2.775,-5.31) {伙伴分配与 SLUB};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.41) {五层 VFS 与对象缓存};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-3.885) {页缓存与脏页归属};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.36) {按类回写、fsync 优先};
+\node[compitem,draw=archyellowline,fill=archyellow!75] at (0,-4.835) {Ext4、Overlay 与事务};
+\node[compitem,draw=archyellowline,fill=archyellow!75,font=\fontsize{6.1}{7.3}\selectfont] at (0,-5.31) {tmpfs、procfs、EasyFS};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-3.41) {双层待决与屏蔽};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-3.885) {信号递送与现场恢复};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-4.36) {跨架构 rt\_sigframe};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-4.835) {SA\_RESTART 自动重启};
+\node[compitem,draw=archvioletline,fill=archviolet!78] at (2.775,-5.31) {SIGCHLD 自动回收};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-3.41) {VirtIO Block 与 Net};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-3.885) {FLUSH、批写与轮询};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-4.36) {PLIC/EIOINTC/时钟};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-4.835) {PCI、串口与字符设备};
+\node[compitem,draw=archgreenline,fill=archgreen!72] at (5.55,-5.31) {TCP/UDP、Unix、epoll};
+\node[wide,fill=bgiteal,draw=diagteal!65,font=\footnotesize] (l1) at (0,-6.04) {\textbf{架构与同步基座}\quad 双架构 HAL  RV64 与 LA64 \quad 同步原语 锁、等待队列与 PerCpu};
+\node[wide,fill=bggray,draw=linegray,font=\footnotesize] (l0) at (0,-6.79) {\textbf{纯契约与算法基座}\quad ABI 契约\quad 地址与页表类型\quad 驱动接口\quad VFS 与页缓存契约\quad 调度算法};
+\node[hwbox] at (-5.55,-7.70) {CPU};
+\node[hwbox] at (-2.775,-7.70) {RAM};
+\node[hwbox] at (0,-7.70) {磁盘};
+\node[hwbox] at (2.775,-7.70) {中断控制器};
+\node[hwbox] at (5.55,-7.70) {串口};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,0) {用户态};
+\node[anchor=west,font=\scriptsize,text=muted,align=left] at (7.1,-1.58) {内核入口\\与系统调用};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-4.34) {核心模块};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-6.04) {基础支撑};
+\node[anchor=west,font=\scriptsize,text=muted] at (7.1,-7.70) {硬件平台};
 \end{tikzpicture}
-\caption{TwinTail OS 总体架构。用户态经系统调用进入内核，五个组件协作处理任务、内存、文件、设备与网络，底层提供硬件抽象、同步原语与可在宿主验证的契约。}
+}
+\caption{TwinTail OS 总体架构。用户态经系统调用进入内核，五个功能模块分别负责进程管理、内存管理、文件系统、信号机制、设备与网络；架构与同步基座、纯契约与算法基座支撑双架构复用和宿主验证。}
 \label{fig:layers}
 \end{figure}
 
