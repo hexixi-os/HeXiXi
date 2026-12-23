@@ -512,7 +512,7 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 - **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。团队以可接受的Normal延迟与长跑后台吞吐下降换取Critical尾延迟明显提升，是面向关键I/O优先目标的必要牺牲；具体实验数据见g31报告，不写成全类别/长期稳态均获益。
 - **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入、并发屏障压力3/3成功；旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
 - **ProcessMemory与最终g37验证**：普通功能双架构通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g36修复LA64 exec-terminate trap入口CPU状态清理，g37以one-shot CAS仲裁并发exec winner并改为阻塞准备式clock cold copyout。最终`main@86bc56fa`：LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁逆序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。g35超时只是中间态，不是最终结论。
-- **送审材料**：设计文档23页（仅AI附录A）、PPT v5 27页、过程性资料、证据索引、独立验证版本与哈希、AI声明、核对报告；最终main重跑宿主基座测试83 passed/0 failed并成功构建RV64/LA64内核。
+- **送审材料**：21页设计文档（不含AI声明页）、25页答辩PPT、过程性资料、证据索引、独立验证版本与哈希、独立AI声明PDF、核对报告；最终main重跑宿主基座测试83 passed/0 failed并成功构建RV64/LA64内核。
 
 ### 7.2 未完成 / 仍需注意
 
@@ -524,7 +524,7 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 ### 7.3 关键文档/日志索引
 
-- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`过程性资料.pdf`、`submission/代码与证据索引.md`、`submission/验证版本与内核哈希.md`、`submission/AI工具使用声明与交互记录.md`、`docs/review/送审核对报告-20261224.md`。
+- 送审入口：根目录 `TwinTailOS设计文档.pdf`、`TwinTail-OS-答辩.pptx`、`过程性资料.pdf`、`TwinTailOS-AI辅助工具使用声明.pdf`，以及 `submission/README.md`、`submission/代码与证据索引.md`、`submission/验证版本与内核哈希.md`、`docs/review/送审核对报告-20261224.md`。
 - 最终性能/持久性：`docs/evidence/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`。
 - 最终进程/锁/exec验证：`docs/evidence/PROCESS_EXEC_FINAL_FIX.md`、`PROCESS_LOCKFIX_REPORT.md`§Final resolution、`raw/process-port/g37-exec-final/`（`g35`只作中间历史）。
 - 历史阶段：`docs/evidence/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`。

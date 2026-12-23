@@ -51,12 +51,12 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 ### 项目文档
 
-- [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：22 页最终送审报告，包含系统架构、三项关键机制、实验数据、取舍与 AI 辅助工具使用声明附录。
-- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：27 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界、备用数据页。
+- [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：21 页最终送审报告，包含系统架构、三项关键机制、实验数据与取舍；AI 声明独立提交，不在正文或附录中。
+- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：25 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界、备用数据页。
 - [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：上述答辩 PPT 的只读预览。
 - [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令。
 - [代码与证据索引](./submission/代码与证据索引.md)：设计主张 → 源码入口 → 测试脚本 → 结果与原始日志。
-- [AI 工具使用声明与交互记录](./submission/AI工具使用声明与交互记录.md)：按区域赛章程第八节披露工具、模型、使用阶段、成果、核验去向与责任边界。
+- [TwinTailOS-AI辅助工具使用声明.pdf](./TwinTailOS-AI辅助工具使用声明.pdf)：独立提交的 AI 声明与交互记录（4页），按区域赛章程第八节披露工具、模型、使用阶段、成果、核验去向与责任边界。
 - [验证版本与内核哈希](./submission/验证版本与内核哈希.md)：被评内核 SHA-256、证据目录与适用范围。
 - [送审核对报告](./docs/review/送审核对报告-20261224.md)：提交项核对、文档一致性修订与复验记录。
 - [文档索引](./docs/INDEX.md)：按构建、使用与验证、系统专题和过程证据分类的全部入口。
@@ -97,10 +97,11 @@ cargo test -p hx-abi
 
 ```text
 TwinTailOS/
-├── TwinTailOS设计文档.pdf          ---- 根目录最终设计报告（22页）
+├── TwinTailOS设计文档.pdf          ---- 根目录最终设计报告（21页）
 ├── TwinTail-OS-答辩.pptx           ---- 根目录最终可编辑答辩演示
 ├── TwinTail-OS-答辩.pdf            ---- 答辩演示预览
 ├── 过程性资料.pdf                  ---- 根目录过程记录与复核入口
+├── TwinTailOS-AI辅助工具使用声明.pdf ---- 独立AI辅助工具使用声明与交互记录（4页）
 ├── README.md                       ---- 项目总览、结果、运行方式与人员
 ├── Cargo.toml / Cargo.lock         ---- Workspace与依赖锁定
 ├── Makefile                        ---- 根目录评测构建入口
@@ -147,7 +148,7 @@ TwinTailOS/
 │   │   ├── results/                ---- 各轮CSV/JSON/Markdown汇总
 │   │   └── raw/                    ---- g1…g37各阶段原始日志与内核哈希
 │   └── review/                     ---- 送审核对报告与复验日志
-├── submission/                     ---- AI声明、代码与证据索引、版本哈希索引
+├── submission/                     ---- 代码与证据索引、版本哈希索引等辅助材料
 └── .cargo/、.github/、.vscode/      ---- 工具链、CI与编辑器配置
 ```
 
