@@ -55,12 +55,6 @@ pub(crate) fn park_registered(tokens: Vec<WaitToken>, deadline_ns: Option<usize>
     park_with_tokens_mode(tokens, deadline_ns.map(|ns| ns as u64), ParkMode::Interruptible)
 }
 
-/// Park until a wait token is consumed or the task/group is terminated.
-/// Ordinary (non-fatal) signals stay pending and do not abort the wait.
-pub(crate) fn park_until_termination(token: WaitToken) -> SysResult<()> {
-    park_with_tokens_mode(alloc::vec![token], None, ParkMode::Uninterruptible)
-}
-
 pub(crate) fn park_vfork(token: WaitToken) -> SysResult<()> {
     park_with_tokens_mode(alloc::vec![token], None, ParkMode::Vfork)
 }

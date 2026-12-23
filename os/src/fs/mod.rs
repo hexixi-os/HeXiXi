@@ -141,9 +141,15 @@ pub(crate) fn create_spec(parent: &Dentry, kind: FileType, mut mode: u16, rdev: 
     let meta = metadata(parent)?;
     let (uid, gid, keep_setgid) = crate::task::current_task()
         .and_then(|task| task.process.upgrade())
-        .map_or((0, 0, true), |process| {
-            let inner = process.inner_exclusive_access();
-            (current_credentials().fsuid, current_credentials().fsgid, current_credentials().euid == 0 || current_credentials().egid == meta.gid || current_credentials().groups.contains(&meta.gid))
+        .map_or((0, 0, true), |_| {
+            let credentials = current_credentials();
+            (
+                credentials.fsuid,
+                credentials.fsgid,
+                credentials.euid == 0
+                    || credentials.egid == meta.gid
+                    || credentials.groups.contains(&meta.gid),
+            )
         });
     let gid = if meta.mode & 0o2000 != 0 {
         if kind == FileType::Directory {

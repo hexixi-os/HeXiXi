@@ -29,5 +29,5 @@
 | rustup | https://rustup.rs | Rust 工具链管理 |
 | cargo-binutils | https://github.com/rust-embedded/cargo-binutils | 提供 `rust-objcopy`（0.3.3） |
 | musl 交叉编译器 | https://musl.cc | `riscv64-linux-musl-cross` |
-| USTC crates 镜像 | https://mirrors.ustc.edu.cn/help/crates.io-index.html | 国内 sparse 源配置 |
+| TUNA crates.io Git 索引镜像 | https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git | 国内 Git 索引；Cargo 1.64 与 1.98.1 实测均可用 |
 | 本仓库 | https://github.com/hexixi-os/HeXiXi | 项目地址 |

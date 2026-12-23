@@ -35,6 +35,9 @@ impl FileBinding {
         &self.files
     }
 
+    // Exec-fd escrow is covered by the host fault-injection tests in
+    // tools/oscomp/tests/exec_files.rs; the kernel exec path does not call it yet.
+    #[allow(dead_code)]
     fn exec_draft(table: Table) -> Arc<Self> {
         Arc::new(Self {
             files: Files::new(table),
@@ -43,6 +46,7 @@ impl FileBinding {
     }
 
     // Neither the future binding nor its table has been published or cloned.
+    #[allow(dead_code)]
     fn uninstalled(&mut self) -> &mut Table {
         debug_assert!(!self.installed);
         Arc::get_mut(&mut self.files).unwrap().0.get_mut()
@@ -255,6 +259,7 @@ impl Table {
         }
     }
 
+    #[allow(dead_code)]
     fn exec_capacity(&self, shared: bool) -> ExecFdCapacity {
         let span = self.open_span();
         ExecFdCapacity {
@@ -265,6 +270,7 @@ impl Table {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(super) struct ExecFdCapacity {
     slots: usize,
     closes: usize,
@@ -272,11 +278,13 @@ pub(super) struct ExecFdCapacity {
 
 /// Capacity only: no open descriptions are copied until convergence. The
 /// optional binding shell keeps Arc allocation out of the commit path too.
+#[allow(dead_code)]
 pub(super) struct ExecFiles {
     draft: Option<Arc<FileBinding>>,
     closed: Vec<Description>,
 }
 
+#[allow(dead_code)]
 impl ExecFiles {
     pub(super) fn prepare(files: &Files, shared: bool) -> SysResult<Self> {
         let capacity = files.0.lock().exec_capacity(shared);
@@ -347,6 +355,7 @@ impl ExecFiles {
     }
 }
 
+#[allow(dead_code)]
 fn reserve_empty<T>(buffer: &mut Vec<T>, capacity: usize) -> SysResult<()> {
     debug_assert!(buffer.is_empty());
     // Geometric growth keeps retries bounded under concurrent slot growth.

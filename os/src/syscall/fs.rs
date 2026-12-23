@@ -523,12 +523,11 @@ fn check_mode_bits(
 }
 
 fn current_fs_cred() -> (u32, u32, Vec<u32>) {
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    if current_credentials().fsuid == 0 {
-        (0, current_credentials().fsgid, Vec::new())
+    let credentials = current_credentials();
+    if credentials.fsuid == 0 {
+        (0, credentials.fsgid, Vec::new())
     } else {
-        (current_credentials().fsuid, current_credentials().fsgid, current_credentials().groups.clone())
+        (credentials.fsuid, credentials.fsgid, credentials.groups.clone())
     }
 }
 
@@ -948,12 +947,11 @@ pub fn sys_faccessat(dirfd: isize, path: *const u8, mode: usize, flags: usize) -
         return Err(Errno::EINVAL);
     }
     let credentials = {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
+        let credentials = current_credentials();
         if flags.contains(AtFlags::EACCESS) {
-            (current_credentials().euid, current_credentials().egid, current_credentials().groups.clone())
+            (credentials.euid, credentials.egid, credentials.groups.clone())
         } else {
-            (current_credentials().uid, current_credentials().gid, current_credentials().groups.clone())
+            (credentials.uid, credentials.gid, credentials.groups.clone())
         }
     };
     let raw = translated_path(current_user_token(), path)?;
@@ -1727,9 +1725,8 @@ fn validate_chown(
 }
 
 fn current_cred_groups() -> (u32, u32, Vec<u32>) {
-    let p = current_process();
-    let inner = p.inner_exclusive_access();
-    (current_credentials().euid, current_credentials().egid, current_credentials().groups.clone())
+    let credentials = current_credentials();
+    (credentials.euid, credentials.egid, credentials.groups.clone())
 }
 
 pub fn sys_fchmod(fd: usize, mode: u32) -> SysResult {
@@ -1859,10 +1856,9 @@ pub fn sys_mknodat(dirfd: isize, path: *const u8, mode: u32, dev: usize) -> SysR
         return Err(Errno::EINVAL);
     }
     if matches!(ftype, 0o020000 | 0o060000) {
-        let proc = current_process();
-        let inner = proc.inner_exclusive_access();
         // Require root or CAP_MKNOD (bit 27 in word 0)
-        if current_credentials().euid != 0 && (current_credentials().caps[0][0] & (1 << 27)) == 0 {
+        let credentials = current_credentials();
+        if credentials.euid != 0 && (credentials.caps[0][0] & (1 << 27)) == 0 {
             return Err(Errno::EPERM); // EPERM
         }
     }

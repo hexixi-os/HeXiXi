@@ -134,6 +134,7 @@ impl MemorySet {
         self.page_table.token()
     }
     /// The address range must be vacant.
+    #[cfg(not(target_arch = "riscv64"))]
     pub fn insert_framed_area(
         &mut self,
         start_va: VirtAddr,

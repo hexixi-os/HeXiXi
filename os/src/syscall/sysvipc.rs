@@ -87,9 +87,8 @@ struct IpcCredentials {
 
 impl IpcCredentials {
     fn current() -> Self {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        Self { euid: current_credentials().euid, egid: current_credentials().egid, groups: current_credentials().groups.clone() }
+        let credentials = current_credentials();
+        Self { euid: credentials.euid, egid: credentials.egid, groups: credentials.groups.clone() }
     }
 }
 

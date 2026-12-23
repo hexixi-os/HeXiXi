@@ -79,14 +79,11 @@ pub struct UnixCred {
 
 fn current_cred() -> UnixCred {
     let process = current_process();
-    let (uid, gid) = {
-        let inner = process.inner_exclusive_access();
-        (current_credentials().euid, current_credentials().egid)
-    };
+    let credentials = current_credentials();
     UnixCred {
         pid: process.getpid() as i32,
-        uid,
-        gid,
+        uid: credentials.euid,
+        gid: credentials.egid,
     }
 }
 

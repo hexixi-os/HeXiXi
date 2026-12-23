@@ -33,9 +33,9 @@ impl Symlink {
     ) -> Self {
         let (fsuid, fsgid) = crate::task::current_task()
             .and_then(|t| t.process.upgrade())
-            .map_or((0, 0), |p| {
-                let inner = p.inner_exclusive_access();
-                (current_credentials().fsuid, current_credentials().fsgid)
+            .map_or((0, 0), |_| {
+                let credentials = current_credentials();
+                (credentials.fsuid, credentials.fsgid)
             });
         Self {
             target,

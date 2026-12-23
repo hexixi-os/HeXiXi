@@ -68,7 +68,7 @@ impl TaskControlBlock {
     pub(super) fn prepare_exec_retire(&self) {
         let top = self.kstack.get_top();
         self.inner_exclusive_access().task_cx =
-            TaskContext::goto_kernel(super::finish_exec_retire as usize, top);
+            TaskContext::goto_kernel(super::finish_exec_retire as *const () as usize, top);
     }
 
     pub(crate) fn promote_to_leader(&self) {

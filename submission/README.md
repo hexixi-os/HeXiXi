@@ -102,8 +102,11 @@ bash tools/oscomp/test_net_abi.sh --help
 ```
 
 本次送审判核还在干净 `main @ ee3a2a54` 工作树重跑了上述宿主测试，
-并成功构建 `kernel-rv` 与 `kernel-la`；只改文档/脚本未改内核逻辑。
-原有编译警告（主要是未使用的测试钩子/诊断项）不作功能性失败，也不声称已清零。
+并成功构建 `kernel-rv` 与 `kernel-la`；该次审核本身只改文档/脚本，未改内核逻辑。
+编译警告后续清理：RV64 `make all SMP=1` 的原有 35 条警告（未使用导入/变量与 dead code 诊断）
+已消除；LA64 的函数项转整数、第三方依赖生命周期标注与 Cargo 废弃配置提示也已修正。
+RV64 `make all SMP=1` 与 LA64 `make kernel-la`（默认及 `SMP=1`）重编均退出 0、warning 为 0。
+清理未改 syscall ABI；host 回归仍覆盖的 `ExecFiles` 规划 API 以定点标注保留。
 性能矩阵脚本、QEMU 参数与被评内核哈希以 g31/g33/g34/g37 报告及原始 run log 为准；
 不要使用脚本中可能保留的历史默认 `KERNEL` 路径对应当前结论。
 

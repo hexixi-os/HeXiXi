@@ -171,9 +171,8 @@ fn tunable_read(kind: Tunable) -> Vec<u8> {
 }
 
 fn current_privileged() -> bool {
-    let process = crate::task::current_process();
-    let inner = process.inner_exclusive_access();
-    current_credentials().euid == 0 || current_credentials().caps[0][0] & (1 << 23) != 0
+    let credentials = current_credentials();
+    credentials.euid == 0 || credentials.caps[0][0] & (1 << 23) != 0
 }
 
 fn tunable_write(kind: Tunable, buf: &[u8]) -> SysResult<usize> {

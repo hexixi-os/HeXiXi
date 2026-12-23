@@ -10,7 +10,7 @@
 //! submitters whenever it removes a job.
 
 use super::Ext4Storage;
-use super::super::page_cache::{self, CacheTxnOps, InodePageCache};
+use super::super::page_cache::{CacheTxnOps, InodePageCache};
 use crate::fs::qos::IoClass;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -99,6 +99,7 @@ impl JobResult {
         self.state.lock().result.clone()
     }
 
+    #[allow(dead_code)] // Read by the host ext4 queue probe.
     pub(crate) fn completion_count(&self) -> u32 {
         self.state.lock().completions
     }
@@ -283,6 +284,8 @@ impl Ext4Storage {
     }
 }
 
+// Getter API for queue diagnostics.
+#[allow(dead_code)]
 impl Ext4Job {
     pub(crate) fn order(&self) -> u64 {
         self.order
@@ -354,6 +357,7 @@ impl TxnQueue {
         }
     }
 
+    #[allow(dead_code)] // Part of the queue diagnostic API.
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity
     }
@@ -1195,14 +1199,17 @@ static SUBMITTED: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static COMPLETION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
+#[allow(dead_code)]
 pub(crate) fn submitted_count() -> u64 {
     SUBMITTED.load(Ordering::Relaxed)
 }
 
+#[allow(dead_code)]
 pub(crate) fn completed_count() -> u64 {
     COMPLETED.load(Ordering::Relaxed)
 }
 
+#[allow(dead_code)]
 pub(crate) fn duplicate_completion_count() -> usize {
     COMPLETION_ERRORS.load(Ordering::Relaxed)
 }

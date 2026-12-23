@@ -32,21 +32,24 @@ cargo +stable install cargo-binutils --version 0.3.3 --locked
 
 ### 国内 Cargo 镜像源（可选）
 
-`~/.cargo/config.toml`（锁定的 Cargo 1.64 需显式开启 `sparse-registry`）：
+仓库同时使用锁定的 Cargo 1.64 nightly（`make all`）与 Cargo 1.98.1（`make kernel-la`）。
+Cargo 1.64 用 sparse 源时需要 `[unstable] sparse-registry = true`，但 Cargo 1.98.1 会把该键报为
+`unused config key`；只删该键又会让 1.64 无法使用 sparse 源。为同时兼容两者，可使用两个版本都支持的
+Git 索引镜像（下面为 2026-12-24 在 RV64 与 LA64 构建中实测的配置）：
 
 ```toml
 [source.crates-io]
-replace-with = 'ustc-sparse'
+replace-with = 'tuna-git'
 
-[source.ustc-sparse]
-registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+[source.tuna-git]
+registry = "https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git"
 
 [net]
 git-fetch-with-cli = true
-
-[unstable]
-sparse-registry = true
 ```
+
+> 若只使用 Cargo 1.64，可继续用 USTC sparse 源并保留 `[unstable] sparse-registry = true`；
+> 若只使用 Cargo 1.98.1+，用 USTC sparse 源时应删除这个废弃键。
 
 仓库提交了根 Workspace、`user/`、`easy-fs-fuse/` 的 `Cargo.lock`。修改依赖时请同步更新对应的 lockfile。
 
@@ -157,7 +160,7 @@ bash tools/oscomp/test_persistent_fs.sh all /tmp/hexixi-persistent-fs
 
 | 现象 | 原因与处理 |
 |---|---|
-| `Updating crates.io index` 卡住 / 报 `-Z sparse-registry` | 按上文配置 USTC sparse 源并加上 `[unstable] sparse-registry = true` |
+| `Updating crates.io index` 卡住 / 报 `-Z sparse-registry` | 按上文配置 TUNA Git 索引镜像，兼容 Cargo 1.64 与 1.98.1；不要同时保留 `[unstable] sparse-registry = true`（1.98.1 会报废弃键） |
 | `make env` 安装 `cargo-binutils` 失败 | 先用 `cargo +stable install cargo-binutils --version 0.3.3 --locked` |
 | 依赖提示需要新版 rustc | 使用已提交的 `Cargo.lock`；若重建，需 `cargo update -p regex --precise 1.7.3` |
 | `make -C os run` 直接退出 | `fs.img` 含 `oscomp_runner` 被优先启动，见第 3 节 |

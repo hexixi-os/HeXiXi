@@ -29,7 +29,6 @@ pub fn sys_exit(exit_code: i32) -> ! {
 }
 
 fn group_privileged() -> bool {
-    let process = current_process();
     let c = current_credentials();
     c.euid == 0 || c.caps[0][0] & (1 << 23) != 0
 }
@@ -1112,7 +1111,6 @@ fn set_sched(
     attr: crate::task::SchedAttr,
     keep_policy: bool,
 ) -> SysResult {
-    let caller = current_process();
     let (euid, privileged) = {
         let creds = current_credentials();
         (creds.euid, creds.caps[0][0] & (1 << 23) != 0)
@@ -1681,27 +1679,6 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SysResult {
     }
     let result = process.memory_exclusive_access().space.madvise(range, advice);
     result.map(|_| 0)
-}
-
-fn read_cap_header(token: usize, hdrp: *mut u32, probe_null_datap: bool) -> SysResult<Option<(usize, i32)>> {
-    const CAP_V1: u32 = 0x1998_0330;
-    const CAP_V2: u32 = 0x2007_1026;
-    const CAP_V3: u32 = 0x2008_0522;
-    if hdrp.is_null() {
-        return Err(Errno::EFAULT);
-    }
-    let version = try_read_user(token, hdrp as *const u32).ok_or(Errno::EFAULT)?;
-    let pid_ptr = (hdrp as usize).checked_add(4).ok_or(Errno::EFAULT)?;
-    let pid = try_read_user(token, pid_ptr as *const i32).ok_or(Errno::EFAULT)?;
-    let words = match version {
-        CAP_V1 => 1usize,
-        CAP_V2 | CAP_V3 => 2usize,
-        _ => {
-            try_write_user(token, hdrp, CAP_V3).ok_or(Errno::EFAULT)?;
-            return if probe_null_datap { Ok(None) } else { Err(Errno::EINVAL) };
-        }
-    };
-    Ok(Some((words, pid)))
 }
 
 pub fn sys_capget(hdrp: *mut u32, datap: *mut u32) -> SysResult {
