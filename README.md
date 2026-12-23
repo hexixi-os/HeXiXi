@@ -28,7 +28,7 @@
 
 最终 g31 内核还通过了 host `ext4_probe`、VFS ABI、`fs_latency`、`page_cache_reclaim`，以及新增的 inline 全页与 256 B 部分扇区持久化、回退形状和同 inode 并发压力。历史官方原盘记录为 24/24 组完成、12 组满分、0 panic（2026-12-03），不代表每个后续提交都重新跑过全盘。
 
-`main` 的最新代码提交为 `9c6d7b3b`，合并提交为 `b30c1d95`。该轮修复调度权限检查的逆序获取、capability bounding set 路径遗留的进程锁持有，以及 LA64 共享 trap slot 建立与 PPN 查询时的递归地址空间锁。RV64 调度策略专项及双架构 `SMP=1 LOCKDEP=1` 构建通过；LA64 锁依赖构建的进程 fork 专项运行到 `exec-shared-files-abi-ok` 未再报告锁逆序或递归，但仍在既有非锁超时处终止，不等同于该专项全量通过。证据见 [进程锁修复报告](eval/qos/PROCESS_LOCKFIX_REPORT.md) 与 `eval/qos/raw/process-port/g32-lockfix/`。
+`main` 的送审基线为 `ee3a2a54`（2026-12-23 23:53 +08:00），最后代码提交为 `a1652c68`：它在凭据、调度权限和 LA64 共享 trap slot 的定向修复之后，把 trap slot 分配/映射/PPN 查询限制在一个短作用域内，随后才取得任务内锁。RV64 调度策略专项及双架构 `SMP=1 LOCKDEP=1` 构建通过；g35 在最终收窄后复跑 LA64 LOCKDEP 进程 fork 专项，未再报告锁逆序或递归，但最后标记为 `exec-prepare-rollback-abi-ok` 后仍停在既有的非锁超时，**该专项尚未完整通过**。普通功能批次通过、Network ABI 的 SMP=2 LOCKDEP 认证均不能替代此专项。证据见 [进程锁修复报告](eval/qos/PROCESS_LOCKFIX_REPORT.md)、`eval/qos/raw/process-port/g32-lockfix/` 与 `g35-traplock-narrow/`。
 
 ## 快速开始
 
@@ -75,8 +75,10 @@ bash tools/oscomp/test_vfs_abi.sh
 |---|---|
 | [文档索引](docs/INDEX.md) | 按“先读 / 使用与验证 / 系统专题 / 过程证据”分类的全部入口 |
 | [参赛材料说明](submission/README.md) | 面向评委的阅读顺序与最终结果摘要 |
-| [设计文档 PDF](submission/设计文档.pdf) | 19 页主报告：概述与核心亮点、彩色系统架构图、源码节选、关键机制与性能验证 |
-| [设计文档 Word](submission/设计文档.docx) | 可编辑 Word 版：原生段落、标题、表格、代码清单与高清插图 |
+| [设计文档 PDF](submission/设计文档.pdf) | 24 页送审主报告：A4/A1 消融口径、最终 g31 真 SMP 收益与代价、g35 锁边界及 AI 使用声明 |
+| [设计文档 Word](submission/设计文档.docx) | 可编辑 Word 源文件：正文、表格、图与附录；送审 PDF 由该 Word 版导出 |
+| [AI 工具使用声明与交互记录](submission/AI工具使用声明与交互记录.md) | 按区域赛章程第八节披露 DeepSeek Harness / deepseek-flash 的用途、产出、验证去向与责任边界 |
+| [送审核对报告](reports/送审核对报告-20261224.md) | 章程提交项、main 代码—文档—PPT 对照、已修正问题及诚实边界 |
 | [项目总总结](eval/qos/PROJECT_SUMMARY.md) | 从 rCore 适配到最终快照的完整时间线与当前结论 |
 | [系统设计手册](docs/DESIGN_MANUAL.md) | 模块级较早完整手册；保留历史数据，最新快照结论以主报告为准 |
 | [构建与运行](docs/BUILD.md) · [开发与测试](docs/DEVELOPMENT.md) · [测试状态](docs/TEST_STATUS.md) | 环境、调试、回归入口、实测状态与限制 |
@@ -86,7 +88,7 @@ bash tools/oscomp/test_vfs_abi.sh
 
 ## 分支与许可证
 
-- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植、g31 真实 SMP 加固和最后的进程锁边界修复；最新代码基线为本轮核对的 `b30c1d95`，最新代码提交为 `9c6d7b3b`。
+- `main`：当前主线，已包含 QoS、Ext4 事务重构、进程移植、g31 真实 SMP 加固和最后的进程锁边界修复；本地 `main` 已快进到 `hexixi/main` 的 `ee3a2a54`，最后代码提交为 `a1652c68`。旧的 `origin/main` 是上游 rCore 镜像，不是本作品状态。
 - `feat/fs-io-class`：保留的开发分支，已合入上述代码。
 - `origin/main` 是上游 rCore 教学基线，不应当作本作品当前功能状态。
 - 上游及第三方代码保留其来源与许可证；本地 VirtIO 修改见 `third_party/virtio-drivers/`。根目录 [LICENSE](LICENSE) 随上游保留。

@@ -1,15 +1,17 @@
 # HeXiXi OS 文档索引
 
-> 核对日期：2026-12-23。当前代码基线：`main`，提交 `b30c1d95`，已包含最新代码提交 `9c6d7b3b` 的进程锁边界修复；`feat/fs-io-class` 已合并到 main。
+> 核对日期：2026-12-24。送审代码基线：`main @ ee3a2a54`，最后代码提交 `a1652c68`（收窄LA64共享trap slot锁作用域）；`feat/fs-io-class` 已合并到 main。
 > 本文只负责导航；结论、数字及其适用版本仍以各专题报告和原始证据为准。
 
 ## 先读哪几份
 
 1. [参赛文档与阅读顺序](../submission/README.md)：面向评委的提交说明。
-2. [设计文档（PDF）](../submission/设计文档.pdf)／[LaTeX 源文件](../submission/设计文档.tex)：系统主线、关键机制、验证与边界。
+2. [设计文档（PDF）](../submission/设计文档.pdf)／[可编辑Word源稿](../submission/设计文档.docx)：24页送审版，系统主线、关键机制、验证与边界、AI声明与版本哈希附录。
 3. [过程性资料](../submission/过程性资料.md)：阶段演进、关键提交、失败与回退、复现入口。
 4. [代码与证据索引](../submission/代码与证据索引.md)：设计主张对应的源码、测试与原始证据。
-5. [项目总总结](../eval/qos/PROJECT_SUMMARY.md)：从 rCore 教学内核到当前工程与研究的完整时间线。
+5. [AI 工具使用声明与交互记录](../submission/AI工具使用声明与交互记录.md)：按区域赛章程披露工具/模型、用途、成果与摘要记录。
+6. [送审核对报告](../reports/送审核对报告-20261224.md)：代码—文档—PPT对照、修订记录、构建验证与未竟边界。
+7. [项目总总结](../eval/qos/PROJECT_SUMMARY.md)：从 rCore 教学内核到当前工程与研究的完整时间线；最终状态取 §5.7起与§7新稿。
 
 ## 使用与验证
 
@@ -32,9 +34,11 @@
 | [QoS 相关工作](../eval/qos/related_work.md) | 对照工作与借鉴边界 |
 | [Ext4 事务重构设计](../eval/qos/EXT4_TRANSACTION_REFACTOR_DESIGN.md) | J0–J4 的设计背景与目标 |
 | [Ext4 J0–J2 报告](../eval/qos/J0_J1_J2_REPORT.md) | 单 owner worker、锁外块 I/O、barrier 与有序 FLUSH |
-| [Ext4 J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | 异步 dirty throttle、批写、连续分配、强故障注入与性能矩阵 |
+| [Ext4 J3–J4 报告](../eval/qos/J3_J4_REPORT.md) | 异步 dirty throttle、批写、连续分配、强故障注入与性能矩阵（较早专用内核） |
+| [G31 最终真 SMP 报告](../eval/qos/G31_QOS_SMP_REPORT.md) | g29/g30误标纠正、RV64五轮矩阵/30s长跑、LA64 pilot、20/20强注入与并发压力 |
+| [Network SMP2 认证](../eval/qos/NET_SMP_CERTIFICATION.md) | 双架构普通10/10、LOCKDEP各3/3；LA64仅loopback无host echo的边界 |
 | [ProcessLifecycle 移植报告](../eval/qos/PROCESS_PORT_REPORT.md) | Stage 3–18 到 `ProcessMemory` 的移植与验证 |
-| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | G32 对凭据、调度权限与 LA64 共享 trap slot 的锁逆序和递归修复，以及定向验证边界 |
+| [进程锁边界修复报告](../eval/qos/PROCESS_LOCKFIX_REPORT.md) | g32凭据/调度/slot修复；g35最终锁作用域收窄后无锁序报告，但止于非锁exec超时，**未完整通过** |
 | [进程移植计划](PROCESS_LIFECYCLE_PORT_PLAN.md) | 移植范围与验收项 |
 | [进程 probe 移植计划](../eval/qos/PROCESS_PROBE_PORT_PLAN.md) | `process_probe` 的边界与验证 |
 | [进程模块改造验收](PROCESS_ACCEPTANCE.md) | 旧分支的阶段验收资料，用于追溯设计来源 |
@@ -75,5 +79,6 @@
 
 - “已证”必须能追到被评提交、测试脚本和原始证据；“只得到方向性支持”不写成“已证”。
 - J0–J4 的 **J3/J4 性能矩阵**绑定较早专用内核；它不能冒充当前代码快照的成绩。
-- QoS 完整机制是负结果；FIFO SleepMutex 修复是工程正结果。两者不能合并成“跨层机制已降低尾延迟”。
+- 早期QoS完整组合为负、FIFO独立前后对照为正；最终g31真SMP上A1组合整体Critical尾延迟降低，但Normal与长跑吞吐有代价，不能单因归因FIFO，也不能外推全类别。
+- 最终g31已重做20/20软件易失缓存强注入，不再写“最终未重跑”；但g35 LA64 LOCKDEP进程fork仍未完整通过，普通功能通过不能替代它。
 - 原始日志和报告是事实来源；本索引、摘要或后续幻灯片若与证据冲突，先修文档，不修改历史数据。

@@ -1,8 +1,8 @@
 # 从 rCore-Tutorial-v3 到当前 HeXiXi OS：全部工作总结
 
-日期：2026-12-22（含当日最终集成快照的全矩阵复跑）
-仓库：`feat/fs-io-class` / `/home/rc/wt/wt-fs-io-class`  
-当前代码快照：`17731704 test(vfs/net/ext4): record representative cross-subsystem regressions`
+日期：2026-12-24 送审更新（初稿为 2026-12-22；§5.7 起保留 g31 真 SMP 与后续纠错）
+仓库：`feat/fs-io-class` / `/home/rc/wt/wt-fs-io-class`
+当前送审基线：`main @ ee3a2a54`，最后代码提交 `a1652c68`（2026-12-23 23:53 +08:00）
 最终矩阵归档提交：`222659cb docs(qos): record full RV64 final/baseline and LA64 QoS matrices`
 
 > 本文按时间线汇总从最初 rCore 教学内核适配、HeXiXi OS 工程化、跨层延迟分级研究，
@@ -14,6 +14,12 @@
 > - [`J3_J4_REPORT.md`](J3_J4_REPORT.md)
 > - [`PROCESS_PORT_REPORT.md`](PROCESS_PORT_REPORT.md)
 > - [`ARCH_REFACTOR_NOTES.md`](ARCH_REFACTOR_NOTES.md)
+
+> **阅读口径（2026-12-24 送审）。** 本文按时间累积，§3–§4 与 §6.3–6.4 保留各阶段当时的 HEAD、
+> 负结果与待办；这些是研发历史，不是最终状态。最终送审结论只取 §5.7–5.10、g31 报告与 g35 报告：
+> RV64 true-SMP 5 轮正式矩阵、LA64 3 轮 pilot、最终 g31 20/20 强故障注入与 3/3 压力已补齐并纠正旧误标；
+> 最终 g35 LA64 LOCKDEP 进程 fork 专项仍未完整通过（无锁序报告，但止于既有非锁 exec 超时）。
+> 主设计报告、提交说明与核对报告为送审入口，本文件用于追溯完整研发历程。
 
 ---
 
@@ -457,9 +463,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 `779647c6` retire trampoline；`e4f788e2` 移除 legacy credential mirror；
 `8bcf96e2`/`5b883c75` 最终日志；`17731704` 当前 HEAD 代表性回归。
 
-### 6.3 当前 HEAD 进程/内存验证
+### 6.3 阶段快照17731704的进程/内存验证（历史；随后由g31系列补强）
 
-当前 HEAD `17731704`，工作树干净；最终内核与哈希：
+当时阶段 HEAD `17731704`（后续已由 g31 真 SMP/20-20 证据超越）；该阶段内核与哈希：
 
 | 内核 | 路径 | sha256 |
 |---|---|---|
@@ -477,9 +483,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 最近日志：`eval/qos/raw/process-port/g24-final/`、`g25-credentials-single/`、`g26-final-green/`。
 
-### 6.4 当前 HEAD 代表性跨子系统回归
+### 6.4 阶段快照的代表性跨子系统回归（g33/g34已在后续补齐LA64）
 
-为确认后期凭据/进程改动未破坏其他子系统，当前 HEAD 重跑：
+为确认后期凭据/进程改动未破坏其他子系统，当时快照重跑如下；后续 g33 网络 SMP2、g34 LA64 fs_latency/reclaim 的最终结果见 §5.10/6.4后段与各专项报告：
 
 - **VFS ABI**：RV64 PASS、LA64 PASS
 - **Network ABI**：RV64 SMP2 10/10 PASS（含 10/10 VirtIO 宿主 TCP echo）、
@@ -493,86 +499,40 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 - **LA64 page_cache_reclaim**：PASS（SMP=4；`page-cache-reclaim-ok`）
 - LA64 日志：`eval/qos/raw/process-port/g34-fs-la64/`
 
-日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/`。  
-边界：**完整 QoS 消融矩阵已在最终代码快照重跑**（RV64 正式 5 轮/组与 LA64 3 轮 pilot，见 §5.7）；
-较早 J3/J4 的 30/30、15/15 强故障注入与专用内核矩阵仍绑定 `d55ae0ca…` RV64 / `31ad97c7…` LA64，
-不是当前 HEAD 的重新认证。当前 HEAD 的进程/内存专项与上表代表性回归继续有效。
+日志：`eval/qos/raw/process-port/g27-vfs-net-ext4-rep/` 为较早阶段；后续 g33/g34 与 g35 见专项报告。
+边界：较早 J3/J4 的 30/30、15/15 绑定专用内核；**最终 g31 已另做 20/20 强故障注入与 3/3 压力并通过**，不再称“最终未重跑”。最终 g35 的 LA64 LOCKDEP 进程 fork 仍未完整通过，见 PROCESS_LOCKFIX_REPORT.md。
 
 ---
 
-## 7. 最终状态、贡献与未完成项
+## 7. 最终送审状态（2026-12-24；取代本节旧稿的待办口径）
 
 ### 7.1 已交付/已证
 
-- **工程平台**：rCore→HeXiXi 的官方原盘 24/24 通过记录、五层架构、去 BKL/PostStack/
-  锁序、页缓存/按需 ELF/CoW/调度/网络/FS 等基础设施。
-- **QoS 研究**：
-  - FIFO SleepMutex 公平性修复（同协议 A1 p50 −81.8%、p99 −93.3%）是明确工程正结果；
-  - LWW owner、三档配额、消融/观测/等待分解方法已验证可用；
-  - 在 **J0–J4 之前**的 QoS 内核上，完整跨层机制 A1 相对 A0/A4 为**负结果**；H1 归因通过，H2/H4 失败回退，A5 未做。
-  - 不能把 FIFO 前后绝对改善混淆为机制收益；最终集成快照上的新矩阵另见 §5.7。
-- **Ext4 事务 worker J0–J4**：单 owner 有界队列、锁外 I/O、fsync barrier/异步 FLUSH、
-  异步 dirty throttle、批量写/连续分配；较早最终内核上 30/30、15/15 故障注入通过，
-  较早专用内核上正式矩阵和 LA64 验证完成；最终集成快照又完成了 RV64/LA64 全矩阵复跑（§5.7），
-  尾延迟方向为正但 dirty 配额吞吐权衡仍明确。
-- **ProcessLifecycle Stage 3–18 到 ProcessMemory**：双架构完整 process_fork ABI、probe、
-  fork_cow、mmap_vma 全通过；凭据单一来源、LA64 trap slot、vfork、exec 收敛、auto-reap
-  等已落地并提交。
-- **当前 HEAD 代表性 VFS/网络/Ext4/QoS 回归**全通过；并在同一代码快照上完成 RV64 全矩阵
-  （5 轮/组）与 LA64 pilot（3 轮/组，见 §5.7–§5.9）。
+- **工程与兼容性底座**：rCore 教学基线经适配、五层 Workspace、去 BKL/锁序、按需内存/页缓存、VFS/Ext4/Overlay、网络与双架构 HAL，形成可构建内核；历史官方盘24/24组完成、12组满分、0panic仅RV64单核 f5bf893e，不是最终g31重跑。
+- **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。收益是A1组合整体，不单独归因FIFO。代价：A1 Normal p50 9.988ms高于9.210/8.764（+8.4%/+14.0%）；30s长跑后台6.57 vs A0 12.20且p99有离群。LA64 true-SMP三轮pilot p50/p99 5.055/9.891ms，n<700仅pilot。
+- **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入、并发屏障压力3/3成功；旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
+- **ProcessMemory**：普通功能批次双架构进程/内存/VFS等通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g35最终a1652c68收窄trap-slot锁作用域，无锁逆序/递归报告但止于既有非锁exec超时，**该LOCKDEP专项未完整通过**。
+- **送审材料**：设计文档24页、PPT v5 27页、过程性资料、证据索引、AI声明、本核对报告；干净main重跑宿主基座83 passed/0 failed并成功构建RV64/LA64 SMP内核。
 
 ### 7.2 未完成 / 仍需注意
 
-1. **最终 HEAD 的性能/消融矩阵已完成复跑，但强故障注入/耐久性认证尚未在最终 HEAD 重跑**；
-   J3/J4 的 30/30、15/15 数字仍绑定专用内核哈希。g28 的 A1 后台吞吐代价为 −66.7%，
-   g29 收敛到约 −10.3%；g30 在同等吞吐代价下把 RV64 A1 Critical p50/p99 降到
-   5.051/7.728 ms，但 Normal p50 升至 12.866 ms。因此仍应按“Critical 优先的
-   有条件收益 + 显式代价”报告，不能写成免费加速或所有类别综合净收益。
-2. **Probe 简化计数/注入**：`live_stacks()` 稳定返回 1、context count 用 PID 表长度近似、
-   PAIR/INSTALL 注入点在 sys_pipe 早期；测试通过但不等同旧分支完整诊断精度。
-3. **LA64 shared trap slot exec 旧共享 slot 回收策略**：普通释放有可回收池，但 exec 后旧
-   shared slot 的精细化回收/长跑资源验证仍有限。
-4. **exec 阻塞 sibling 采用 retire trampoline 正常退出路径**，不是旧参考完整
-   `exec_owner/accepts_new_tasks/siblings_quiescent` 状态机命名；并发边界仍需长期压力。
-5. **LA64 Network ABI 已补 SMP2 重复压力与 LOCKDEP 认证**（各10/10、3/3）；
-   但宿主 LoongArch QEMU 缺 user-net 后端，未做 LA64 VirtIO 宿主 TCP echo，
-   LA64 真机/真实掉电与完整官方盘组仍未做。
-6. **QoS 持久性**：QoS 阶段曾发现 fsync/FLUSH 持久性缺陷，后续 J0–J4 修复并做易失写缓存
-   强测试；最终 HEAD 未重跑全部强故障注入，发布前应补最终确认。
+1. **g35 LA64 LOCKDEP进程fork专项未完整通过**：无锁序/递归报告不等于修复全部exec；剩余非锁超时待定位。普通功能通过、Network LOCKDEP认证不能替代该专项。
+2. **性能代价**：Normal相对A0/A4退化约8.4%/14.0%；30s长跑后台6.57 vs A0 12.20MiB/s，p99有长跑离群；收益仅Critical优先、短窗/组合整体，不能称全类别净收益或长期稳态保证。
+3. **外部有效性**：仅QEMU RV64/LA64；未上真机、未做受控物理掉电/弱存储；LA64仅三轮pilot，无同时间旧基线A/B、n<700，不报p999、不等同RV64正式矩阵。
+4. **其它边界**：Probe计数/注入较旧分支简化；exec长期压力与回收仍需观测；persistent/data的结论限软件易失缓存模型；最终main未重跑历史24组整盘，也未在a165后重跑全部最大配置矩阵（其代码变化只锁作用域并有g35定向复核）。
+5. **编译警告**：现存未使用诊断/测试钩子/dead code等警告；本次构建成功，不宣称清零。
+6. **发布动作**：仓库本地main含送审更新；向GitHub/GitLab的最终推送、可见性、表格ID等由团队账号确认，本地包不替代平台提交。
 
 ### 7.3 关键文档/日志索引
 
-- 早期：`docs/HeXiXi-工作总结-20261209.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`、
-  `docs/TEST_STATUS.md`、`docs/DESIGN_MANUAL.md`、`docs/PROCESS_*.md`。
-- QoS：`eval/qos/evaluation_report.md`、`evidence_ledger.md`、`WP0_baseline.md`、
-  `WP2_fifo_mutex.md`、`WP2B_powerloss_sim.md`、`H4_same_inode.md`、`WP3_la64_pressure.md`、
-  `ARCH_REFACTOR_NOTES.md`、`mechanism_model_v2.md`、`related_work.md`。
-- Ext4：`eval/qos/J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`，`raw/j2|j3|j3-strong`，
-  `results/j2base|j2final|j3base|j3final`。
-- Process：`eval/qos/PROCESS_PORT_REPORT.md`、`PROCESS_PROBE_PORT_PLAN.md`，
-  `raw/process-port/g1..g27/`。
-- 当前综合报告：本文件 `eval/qos/PROJECT_SUMMARY.md`（提交 `66424f59` 起）。
+- 送审入口：`submission/README.md`、`submission/设计文档.pdf`/`.docx`、`submission/过程性资料.md`、`submission/代码与证据索引.md`、`submission/AI工具使用声明与交互记录.md`、`reports/送审核对报告-20261224.md`。
+- 最终结果：`eval/qos/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`、`PROCESS_LOCKFIX_REPORT.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`、`g35-traplock-narrow/`。
+- 历史阶段（按各自版本/边界读）：`eval/qos/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`PROCESS_PORT_REPORT.md`（§g31–g34更新）、`docs/OFFICIAL_IMAGE_TEST_1203.md`。
 
 ---
 
 ## 8. 结论
 
-整个项目已形成一条清晰演进链：
+**rCore教学内核适配 → 官方盘历史24组底座 → 五层架构/多核/按需资源 → QoS负结果、FIFO独立正结果 → Ext4事务重构 → ProcessMemory移植与硬化 → g31 true-SMP最终矩阵、20/20强注入与代表性回归 → g35最终锁作用域收窄定向复核。**
 
-**rCore 教学内核适配 → HeXiXi 官方原盘 24/24 工程底座 → 五层架构/多核/按需资源 →
-线程级 QoS 机制研究与诚实负结果 → FIFO 锁公平性工程正结果 → Ext4 事务 worker J0–J4
-的持久化/QoS 重构 → ProcessLifecycle Stage 3–18 到 `ProcessMemory` 的完整移植与硬化 → 当前
-HEAD 双架构进程专项全绿及 VFS/网络/Ext4/QoS 代表性回归通过。**
-
-当前最应该继续的是在最终 HEAD 重跑强故障注入/耐久性测试，并完成上述 probe/LA slot/exec
-状态机边界的长期硬化。在研究表述上，应区分阶段：**早期 QoS 内核上完整链路为负、FIFO 修复为正；
-J3/J4 专用内核上耐久性/尾延迟改善与吞吐权衡并存；g28 集成快照的 RV64/LA64 矩阵复现尾延迟方向但
-吞吐代价 −66.7%；g29 通过扩大 Background dirty 预算、缩短驱逐作业和省略原位覆盖的 inode 重写，
-把 RV64 p50 降到 8.511 ms、后台吞吐回升到 12.12 MiB/s（相对 A0/A4 仅 −10.3%）；g30 又用受限的
-Critical metadata-stable inline 数据写路径把 RV64 p50/p99 进一步降到 5.051/7.728 ms，吞吐维持
-12.14 MiB/s，相对 g29 p50 降 40.6%、p99 降 48.0%，代价是 Normal p50 由 10.471 升到 12.866 ms。
-因此当前结论是“Critical 优先的有条件大幅收益 + 显式 Normal 代价”，不是所有类别的全面净收益；
-剩余设备 FLUSH/块层排序与 Normal 公平性仍需优化。**
-
-
-**g31 后续更正与结论增量：** 上述 g29/g30 数字因构建脚本误传 SMP=2 而实为单活核结果，不能作为 SMP=2 证据；g31 以 SMP=1 构建、QEMU -smp 2 重跑后，真实 SMP A1 的 Critical p50/p99 为 **4.755/7.432 ms**、Normal p50 **9.988 ms**、后台吞吐 **12.50 MiB/s**；相较 true-SMP A0/A4，Critical p50 低约 40.8%/40.4%、p99 低约 61.1%/60.7%，吞吐低约 10.1%，但 Normal p50 仍高约 8.4%/14.0%。启动挂起根因是错误构建标志导致 boot-hart1 单活核 idle，正确启用 smp feature 后修复；当前 g31 内核 20/20 强易失缓存故障注入通过，但 30 s 长跑 A1 后台稳态吞吐仅约 6.57 MiB/s，仍需继续处理。
+送审最准确的总结是：**Critical优先的组合收益显著，但Normal和长跑仍有实测代价；双架构普通功能与Network认证通过，但g35 LA64 LOCKDEP进程fork专项未完整通过；软件易失缓存强注入通过，但非真机或物理掉电认证。** 早期负结果、g29/g30误标、被删边界和A4/A2别名等均保留纠错记录；后续应优先修复剩余exec非锁超时、降低Normal/长跑代价、扩大LA64样本并扩展到真机/弱存储。
