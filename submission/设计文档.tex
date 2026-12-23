@@ -473,9 +473,9 @@ pub(crate) fn poll_from_irq() {
 
 \subsection{跨层 I/O 延迟分级与 FIFO 锁公平性}
 
-本文研究的问题是，当 Critical 任务执行小记录 \code{write}+\code{fsync}，同时 Background 执行持续大块脏页写回时，能否利用调度属性在 CPU、块层与页缓存/回写层进行类感知，从而改善 Critical 的尾延迟，同时保持后台进展和总吞吐。
+当 Critical 任务执行小记录 \code{write}+\code{fsync}，同时 Background 执行持续大块脏页写回时，内核需要利用调度属性在 CPU、块层与页缓存/回写层进行类感知，以降低 Critical 的尾延迟，同时保持后台进展和总吞吐。
 
-围绕这一问题，实现首先将调度属性映射为线程级 \code{IoClass}，批处理调度策略与空闲调度策略归为 Background；实时/截止期策略或负延迟偏好值归为 Critical；其他为 Normal。随后把该分类带到块请求、每页脏页 owner、回写与 \code{fsync} 预约中。关键不是给前台更高优先级这一口号，而是三个可检查的问题，分类是否真正跨层传递？各层是否有独立的消融开关定位贡献？观察到的改善是否只是在比较不同资源预算？这一问题与通用 I/O 调度（如 mClock\cite{mclock2010}）关注的服务质量目标相近；本文的区别在于把类别信息贯穿任务调度、块层、脏页配额/回写与 Ext4 事务，并以逐层消融检查代价。
+实现首先将调度属性映射为线程级 \code{IoClass}，批处理调度策略与空闲调度策略归为 Background；实时/截止期策略或负延迟偏好值归为 Critical；其他为 Normal。随后把该分类传递到块请求、每页脏页 owner、回写与 \code{fsync} 预约中。设计并非简单提高前台优先级，而要验证三个条件，分类是否真正跨层传递，各层是否有独立的消融开关定位贡献，观察到的改善是否只是在比较不同资源预算。与通用 I/O 调度（如 mClock\cite{mclock2010}）的服务质量目标相近，TwinTail OS 将类别信息贯穿任务调度、块层、脏页配额/回写与 Ext4 事务，并以逐层消融检查代价。
 
 \par\vspace{0.5em}
 \noindent\begin{minipage}{\linewidth}
