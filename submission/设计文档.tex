@@ -159,7 +159,7 @@
 \setlength{\parskip}{0pt}
 TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏内核。它从 rCore-Tutorial-v3 教学内核出发，围绕低尾延迟 I/O、持久化文件系统和完整进程生命周期展开，代码按五层 Cargo Workspace 将纯契约与算法、架构与同步、内核子系统、系统调用接口和装配入口解耦。
 
-\textbf{总体架构与基础支撑。}Linux 系统调用层统一分发进程、内存、文件、信号、设备与网络请求，系统主要模块与基座的组成和职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
+\textbf{总体架构与基础支撑。}系统调用与 ABI 层统一分发进程、内存、文件、信号、设备与网络请求，主要模块与基座的职责见表 1。架构与同步基座提供 RV64 与 LA64 的 HAL、同步原语、PerCpu 与信号帧；纯契约与算法基座以 ABI、页表类型、驱动、VFS 和调度接口支撑模块复用与宿主验证。
 
 \textbf{低尾延迟 I/O 与 FIFO 锁公平性。}针对 Critical \code{fsync} 受后台写回干扰的问题，系统将线程调度属性映射为 \code{IoClass}，与最近写者脏页归属、按类配额和回写、FIFO ticket 交接及逐层消融结合；后续扩大 Background 脏页预算、缩短驱逐作业，并为 Critical 的元数据不变原位覆盖增加有上限的 inline 数据写路径。在 RV64 真实 SMP 的 5 轮交错消融中，A1 的 Critical \code{fsync} p50/p99 为 4.755/7.432 ms，较 A0 的 8.034/19.094 ms 分别低 40.8\%/61.1\%，较 A4 的 7.973/18.921 ms 低 40.4\%/60.7\%；后台吞吐为 12.50 MiB/s，较 A0/A4 的 13.91/13.90 MiB/s 仅低约 10.1\%。代价是 A1 的 Normal p50 为 9.988 ms，仍高于 A0/A4 的 9.210/8.764 ms，且 30 s 长跑的后台吞吐为 6.57 MiB/s，短矩阵吞吐不能外推为稳态保证。
 
@@ -179,7 +179,7 @@ TwinTail OS 是用 Rust 实现、面向 RISC-V64 与 LoongArch64 的双架构宏
 \hline
 模块 & 主要实现与职责 \\
 \hline
-系统调用与入口 & Linux ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
+系统调用与入口 & 系统调用与 ABI 分发、RV64 与 LA64 启动、模块装配、内嵌评测运行器 \\
 \hline
 进程管理 & 任务与线程控制块、SMP 调度与亲和性、进程生命周期与凭据、Futex 与 IPC \\
 \hline
@@ -238,7 +238,7 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 }
 \node[fill=white,inner sep=1.4pt,font=\scriptsize] at (0,-0.54) {系统调用与陷入};
 \node[wide,fill=bggray,font=\footnotesize] (l4) at (0,-1.17) {\textbf{装配与入口}\quad \code{os} 启动、评测运行器、系统配置与模块装配};
-\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{Linux 系统调用层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
+\node[wide,fill=archpink!35,font=\footnotesize] (l3) at (0,-1.98) {\textbf{系统调用与 ABI 层}\quad 进程/线程、文件、网络、IPC、信号、内存 ABI};
 \node[comphead,draw=archpinkline,fill=archpink] at (-5.55,-2.76) {进程管理};
 \node[comphead,draw=archorangeline,fill=archorange] at (-2.775,-2.76) {内存管理};
 \node[comphead,draw=archyellowline,fill=archyellow] at (0,-2.76) {文件系统};
@@ -336,11 +336,11 @@ TwinTail OS 采用宏内核结构和五层 Cargo Workspace。图 1 给出总体�
 
 \subsection{系统调用接口与执行路径}
 
-TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，Linux 系统调用层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
+TwinTail OS 采用宏内核结构。用户态应用和 libc 通过系统调用陷入内核，系统调用与 ABI 层统一分发进程与线程、内存、文件、网络、进程间通信和信号等请求。该层由 TwinTail OS 内核实现分发与服务处理，以 Linux ABI 作为兼容接口和语义参照，便于运行既有 libc 与应用。内核在架构陷入入口保存用户上下文，完成服务分派后恢复现场；返回用户态前还会处理待决信号并根据调度需求切换任务。多数内核服务在共享地址空间内直接完成，进程、文件和网络等对象通过引用计数、锁与等待队列协作。
 
 \paragraph{双架构与启动路径。}RV64 使用 OpenSBI 的定时器、核间启动与关机能力，PLIC 分发外设中断；LA64 使用 IOCSR Mailbox 发送核间中断，EIOINTC 分发中断，内核以相同的任务、内存与文件系统主体运行。两个架构只在页表编码、特权级上下文、陷入保存与恢复、时钟和中断控制器等 HAL 边界分叉。内核内嵌评测运行器，从统一的构建入口产出可评测镜像，同时保留教学盘与专项回归入口。默认 make all 只构建单活核；多核需显式使用 make all SMP=1 或 make kernel-la SMP=1 启用 smp feature，QEMU 的虚拟 CPU 数不能替代该构建开关。
 
-\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，仓库按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和装配入口分开。对独立基座的依赖方向由各 crate 的 Cargo 清单约束；内核子系统、系统调用接口与最终装配都位于单个 os crate 内，其分层主要是模块约定，并非严格的只向下依赖。各层 crate 的名称、所属层次与职责见第 4.3 节。
+\paragraph{工程实现分层。}为便于宿主测试和跨架构复用，仓库按五层 Cargo Workspace 组织，把纯契约与算法、架构与同步支持、内核子系统、系统调用与 ABI 层以及装配入口分开。对独立基座的依赖方向由各 crate 的 Cargo 清单约束；内核子系统、系统调用接口与最终装配都位于单个 os crate 内，其分层主要是模块约定，并非严格的只向下依赖。各层 crate 的名称、所属层次与职责见第 4.3 节。
 
 \subsection{进程管理}
 
@@ -864,7 +864,7 @@ ProcessLifecycle 移植与最终验证 & 12 月 18 日至 22 日 & 完成进程�
 
 \subsection{模块化工程组织}
 
-TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、Linux 系统调用接口和启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
+TwinTail OS 将纯契约与算法、架构与同步支持、内核子系统、系统调用与 ABI 层以及启动装配按五层 Cargo Workspace 组织。这种划分让同步、调度和 VFS 契约可以脱离裸机在宿主验证，也让 RV64 与 LA64 的差异集中在硬件抽象层。各模块的实际 crate 名称、所属层次与职责见表~\ref{tab:crates}。
 
 \begin{table}[ht]
 \centering
