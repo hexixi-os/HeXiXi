@@ -3,7 +3,7 @@
 # in the shim's volatile cache and is lost on SIGKILL; without the shim the host
 # page cache/file size retains it.
 set -uo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 KERNEL=${1:-$REPO/../qos-eval/wp3/kernel-rv-smp}
 OUT=${CRASH_OUT_DIR:-$REPO/docs/evidence/raw/wp6/powerloss}
 mkdir -p "$OUT"

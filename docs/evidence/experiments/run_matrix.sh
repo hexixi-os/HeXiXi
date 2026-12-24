@@ -5,7 +5,7 @@
 #                      [mem=256M] [smp=2] [bps_write=2097152]
 # Environment: KERNEL=<path to RV64 SMP kernel>, QOS_TIMEOUT=<seconds per QEMU run>
 set -uo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 prefix=${1:-matrix}
 rounds=${2:-5}
 region=${3:-72}

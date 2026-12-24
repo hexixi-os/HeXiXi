@@ -2,7 +2,7 @@
 # Run concurrent same-inode fsync/truncate + sync()/syncfs() barrier stress.
 # Usage: run_qos_barrier_stress.sh <tag> [kernel]
 set -euo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 tag=${1:?tag}
 KERNEL=${2:-${KERNEL:-$REPO/../qos-eval/port/kernel-g1}}
 OUT=${QOS_STRESS_DIR:-$REPO/docs/evidence/raw/process-port/g31-stress}

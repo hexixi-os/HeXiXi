@@ -2,7 +2,7 @@
 # Run one LoongArch64 pressure round using the Rust user_lib workload.
 # Usage: run_pressure_la64.sh tag mask warmup_ms duration_ms bg region_mb period_us mem smp bps
 set -euo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 [ "$#" -eq 10 ] || { echo "usage: $0 tag mask warmup duration bg region period mem smp bps" >&2; exit 2; }
 tag=$1 mask=$2 warmup=$3 duration=$4 bg=$5 region=$6 period=$7 mem=$8 smp=$9 bps=${10}
 KERNEL=${KERNEL:-$REPO/../qos-eval/wp3/kernel-la}

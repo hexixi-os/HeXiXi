@@ -6,7 +6,7 @@
 #  - directory rename metadata + dir fsync (cur replaced atomically)
 # Usage: run_crash_test_strong.sh [kernel] [rounds=20] [kill_seconds=8]
 set -uo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 KERNEL=${1:-$REPO/../qos-eval/j0/kernel-rv-smp}
 ROUNDS=${2:-20}
 KILL_SEC=${3:-8}

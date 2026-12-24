@@ -3,7 +3,7 @@
 # Usage: run_pressure.sh <tag> <mask> <warmup_ms> <duration_ms> <bg_threads>
 #                          <region_mb> <period_us> <mem> <smp> <bps_write>
 set -euo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 [ "$#" -eq 10 ] || { echo "usage: $0 tag mask warmup_ms duration_ms bg_threads region_mb period_us mem smp bps_write" >&2; exit 2; }
 tag=$1 mask=$2 warmup=$3 duration=$4 bg=$5 region=$6 period=$7 mem=$8 smp=$9 bps=${10}
 export PATH="$HOME/.cargo/bin:$PATH"

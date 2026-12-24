@@ -3,7 +3,7 @@
 # NOTE: this is not a true power-loss test (host page cache is not discarded).
 # Usage: run_crash_test.sh [kernel] [rounds=3] [kill_seconds=8]
 set -uo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 KERNEL=${1:-$REPO/../qos-eval/wp3/kernel-rv-smp}
 ROUNDS=${2:-3}
 KILL_SEC=${3:-8}

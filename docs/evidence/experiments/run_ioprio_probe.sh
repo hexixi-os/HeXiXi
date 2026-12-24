@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 KERNEL=${KERNEL:-$REPO/../qos-eval/wp3/kernel-rv-smp}
 OUT=${OUT:-$REPO/docs/evidence/raw/wp3/ioprio}
 mkdir -p "$OUT"
