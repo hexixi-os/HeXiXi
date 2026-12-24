@@ -10,7 +10,7 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 ### 总体状态
 
-当前仓库是 2026 年操作系统设计赛华东区域赛送审版本，芯片目标为 QEMU 上的 RISC-V64 与 LoongArch64。TwinTail OS 已从教学内核发展为具有清晰模块边界、可宿主测试、可在两套架构上构建运行并保留完整证据链的宏内核工程。
+芯片目标为 QEMU 上的 RISC-V64 与 LoongArch64。TwinTail OS 已从教学内核发展为具有清晰模块边界、可宿主测试、可在两套架构上构建运行并保留完整证据链的宏内核工程。
 
 - **基础系统能力**：双架构启动、SMP、按需 ELF、写时复制、VMA、伙伴分配、SLUB、VFS、Ext4、Overlay、pipe、进程/线程、信号、futex、网络与块设备驱动。
 - **性能与公平性**：跨层 I/O 延迟分类、线程级三档调度类别、页缓存最近写者归属、配额与按类回写、FIFO 睡眠锁。
@@ -56,8 +56,6 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 - [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：25 页答辩演示，含架构图、真实 SMP 结果、成本与边界。
 - [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令（3页）。
 - [TwinTailOS-AI辅助工具使用声明.pdf](./TwinTailOS-AI辅助工具使用声明.pdf)：独立提交的 AI 声明与交互记录（2页），按区域赛章程第八节披露工具、模型、使用阶段、成果、核验去向与责任边界。
-- [送审核对报告](./docs/review/送审核对报告-20261224.md)：提交项核对、文档一致性修订与复验记录。
-- [文档索引](./docs/INDEX.md)：按构建、使用与验证、系统专题和过程证据分类的全部入口。
 
 ## 运行方式
 
@@ -148,7 +146,7 @@ TwinTailOS/
 └── .cargo/、.github/、.vscode/      ---- 工具链、CI与编辑器配置
 ```
 
-根目录只保留最终对外材料；实验与工程资料统一归入 `docs/`。`target/`、`kernel-rv`、`kernel-la` 为本地构建产物，不纳入版本控制或完整提交 ZIP。
+根目录只保留最终对外材料；实验与工程资料统一归入 `docs/`。
 
 ## 项目人员
 
@@ -167,5 +165,3 @@ TwinTailOS/
 - [VirtIO Specification](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)、[virtio-drivers](https://github.com/rcore-os/virtio-drivers)：设备驱动与协议参考
 - [Linux man-pages](https://www.kernel.org/doc/man-pages/)、[ext4 Data Structures and Algorithms](https://www.kernel.org/doc/html/latest/filesystems/ext4/)：ABI 与 Ext4 磁盘语义参考
 - T. E. Anderson, *The Performance of Spin Lock Alternatives for Shared-Memory Multiprocessors*；J. M. Mellor-Crummey & M. L. Scott, *Algorithms for Scalable Synchronization on Shared-Memory Multiprocessors*：锁公平与可扩展同步的理论参考（完整条目见设计文档参考资料）。
-
-公开仓库：<https://github.com/hexixi-os/HeXiXi>。
