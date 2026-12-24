@@ -296,6 +296,15 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
     // Close outside task/PCB locks and before removing the CPU's current task.
     drop(files);
     drop(task.take_fs_context());
+    // The last initproc thread performs the final filesystem sync.  Keep the
+    // current task alive during that sync so Ext4 jobs are drained by the
+    // transaction worker; without a current task, wait_txn_job falls back to
+    // executing queue jobs in this thread and can overlap the running worker.
+    if process.getpid() == IDLE_PID && process.inner_exclusive_access().thread_count() == 1 {
+        if let Err(err) = crate::fs::sync_mounts() {
+            println!("[kernel] final sync failed: {:?}", err);
+        }
+    }
     task.inner_exclusive_access().cpu_usage.deschedule(crate::arch::read_ticks() as u64);
     drop(take_current_task());
     sched::deadline_release(&task);
@@ -346,7 +355,6 @@ fn exit_current_with_status(exit_code: i32, wait_status: i32, group: bool) {
         if pid == IDLE_PID {
             #[cfg(feature = "sched_switch_stats")]
             processor::report_switch_stats();
-            let _ = crate::fs::sync_mounts();
             println!(
                 "[kernel] Idle process exit with exit_code {} ...",
                 exit_code

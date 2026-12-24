@@ -808,7 +808,10 @@ fn job_allowed(state: &QueueState, job: &Ext4Job) -> bool {
 }
 
 fn select_next(state: &mut QueueState) -> Option<Arc<Ext4Job>> {
-    if state.jobs.is_empty() || !state.inline_active.is_empty() {
+    // The worker and the no-current-task boot/teardown path are separate
+    // callers of this selector.  Only one of them may own a job at a time:
+    // Ext4 metadata updates rely on a single executor, not on inode locks.
+    if state.active.is_some() || state.jobs.is_empty() || !state.inline_active.is_empty() {
         return None;
     }
     // Global barriers (sync_all/syncfs and queue-only test barriers) keep the
