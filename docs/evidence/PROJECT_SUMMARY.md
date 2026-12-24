@@ -524,10 +524,10 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 ### 7.3 关键文档/日志索引
 
-- 送审入口：根目录 `TwinTailOS设计文档.pdf`、`TwinTail-OS-答辩.pptx`、`过程性资料.pdf`、`TwinTailOS-AI辅助工具使用声明.pdf`，以及 `docs/review/送审核对报告-20261224.md`、`docs/INDEX.md`。
+- 送审入口：根目录 `TwinTailOS设计文档.pdf`、`TwinTail-OS-答辩.pdf`、`过程性资料.pdf`、`TwinTailOS-AI辅助工具使用声明.pdf`，以及 `docs/review/送审核对报告-20261224.md`、`docs/INDEX.md`。
 - 最终性能/持久性：`docs/evidence/G31_QOS_SMP_REPORT.md`、`NET_SMP_CERTIFICATION.md`；`results/port-rv-g31/`、`port-rv-g31-long/`、`port-la64-g31/`；`raw/process-port/g31-smp-boot-and-stress/`、`g33-net-smp/`、`g34-fs-la64/`。
 - 最终进程/锁/exec验证：`docs/evidence/PROCESS_EXEC_FINAL_FIX.md`、`PROCESS_LOCKFIX_REPORT.md`§Final resolution、`raw/process-port/g37-exec-final/`（`g35`只作中间历史）。
-- 历史阶段：`docs/evidence/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`docs/OFFICIAL_IMAGE_TEST_1203.md`。
+- 历史阶段：`docs/evidence/evaluation_report.md`、`J0_J1_J2_REPORT.md`、`J3_J4_REPORT.md`、`G29_QOS_TRADEOFF_REPORT.md`、`G30_QOS_INLINE_REPORT.md`、`docs/evidence/OFFICIAL_IMAGE_TEST_1203.md`。
 
 ---
 

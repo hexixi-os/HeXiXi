@@ -53,8 +53,7 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 - [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：21 页最终送审报告，包含系统架构、三项关键机制、实验数据与取舍；AI 声明独立提交，不在正文或附录中。
 - **作品解说视频（百度网盘）**：[视频](https://pan.baidu.com/s/1xPAJIvlmF1I1L3U9iHL2CQ)，提取码：`me54`。
-- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：25 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界。
-- [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：上述答辩 PPT 的只读预览。
+- [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：25 页答辩演示，含架构图、真实 SMP 结果、成本与边界。
 - [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令（3页）。
 - [TwinTailOS-AI辅助工具使用声明.pdf](./TwinTailOS-AI辅助工具使用声明.pdf)：独立提交的 AI 声明与交互记录（2页），按区域赛章程第八节披露工具、模型、使用阶段、成果、核验去向与责任边界。
 - [送审核对报告](./docs/review/送审核对报告-20261224.md)：提交项核对、文档一致性修订与复验记录。
@@ -97,8 +96,7 @@ cargo test -p hx-abi
 ```text
 TwinTailOS/
 ├── TwinTailOS设计文档.pdf          ---- 根目录最终设计报告（21页）
-├── TwinTail-OS-答辩.pptx           ---- 根目录最终可编辑答辩演示
-├── TwinTail-OS-答辩.pdf            ---- 答辩演示预览
+├── TwinTail-OS-答辩.pdf            ---- 25页答辩演示（项目仅提交PDF）
 ├── 过程性资料.pdf                   ---- 过程记录与复核入口
 ├── TwinTailOS-AI辅助工具使用声明.pdf ---- 独立AI声明与交互记录
 ├── README.md                       ---- 项目总览、结果、运行方式与人员
