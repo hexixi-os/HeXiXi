@@ -1,8 +1,9 @@
 # TwinTail OS 参赛材料
 
 > 参赛项目：2026 年操作系统设计赛华东区域赛 · 操作系统原理赛道（内核实现方向）
-> 最终代码基线：`main @ 680f65ecffc8efc2970c32d0022e46f6bd64dc6b`（2026-12-24 14:41:27 +08:00）
-> 最终证据：g31/g31-long（真实 SMP 性能、长跑、20/20 强故障注入）、g33（双核 Network ABI）、g34（LA64 延迟统计/页回收）、g37（最终进程/锁/exec/copyout 全量通过）、Ext4 并发屏障严格验证（RV64 9/9、LA64 3/3）
+> 最终代码基线：`main` @ `86bc56fa`（2026-12-24 00:51 +08:00），含最终LA exec/copyout修复
+> 最终证据：g31/g31-long（真实 SMP 性能、长跑、20/20 强故障注入、3/3 屏障压力）、
+> g33（双核 Network ABI）、g34（LA64 延迟统计/页回收）、g37（最终进程/锁/exec/copyout全量通过）
 > 材料版本：2026-12-24 送审版
 
 本目录是面向评委的阅读入口。**完整可构建工程就是仓库本身**；这里不重复放一份源码，
@@ -21,7 +22,7 @@
 | 6 | [送审核对报告](../docs/review/送审核对报告-20261224.md) | 对照章程检查了什么、修订了哪些矛盾、仍有哪些证据边界 |
 | 7 | [项目总总结](../docs/evidence/PROJECT_SUMMARY.md) · [构建与运行](../docs/BUILD.md) · [文档索引](../docs/INDEX.md) | 完整研发时间线、环境、命令、详细数据与历史限制 |
 
-**答辩材料位于仓库根目录：** [TwinTail-OS-答辩.pptx](../TwinTail-OS-答辩.pptx)（25页可编辑）与 [TwinTail-OS-答辩.pdf](../TwinTail-OS-答辩.pdf)（预览）。
+**答辩材料位于仓库根目录：** [TwinTail-OS-答辩.pptx](../TwinTail-OS-答辩.pptx)（23页可编辑）与 [TwinTail-OS-答辩.pdf](../TwinTail-OS-答辩.pdf)（预览）。
 
 最终设计文档为仓库根目录的 [TwinTailOS设计文档.pdf](../TwinTailOS设计文档.pdf)，共 **21 页**，正文与附录不含 AI 声明；AI 声明另作为独立 PDF 提交，验证版本、内核 SHA-256 与证据入口另列为过程材料。
 根目录同时放有最终答辩 PPT、预览、[过程性资料](../过程性资料.pdf)及 [AI 辅助工具使用声明](../TwinTailOS-AI辅助工具使用声明.pdf)。
@@ -46,10 +47,12 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
    LA64 在相同真实 SMP 配置下完成三轮 pilot（A1 p50/p99=5.055/9.891 ms，A0=6.667/13.857，
    A4=7.216/14.422；9/9 rc=0、两 hart online），但每组 n=650/657/667<700、不报 p999，
    只能作跨架构方向性证据，不能当作与 RV64 五轮正式矩阵等效的结论。
-3. **持久性与并发验证。** 软件易失写缓存模型下，RV64 最终内核通过 **20/20 强故障注入**：
-   5 线程并发原位覆盖、同 inode 写者、截断和重命名，运行 8 s 后强杀 QEMU，丢弃未提交缓存并重启，
-   逐条校验已 ACK 记录并运行 e2fsck。并发屏障压力按“程序自检成功、正常空闲退出、关机后
-   `e2fsck -fn` 无错误、实际写入范围逐字节核对”验证，通过 RV64 9/9、LA64 3/3。
+3. **最终 g31 内核的持久性与并发验证。** 软件易失写缓存模型下，RV64 最终 g31 内核通过
+   **20/20 强故障注入**：5 线程并发原位覆盖/同 inode 写者/截断/重命名，运行 8 s 后强杀 QEMU，
+   丢弃未提交缓存并重启，逐条校验已 ACK 记录并运行 e2fsck；同 inode/truncate 与 `sync()/syncfs()`
+   压力 3/3 `STRESS_OK`、errors=0、verify=1。较早 J3/J4 专用内核的 30/30、15/15 只作演进证据；
+   软件易失缓存不是物理掉电、真机或所有生产条件的认证。本实现的事务是单 owner 串行作业，
+   **没有实现 journal**。
 4. **进程与跨子系统验证：最终 g37 进程/锁专项全量通过。** 最终 g31 系列完成了双架构进程/内存/VFS
    普通功能专项、双核 Network ABI、LA64 延迟统计与页缓存回收、宿主 Ext4 探针等验证。
    Network ABI：两架构普通内核各 10/10、SMP=2+LOCKDEP=1 各 3/3 无锁序/递归报告；RV64 含宿主
@@ -67,8 +70,7 @@ RV64/LA64 双架构宏内核。最终版本在类感知 I/O 分级、Ext4 事务
 | RV64 真实 SMP 五轮矩阵 | [port-rv-g31/matrix_summary.md](../docs/evidence/results/port-rv-g31/matrix_summary.md) | [g31 原始日志](../docs/evidence/raw/process-port/g31-smp-boot-and-stress/) | `kernel-g1` SHA-256 `bf5e81f2…`，完整值见过程材料《验证版本与内核哈希》 |
 | 30 s 长跑 | [port-rv-g31-long/matrix_summary.md](../docs/evidence/results/port-rv-g31-long/matrix_summary.md) | 同上 `long/` | 3×A1+1×A0；短窗不能外推 |
 | LA64 pilot | [port-la64-g31/matrix_summary.md](../docs/evidence/results/port-la64-g31/matrix_summary.md) | 同上 `la64-final/` | `kernel-la` SHA-256 `976dd371…`；n<700 |
-| g31 强故障注入/回归 | [G31 报告](../docs/evidence/G31_QOS_SMP_REPORT.md) §5.2、§6 | g31 `strong/summary.txt`、`regress/` | 20/20 强注入；RV64；易失缓存模型 |
-| Ext4 并发屏障严格验证 | [EXT4_BARRIER_SMP_REPORT.md](../docs/evidence/EXT4_BARRIER_SMP_REPORT.md) | `docs/evidence/raw/ext4-barrier-smp/` | RV64 SMP2 9/9、LA64 SMP2 3/3；含关机后 `e2fsck` 与逐字节核对 |
+| g31 强故障/压力/回归 | [G31 报告](../docs/evidence/G31_QOS_SMP_REPORT.md) §5–6 | g31 `strong/summary.txt`、`stress/`、`regress/` | RV64；易失缓存模型；不代表真机/physical power loss |
 | 双核 Network ABI | [NET_SMP_CERTIFICATION.md](../docs/evidence/NET_SMP_CERTIFICATION.md) | [g33 原始日志](../docs/evidence/raw/process-port/g33-net-smp/) | 普通各 10/10、LOCKDEP各3/3；LA64无宿主回显 |
 | LA64 fs_latency / reclaim | [PROCESS_PORT_REPORT.md](../docs/evidence/PROCESS_PORT_REPORT.md) §g34 | [g34 原始日志](../docs/evidence/raw/process-port/g34-fs-la64/) | `-smp2`/`-smp4` QEMU，内核 `SMP=1` 构建 |
 | 最终进程锁与 exec 修复 | [PROCESS_EXEC_FINAL_FIX.md](../docs/evidence/PROCESS_EXEC_FINAL_FIX.md) | [g37 原始日志](../docs/evidence/raw/process-port/g37-exec-final/) | LA64 SMP=1 LOCKDEP=1 process fork ABI 4/4 通过；LA64 普通 SMP2 1/1、RV64 LOCKDEP 1/1 |
@@ -121,6 +123,7 @@ RV64 `make all SMP=1` 与 LA64 `make kernel-la`（默认及 `SMP=1`）重编均�
 - **人工信息**：封面/PPT 已按报名信息列杭州电子科技大学、HeXiXi、李子轩/陈怀宇/冯佳豪、
   指导教师刘真/杨浩、操作系统原理赛道。队伍 ID 及平台表单字段不在仓库内，提交时按报名账号填写。
 - **公开仓库已发布并核验**：`github.com/hexixi-os/HeXiXi` 的 `main` 已公开；最终代码合入
-  `680f65ecffc8efc2970c32d0022e46f6bd64dc6b`，送审材料提交同步推送。最终材料提交以 `git log -1` 为准。
+  `86bc56fa`（最终LA exec/copyout修复），之后送审材料提交已从本地 main 快进推送。GitHub API 核验仓库 `public`、
+  默认分支 `main`，最终材料提交以 `git log -1` 为准。
   队伍 ID、平台上传表单与报名证件仍需团队本人完成；华东区域赛作品提交截止为 **2026-12-24**，
   评审 12/25–12/31，入围名单 12/31 公布（章程原文）。
