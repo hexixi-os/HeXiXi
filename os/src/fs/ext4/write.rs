@@ -755,6 +755,22 @@ impl Ext4Storage {
         Ok(())
     }
 
+    /// Validate an on-disk extent leaf before indexing its entries.  This is
+    /// a corruption boundary check, not a substitute for single-owner
+    /// serialization: a damaged/metadata-overwritten leaf must fail the job
+    /// with EIO instead of panicking while freeing or extending its blocks.
+    fn check_leaf_node(node: &[u8]) -> SysResult<()> {
+        if node.len() < 12 || le16(node, 0) != EXTENT_MAGIC || le16(node, 6) != 0 {
+            return Err(Errno::EIO);
+        }
+        let entries = le16(node, 2) as usize;
+        let max_entries = le16(node, 4) as usize;
+        if entries > max_entries || 12 + max_entries * 12 > node.len() {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    }
+
     fn insert_extent_locked(&self, inode: &mut Inode, logical: u32, phys: u64) -> SysResult<()> {
         if le16(&inode.blocks, 0) != EXTENT_MAGIC {
             put_le16(&mut inode.blocks, 0, EXTENT_MAGIC);
@@ -814,6 +830,7 @@ impl Ext4Storage {
             let leaf_blk =
                 ((u64::from(le16(&inode.blocks, off + 8))) << 32) | u64::from(le32(&inode.blocks, off + 4));
             let mut leaf = self.read_block(leaf_blk);
+            Self::check_leaf_node(&leaf)?;
             if Self::insert_leaf_entry(&mut leaf, logical, phys).is_ok() {
                 if logical < le32(&inode.blocks, off) {
                     put_le32(&mut inode.blocks, off, logical);
@@ -932,6 +949,7 @@ impl Ext4Storage {
                     let leaf_blk = ((u64::from(le16(&inode.blocks, off + 8))) << 32)
                         | u64::from(le32(&inode.blocks, off + 4));
                     let mut leaf = self.read_block(leaf_blk);
+                    Self::check_leaf_node(&leaf)?;
                     freed += self.truncate_leaf_node(&mut leaf, keep_blocks)?;
                     if le16(&leaf, 2) == 0 {
                         let _ = self.free_block_locked(leaf_blk);
