@@ -2,7 +2,7 @@
 
 日期：2026-12-24 送审更新（初稿为 2026-12-22；§5.7 起保留 g31 真 SMP 与后续纠错）
 仓库：`feat/fs-io-class` / `/home/rc/wt/wt-fs-io-class`
-当前送审基线：`main @ ee3a2a54`，最后代码提交 `a1652c68`（2026-12-23 23:53 +08:00）
+当前送审基线：`main @ 680f65ecffc8efc2970c32d0022e46f6bd64dc6b`（2026-12-24 14:41:27 +08:00）
 最终矩阵归档提交：`222659cb docs(qos): record full RV64 final/baseline and LA64 QoS matrices`
 
 > 本文按时间线汇总从最初 rCore 教学内核适配、HeXiXi OS 工程化、跨层延迟分级研究，
@@ -17,8 +17,8 @@
 
 > **阅读口径（2026-12-24 送审）。** 本文按时间累积，§3–§4 与 §6.3–6.4 保留各阶段当时的 HEAD、
 > 负结果与待办；这些是研发历史，不是最终状态。最终送审结论取 §5.7–5.10的g31系列、g33/g34及g36/g37最终进程验证：
-> RV64 true-SMP 5 轮正式矩阵、LA64 3 轮 pilot、最终 g31 20/20 强故障注入与 3/3 压力已补齐并纠正旧误标；
-> 最终代码`main@86bc56fa`合入g36/g37修复，LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。
+> RV64 true-SMP 5 轮正式矩阵、LA64 3 轮 pilot与最终 g31 20/20 强故障注入已完成。
+> 最终代码`main@680f65ecffc8efc2970c32d0022e46f6bd64dc6b`合入 Ext4 最终同步与事务单执行者约束；严格并发屏障验证为 RV64 SMP2 **9/9**、LA64 SMP2 **3/3**。LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。
 > g35止于非锁exec超时只是修复中间态，已由g37关闭，不再作为最终边界；主设计报告、提交说明与核对报告为送审入口。
 
 ---
@@ -395,7 +395,7 @@ g31 改动：页缓存 `DirtyEntry` 增加 512 B 扇区位图，Critical inline 
   **6.57 MiB/s**（A0 12.20），短矩阵 12.50 不可外推为长稳态保证。
 - **强故障注入**：最终 g31 内核 20/20 PASS（易失写缓存 + 同 inode 并发
   writer/truncate/rename + 8 s SIGKILL + 重启 ACK 校验 + e2fsck clean）。
-  同 inode/barrier 压力 3/3 `STRESS_OK`、errors=0、verify=1。
+  同 inode/barrier 压力三轮记录 `STRESS_OK`、errors=0、verify=1；该结果仅覆盖关机前程序自检，不能作为最终正确性通过依据，见 `EXT4_BARRIER_SMP_REPORT.md`。
 - 回归：host ext4_probe、VFS ABI、fs_latency、page_cache_reclaim 全通过。
   结果 `docs/evidence/results/port-rv-g31/`、`docs/evidence/results/port-rv-g31-long/`，
   原始 `docs/evidence/raw/process-port/g31-smp-boot-and-stress/`，详情
@@ -510,9 +510,9 @@ exec sibling 退休；`94450666`/`fdb6f210`/`a1162101` LA64 trap；`074df17b` sl
 
 - **工程与兼容性底座**：rCore 教学基线经适配、五层 Workspace、去 BKL/锁序、按需内存/页缓存、VFS/Ext4/Overlay、网络与双架构 HAL，形成可构建内核；历史官方盘24/24组完成、12组满分、0panic仅RV64单核 f5bf893e，不是最终g31重跑。
 - **QoS机制与FIFO**：早期完整组合为负、H1归因、H2/H4失败均保留；FIFO SleepMutex独立前后对照p99 951.99→64.02ms为正。最终g31 true-SMP RV64 5轮矩阵：A1 Critical p50/p99 4.755/7.432ms，对A0/A4降低；后台短窗12.50 vs13.91/13.90MiB/s。团队以可接受的Normal延迟与长跑后台吞吐下降换取Critical尾延迟明显提升，是面向关键I/O优先目标的必要牺牲；具体实验数据见g31报告，不写成全类别/长期稳态均获益。
-- **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入、并发屏障压力3/3成功；旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
+- **Ext4事务worker**：单owner队列/锁外I/O/inode barrier/有序FLUSH/异步throttle/批写/连续分配已合入。最终g31内核软件易失缓存下20/20强注入通过；最终并发屏障按严格判据验证 RV64 9/9、LA64 3/3，见 `EXT4_BARRIER_SMP_REPORT.md`。旧J3/J4专用内核30/30、15/15为历史。非journal、非真机/物理掉电认证。
 - **ProcessMemory与最终g37验证**：普通功能双架构通过；g33双核Network普通各10/10、LOCKDEP各3/3（LA64仅loopback无宿主echo）；g34 LA64 fs_latency/reclaim通过；g36修复LA64 exec-terminate trap入口CPU状态清理，g37以one-shot CAS仲裁并发exec winner并改为阻塞准备式clock cold copyout。最终`main@86bc56fa`：LA64 SMP=1 LOCKDEP=1进程fork专项 **4/4全量通过**，无锁逆序/递归报告；LA64普通SMP2 1/1、RV64 LOCKDEP1/1通过。g35超时只是中间态，不是最终结论。
-- **送审材料**：21页设计文档（不含AI声明页）、23页答辩PPT、过程性资料、证据索引、独立验证版本与哈希、独立AI声明PDF、核对报告；最终main重跑宿主基座测试83 passed/0 failed并成功构建RV64/LA64内核。
+- **送审材料**：21页设计文档（不含AI声明页）、25页答辩PPT、过程性资料、证据索引、独立验证版本与哈希、独立AI声明PDF、核对报告；最终main重跑宿主基座测试83 passed/0 failed并成功构建RV64/LA64内核。
 
 ### 7.2 未完成 / 仍需注意
 

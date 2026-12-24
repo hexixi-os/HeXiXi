@@ -166,8 +166,9 @@ batched full-page EOF publication bug found by the new host probe.
   extrapolated to long-run.
 - **Strong fault injection on final g31 kernel:** 20/20 PASS (volatile-cache
   LD_PRELOAD, concurrent same-inode writers/truncate/rename, SIGKILL 8 s,
-  reboot verify + e2fsck clean). Barrier stress 3/3 `STRESS_OK`, errors=0,
-  verify=1.
+  reboot verify + e2fsck clean). Barrier stress recorded 3/3 `STRESS_OK`, errors=0,
+  verify=1 before shutdown; this only checks the program-side run, not post-shutdown
+  correctness. See `EXT4_BARRIER_SMP_REPORT.md` for strict verification.
 - Results: `docs/evidence/results/port-rv-g31/`, `docs/evidence/results/port-rv-g31-long/`.
   Raw evidence: `docs/evidence/raw/process-port/g31-smp-boot-and-stress/`.
   Details: `docs/evidence/G31_QOS_SMP_REPORT.md`.

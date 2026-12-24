@@ -22,7 +22,7 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 - **真实 SMP 尾延迟**：RV64、QEMU 双核、256 MiB 内存、2 MiB/s 写限速下，完整配置 A1 的 Critical `fsync` p50/p99 为 **4.755 / 7.432 ms**，相对同内核 A4 的 p99 降低约 **60.7%**，相对 A0 的 p99 降低约 **61.1%**；后台短窗吞吐约 **12.50 MiB/s**，相对 A0 仅低约 **10.1%**。统计表与原始日志见 [G31 QoS SMP 报告](./docs/evidence/G31_QOS_SMP_REPORT.md)。
 - **取舍与边界**：收益不是无代价的。团队以可接受的 Normal 延迟与长跑后台吞吐下降，换取 Critical 尾延迟的明显提升；实验结果不宣称所有负载或所有时间窗口均无代价获胜。详见完成情况后的验证边界及设计文档。
-- **持久性**：在软件易失写缓存模型下，最终强故障注入 **20/20** 通过，并发屏障压力 **3/3** 通过；实现是**单事务 worker 的有序提交，不包含 journal**，不等于已认证物理掉电。
+- **持久性**：在软件易失写缓存模型下，最终强故障注入 **20/20** 通过。并发屏障压力按“程序自检、正常关机、关机后 `e2fsck -fn`、实际写入范围逐字节核对”验证，**RV64 9/9、LA64 3/3** 通过。
 - **进程与跨子系统**：最终 RV64/LA64 的进程 fork ABI、CoW fork、VMA、VFS ABI 专项通过；最终 LA64 `SMP=1 LOCKDEP=1` 的进程 fork 专项 **4/4** 全量通过且无锁顺序/递归报告，LA64 普通内核 SMP2 **1/1**、RV64 LOCKDEP **1/1** 通过。最终修复覆盖 exec-terminate trap 的 CPU 状态清理、并发 exec winner 仲裁与 clock cold copyout 的地址空间竞争。
 - **网络**：两架构普通内核各 **10/10**、`SMP=2 LOCKDEP=1` 各 **3/3** 通过，无锁顺序/递归报告；RV64 包含宿主 TCP 回显，LA64 本机 QEMU 缺 user-net，仅验证 loopback/socket ABI。
 - **官方原盘兼容性**：RV64 单核历史原盘回归完成 24/24 组，是兼容性基线，不替代最终 SMP 与持久性结论。
@@ -53,7 +53,7 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 - [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：21 页最终送审报告，包含系统架构、三项关键机制、实验数据与取舍；AI 声明独立提交，不在正文或附录中。
 - **作品解说视频（百度网盘）**：[视频](https://pan.baidu.com/s/1xPAJIvlmF1I1L3U9iHL2CQ)，提取码：`me54`。
-- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：23 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界。
+- [TwinTail-OS-答辩.pptx](./TwinTail-OS-答辩.pptx)：25 页可编辑答辩演示，含架构图、真实 SMP 结果、成本与边界。
 - [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：上述答辩 PPT 的只读预览。
 - [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令（3页）。
 - [代码与证据索引](./submission/代码与证据索引.md)：设计主张 → 源码入口 → 测试脚本 → 结果与原始日志。

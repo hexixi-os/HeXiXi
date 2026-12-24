@@ -1,0 +1,7 @@
+e2fsck 1.47.0 (5-Feb-2023)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/mnt/d/workspace/core/tmp/ext4-fix-verify/fixed-la/fixed-la-round1.img: 19/40960 files (5.3% non-contiguous), 25331/40960 blocks

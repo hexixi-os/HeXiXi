@@ -139,7 +139,9 @@ g31 用 `make all SMP=1` 重新构建，并在 QEMU `-smp 2` 上重跑全部正�
 
 ### 5.1 同 inode 并发 fsync/truncate + sync/syncfs（g31 新工作负载）
 
-三轮（r1/r2/r3）全部 `STRESS_OK`、errors=0、verify=1、idle exit 0。
+> **复核更正（2026-12-24）：** 当次运行未对关机后的镜像做 `e2fsck` 和内容核对；随后在 `main` 上复测发现最后同步与 Ext4 事务 worker 的并发缺陷，可出现关机 PANIC 或已写内容损坏。原始日志保留不改；修复、严格判定与复测结果见 `EXT4_BARRIER_SMP_REPORT.md`。
+
+三轮（r1/r2/r3）均记录 `STRESS_OK`、errors=0、verify=1、idle exit 0。**这三项只是关机前的程序侧自检，不是关机后持久性或磁盘正确性的通过依据。**
 每轮同时存在 Critical/Normal 同 inode 写者、truncate 循环与 sync/syncfs
 barrier；`STRESS_RESULT` 计数保存在 `stress/` 日志中，例如 r3：
 `crit_ops=11,norm_ops=9,trunc_ops=2,sync_ops=1,syncfs_ops=1,bg_ops=1348,errors=0,verify=1`。
