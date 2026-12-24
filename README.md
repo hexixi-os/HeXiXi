@@ -51,7 +51,7 @@ TwinTail OS 是使用 Rust 编写、支持 RISC-V64 与 LoongArch64 的双架构
 
 ### 项目文档
 
-- [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：21 页最终送审报告，包含系统架构、三项关键机制、实验数据与取舍；AI 声明独立提交，不在正文或附录中。
+- [TwinTailOS设计文档.pdf](./TwinTailOS设计文档.pdf)：21 页最终送审报告，包含系统架构、三项关键机制、实验数据与取舍。
 - **作品解说视频（百度网盘）**：[视频](https://pan.baidu.com/s/1xPAJIvlmF1I1L3U9iHL2CQ)，提取码：`me54`。
 - [TwinTail-OS-答辩.pdf](./TwinTail-OS-答辩.pdf)：25 页答辩演示，含架构图、真实 SMP 结果、成本与边界。
 - [过程性资料.pdf](./过程性资料.pdf)：阶段时间线、关键提交、失败与误判、如何纠正、当前边界与复核命令（3页）。
