@@ -143,7 +143,7 @@ TwinTailOS/
 │   │   ├── results/                ---- 各轮CSV/JSON/Markdown汇总
 │   │   └── raw/                    ---- g1…g37各阶段原始日志与内核哈希
 │   └── review/                     ---- 送审核对报告与复验日志
-└── .cargo/、.github/、.vscode/      ---- 工具链、CI与编辑器配置
+└── .cargo/                          ---- 工具链配置
 ```
 
 根目录只保留最终对外材料；实验与工程资料统一归入 `docs/`。
