@@ -1,6 +1,6 @@
 # `docs/evidence/` — 跨层延迟分级证据包（2026-12-18 执行稿）
 
-> **阶段说明**：本文是 2026-12-18 的 QoS 执行台账，保留当时的文件导航和口径，不包含随后完成的 Ext4 事务 worker J0–J4 与 ProcessLifecycle 移植。文中的“尚未实施/已回退”等状态是阶段状态，不能直接当作当前代码状态。请先读[项目总总结](PROJECT_SUMMARY.md)、[最终参赛文档](../../submission/README.md)及对应专题报告；同一数字的口径以最新被评提交的证据为准。
+> **阶段说明**：本文是 2026-12-18 的 QoS 执行台账，保留当时的文件导航和口径，不包含随后完成的 Ext4 事务 worker J0–J4 与 ProcessLifecycle 移植。文中的“尚未实施/已回退”等状态是阶段状态，不能直接当作当前代码状态。请先读[项目总总结](PROJECT_SUMMARY.md)、[根目录 README](../../README.md)及对应专题报告；同一数字的口径以最新被评提交的证据为准。
 
 本目录按 `D:/workspace/core/计划书.md` 的优先级建立，绑定：
 - 基线代码：`feat/fs-io-class` @ `6cc0d88d9a99484434fb81464dd546015cc7b5ac`
