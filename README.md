@@ -140,7 +140,7 @@ TwinTailOS/
 ├── third_party/virtio-drivers/     ---- 本地增强的VirtIO驱动（MIT）
 ├── tools/oscomp/                   ---- 镜像、官方盘、专项回归与性能测试脚本
 ├── docs/
-│   ├── BUILD.md、DEVELOPMENT.md、REFERENCES.md、oscomp-evaluation.md ---- 当前工程指南
+│   ├── BUILD.md、DEVELOPMENT.md、oscomp-evaluation.md ---- 当前工程指南
 │   ├── evidence/                   ---- 实验报告、汇总结果、原始日志与实验脚本
 │   │   ├── G31_QOS_SMP_REPORT.md   ---- 最终真实SMP性能与耐久性报告
 │   │   ├── experiments/            ---- QoS、屏障、故障注入等可复现实验脚本
@@ -170,4 +170,4 @@ TwinTailOS/
 - [Linux man-pages](https://www.kernel.org/doc/man-pages/)、[ext4 Data Structures and Algorithms](https://www.kernel.org/doc/html/latest/filesystems/ext4/)：ABI 与 Ext4 磁盘语义参考
 - T. E. Anderson, *The Performance of Spin Lock Alternatives for Shared-Memory Multiprocessors*；J. M. Mellor-Crummey & M. L. Scott, *Algorithms for Scalable Synchronization on Shared-Memory Multiprocessors*：锁公平与可扩展同步的理论参考（完整条目见设计文档参考资料）。
 
-更完整的文献列表和项目地址见 [docs/REFERENCES.md](./docs/REFERENCES.md)。公开仓库：<https://github.com/hexixi-os/HeXiXi>。
+公开仓库：<https://github.com/hexixi-os/HeXiXi>。
