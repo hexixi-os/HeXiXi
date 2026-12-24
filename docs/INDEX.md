@@ -15,7 +15,7 @@
 
 - [证据总入口](evidence/README.md)：实验报告、结果与原始日志的阅读方式。
 - [G31 真实 SMP 报告](evidence/G31_QOS_SMP_REPORT.md)：最终性能、尾延迟、后台吞吐代价与持久性验证。
-- [Ext4 并发屏障严格验证](evidence/EXT4_BARRIER_SMP_REPORT.md)：修复后 RV64 9/9、LA64 3/3，含关机后磁盘与内容核对。
+- [Ext4 并发屏障严格验证](evidence/EXT4_BARRIER_SMP_REPORT.md)：最终内核 RV64 9/9、LA64 3/3，含关机后磁盘与内容核对。
 - [Network 双核认证](evidence/NET_SMP_CERTIFICATION.md)：RV64/LA64 Network ABI 的 SMP2 验证。
 - [进程移植报告](evidence/PROCESS_PORT_REPORT.md) · [最终进程修复](evidence/PROCESS_EXEC_FINAL_FIX.md)：ProcessMemory、fork/exec/回收与最终修复。
 - [Ext4 J0–J2](evidence/J0_J1_J2_REPORT.md) · [J3–J4](evidence/J3_J4_REPORT.md)：事务 worker、有序持久性、异步限流与批写。
